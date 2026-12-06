@@ -25,3 +25,4 @@ __pycache__/
 /amiga/spike/*/*.a
 /amiga/spike/*/*.o
 /amiga/spike/*/rtest*
+/amiga/rust/*/target/

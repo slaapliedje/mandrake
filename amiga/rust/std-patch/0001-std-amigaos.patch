@@ -1,0 +1,1162 @@
+diff --git a/library/std/build.rs b/library/std/build.rs
+index 98856b5..bf1f3c6 100644
+--- a/library/std/build.rs
++++ b/library/std/build.rs
+@@ -58,6 +58,7 @@ fn main() {
+         || target_os == "nuttx"
+         || target_os == "cygwin"
+         || target_os == "vexos"
++        || target_os == "amigaos"
+ 
+         // See src/bootstrap/src/core/build_steps/synthetic_targets.rs
+         || env::var("RUSTC_BOOTSTRAP_SYNTHETIC_TARGET").is_ok()
+diff --git a/library/std/src/sys/alloc/amigaos.rs b/library/std/src/sys/alloc/amigaos.rs
+new file mode 100644
+index 0000000..ac69fb6
+--- /dev/null
++++ b/library/std/src/sys/alloc/amigaos.rs
+@@ -0,0 +1,32 @@
++//! AmigaOS: newlib's allocator through the C runtime layer (amiga_rt.c).
++
++use crate::alloc::Layout;
++use crate::sys::pal::rt;
++
++#[inline]
++pub unsafe fn alloc(layout: Layout) -> *mut u8 {
++    unsafe { rt::__amiga_rt_alloc(layout.size(), layout.align()) }
++}
++
++#[inline]
++pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
++    unsafe { rt::__amiga_rt_alloc_zeroed(layout.size(), layout.align()) }
++}
++
++#[inline]
++pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
++    if layout.align() <= 8 {
++        unsafe { rt::__amiga_rt_free(ptr) }
++    } else {
++        unsafe { rt::__amiga_rt_free_aligned(ptr) }
++    }
++}
++
++#[inline]
++pub unsafe fn realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++    if layout.align() <= 8 {
++        unsafe { rt::__amiga_rt_realloc(ptr, new_size) }
++    } else {
++        unsafe { super::realloc_fallback(ptr, layout, new_size) }
++    }
++}
+diff --git a/library/std/src/sys/alloc/mod.rs b/library/std/src/sys/alloc/mod.rs
+index 66a2c3b..aa8f9ed 100644
+--- a/library/std/src/sys/alloc/mod.rs
++++ b/library/std/src/sys/alloc/mod.rs
+@@ -96,6 +96,10 @@ cfg_select! {
+         mod vexos;
+         use vexos as imp;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        use amigaos as imp;
++    }
+     target_family = "wasm" => {
+         mod wasm;
+         use wasm as imp;
+diff --git a/library/std/src/sys/args/amigaos.rs b/library/std/src/sys/args/amigaos.rs
+new file mode 100644
+index 0000000..71f8a75
+--- /dev/null
++++ b/library/std/src/sys/args/amigaos.rs
+@@ -0,0 +1,17 @@
++pub use super::common::Args;
++use crate::ffi::{CStr, OsString};
++
++/// The arguments newlib's startup parsed from the AmigaDOS command line, saved by `pal::init`.
++pub fn args() -> Args {
++    let (argc, argv) = crate::sys::pal::argc_argv();
++    let mut v = Vec::with_capacity(argc.max(0) as usize);
++    for i in 0..argc.max(0) {
++        let p = unsafe { *argv.offset(i) };
++        if p.is_null() {
++            break;
++        }
++        let bytes = unsafe { CStr::from_ptr(p.cast()) }.to_bytes().to_vec();
++        v.push(unsafe { OsString::from_encoded_bytes_unchecked(bytes) });
++    }
++    Args::new(v)
++}
+diff --git a/library/std/src/sys/args/mod.rs b/library/std/src/sys/args/mod.rs
+index c8011a6..f4e9075 100644
+--- a/library/std/src/sys/args/mod.rs
++++ b/library/std/src/sys/args/mod.rs
+@@ -10,6 +10,7 @@
+     target_os = "uefi",
+     target_os = "wasi",
+     target_os = "xous",
++    target_os = "amigaos",
+ ))]
+ mod common;
+ 
+@@ -64,6 +65,10 @@ cfg_select! {
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        pub use amigaos::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+diff --git a/library/std/src/sys/env/amigaos.rs b/library/std/src/sys/env/amigaos.rs
+new file mode 100644
+index 0000000..e7ade33
+--- /dev/null
++++ b/library/std/src/sys/env/amigaos.rs
+@@ -0,0 +1,44 @@
++//! AmigaOS: getenv reads AmigaDOS variables (ENV: and local shell variables) through dos GetVar.
++//! Listing and changing the environment is not supported.
++
++use crate::ffi::{CString, OsStr, OsString};
++use crate::sys::pal::rt;
++use crate::{fmt, io};
++
++pub struct Env(!);
++
++impl fmt::Debug for Env {
++    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
++        self.0
++    }
++}
++
++impl Iterator for Env {
++    type Item = (OsString, OsString);
++    fn next(&mut self) -> Option<(OsString, OsString)> {
++        self.0
++    }
++}
++
++pub fn env() -> Env {
++    panic!("listing the environment is not supported on AmigaOS")
++}
++
++pub fn getenv(name: &OsStr) -> Option<OsString> {
++    let name = CString::new(name.as_encoded_bytes()).ok()?;
++    let mut buf = vec![0u8; 1024];
++    let n = unsafe { rt::__amiga_rt_getenv(name.as_ptr(), buf.as_mut_ptr(), buf.len()) };
++    if n < 0 {
++        return None;
++    }
++    buf.truncate(n as usize);
++    Some(unsafe { OsString::from_encoded_bytes_unchecked(buf) })
++}
++
++pub unsafe fn setenv(_: &OsStr, _: &OsStr) -> io::Result<()> {
++    Err(io::const_error!(io::ErrorKind::Unsupported, "cannot set env vars on AmigaOS"))
++}
++
++pub unsafe fn unsetenv(_: &OsStr) -> io::Result<()> {
++    Err(io::const_error!(io::ErrorKind::Unsupported, "cannot unset env vars on AmigaOS"))
++}
+diff --git a/library/std/src/sys/env/mod.rs b/library/std/src/sys/env/mod.rs
+index 8985651..ab1a7b1 100644
+--- a/library/std/src/sys/env/mod.rs
++++ b/library/std/src/sys/env/mod.rs
+@@ -55,6 +55,10 @@ cfg_select! {
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        pub use amigaos::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+diff --git a/library/std/src/sys/env_consts.rs b/library/std/src/sys/env_consts.rs
+index b14160c..ebcdfee 100644
+--- a/library/std/src/sys/env_consts.rs
++++ b/library/std/src/sys/env_consts.rs
+@@ -334,6 +334,17 @@ pub mod os {
+     pub const EXE_EXTENSION: &str = "efi";
+ }
+ 
++#[cfg(target_os = "amigaos")]
++pub mod os {
++    pub const FAMILY: &str = "";
++    pub const OS: &str = "amigaos";
++    pub const DLL_PREFIX: &str = "";
++    pub const DLL_SUFFIX: &str = ".library";
++    pub const DLL_EXTENSION: &str = "library";
++    pub const EXE_SUFFIX: &str = "";
++    pub const EXE_EXTENSION: &str = "";
++}
++
+ #[cfg(target_os = "vexos")]
+ pub mod os {
+     pub const FAMILY: &str = "";
+diff --git a/library/std/src/sys/exit.rs b/library/std/src/sys/exit.rs
+index 51f8f22..b88c7ee 100644
+--- a/library/std/src/sys/exit.rs
++++ b/library/std/src/sys/exit.rs
+@@ -143,6 +143,7 @@ pub fn exit(code: i32) -> ! {
+                 }
+             }
+         }
++        target_os = "amigaos" => unsafe { crate::sys::pal::rt::__amiga_rt_exit(code as i32) },
+         target_os = "windows" => unsafe { crate::sys::pal::c::ExitProcess(code as u32) },
+         target_os = "xous" => crate::os::xous::ffi::exit(code as u32),
+         _ => {
+diff --git a/library/std/src/sys/fs/amigaos.rs b/library/std/src/sys/fs/amigaos.rs
+new file mode 100644
+index 0000000..216c2d8
+--- /dev/null
++++ b/library/std/src/sys/fs/amigaos.rs
+@@ -0,0 +1,489 @@
++//! AmigaOS: files through newlib's POSIX layer, reached via the C layer (amiga_rt.c).
++//! No symlinks, permissions beyond read-only, file times or locking.
++
++use crate::ffi::{CStr, CString, OsString};
++use crate::fmt;
++use crate::fs::TryLockError;
++use crate::hash::Hash;
++use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
++use crate::path::{Path, PathBuf};
++use crate::sys::helpers::run_path_with_cstr;
++use crate::sys::pal::rt;
++use crate::sys::time::SystemTime;
++use crate::sys::unsupported;
++
++pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs};
++
++fn cvt(r: i32) -> io::Result<i32> {
++    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
++}
++
++fn cvt_isize(r: isize) -> io::Result<usize> {
++    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r as usize) }
++}
++
++pub struct File {
++    fd: i32,
++}
++
++#[derive(Clone)]
++pub struct FileAttr {
++    kind: i32,
++    size: u64,
++    mtime: i32,
++    readonly: bool,
++}
++
++impl FileAttr {
++    fn from_rt(st: &rt::Stat) -> FileAttr {
++        FileAttr {
++            kind: st.kind,
++            size: st.size.max(0) as u32 as u64,
++            mtime: st.mtime,
++            readonly: st.readonly != 0,
++        }
++    }
++}
++
++pub struct ReadDir {
++    handle: *mut u8,
++    root: PathBuf,
++}
++
++pub struct DirEntry {
++    root: PathBuf,
++    name: OsString,
++}
++
++#[derive(Clone, Debug)]
++pub struct OpenOptions {
++    read: bool,
++    write: bool,
++    append: bool,
++    truncate: bool,
++    create: bool,
++    create_new: bool,
++    pub(super) nofollow: bool,
++}
++
++#[derive(Copy, Clone, Debug, Default)]
++pub struct FileTimes {}
++
++#[derive(Clone, PartialEq, Eq, Debug)]
++pub struct FilePermissions {
++    readonly: bool,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
++pub struct FileType {
++    kind: i32,
++}
++
++#[derive(Debug)]
++pub struct DirBuilder {}
++
++impl FileAttr {
++    pub fn size(&self) -> u64 {
++        self.size
++    }
++
++    pub fn perm(&self) -> FilePermissions {
++        FilePermissions { readonly: self.readonly }
++    }
++
++    pub fn file_type(&self) -> FileType {
++        FileType { kind: self.kind }
++    }
++
++    pub fn modified(&self) -> io::Result<SystemTime> {
++        Ok(SystemTime::from_unix_secs(self.mtime))
++    }
++
++    pub fn accessed(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++
++    pub fn created(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++}
++
++impl FilePermissions {
++    pub fn readonly(&self) -> bool {
++        self.readonly
++    }
++
++    pub fn set_readonly(&mut self, readonly: bool) {
++        self.readonly = readonly
++    }
++}
++
++impl FileTimes {
++    pub fn set_accessed(&mut self, _t: SystemTime) {}
++    pub fn set_modified(&mut self, _t: SystemTime) {}
++}
++
++impl FileType {
++    pub fn is_dir(&self) -> bool {
++        self.kind == 1
++    }
++
++    pub fn is_file(&self) -> bool {
++        self.kind == 0
++    }
++
++    pub fn is_symlink(&self) -> bool {
++        false
++    }
++}
++
++impl ReadDir {
++    pub fn dir(&self) -> io::Result<Dir> {
++        unsupported()
++    }
++}
++
++impl fmt::Debug for ReadDir {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_tuple("ReadDir").field(&self.root).finish()
++    }
++}
++
++impl Iterator for ReadDir {
++    type Item = io::Result<DirEntry>;
++
++    fn next(&mut self) -> Option<io::Result<DirEntry>> {
++        let mut buf = [0u8; 256];
++        let r = unsafe { rt::__amiga_rt_readdir(self.handle, buf.as_mut_ptr(), buf.len()) };
++        match r {
++            1 => {
++                let name = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }.to_bytes().to_vec();
++                Some(Ok(DirEntry {
++                    root: self.root.clone(),
++                    name: unsafe { OsString::from_encoded_bytes_unchecked(name) },
++                }))
++            }
++            0 => None,
++            _ => Some(Err(io::Error::last_os_error())),
++        }
++    }
++}
++
++impl Drop for ReadDir {
++    fn drop(&mut self) {
++        unsafe { rt::__amiga_rt_closedir(self.handle) }
++    }
++}
++
++impl DirEntry {
++    pub fn path(&self) -> PathBuf {
++        self.root.join(&self.name)
++    }
++
++    pub fn file_name(&self) -> OsString {
++        self.name.clone()
++    }
++
++    pub fn metadata(&self) -> io::Result<FileAttr> {
++        run_path_with_cstr(&self.path(), &stat)
++    }
++
++    pub fn file_type(&self) -> io::Result<FileType> {
++        self.metadata().map(|m| m.file_type())
++    }
++}
++
++impl OpenOptions {
++    pub fn new() -> OpenOptions {
++        OpenOptions {
++            read: false,
++            write: false,
++            append: false,
++            truncate: false,
++            create: false,
++            create_new: false,
++            nofollow: false,
++        }
++    }
++
++    pub fn read(&mut self, read: bool) {
++        self.read = read;
++    }
++    pub fn write(&mut self, write: bool) {
++        self.write = write;
++    }
++    pub fn append(&mut self, append: bool) {
++        self.append = append;
++    }
++    pub fn truncate(&mut self, truncate: bool) {
++        self.truncate = truncate;
++    }
++    pub fn create(&mut self, create: bool) {
++        self.create = create;
++    }
++    pub fn create_new(&mut self, create_new: bool) {
++        self.create_new = create_new;
++    }
++    pub fn nofollow(&mut self, nofollow: bool) {
++        self.nofollow = nofollow;
++    }
++
++    fn how(&self) -> io::Result<i32> {
++        if !self.read && !self.write && !self.append {
++            return Err(io::const_error!(io::ErrorKind::InvalidInput, "no access mode set"));
++        }
++        Ok((self.read as i32)
++            | (self.write as i32) << 1
++            | (self.append as i32) << 2
++            | (self.truncate as i32) << 3
++            | (self.create as i32) << 4
++            | (self.create_new as i32) << 5)
++    }
++}
++
++impl File {
++    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
++        run_path_with_cstr(path, &|path| File::open_c(path, opts))
++    }
++
++    pub fn open_c(path: &CStr, opts: &OpenOptions) -> io::Result<File> {
++        let how = opts.how()?;
++        let fd = cvt(unsafe { rt::__amiga_rt_open(path.as_ptr(), how) })?;
++        Ok(File { fd })
++    }
++
++    pub fn file_attr(&self) -> io::Result<FileAttr> {
++        let mut st = rt::Stat { kind: 0, size: 0, mtime: 0, readonly: 0 };
++        cvt(unsafe { rt::__amiga_rt_fstat(self.fd, &mut st) })?;
++        Ok(FileAttr::from_rt(&st))
++    }
++
++    pub fn fsync(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn datasync(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn lock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn lock_shared(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn try_lock(&self) -> Result<(), TryLockError> {
++        Err(TryLockError::Error(io::Error::UNSUPPORTED_PLATFORM))
++    }
++
++    pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
++        Err(TryLockError::Error(io::Error::UNSUPPORTED_PLATFORM))
++    }
++
++    pub fn unlock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn truncate(&self, size: u64) -> io::Result<()> {
++        let size = isize::try_from(size)
++            .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "size too large"))?;
++        cvt(unsafe { rt::__amiga_rt_ftruncate(self.fd, size) }).map(drop)
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        cvt_isize(unsafe { rt::__amiga_rt_read(self.fd, buf.as_mut_ptr(), buf.len()) })
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        crate::io::default_read_vectored(|b| self.read(b), bufs)
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        crate::io::default_read_buf(|b| self.read(b), cursor)
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        cvt_isize(unsafe { rt::__amiga_rt_write(self.fd, buf.as_ptr(), buf.len()) })
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        crate::io::default_write_vectored(|b| self.write(b), bufs)
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn flush(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
++        let too_far = || io::const_error!(io::ErrorKind::InvalidInput, "seek offset too large");
++        let (offset, whence) = match pos {
++            SeekFrom::Start(n) => (isize::try_from(n).map_err(|_| too_far())?, 0),
++            SeekFrom::Current(n) => (isize::try_from(n).map_err(|_| too_far())?, 1),
++            SeekFrom::End(n) => (isize::try_from(n).map_err(|_| too_far())?, 2),
++        };
++        let mut out: isize = 0;
++        cvt(unsafe { rt::__amiga_rt_seek(self.fd, offset, whence, &mut out) })?;
++        Ok(out as usize as u64)
++    }
++
++    pub fn size(&self) -> Option<io::Result<u64>> {
++        Some(self.file_attr().map(|a| a.size))
++    }
++
++    pub fn tell(&self) -> io::Result<u64> {
++        self.seek(SeekFrom::Current(0))
++    }
++
++    pub fn duplicate(&self) -> io::Result<File> {
++        unsupported()
++    }
++
++    pub fn set_permissions(&self, _perm: FilePermissions) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
++        unsupported()
++    }
++}
++
++impl fmt::Debug for File {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("File").field("fd", &self.fd).finish()
++    }
++}
++
++impl Drop for File {
++    fn drop(&mut self) {
++        unsafe { rt::__amiga_rt_close(self.fd) };
++    }
++}
++
++impl DirBuilder {
++    pub fn new() -> DirBuilder {
++        DirBuilder {}
++    }
++
++    pub fn mkdir(&self, p: &Path) -> io::Result<()> {
++        run_path_with_cstr(p, &|p| cvt(unsafe { rt::__amiga_rt_mkdir(p.as_ptr()) }).map(drop))
++    }
++}
++
++pub fn readdir(p: &Path) -> io::Result<ReadDir> {
++    let root = p.to_path_buf();
++    let handle = run_path_with_cstr(p, &|p| {
++        let h = unsafe { rt::__amiga_rt_opendir(p.as_ptr()) };
++        if h.is_null() { Err(io::Error::last_os_error()) } else { Ok(h) }
++    })?;
++    Ok(ReadDir { handle, root })
++}
++
++pub fn unlink(p: &CStr) -> io::Result<()> {
++    cvt(unsafe { rt::__amiga_rt_unlink(p.as_ptr()) }).map(drop)
++}
++
++pub fn rename(old: &CStr, new: &CStr) -> io::Result<()> {
++    cvt(unsafe { rt::__amiga_rt_rename(old.as_ptr(), new.as_ptr()) }).map(drop)
++}
++
++pub fn rename_noreplace(old: &CStr, new: &CStr) -> io::Result<()> {
++    if exists(new)? {
++        return Err(io::const_error!(io::ErrorKind::AlreadyExists, "destination exists"));
++    }
++    rename(old, new)
++}
++
++pub fn set_perm(_p: &CStr, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_perm_nofollow(_p: &CStr, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times(_p: &CStr, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times_nofollow(_p: &CStr, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn rmdir(p: &CStr) -> io::Result<()> {
++    cvt(unsafe { rt::__amiga_rt_rmdir(p.as_ptr()) }).map(drop)
++}
++
++pub fn remove_dir_all(path: &Path) -> io::Result<()> {
++    for entry in readdir(path)? {
++        let entry = entry?;
++        let child = entry.path();
++        if entry.file_type()?.is_dir() {
++            remove_dir_all(&child)?;
++        } else {
++            run_path_with_cstr(&child, &unlink)?;
++        }
++    }
++    run_path_with_cstr(path, &rmdir)
++}
++
++pub fn exists(path: &CStr) -> io::Result<bool> {
++    let mut st = rt::Stat { kind: 0, size: 0, mtime: 0, readonly: 0 };
++    if unsafe { rt::__amiga_rt_stat(path.as_ptr(), &mut st) } == 0 {
++        return Ok(true);
++    }
++    let err = io::Error::last_os_error();
++    if err.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(err) }
++}
++
++pub fn readlink(_p: &CStr) -> io::Result<PathBuf> {
++    unsupported()
++}
++
++pub fn symlink(_original: &CStr, _link: &CStr) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn link(_src: &CStr, _dst: &CStr) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn stat(p: &CStr) -> io::Result<FileAttr> {
++    let mut st = rt::Stat { kind: 0, size: 0, mtime: 0, readonly: 0 };
++    cvt(unsafe { rt::__amiga_rt_stat(p.as_ptr(), &mut st) })?;
++    Ok(FileAttr::from_rt(&st))
++}
++
++pub fn lstat(p: &CStr) -> io::Result<FileAttr> {
++    stat(p)
++}
++
++pub fn canonicalize(p: &CStr) -> io::Result<PathBuf> {
++    // AmigaOS has no symlinks to resolve; return the path as given if it exists.
++    stat(p)?;
++    let bytes = p.to_bytes().to_vec();
++    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(bytes) }))
++}
++
++pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    use crate::fs::File;
++
++    let mut reader = File::open(from)?;
++    let mut writer = File::create(to)?;
++    io::copy(&mut reader, &mut writer)
++}
++
++#[allow(dead_code)]
++fn path_to_cstring(p: &Path) -> io::Result<CString> {
++    CString::new(p.as_os_str().as_encoded_bytes())
++        .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
++}
+diff --git a/library/std/src/sys/fs/mod.rs b/library/std/src/sys/fs/mod.rs
+index 4f8dcce..4a60259 100644
+--- a/library/std/src/sys/fs/mod.rs
++++ b/library/std/src/sys/fs/mod.rs
+@@ -44,6 +44,10 @@ cfg_select! {
+         mod vexos;
+         use vexos as imp;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        use amigaos as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;
+diff --git a/library/std/src/sys/io/error/amigaos.rs b/library/std/src/sys/io/error/amigaos.rs
+new file mode 100644
+index 0000000..5a5b676
+--- /dev/null
++++ b/library/std/src/sys/io/error/amigaos.rs
+@@ -0,0 +1,64 @@
++//! AmigaOS: errno values of the AmigaPorts gcc16 newlib (BSD numbering, see its sys/errno.h).
++
++use crate::fmt;
++use crate::io::ErrorKind;
++use crate::sys::pal::rt;
++
++pub fn errno() -> i32 {
++    unsafe { rt::__amiga_rt_errno() }
++}
++
++pub fn is_interrupted(code: i32) -> bool {
++    code == 4 // EINTR
++}
++
++pub fn decode_error_kind(code: i32) -> ErrorKind {
++    use ErrorKind::*;
++    match code {
++        1 | 13 => PermissionDenied,     // EPERM, EACCES
++        2 => NotFound,                  // ENOENT
++        4 => Interrupted,               // EINTR
++        11 => Deadlock,                 // EDEADLK
++        12 => OutOfMemory,              // ENOMEM
++        16 => ResourceBusy,             // EBUSY
++        17 => AlreadyExists,            // EEXIST
++        18 => CrossesDevices,           // EXDEV
++        20 => NotADirectory,            // ENOTDIR
++        21 => IsADirectory,             // EISDIR
++        22 => InvalidInput,             // EINVAL
++        26 => ExecutableFileBusy,       // ETXTBSY
++        27 => FileTooLarge,             // EFBIG
++        28 => StorageFull,              // ENOSPC
++        29 => NotSeekable,              // ESPIPE
++        30 => ReadOnlyFilesystem,       // EROFS
++        31 => TooManyLinks,             // EMLINK
++        32 => BrokenPipe,               // EPIPE
++        35 => WouldBlock,               // EAGAIN
++        48 => AddrInUse,                // EADDRINUSE
++        49 => AddrNotAvailable,         // EADDRNOTAVAIL
++        50 => NetworkDown,              // ENETDOWN
++        51 => NetworkUnreachable,       // ENETUNREACH
++        53 => ConnectionAborted,        // ECONNABORTED
++        54 => ConnectionReset,          // ECONNRESET
++        57 => NotConnected,             // ENOTCONN
++        60 => TimedOut,                 // ETIMEDOUT
++        61 => ConnectionRefused,        // ECONNREFUSED
++        62 => FilesystemLoop,           // ELOOP
++        63 => InvalidFilename,          // ENAMETOOLONG
++        65 => HostUnreachable,          // EHOSTUNREACH
++        66 => DirectoryNotEmpty,        // ENOTEMPTY
++        69 => QuotaExceeded,            // EDQUOT
++        70 => StaleNetworkFileHandle,   // ESTALE
++        78 | 134 => Unsupported,        // ENOSYS, ENOTSUP
++        _ => Uncategorized,
++    }
++}
++
++pub fn format_error(errno: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++    let mut buf = [0u8; 128];
++    let n = unsafe { rt::__amiga_rt_strerror(errno, buf.as_mut_ptr(), buf.len()) };
++    match crate::str::from_utf8(&buf[..n.max(0) as usize]) {
++        Ok(s) if !s.is_empty() => f.write_str(s),
++        _ => write!(f, "error {errno}"),
++    }
++}
+diff --git a/library/std/src/sys/io/error/mod.rs b/library/std/src/sys/io/error/mod.rs
+index a56030f..96a6aac 100644
+--- a/library/std/src/sys/io/error/mod.rs
++++ b/library/std/src/sys/io/error/mod.rs
+@@ -31,6 +31,10 @@ cfg_select! {
+         mod xous;
+         pub use xous::*;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        pub use amigaos::*;
++    }
+     any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty") => {
+         mod generic;
+         pub use generic::*;
+diff --git a/library/std/src/sys/pal/amigaos/mod.rs b/library/std/src/sys/pal/amigaos/mod.rs
+new file mode 100644
+index 0000000..ecbb7a2
+--- /dev/null
++++ b/library/std/src/sys/pal/amigaos/mod.rs
+@@ -0,0 +1,85 @@
++//! AmigaOS (m68k-unknown-amigaos, Apollo V4). Single-threaded; the OS services come from a small
++//! C layer built with the AmigaPorts gcc16 toolchain (amiga/rust/rt/amiga_rt.c in the Mandrake
++//! port), which the target's linker script links into every program.
++
++#[expect(dead_code)]
++#[path = "../unsupported/common.rs"]
++mod unsupported_common;
++
++pub use unsupported_common::{unsupported, unsupported_err};
++
++use crate::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
++
++/// The C layer. Every argument and result is an integer or a pointer (never a float, never a
++/// newlib struct). Errors: a negative result, with the reason in `__amiga_rt_errno()`.
++pub mod rt {
++    use crate::ffi::c_char;
++
++    #[repr(C)]
++    pub struct Stat {
++        pub kind: i32, // 0 file, 1 directory, 2 other
++        pub size: i32,
++        pub mtime: i32, // seconds since 1970
++        pub readonly: i32,
++    }
++
++    unsafe extern "C" {
++        pub fn __amiga_rt_errno() -> i32;
++        pub fn __amiga_rt_strerror(code: i32, buf: *mut u8, len: usize) -> i32;
++
++        pub fn __amiga_rt_alloc(size: usize, align: usize) -> *mut u8;
++        pub fn __amiga_rt_alloc_zeroed(size: usize, align: usize) -> *mut u8;
++        pub fn __amiga_rt_free(p: *mut u8);
++        pub fn __amiga_rt_free_aligned(p: *mut u8);
++        pub fn __amiga_rt_realloc(p: *mut u8, new_size: usize) -> *mut u8;
++
++        pub fn __amiga_rt_open(path: *const c_char, how: i32) -> i32;
++        pub fn __amiga_rt_read(fd: i32, buf: *mut u8, len: usize) -> isize;
++        pub fn __amiga_rt_write(fd: i32, buf: *const u8, len: usize) -> isize;
++        pub fn __amiga_rt_close(fd: i32) -> i32;
++        pub fn __amiga_rt_seek(fd: i32, offset: isize, whence: i32, out: *mut isize) -> i32;
++        pub fn __amiga_rt_fstat(fd: i32, out: *mut Stat) -> i32;
++        pub fn __amiga_rt_stat(path: *const c_char, out: *mut Stat) -> i32;
++        pub fn __amiga_rt_unlink(path: *const c_char) -> i32;
++        pub fn __amiga_rt_rename(old: *const c_char, new: *const c_char) -> i32;
++        pub fn __amiga_rt_mkdir(path: *const c_char) -> i32;
++        pub fn __amiga_rt_rmdir(path: *const c_char) -> i32;
++        pub fn __amiga_rt_ftruncate(fd: i32, size: isize) -> i32;
++        pub fn __amiga_rt_opendir(path: *const c_char) -> *mut u8;
++        pub fn __amiga_rt_readdir(dir: *mut u8, buf: *mut u8, len: usize) -> i32;
++        pub fn __amiga_rt_closedir(dir: *mut u8);
++        pub fn __amiga_rt_getcwd(buf: *mut u8, len: usize) -> i32;
++        pub fn __amiga_rt_chdir(path: *const c_char) -> i32;
++
++        pub fn __amiga_rt_getenv(name: *const c_char, buf: *mut u8, len: usize) -> i32;
++
++        pub fn __amiga_rt_monotonic(secs: *mut u32, nanos: *mut u32);
++        pub fn __amiga_rt_wallclock(secs: *mut i32, nanos: *mut u32);
++        pub fn __amiga_rt_sleep_ms(ms: u32);
++
++        pub fn __amiga_rt_exit(code: i32) -> !;
++        pub fn __amiga_rt_abort() -> !;
++        pub fn __amiga_rt_random(buf: *mut u8, len: usize);
++    }
++}
++
++static ARGC: AtomicIsize = AtomicIsize::new(0);
++static ARGV: AtomicPtr<*const u8> = AtomicPtr::new(crate::ptr::null_mut());
++
++/// The arguments main() was called with (newlib parses the AmigaDOS command line).
++pub fn argc_argv() -> (isize, *const *const u8) {
++    (ARGC.load(Ordering::Relaxed), ARGV.load(Ordering::Relaxed))
++}
++
++// SAFETY: must be called only once during runtime initialization.
++pub unsafe fn init(argc: isize, argv: *const *const u8, _sigpipe: u8) {
++    ARGC.store(argc, Ordering::Relaxed);
++    ARGV.store(argv as *mut _, Ordering::Relaxed);
++}
++
++// SAFETY: must be called only once during runtime cleanup.
++pub unsafe fn cleanup() {}
++
++pub fn abort_internal() -> ! {
++    unsafe { rt::__amiga_rt_abort() }
++}
+diff --git a/library/std/src/sys/pal/mod.rs b/library/std/src/sys/pal/mod.rs
+index 88d9d42..78ae282 100644
+--- a/library/std/src/sys/pal/mod.rs
++++ b/library/std/src/sys/pal/mod.rs
+@@ -32,6 +32,10 @@ cfg_select! {
+         mod vexos;
+         pub use self::vexos::*;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        pub use self::amigaos::*;
++    }
+     target_os = "wasi" => {
+         mod wasi;
+         pub use self::wasi::*;
+diff --git a/library/std/src/sys/path/unix_like.rs b/library/std/src/sys/path/unix_like.rs
+index aae61c9..61ae27f 100644
+--- a/library/std/src/sys/path/unix_like.rs
++++ b/library/std/src/sys/path/unix_like.rs
+@@ -14,7 +14,7 @@ cfg_select! {
+             f(path.as_os_str().as_str())
+         }
+     }
+-    any(target_family = "unix", target_os = "vexos", target_os = "hermit", target_os = "wasi") => {
++    any(target_family = "unix", target_os = "vexos", target_os = "amigaos", target_os = "hermit", target_os = "wasi") => {
+         pub use crate::sys::helpers::run_path_with_cstr as with_native_path;
+     }
+     _ => {
+diff --git a/library/std/src/sys/random/amigaos.rs b/library/std/src/sys/random/amigaos.rs
+new file mode 100644
+index 0000000..e749bb2
+--- /dev/null
++++ b/library/std/src/sys/random/amigaos.rs
+@@ -0,0 +1,5 @@
++use crate::sys::pal::rt;
++
++pub fn fill_bytes(bytes: &mut [u8]) {
++    unsafe { rt::__amiga_rt_random(bytes.as_mut_ptr(), bytes.len()) }
++}
+diff --git a/library/std/src/sys/random/mod.rs b/library/std/src/sys/random/mod.rs
+index 23f6ce8..b3ae3f6 100644
+--- a/library/std/src/sys/random/mod.rs
++++ b/library/std/src/sys/random/mod.rs
+@@ -81,6 +81,10 @@ cfg_select! {
+         mod vxworks;
+         pub use vxworks::fill_bytes;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        pub use amigaos::fill_bytes;
++    }
+     all(target_os = "wasi", target_env = "p1") => {
+         mod wasip1;
+         pub use wasip1::fill_bytes;
+diff --git a/library/std/src/sys/stdio/amigaos.rs b/library/std/src/sys/stdio/amigaos.rs
+new file mode 100644
+index 0000000..176cbff
+--- /dev/null
++++ b/library/std/src/sys/stdio/amigaos.rs
+@@ -0,0 +1,70 @@
++//! AmigaOS: the shell's input and output through newlib's file descriptors 0, 1 and 2.
++
++use crate::io;
++use crate::sys::pal::rt;
++
++pub struct Stdin;
++pub struct Stdout;
++pub struct Stderr;
++
++fn read(fd: i32, buf: &mut [u8]) -> io::Result<usize> {
++    let n = unsafe { rt::__amiga_rt_read(fd, buf.as_mut_ptr(), buf.len()) };
++    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
++}
++
++fn write(fd: i32, buf: &[u8]) -> io::Result<usize> {
++    let n = unsafe { rt::__amiga_rt_write(fd, buf.as_ptr(), buf.len()) };
++    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
++}
++
++impl Stdin {
++    pub const fn new() -> Stdin {
++        Stdin
++    }
++}
++
++impl io::Read for Stdin {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        read(0, buf)
++    }
++}
++
++impl Stdout {
++    pub const fn new() -> Stdout {
++        Stdout
++    }
++}
++
++impl io::Write for Stdout {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        write(1, buf)
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Stderr {
++    pub const fn new() -> Stderr {
++        Stderr
++    }
++}
++
++impl io::Write for Stderr {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        write(2, buf)
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++pub const STDIN_BUF_SIZE: usize = 4096;
++
++pub fn is_ebadf(err: &io::Error) -> bool {
++    err.raw_os_error() == Some(9) // EBADF
++}
++
++pub fn panic_output() -> Option<impl io::Write> {
++    Some(Stderr::new())
++}
+diff --git a/library/std/src/sys/stdio/mod.rs b/library/std/src/sys/stdio/mod.rs
+index 86d0f3f..f1af080 100644
+--- a/library/std/src/sys/stdio/mod.rs
++++ b/library/std/src/sys/stdio/mod.rs
+@@ -37,6 +37,10 @@ cfg_select! {
+         mod vexos;
+         pub use vexos::*;
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        pub use amigaos::*;
++    }
+     target_os = "xous" => {
+         mod xous;
+         pub use xous::*;
+diff --git a/library/std/src/sys/thread/amigaos.rs b/library/std/src/sys/thread/amigaos.rs
+new file mode 100644
+index 0000000..67df3d0
+--- /dev/null
++++ b/library/std/src/sys/thread/amigaos.rs
+@@ -0,0 +1,9 @@
++use crate::sys::pal::rt;
++use crate::time::Duration;
++
++pub fn yield_now() {}
++
++pub fn sleep(dur: Duration) {
++    let ms = dur.as_millis().min(u32::MAX as u128) as u32;
++    unsafe { rt::__amiga_rt_sleep_ms(ms) }
++}
+diff --git a/library/std/src/sys/thread/mod.rs b/library/std/src/sys/thread/mod.rs
+index dfbfc2b..ff50797 100644
+--- a/library/std/src/sys/thread/mod.rs
++++ b/library/std/src/sys/thread/mod.rs
+@@ -100,6 +100,15 @@ cfg_select! {
+             DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, set_name,
+         };
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        pub use amigaos::{sleep, yield_now};
++        #[expect(dead_code)]
++        mod unsupported;
++        pub use unsupported::{
++            DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, set_name,
++        };
++    }
+     all(target_family = "wasm", target_feature = "atomics") => {
+         mod wasm;
+         pub use wasm::sleep;
+diff --git a/library/std/src/sys/thread_local/mod.rs b/library/std/src/sys/thread_local/mod.rs
+index 1c137e5..5cea399 100644
+--- a/library/std/src/sys/thread_local/mod.rs
++++ b/library/std/src/sys/thread_local/mod.rs
+@@ -40,6 +40,7 @@ cfg_select! {
+         target_os = "zkvm",
+         target_os = "trusty",
+         target_os = "vexos",
++        target_os = "amigaos",
+     ) => {
+         mod no_threads;
+         pub use no_threads::{EagerStorage, LazyStorage, thread_local_inner};
+@@ -119,6 +120,7 @@ pub(crate) mod guard {
+             target_os = "zkvm",
+             target_os = "trusty",
+             target_os = "vexos",
++            target_os = "amigaos",
+         ) => {
+             pub(crate) fn enable() {
+                 // FIXME: Right now there is no concept of "thread exit" on
+diff --git a/library/std/src/sys/time/amigaos.rs b/library/std/src/sys/time/amigaos.rs
+new file mode 100644
+index 0000000..68580cb
+--- /dev/null
++++ b/library/std/src/sys/time/amigaos.rs
+@@ -0,0 +1,45 @@
++//! AmigaOS: monotonic and wall-clock time through the C layer (gettimeofday on newlib).
++
++use core::num::niche_types::Nanoseconds;
++
++use crate::sys::pal::rt;
++use crate::time::{Duration, Instant};
++
++pub fn now() -> Instant {
++    let (mut s, mut ns) = (0u32, 0u32);
++    unsafe { rt::__amiga_rt_monotonic(&mut s, &mut ns) };
++    Instant { secs: s as i64, nanos: Nanoseconds::new(ns.min(999_999_999)).unwrap() }
++}
++
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
++pub struct SystemTime(Duration);
++
++pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
++
++impl SystemTime {
++    pub const MAX: SystemTime = SystemTime(Duration::MAX);
++
++    pub const MIN: SystemTime = SystemTime(Duration::ZERO);
++
++    pub fn now() -> SystemTime {
++        let (mut s, mut ns) = (0i32, 0u32);
++        unsafe { rt::__amiga_rt_wallclock(&mut s, &mut ns) };
++        SystemTime(Duration::new(s.max(0) as u64, ns.min(999_999_999)))
++    }
++
++    pub(crate) fn from_unix_secs(secs: i32) -> SystemTime {
++        SystemTime(Duration::from_secs(secs.max(0) as u64))
++    }
++
++    pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
++        self.0.checked_sub(other.0).ok_or_else(|| other.0 - self.0)
++    }
++
++    pub fn checked_add_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_add(*other)?))
++    }
++
++    pub fn checked_sub_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_sub(*other)?))
++    }
++}
+diff --git a/library/std/src/sys/time/mod.rs b/library/std/src/sys/time/mod.rs
+index 6ac5807..6648680 100644
+--- a/library/std/src/sys/time/mod.rs
++++ b/library/std/src/sys/time/mod.rs
+@@ -28,6 +28,10 @@ cfg_select! {
+             pub use super::vexos::now;
+         }
+     }
++    target_os = "amigaos" => {
++        mod amigaos;
++        use amigaos as imp;
++    }
+     target_os = "windows" => {
+         mod windows;
+         use windows as imp;

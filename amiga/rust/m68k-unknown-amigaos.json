@@ -1,0 +1,38 @@
+{
+  "arch": "m68k",
+  "cpu": "M68040",
+  "crt-objects-fallback": "false",
+  "data-layout": "E-m:e-p:32:16:32-i8:8:8-i16:16:16-i32:16:32-n8:16:32-a:0:16-S16",
+  "linker-flavor": "gnu-cc",
+  "llvm-target": "m68k-unknown-linux-gnu",
+  "metadata": {
+    "description": "Motorola 680x0 AmigaOS (Apollo V4)",
+    "host_tools": false,
+    "std": true,
+    "tier": 3,
+    "standard_library_support": {
+      "default": [
+        "core",
+        "alloc",
+        "std"
+      ],
+      "supported": [
+        "core",
+        "alloc",
+        "std"
+      ]
+    }
+  },
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-endian": "big",
+  "target-pointer-width": 32,
+  "os": "amigaos",
+  "vendor": "unknown",
+  "code-model": "large",
+  "singlethread": true,
+  "max-atomic-width": 32,
+  "executables": true,
+  "linker": "m68k-amigaos-link",
+  "has-thread-local": false
+}

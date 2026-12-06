@@ -1,0 +1,67 @@
+#!/bin/sh
+# Linker for the m68k-amigaos Rust target: rustc calls this as a gcc-style linker.
+#
+# LLVM writes ELF objects with C names unprefixed; AmigaOS (gcc16) names carry a leading '_', and
+# gcc16's amiga ld crashes on LLVM's one-section-per-function layout. So:
+#   1. take every object and archive rustc passes, give all their symbols a leading '_';
+#   2. partial-link them as ELF into one object with a single .text/.data/.bss (merge.ld),
+#      keeping only what main reaches;
+#   3. link that with amiga_rt.o (the C side of std) into a hunk executable with gcc16.
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+G=${AMIGA_GCC16:-$HOME/dev/toolchains/amigaos-gcc16}/bin
+CFLAGS_RT="-O2 -m68060 -mhard-float -Wall"
+
+out=a.out
+inputs=""
+extra=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out=$2; shift ;;
+        *.o|*.rlib|*.a) inputs="$inputs $1" ;;
+        -l*|-L*|-Wl,*|-nodefaultlibs|-nostartfiles|-static|-m*|-f*|-O*|-g*|-s|-pie|-no-pie) ;;
+        *) extra="$extra $1" ;;
+    esac
+    shift
+done
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/amigalink.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+objs=""
+arcs=""
+n=0
+for f in $inputs; do
+    n=$((n + 1))
+    case "$f" in
+        *.o)
+            # rustc also passes objects with no sections at all (symbol lists); skip those.
+            if "$G/m68k-amigaos-objcopy" --prefix-symbols=_ "$f" "$tmp/$n.o" 2>"$tmp/err"; then
+                objs="$objs $tmp/$n.o"
+            elif ! grep -q "has no sections" "$tmp/err"; then
+                cat "$tmp/err" >&2; exit 1
+            fi ;;
+        *)
+            # rlibs also hold lib.rmeta (not an object): keep only the ELF members.
+            mkdir "$tmp/a$n"
+            (cd "$tmp/a$n" && "$G/m68k-amigaos-ar" x "$f")
+            members=""
+            for m in "$tmp/a$n"/*; do
+                case "$m" in *.o) "$G/m68k-amigaos-objcopy" --prefix-symbols=_ "$m" "$m.p" && members="$members $m.p" ;; esac
+            done
+            if [ -n "$members" ]; then
+                "$G/m68k-amigaos-ar" rcs "$tmp/$n.a" $members
+                arcs="$arcs $tmp/$n.a"
+            fi ;;
+    esac
+done
+
+"$G/m68k-amigaos-ld" -m m68kelf -r -T "$HERE/merge.ld" --gc-sections -u _main \
+    -o "$tmp/rust.o" $objs --start-group $arcs --end-group
+
+rt="$tmp/amiga_rt.o"
+"$G/m68k-amigaos-gcc" $CFLAGS_RT -c "$HERE/rt/amiga_rt.c" -o "$rt"
+
+# Never -s here: gcc16's amiga ld crashes when stripping at link time; strip separately.
+"$G/m68k-amigaos-gcc" -m68060 -mhard-float -o "$out" "$tmp/rust.o" "$rt" $extra

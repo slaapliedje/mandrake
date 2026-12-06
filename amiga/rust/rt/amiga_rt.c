@@ -1,0 +1,271 @@
+/*
+ * amiga_rt.c: the C side of Rust's std on AmigaOS (target_os = "amigaos").
+ *
+ * Built with the AmigaPorts gcc16 toolchain (newlib). Rust's std calls these functions from
+ * library/std/src/sys/{alloc,fs,stdio,time,env,...}/amigaos.rs. Every argument and result is an
+ * int, a long or a pointer: no floats (gcc returns them in fp0, Rust in d0) and no newlib
+ * structs (their layout stays on this side).
+ *
+ * Return convention: >= 0 success, -1 failure with the reason in __amiga_rt_errno().
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <stdio.h>
+
+#include <proto/dos.h>
+#include <proto/exec.h>
+
+/* newlib reads this before main and gives the process a stack this large. Rust's deep generic
+ * code needs far more than the AmigaOS default of 4 KB. */
+unsigned long __stack = 2 * 1024 * 1024;
+
+int __amiga_rt_errno(void) { return errno; }
+
+/* ---- memory ---- */
+
+/* newlib's malloc aligns to 8. Larger alignments (rare in Rust) over-allocate and keep the
+ * pointer malloc returned just below the aligned block; free those with __amiga_rt_free_aligned. */
+void *__amiga_rt_alloc(unsigned long size, unsigned long align)
+{
+    unsigned char *raw, *p;
+    if (align <= 8)
+        return malloc(size ? size : 1);
+    raw = malloc(size + align + sizeof(void *));
+    if (!raw)
+        return 0;
+    p = (unsigned char *)(((unsigned long)raw + sizeof(void *) + align - 1) & ~(align - 1));
+    ((void **)p)[-1] = raw;
+    return p;
+}
+
+void __amiga_rt_free_aligned(void *p)
+{
+    if (p)
+        free(((void **)p)[-1]);
+}
+
+void *__amiga_rt_alloc_zeroed(unsigned long size, unsigned long align)
+{
+    void *p = __amiga_rt_alloc(size, align);
+    if (p)
+        memset(p, 0, size);
+    return p;
+}
+
+void __amiga_rt_free(void *p) { free(p); }
+
+/* Only for align <= 8; Rust falls back to alloc + copy + free above that. */
+void *__amiga_rt_realloc(void *p, unsigned long new_size)
+{
+    return realloc(p, new_size ? new_size : 1);
+}
+
+/* ---- files ---- */
+
+enum {
+    RT_READ = 1, RT_WRITE = 2, RT_APPEND = 4, RT_TRUNCATE = 8, RT_CREATE = 16, RT_CREATE_NEW = 32
+};
+
+int __amiga_rt_open(const char *path, int how)
+{
+    int flags;
+    int rw = how & (RT_READ | RT_WRITE | RT_APPEND);
+    if ((how & RT_READ) && (how & (RT_WRITE | RT_APPEND)))
+        flags = O_RDWR;
+    else if (how & (RT_WRITE | RT_APPEND))
+        flags = O_WRONLY;
+    else
+        flags = O_RDONLY;
+    (void)rw;
+    if (how & RT_APPEND)
+        flags |= O_APPEND;
+    if (how & RT_TRUNCATE)
+        flags |= O_TRUNC;
+    if (how & RT_CREATE)
+        flags |= O_CREAT;
+    if (how & RT_CREATE_NEW)
+        flags |= O_CREAT | O_EXCL;
+    return open(path, flags, 0666);
+}
+
+long __amiga_rt_read(int fd, void *buf, unsigned long len) { return read(fd, buf, len); }
+long __amiga_rt_write(int fd, const void *buf, unsigned long len) { return write(fd, buf, len); }
+int __amiga_rt_close(int fd) { return close(fd); }
+
+/* whence: 0 start, 1 current, 2 end. The new position goes to *out. */
+int __amiga_rt_seek(int fd, long offset, int whence, long *out)
+{
+    off_t r = lseek(fd, offset, whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : SEEK_END);
+    if (r == (off_t)-1)
+        return -1;
+    *out = (long)r;
+    return 0;
+}
+
+/* What Rust needs from a stat, as plain longs. kind: 0 file, 1 directory, 2 other. */
+struct amiga_rt_stat {
+    long kind;
+    long size;
+    long mtime;   /* seconds since 1970 */
+    long readonly;
+};
+
+static void fill_stat(const struct stat *st, struct amiga_rt_stat *out)
+{
+    out->kind = S_ISDIR(st->st_mode) ? 1 : S_ISREG(st->st_mode) ? 0 : 2;
+    out->size = (long)st->st_size;
+    out->mtime = (long)st->st_mtime;
+    out->readonly = (st->st_mode & S_IWUSR) ? 0 : 1;
+}
+
+int __amiga_rt_fstat(int fd, struct amiga_rt_stat *out)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return -1;
+    fill_stat(&st, out);
+    return 0;
+}
+
+int __amiga_rt_stat(const char *path, struct amiga_rt_stat *out)
+{
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return -1;
+    fill_stat(&st, out);
+    return 0;
+}
+
+int __amiga_rt_unlink(const char *p) { return unlink(p); }
+int __amiga_rt_rename(const char *a, const char *b) { return rename(a, b); }
+int __amiga_rt_mkdir(const char *p) { return mkdir(p, 0777); }
+int __amiga_rt_rmdir(const char *p) { return rmdir(p); }
+/* newlib here has no ftruncate. */
+int __amiga_rt_ftruncate(int fd, long size)
+{
+    (void)fd;
+    (void)size;
+    errno = ENOSYS;
+    return -1;
+}
+
+void *__amiga_rt_opendir(const char *p) { return opendir(p); }
+
+/* 1: a name was copied into buf (NUL-terminated), 0: end of directory, -1: error. */
+int __amiga_rt_readdir(void *dir, char *buf, unsigned long len)
+{
+    struct dirent *e;
+    for (;;) {
+        errno = 0;
+        e = readdir((DIR *)dir);
+        if (!e)
+            return errno ? -1 : 0;
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            break;
+    }
+    if (strlen(e->d_name) + 1 > len) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    strcpy(buf, e->d_name);
+    return 1;
+}
+
+void __amiga_rt_closedir(void *dir) { closedir((DIR *)dir); }
+
+/* Length of the current directory's name copied to buf, or -1. */
+int __amiga_rt_getcwd(char *buf, unsigned long len)
+{
+    if (!getcwd(buf, len))
+        return -1;
+    return (int)strlen(buf);
+}
+
+int __amiga_rt_chdir(const char *p) { return chdir(p); }
+
+/* ---- environment: AmigaDOS variables (newlib's getenv doesn't see them) ---- */
+
+/* Length of the value copied to buf, or -1 if the variable doesn't exist. Values longer than the
+ * buffer are cut off; the length returned is then len - 1. */
+int __amiga_rt_getenv(const char *name, char *buf, unsigned long len)
+{
+    LONG n = GetVar((STRPTR)name, (STRPTR)buf, (LONG)len, GVF_BINARY_VAR);
+    return n < 0 ? -1 : (int)n;
+}
+
+/* ---- time ---- */
+
+/* Monotonic time: whole seconds and nanoseconds, from the EClock through gettimeofday's base. */
+void __amiga_rt_monotonic(unsigned long *secs, unsigned long *nanos)
+{
+    struct timeval tv;
+    gettimeofday(&tv, 0);
+    *secs = (unsigned long)tv.tv_sec;
+    *nanos = (unsigned long)tv.tv_usec * 1000UL;
+}
+
+/* Wall clock: seconds and nanoseconds since 1970-01-01 UTC. */
+void __amiga_rt_wallclock(long *secs, unsigned long *nanos)
+{
+    struct timeval tv;
+    gettimeofday(&tv, 0);
+    *secs = (long)tv.tv_sec;
+    *nanos = (unsigned long)tv.tv_usec * 1000UL;
+}
+
+void __amiga_rt_sleep_ms(unsigned long ms)
+{
+    /* Delay() counts 1/50 s ticks. */
+    unsigned long ticks = (ms + 19) / 20;
+    if (ticks)
+        Delay(ticks);
+}
+
+/* ---- process ---- */
+
+void __amiga_rt_exit(int code)
+{
+    fflush(0);
+    exit(code);
+}
+
+void __amiga_rt_abort(void)
+{
+    fflush(0);
+    _exit(20); /* RETURN_FAIL */
+}
+
+/* Entropy for HashMap keys: no hardware RNG is assumed; mix the clock and an address. */
+void __amiga_rt_random(unsigned char *buf, unsigned long len)
+{
+    struct timeval tv;
+    unsigned long x;
+    gettimeofday(&tv, 0);
+    x = (unsigned long)tv.tv_usec * 2654435761UL ^ (unsigned long)tv.tv_sec ^ (unsigned long)buf;
+    while (len--) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *buf++ = (unsigned char)x;
+    }
+}
+
+/* Message for an errno value copied to buf (NUL-terminated); returns its length. */
+int __amiga_rt_strerror(int code, char *buf, unsigned long len)
+{
+    const char *s = strerror(code);
+    unsigned long n = s ? strlen(s) : 0;
+    if (!len)
+        return 0;
+    if (n >= len)
+        n = len - 1;
+    memcpy(buf, s, n);
+    buf[n] = 0;
+    return (int)n;
+}
