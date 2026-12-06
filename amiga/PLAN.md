@@ -146,7 +146,8 @@ checksum each tick. A mismatch points at a miscompile.
   (`--net-host 34539 --net-coop --net-map cr01 --net-players 1 --net-start-after 0 --net-film F`);
   headless `--play` records nothing. Films are game-derived data: kept with the data, never in git.
 - PC client build needs nasm (built locally into ~/dev/toolchains/nasm).
-- Volamos (68040 emulation): first 300 ticks identical to the PC; setup 7.7 s, 17 ms a tick.
+- Volamos (68040 emulation): **the whole test film to tick 18,000 is identical to the PC**: end state,
+  checksum and all 190,323 random draws. Setup 7.7 s, 18 ms a tick emulated.
 
 Reference: https://github.com/rmahlert/m68k-rust (first pushed 2026-12-06): 41 LLVM M68k patches plus
 rustc/std/crate fixes for m68k Linux, confirming the LLVM ABI problems found here (pointers in a0,
