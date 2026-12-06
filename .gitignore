@@ -17,3 +17,11 @@ __pycache__/
 /\\
 /*.rlib
 /myth2_rendered_terrain.png
+
+# Apollo V4 port: downloads and game data never go in git
+/Myth2_185_Linux.tar.gz
+/vendor-dl/
+/amiga/spike/*/target/
+/amiga/spike/*/*.a
+/amiga/spike/*/*.o
+/amiga/spike/*/rtest*

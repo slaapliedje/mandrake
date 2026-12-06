@@ -1,0 +1,98 @@
+# Mandrake on the Apollo V4: plan
+
+Goal: run Mandrake (github.com/bbeazley/mandrake, Rust, MIT/Apache) on the Apollo Vampire V4
+(V4SA, 68080, CoffinOS/AmigaOS 3.x, core 12846). Myth II first; TFL later; Myth III, the editor,
+the launcher and the server are out of scope. Mandrake replaces Fallen Engine (on hold).
+
+Approach (decided 2026-12-06): keep upstream's Rust game core unchanged and compile it for the 68080
+with nightly Rust's LLVM M68k backend. Replace only the platform and the renderer.
+
+## Phase 0: toolchain spike (done, 2026-12-06)
+
+Result: **Rust code runs as an AmigaOS hunk executable** (tested in volamos, not yet on the V4).
+Recipe in `amiga/spike/rust-m68k/build.sh`.
+
+| Finding | Consequence |
+|---|---|
+| Arch's rustc has no M68k backend; rustup nightly does | Isolated toolchain at `~/dev/toolchains/rust-m68k` (set `RUSTUP_HOME`/`CARGO_HOME`, see build.sh) |
+| `m68k-unknown-none-elf` + custom JSON (`amiga/spike/rust-m68k/m68k-amiga.json`), `-Zbuild-std` | core builds; integer code is native (`divs.l`) |
+| **LLVM M68k emits no FPU instructions**, whatever the cpu/features: every float op is a soft-float call (`__addsf3`...) | Sim is fixed-point: unaffected. Renderer/audio float code is slow. Fix in phase 1: our own `__addsf3`/`__mulsf3`/... written with FPU instructions, linked ahead of compiler_builtins; hot loops in C (gcc) or asm |
+| Float **ABI mismatch**: gcc `-mhard-float` returns floats in fp0, Rust in d0 | Never pass `f32`/`f64` by value across the C/Rust boundary (pointers or fixed-point only) |
+| Amiga C symbols carry a leading `_` | `objcopy --prefix-symbols=_` on the Rust archive |
+| gcc16's amiga ld segfaults (`bfd/amigaos.c:2654`) on LLVM's per-function sections | `ld -m m68kelf -r -T merge.ld` first: one `.text`/`.data`/`.bss` ELF object, then the normal gcc16 link |
+| `-C code-model=large` needed (default emits 16-bit PC-relative refs that overflow) | Bigger code; check cost later |
+| Stripping at link (`-s`) also crashed ld | Strip separately |
+| volamos needs `--cpu 68040 --fpsp-emulate` for gcc16 hard-float code | Local test loop without the V4 |
+| Data layout aligns i32 to 2 bytes, as Amiga gcc does | `#[repr(C)]` structs match C |
+| Core crates: 509 big-endian reads, 59 little-endian, 7 native-endian, 186 `std::fs` uses | Review the 7 `*_ne_bytes`; std needs real files |
+
+## Phase 1: Rust std for AmigaOS
+
+std built for the custom target (`singlethread: true`) fails on only three gaps: allocator, I/O
+error decoding, thread-local keys. Plan:
+
+1. Vendored, patched `library/std` with a `target_os = "amigaos"` platform layer, kept as a small
+   patch file so it can be re-applied to new nightlies. Pin the nightly date.
+   - alloc → C `malloc`/`free` from the gcc16 newlib, swapped for dlmalloc (VCMI measured 2-8x faster).
+   - fs, stdio, env, time → newlib calls; `getenv` → dos `GetVar` (newlib can't see AmigaDOS vars).
+   - TLS → statics (single thread). No `std::thread` at first: Mandrake's core needs none.
+2. FPU-backed soft-float routines (asm). Measure the speedup against compiler_builtins.
+3. A `cargo amiga` wrapper doing build → prefix → merge → link, in place of the spike's build.sh.
+4. A test binary exercising HashMap, String, fs read and write, panic message, exit code: volamos,
+   then Amiberry, then the V4.
+
+## Phase 2: headless core and the go/no-go gate
+
+Build `mandrake-common`, `-math`, `-tag`, `-rec`, `-sim` unchanged for the Amiga. Write a
+small `mandrake-amiga-replay` binary: load the data, replay an original film to its end, print the
+SYNC result and ms per tick.
+
+- **Gate**: an original 1.8.5 film replays to its end with no SYNC mismatch on the V4, at
+  under 33 ms per tick. This also catches LLVM M68k miscompiles (it is a tier-3, experimental backend).
+- Compare tick by tick against the same binary built for the PC (the Ultima7 session's lockstep idea).
+- Data: Myth II 1.8.5 at `$MYTH2_DATA_DIR` (Loki 1.3 tags + Magma 1.8.5 Linux plugins), checked with upstream m2-tag-dump.
+- Still needed: original 1.8.5 films for the gate (record with the native Magma build, or download).
+- If the gate fails on miscompiles that can't be worked around, fall back to rustc_codegen_gcc
+  with the gcc16 toolchain, then (last resort) a C translation.
+
+## Phase 3: the V4 frontend (`mandrake-amiga` crate)
+
+The engine already separates the picture from drawing it: `mandrake-view` and `mandrake-dialogs`
+describe frames as data; `mandrake-audio` mixes without a device; `mandrake-session` drives menus.
+
+1. Split the wgpu-free logic out of `mandrake-client` (camera, interpolation, input stamping,
+   selection, HUD state). About 64k of its 161k lines touch none of wgpu/winit/render; the rest is
+   largely Myth III and TFL. Keep upstream's file layout so merges stay possible.
+2. Renderer consuming `mandrake-view` data. Start with a CPU span renderer at 640x480 RGB565
+   (Myth's art is 8-bit with shading tables, which suits table-driven spans). Add Maggie only where
+   it measures faster (scaled sprites), through maggie.library as Apollo advises.
+   Own triple buffers in fast RAM shown via `$DFF1EC` (P96 double-buffering flickers on vampiregfx).
+3. Audio: `mandrake-audio`'s mixer output → AHI (ARNE driver).
+4. Input: IDCMP RAWKEY and mouse (lowlevel's AddKBInt hangs the V4); pads at `$DFF220` later.
+5. Files: read whole tag tables in one block (CoffinOS 6 ms per small Seek+Read).
+
+## Phase 4: completeness and performance
+
+Menus and dialogs, Smacker cutscenes, saved games, films. Profile on the V4 with pcsamp (not the
+emulator). Then TFL. Networking last, if ever.
+
+## Working rules (from the peer sessions)
+
+- Build the off-screen test, `RAM:mandrakequit` / `RAM:mandrakeshot` trigger files and a log on day one.
+- V4 is shared: ask the user before using it, write the session name into `RAM:v4-busy`, check
+  `C:Status`, one graphics/Maggie program at a time, never force-kill.
+- Free all memory at exit (AmigaOS doesn't reclaim it). No thread may be blocked at exit.
+- Test in volamos/Amiberry first; a hang on the V4 needs a power cycle.
+- No game data in git; keep upstream as a git remote and our changes as a small, rebasable set.
+
+## Sharing
+
+No public Rust target for AmigaOS exists (searched 2026-12-06; ApolloKnowledgeBase has nothing on
+Rust or LLVM). Once phase 1 runs on the V4, package the target JSON, the std patch and the build
+wrapper as their own repository, and write it up for ApolloKnowledgeBase (akb:akb-lesson). The
+user approves the draft before anything is posted.
+
+## Correctness check without original films
+
+Mandrake on the PC records its own films; the V4 build replays them and compares the sim's
+checksum each tick. A mismatch points at a miscompile.
