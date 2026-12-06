@@ -509,6 +509,11 @@ pub fn pick_folder(prompt: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
         }
         None
     }
+    // AmigaOS (Apollo V4 port): no native picker yet.
+    #[cfg(target_os = "amigaos")]
+    {
+        None
+    }
 }
 
 pub fn pick_open_file(
@@ -591,6 +596,11 @@ pub fn pick_open_file(
         }
         None
     }
+    // AmigaOS (Apollo V4 port): no native picker yet.
+    #[cfg(target_os = "amigaos")]
+    {
+        None
+    }
 }
 
 pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
@@ -664,6 +674,11 @@ pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<Pa
         {
             return parse_stdout_path(&out);
         }
+        None
+    }
+    // AmigaOS (Apollo V4 port): no native picker yet.
+    #[cfg(target_os = "amigaos")]
+    {
         None
     }
 }
@@ -752,6 +767,11 @@ pub fn pick_save_file(
         {
             return parse_stdout_path(&out).map(|p| ensure_extension(p, ext));
         }
+        None
+    }
+    // AmigaOS (Apollo V4 port): no native picker yet.
+    #[cfg(target_os = "amigaos")]
+    {
         None
     }
 }
@@ -843,6 +863,10 @@ pub fn open_in_os(path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Cannot open {}: {e}", path.display()))
+    }
+    #[cfg(target_os = "amigaos")]
+    {
+        Err(format!("Cannot open {}: not supported on AmigaOS", path.display()))
     }
 }
 

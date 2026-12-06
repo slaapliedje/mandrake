@@ -377,3 +377,29 @@ int __amiga_rt_strerror(int code, char *buf, unsigned long len)
     buf[n] = 0;
     return (int)n;
 }
+
+/* ---- 64-bit atomics ----
+ * The 68k has no 64-bit compare-and-swap, so GCC calls these. A Rust program here is one task
+ * (the target is singlethread), so Forbid()/Permit() is enough to keep them indivisible even if
+ * an interrupt-driven helper ever touches the same value. */
+#include <proto/exec.h>
+typedef unsigned long long u64_t;
+#define AT_BEGIN Forbid()
+#define AT_END Permit()
+u64_t __atomic_load_8(const volatile void *p, int m) { u64_t v; (void)m; AT_BEGIN; v = *(const volatile u64_t *)p; AT_END; return v; }
+void __atomic_store_8(volatile void *p, u64_t v, int m) { (void)m; AT_BEGIN; *(volatile u64_t *)p = v; AT_END; }
+u64_t __atomic_exchange_8(volatile void *p, u64_t v, int m) { u64_t o; (void)m; AT_BEGIN; o = *(volatile u64_t *)p; *(volatile u64_t *)p = v; AT_END; return o; }
+_Bool __atomic_compare_exchange_8(volatile void *p, void *exp, u64_t des, _Bool weak, int s, int f) {
+    _Bool ok; (void)weak; (void)s; (void)f; AT_BEGIN;
+    if (*(volatile u64_t *)p == *(u64_t *)exp) { *(volatile u64_t *)p = des; ok = 1; }
+    else { *(u64_t *)exp = *(volatile u64_t *)p; ok = 0; }
+    AT_END; return ok;
+}
+#define AT_FETCH(name, op) \
+    u64_t __atomic_fetch_##name##_8(volatile void *p, u64_t v, int m) { u64_t o; (void)m; AT_BEGIN; o = *(volatile u64_t *)p; *(volatile u64_t *)p = op; AT_END; return o; }
+AT_FETCH(add, o + v)
+AT_FETCH(sub, o - v)
+AT_FETCH(and, o & v)
+AT_FETCH(or, o | v)
+AT_FETCH(xor, o ^ v)
+AT_FETCH(nand, ~(o & v))

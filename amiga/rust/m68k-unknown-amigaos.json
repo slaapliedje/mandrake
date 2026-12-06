@@ -30,7 +30,7 @@
   "os": "amigaos",
   "vendor": "unknown",
   "singlethread": true,
-  "max-atomic-width": 32,
+  "max-atomic-width": 64,
   "executables": true,
   "linker": "m68k-amigaos-link",
   "has-thread-local": false,
