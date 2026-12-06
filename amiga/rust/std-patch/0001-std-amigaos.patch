@@ -12,7 +12,7 @@ index 98856b5..bf1f3c6 100644
          || env::var("RUSTC_BOOTSTRAP_SYNTHETIC_TARGET").is_ok()
 diff --git a/library/std/src/sys/alloc/amigaos.rs b/library/std/src/sys/alloc/amigaos.rs
 new file mode 100644
-index 0000000..ac69fb6
+index 0000000..077c87f
 --- /dev/null
 +++ b/library/std/src/sys/alloc/amigaos.rs
 @@ -0,0 +1,32 @@
@@ -23,12 +23,12 @@ index 0000000..ac69fb6
 +
 +#[inline]
 +pub unsafe fn alloc(layout: Layout) -> *mut u8 {
-+    unsafe { rt::__amiga_rt_alloc(layout.size(), layout.align()) }
++    unsafe { rt::__amiga_rt_alloc(layout.size(), layout.align()) as *mut u8 }
 +}
 +
 +#[inline]
 +pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
-+    unsafe { rt::__amiga_rt_alloc_zeroed(layout.size(), layout.align()) }
++    unsafe { rt::__amiga_rt_alloc_zeroed(layout.size(), layout.align()) as *mut u8 }
 +}
 +
 +#[inline]
@@ -43,7 +43,7 @@ index 0000000..ac69fb6
 +#[inline]
 +pub unsafe fn realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
 +    if layout.align() <= 8 {
-+        unsafe { rt::__amiga_rt_realloc(ptr, new_size) }
++        unsafe { rt::__amiga_rt_realloc(ptr, new_size) as *mut u8 }
 +    } else {
 +        unsafe { super::realloc_fallback(ptr, layout, new_size) }
 +    }
@@ -210,7 +210,7 @@ index 51f8f22..b88c7ee 100644
          _ => {
 diff --git a/library/std/src/sys/fs/amigaos.rs b/library/std/src/sys/fs/amigaos.rs
 new file mode 100644
-index 0000000..216c2d8
+index 0000000..fbd8149
 --- /dev/null
 +++ b/library/std/src/sys/fs/amigaos.rs
 @@ -0,0 +1,489 @@
@@ -598,7 +598,7 @@ index 0000000..216c2d8
 +pub fn readdir(p: &Path) -> io::Result<ReadDir> {
 +    let root = p.to_path_buf();
 +    let handle = run_path_with_cstr(p, &|p| {
-+        let h = unsafe { rt::__amiga_rt_opendir(p.as_ptr()) };
++        let h = unsafe { rt::__amiga_rt_opendir(p.as_ptr()) } as *mut u8;
 +        if h.is_null() { Err(io::Error::last_os_error()) } else { Ok(h) }
 +    })?;
 +    Ok(ReadDir { handle, root })
@@ -805,10 +805,10 @@ index a56030f..96a6aac 100644
          pub use generic::*;
 diff --git a/library/std/src/sys/pal/amigaos/mod.rs b/library/std/src/sys/pal/amigaos/mod.rs
 new file mode 100644
-index 0000000..ecbb7a2
+index 0000000..3e04876
 --- /dev/null
 +++ b/library/std/src/sys/pal/amigaos/mod.rs
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,88 @@
 +//! AmigaOS (m68k-unknown-amigaos, Apollo V4). Single-threaded; the OS services come from a small
 +//! C layer built with the AmigaPorts gcc16 toolchain (amiga/rust/rt/amiga_rt.c in the Mandrake
 +//! port), which the target's linker script links into every program.
@@ -823,6 +823,9 @@ index 0000000..ecbb7a2
 +
 +/// The C layer. Every argument and result is an integer or a pointer (never a float, never a
 +/// newlib struct). Errors: a negative result, with the reason in `__amiga_rt_errno()`.
++///
++/// gcc returns pointers in d0, LLVM's m68k ABI expects them in a0: so every function that
++/// returns a pointer is declared here as returning `usize` (d0 for both) and cast by the caller.
 +pub mod rt {
 +    use crate::ffi::c_char;
 +
@@ -838,11 +841,11 @@ index 0000000..ecbb7a2
 +        pub fn __amiga_rt_errno() -> i32;
 +        pub fn __amiga_rt_strerror(code: i32, buf: *mut u8, len: usize) -> i32;
 +
-+        pub fn __amiga_rt_alloc(size: usize, align: usize) -> *mut u8;
-+        pub fn __amiga_rt_alloc_zeroed(size: usize, align: usize) -> *mut u8;
++        pub fn __amiga_rt_alloc(size: usize, align: usize) -> usize;
++        pub fn __amiga_rt_alloc_zeroed(size: usize, align: usize) -> usize;
 +        pub fn __amiga_rt_free(p: *mut u8);
 +        pub fn __amiga_rt_free_aligned(p: *mut u8);
-+        pub fn __amiga_rt_realloc(p: *mut u8, new_size: usize) -> *mut u8;
++        pub fn __amiga_rt_realloc(p: *mut u8, new_size: usize) -> usize;
 +
 +        pub fn __amiga_rt_open(path: *const c_char, how: i32) -> i32;
 +        pub fn __amiga_rt_read(fd: i32, buf: *mut u8, len: usize) -> isize;
@@ -856,7 +859,7 @@ index 0000000..ecbb7a2
 +        pub fn __amiga_rt_mkdir(path: *const c_char) -> i32;
 +        pub fn __amiga_rt_rmdir(path: *const c_char) -> i32;
 +        pub fn __amiga_rt_ftruncate(fd: i32, size: isize) -> i32;
-+        pub fn __amiga_rt_opendir(path: *const c_char) -> *mut u8;
++        pub fn __amiga_rt_opendir(path: *const c_char) -> usize;
 +        pub fn __amiga_rt_readdir(dir: *mut u8, buf: *mut u8, len: usize) -> i32;
 +        pub fn __amiga_rt_closedir(dir: *mut u8);
 +        pub fn __amiga_rt_getcwd(buf: *mut u8, len: usize) -> i32;

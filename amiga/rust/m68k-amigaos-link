@@ -11,7 +11,7 @@ set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 G=${AMIGA_GCC16:-$HOME/dev/toolchains/amigaos-gcc16}/bin
-CFLAGS_RT="-O2 -m68060 -mhard-float -Wall"
+CFLAGS_RT="-O2 -m68060 -mhard-float -Wall ${AMIGA_RT_CFLAGS:-}"
 
 out=a.out
 inputs=""
@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
 done
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/amigalink.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+[ -n "${AMIGA_LINK_KEEP:-}" ] && echo "amigalink: keeping $tmp" >&2 || trap 'rm -rf "$tmp"' EXIT
 
 objs=""
 arcs=""

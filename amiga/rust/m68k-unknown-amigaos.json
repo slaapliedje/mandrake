@@ -34,5 +34,8 @@
   "max-atomic-width": 32,
   "executables": true,
   "linker": "m68k-amigaos-link",
-  "has-thread-local": false
+  "has-thread-local": false,
+  "llvm-args": [
+    "--disable-tail-calls"
+  ]
 }

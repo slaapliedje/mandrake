@@ -36,6 +36,21 @@ tests the copy). Every program hung at startup. Fixed in LLVM 24 (PR #168485); r
 23.1.7, so we build our own rustc (nightly 522d96a57 + the cherry-picked fix) on the Stuff drive.
 Lesson for the knowledge base: no 68k code from stock rustc can be trusted until it ships LLVM 24.
 
+Later the same day, with our rustc (LLVM 23 + fix):
+- Empty programs and plain output now run in volamos.
+- gcc returns pointers in d0, LLVM's m68k ABI reads them from a0: the C layer's pointer
+  functions are declared as returning usize. LLVM also tail-calls across that difference, so the
+  target sets `--disable-tail-calls`.
+- Still wrong: formatting of run-time integers and floats (garbage digits), and heap corruption
+  with newlib's malloc (clean with an exec AllocVec debug allocator, `AMIGA_RT_CFLAGS=-DRT_ALLOVEC`).
+  volamos checked: MOVE to/from CCR and unaligned word/long accesses emulate correctly.
+- rustc against LLVM main (24.0.0): crashes compiling compiler_builtins ("Cannot select: i32 =
+  mulhu" in libm sqrt), a regression in the M68k backend.
+
+Conclusion: the LLVM M68k backend is not usable for a 500k-line Rust program today. Next candidate:
+rustc_codegen_gcc (GCC's mature m68k backend; m68k is its documented cross example; gives real FPU
+code and gcc's own ABI). Needs a cross libgccjit from the rust-lang/gcc fork. GPL toolchain.
+
 
 std built for the custom target (`singlethread: true`) fails on only three gaps: allocator, I/O
 error decoding, thread-local keys. Plan:

@@ -7,6 +7,9 @@
  * structs (their layout stays on this side).
  *
  * Return convention: >= 0 success, -1 failure with the reason in __amiga_rt_errno().
+ *
+ * Pointers come back in d0 here (gcc), but LLVM's m68k ABI reads returned pointers from a0: the
+ * Rust side declares every pointer-returning function below as returning usize.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +32,49 @@ int __amiga_rt_errno(void) { return errno; }
 
 /* ---- memory ---- */
 
+#ifdef RT_ALLOCVEC
+/* Debug allocator: every Rust allocation is its own exec AllocVec block, so a memory checker
+ * (volamos --sanitize) sees each block's bounds. Slow; for diagnosis only. */
+void *__amiga_rt_alloc(unsigned long size, unsigned long align)
+{
+    unsigned char *raw, *p;
+    raw = AllocVec(size + align + sizeof(void *), MEMF_ANY);
+    if (!raw)
+        return 0;
+    p = (unsigned char *)(((unsigned long)raw + sizeof(void *) + align - 1) & ~(align - 1));
+    ((void **)p)[-1] = raw;
+    return p;
+}
+
+void *__amiga_rt_alloc_zeroed(unsigned long size, unsigned long align)
+{
+    void *p = __amiga_rt_alloc(size, align);
+    if (p)
+        memset(p, 0, size);
+    return p;
+}
+
+void __amiga_rt_free(void *p)
+{
+    if (p)
+        FreeVec(((void **)p)[-1]);
+}
+
+void __amiga_rt_free_aligned(void *p) { __amiga_rt_free(p); }
+
+void *__amiga_rt_realloc(void *p, unsigned long new_size)
+{
+    /* AllocVec keeps the block size (including its own 4 bytes) just below the block. */
+    unsigned char *raw = ((unsigned char **)p)[-1];
+    unsigned long old = ((unsigned long *)raw)[-1] - 4 - (unsigned long)((unsigned char *)p - raw);
+    void *q = __amiga_rt_alloc(new_size, 4);
+    if (q) {
+        memcpy(q, p, old < new_size ? old : new_size);
+        __amiga_rt_free(p);
+    }
+    return q;
+}
+#else
 /* newlib's malloc aligns to 8. Larger alignments (rare in Rust) over-allocate and keep the
  * pointer malloc returned just below the aligned block; free those with __amiga_rt_free_aligned. */
 void *__amiga_rt_alloc(unsigned long size, unsigned long align)
@@ -65,6 +111,8 @@ void *__amiga_rt_realloc(void *p, unsigned long new_size)
 {
     return realloc(p, new_size ? new_size : 1);
 }
+
+#endif
 
 /* ---- paths ----
  * Rust code builds POSIX-style relative paths; AmigaDOS has no "." and writes the parent as an
