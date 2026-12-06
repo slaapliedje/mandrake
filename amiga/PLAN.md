@@ -51,6 +51,19 @@ Conclusion: the LLVM M68k backend is not usable for a 500k-line Rust program tod
 rustc_codegen_gcc (GCC's mature m68k backend; m68k is its documented cross example; gives real FPU
 code and gcc's own ABI). Needs a cross libgccjit from the rust-lang/gcc fork. GPL toolchain.
 
+**Phase 1 result (2026-12-06): Rust std runs on AmigaOS through the GCC backend** (volamos, 68040):
+args, HashMap, String/Vec, file create/write/read/metadata/remove, Instant, float formatting and
+sqrt, exit code; the 64-bit LCG result matches the PC bit for bit. Binaries are a third the size of
+LLVM's. Toolchain (all under `~/dev/toolchains/rust-m68k`):
+- `rustc-m68k-gcc`: rustc nightly 522d96a57 with the GCC codegen backend (built in `rust-build`).
+- `gccjit/install`: binutils 2.45 and libgccjit (rust-lang/gcc 5fbd0b0, GCC 17) for m68k-linux-gnu,
+  default `-mcpu=68060` with hard float (gcc returns pointers in a0 and d0, floats in fp0).
+- `amiga/rust/env.sh` sets it all up; `amiga_cargo build --release` gives a hunk executable.
+- Known GCC bug: `sub.l mem,mem` emitted in proc_macro at -O2 (proc_macro built at -O0; it is never
+  linked into 68k programs). Worth reporting upstream once reduced.
+Not yet done: run on the real V4; FPU-backed `f32::sin` etc. come from compiler_builtins' soft libm
+(GCC now emits real FPU code for arithmetic).
+
 
 std built for the custom target (`singlethread: true`) fails on only three gaps: allocator, I/O
 error decoding, thread-local keys. Plan:

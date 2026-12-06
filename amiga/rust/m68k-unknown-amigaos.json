@@ -1,6 +1,6 @@
 {
   "arch": "m68k",
-  "cpu": "M68040",
+  "cpu": "M68060",
   "crt-objects-fallback": "false",
   "data-layout": "E-m:e-p:32:16:32-i8:8:8-i16:16:16-i32:16:32-n8:16:32-a:0:16-S16",
   "linker-flavor": "gnu-cc",
@@ -29,7 +29,6 @@
   "target-pointer-width": 32,
   "os": "amigaos",
   "vendor": "unknown",
-  "code-model": "large",
   "singlethread": true,
   "max-atomic-width": 32,
   "executables": true,

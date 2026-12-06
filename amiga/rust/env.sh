@@ -3,10 +3,18 @@ AMIGA_RUST_DIR=$(cd "$(dirname "${BASH_SOURCE:-${(%):-%x}}")" && pwd)
 T=$HOME/dev/toolchains/rust-m68k
 export RUSTUP_HOME=$T/rustup CARGO_HOME=$T/cargo
 export PATH=$AMIGA_RUST_DIR:$T/cargo/bin:$PATH
-# Our rustc: nightly 522d96a57 rebuilt with the LLVM M68k fix for llvm-project #152816 (stock
-# nightly rustc miscompiles 68k code, see ../PLAN.md). cargo comes from the rustup nightly.
-export RUSTC=$T/rustc-m68k/bin/rustc
+# Our rustc: nightly 522d96a57 with the GCC codegen backend. 68k code goes through GCC
+# (libgccjit from the rust-lang/gcc fork, built as a cross compiler for m68k-linux-gnu); LLVM's
+# M68k backend miscompiles (see ../PLAN.md). cargo comes from the rustup nightly.
+export RUSTC=$T/rustc-m68k-gcc/bin/rustc
+export CG_GCCJIT_LIBRARY_PATH=$T/gccjit/install/lib/libgccjit.so
+export LD_LIBRARY_PATH=$T/gccjit/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export PATH=$T/gccjit/install/bin:$PATH
+# RUSTFLAGS reach only target crates when --target is given (build scripts stay on LLVM/x86).
+export RUSTFLAGS="-Zcodegen-backend=gcc ${AMIGA_RUSTFLAGS:-}"
 # build-std reads std's sources from here: our patched copy (see std-patch/).
 export __CARGO_TESTS_ONLY_SRC_ROOT=$T/src-amiga/library
 export AMIGA_TARGET=$AMIGA_RUST_DIR/m68k-unknown-amigaos.json
-amiga_cargo() { cargo "$@" --target "$AMIGA_TARGET" -Zbuild-std=std,panic_abort -Zjson-target-spec; }
+# GCC 17 (rust-lang fork) emits an invalid `sub.l mem,mem` in proc_macro at -O2. proc_macro is
+# never linked into a 68k program, so build-std builds it unoptimized.
+amiga_cargo() { cargo "$@" --config 'profile.release.package.proc_macro.opt-level=0' --config 'profile.dev.package.proc_macro.opt-level=0' --target "$AMIGA_TARGET" -Zbuild-std=std,panic_abort -Zjson-target-spec; }
