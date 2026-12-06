@@ -403,3 +403,10 @@ AT_FETCH(and, o & v)
 AT_FETCH(or, o | v)
 AT_FETCH(xor, o ^ v)
 AT_FETCH(nand, ~(o & v))
+
+/* ---- maths ----
+ * GCC merges a sin() and cos() of the same value into sincos(), which this newlib lacks. */
+#include <math.h>
+/* The volatile copy keeps gcc from pairing these two calls back into sincos (or cexp). */
+void sincos(double x, double *s, double *c) { volatile double y = x; *s = sin(x); *c = cos(y); }
+void sincosf(float x, float *s, float *c) { volatile float y = x; *s = sinf(x); *c = cosf(y); }

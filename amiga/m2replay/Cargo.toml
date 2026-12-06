@@ -1,0 +1,12 @@
+[package]
+name = "m2replay"
+description = "Headless film replay for the Apollo V4 port: the client's replay setup with only the sim crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mandrake-common.workspace = true
+mandrake-rec.workspace = true
+mandrake-sim.workspace = true
+mandrake-tag.workspace = true

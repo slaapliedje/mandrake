@@ -134,3 +134,21 @@ user approves the draft before anything is posted.
 
 Mandrake on the PC records its own films; the V4 build replays them and compares the sim's
 checksum each tick. A mismatch points at a miscompile.
+
+## Phase 2 progress (2026-12-06)
+
+- `mandrake-sim` and its dependencies build for the 68k (64-bit atomics via C helpers; AmigaOS arms in
+  `mandrake-common/src/desktop.rs`; `-lm` and a `sincos` in the C runtime).
+- `amiga/m2replay`: headless replay with only the sim crates, set up as the client's `--replay
+  --headless` does. On the PC it matches the client's `--film-report` exactly (end state and all
+  190,323 draws of the test film to tick 18,000).
+- Test film: the PC client hosting a one-player co-operative network game headless on `cr01`
+  (`--net-host 34539 --net-coop --net-map cr01 --net-players 1 --net-start-after 0 --net-film F`);
+  headless `--play` records nothing. Films are game-derived data: kept with the data, never in git.
+- PC client build needs nasm (built locally into ~/dev/toolchains/nasm).
+- Volamos (68040 emulation): first 300 ticks identical to the PC; setup 7.7 s, 17 ms a tick.
+
+Reference: https://github.com/rmahlert/m68k-rust (first pushed 2026-12-06): 41 LLVM M68k patches plus
+rustc/std/crate fixes for m68k Linux, confirming the LLVM ABI problems found here (pointers in a0,
+2-byte alignment of 32/64-bit values). Our path stays on the GCC backend; that series is the fallback
+and the reference to cite in the knowledge-base write-up.

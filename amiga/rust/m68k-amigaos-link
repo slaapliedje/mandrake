@@ -64,4 +64,4 @@ rt="$tmp/amiga_rt.o"
 "$G/m68k-amigaos-gcc" $CFLAGS_RT -c "$HERE/rt/amiga_rt.c" -o "$rt"
 
 # Never -s here: gcc16's amiga ld crashes when stripping at link time; strip separately.
-"$G/m68k-amigaos-gcc" -m68060 -mhard-float -o "$out" "$tmp/rust.o" "$rt" $extra
+"$G/m68k-amigaos-gcc" -m68060 -mhard-float -o "$out" "$tmp/rust.o" "$rt" $extra -lm

@@ -8,3 +8,7 @@ license.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# The Apollo V4 port (amiga/) builds this crate for target_os = "amigaos", a custom target.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("amigaos"))'] }
