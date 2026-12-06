@@ -66,6 +66,53 @@ void *__amiga_rt_realloc(void *p, unsigned long new_size)
     return realloc(p, new_size ? new_size : 1);
 }
 
+/* ---- paths ----
+ * Rust code builds POSIX-style relative paths; AmigaDOS has no "." and writes the parent as an
+ * empty component ("a//b" is a's parent's b, a leading "/" is the parent). newlib passes paths
+ * through unchanged, so translate here: drop "." components, turn ".." into an empty component.
+ * "Volume:dir/file" and plain names pass through unchanged. */
+#define RT_PATH_MAX 1024
+
+static const char *amiga_path(const char *in, char *out)
+{
+    const char *p = in;
+    char *o = out, *end = out + RT_PATH_MAX - 1;
+    int changed = 0;
+
+    while (*p) {
+        const char *c = p;
+        unsigned long n;
+        while (*p && *p != '/')
+            p++;
+        n = (unsigned long)(p - c);
+        if (n == 1 && c[0] == '.') {
+            changed = 1;                  /* "." : drop it and its slash */
+            if (*p == '/')
+                p++;
+            continue;
+        }
+        if (n == 2 && c[0] == '.' && c[1] == '.') {
+            changed = 1;                  /* ".." : an empty component means "parent" */
+            if (o < end)
+                *o++ = '/';
+            if (*p == '/')
+                p++;
+            continue;
+        }
+        if (o + n >= end)
+            return in;                    /* too long to translate: pass it through */
+        memcpy(o, c, n);
+        o += n;
+        if (*p == '/') {
+            if (o < end)
+                *o++ = '/';
+            p++;
+        }
+    }
+    *o = 0;
+    return changed ? out : in;
+}
+
 /* ---- files ---- */
 
 enum {
@@ -91,7 +138,10 @@ int __amiga_rt_open(const char *path, int how)
         flags |= O_CREAT;
     if (how & RT_CREATE_NEW)
         flags |= O_CREAT | O_EXCL;
-    return open(path, flags, 0666);
+    {
+        char buf[RT_PATH_MAX];
+        return open(amiga_path(path, buf), flags, 0666);
+    }
 }
 
 long __amiga_rt_read(int fd, void *buf, unsigned long len) { return read(fd, buf, len); }
@@ -136,16 +186,21 @@ int __amiga_rt_fstat(int fd, struct amiga_rt_stat *out)
 int __amiga_rt_stat(const char *path, struct amiga_rt_stat *out)
 {
     struct stat st;
-    if (stat(path, &st) != 0)
+    char buf[RT_PATH_MAX];
+    if (stat(amiga_path(path, buf), &st) != 0)
         return -1;
     fill_stat(&st, out);
     return 0;
 }
 
-int __amiga_rt_unlink(const char *p) { return unlink(p); }
-int __amiga_rt_rename(const char *a, const char *b) { return rename(a, b); }
-int __amiga_rt_mkdir(const char *p) { return mkdir(p, 0777); }
-int __amiga_rt_rmdir(const char *p) { return rmdir(p); }
+int __amiga_rt_unlink(const char *p) { char b[RT_PATH_MAX]; return unlink(amiga_path(p, b)); }
+int __amiga_rt_rename(const char *a, const char *b)
+{
+    char ba[RT_PATH_MAX], bb[RT_PATH_MAX];
+    return rename(amiga_path(a, ba), amiga_path(b, bb));
+}
+int __amiga_rt_mkdir(const char *p) { char b[RT_PATH_MAX]; return mkdir(amiga_path(p, b), 0777); }
+int __amiga_rt_rmdir(const char *p) { char b[RT_PATH_MAX]; return rmdir(amiga_path(p, b)); }
 /* newlib here has no ftruncate. */
 int __amiga_rt_ftruncate(int fd, long size)
 {
@@ -155,7 +210,12 @@ int __amiga_rt_ftruncate(int fd, long size)
     return -1;
 }
 
-void *__amiga_rt_opendir(const char *p) { return opendir(p); }
+void *__amiga_rt_opendir(const char *p)
+{
+    char b[RT_PATH_MAX];
+    const char *q = amiga_path(p, b);
+    return opendir(*q ? q : "");
+}
 
 /* 1: a name was copied into buf (NUL-terminated), 0: end of directory, -1: error. */
 int __amiga_rt_readdir(void *dir, char *buf, unsigned long len)
@@ -187,7 +247,7 @@ int __amiga_rt_getcwd(char *buf, unsigned long len)
     return (int)strlen(buf);
 }
 
-int __amiga_rt_chdir(const char *p) { return chdir(p); }
+int __amiga_rt_chdir(const char *p) { char b[RT_PATH_MAX]; return chdir(amiga_path(p, b)); }
 
 /* ---- environment: AmigaDOS variables (newlib's getenv doesn't see them) ---- */
 

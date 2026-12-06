@@ -28,6 +28,15 @@ Recipe in `amiga/spike/rust-m68k/build.sh`.
 
 ## Phase 1: Rust std for AmigaOS
 
+Status 2026-12-06: target `amiga/rust/m68k-unknown-amigaos.json`, std patch
+(`amiga/rust/std-patch/`, 922 lines), C runtime (`amiga/rust/rt/amiga_rt.c`) and linker wrapper
+(`amiga/rust/m68k-amigaos-link`) done: `cargo build` gives hunk executables. **Blocker found**: LLVM
+M68k bug #152816 (a register copy is lowered to MOVE between a compare and its branch, so the branch
+tests the copy). Every program hung at startup. Fixed in LLVM 24 (PR #168485); rustc nightly has LLVM
+23.1.7, so we build our own rustc (nightly 522d96a57 + the cherry-picked fix) on the Stuff drive.
+Lesson for the knowledge base: no 68k code from stock rustc can be trusted until it ships LLVM 24.
+
+
 std built for the custom target (`singlethread: true`) fails on only three gaps: allocator, I/O
 error decoding, thread-local keys. Plan:
 
