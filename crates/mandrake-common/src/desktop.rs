@@ -512,6 +512,7 @@ pub fn pick_folder(prompt: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
     // AmigaOS (Apollo V4 port): no native picker yet.
     #[cfg(target_os = "amigaos")]
     {
+        let _ = (prompt, start_dir);
         None
     }
 }
@@ -599,6 +600,7 @@ pub fn pick_open_file(
     // AmigaOS (Apollo V4 port): no native picker yet.
     #[cfg(target_os = "amigaos")]
     {
+        let _ = (prompt, start_dir, filter_name, ext);
         None
     }
 }
@@ -679,6 +681,7 @@ pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<Pa
     // AmigaOS (Apollo V4 port): no native picker yet.
     #[cfg(target_os = "amigaos")]
     {
+        let _ = (prompt, start_dir);
         None
     }
 }
@@ -772,6 +775,7 @@ pub fn pick_save_file(
     // AmigaOS (Apollo V4 port): no native picker yet.
     #[cfg(target_os = "amigaos")]
     {
+        let _ = (prompt, start_dir, default_name, filter_name, ext);
         None
     }
 }
@@ -779,6 +783,20 @@ pub fn pick_save_file(
 pub fn show_message_dialog(title: &str, message: &str, kind: DialogKind) {
     if cfg!(test) {
         return;
+    }
+
+    // AmigaOS (Apollo V4 port): no requester yet; the console gets the message.
+    #[cfg(target_os = "amigaos")]
+    {
+        let kind = match kind {
+            DialogKind::Warning => "warning",
+            DialogKind::Error => "error",
+        };
+        eprintln!(
+            "{kind}: {}: {}",
+            sanitize_dialog_text(title),
+            sanitize_dialog_text(message)
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -866,7 +884,10 @@ pub fn open_in_os(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "amigaos")]
     {
-        Err(format!("Cannot open {}: not supported on AmigaOS", path.display()))
+        Err(format!(
+            "Cannot open {}: not supported on AmigaOS",
+            path.display()
+        ))
     }
 }
 

@@ -38,15 +38,31 @@ fn parse_args() -> Result<Opts, String> {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
             "--draws" => draws = Some(val("--draws")?),
-            "--every" => every = val("--every")?.parse().map_err(|e| format!("--every: {e}"))?,
-            "--ticks" => ticks = Some(val("--ticks")?.parse().map_err(|e| format!("--ticks: {e}"))?),
+            "--every" => {
+                every = val("--every")?
+                    .parse()
+                    .map_err(|e| format!("--every: {e}"))?
+            }
+            "--ticks" => {
+                ticks = Some(
+                    val("--ticks")?
+                        .parse()
+                        .map_err(|e| format!("--ticks: {e}"))?,
+                )
+            }
             _ => pos.push(a),
         }
     }
     let [data, film]: [String; 2] = pos
         .try_into()
         .map_err(|_| "usage: m2replay DATA_DIR FILM [--draws FILE] [--every N] [--ticks N]")?;
-    Ok(Opts { data, film, draws, every, ticks })
+    Ok(Opts {
+        data,
+        film,
+        draws,
+        every,
+        ticks,
+    })
 }
 
 /// film_report.rs `state_line`, unchanged, so the two outputs compare line for line.
@@ -95,8 +111,16 @@ fn run(o: Opts) -> Result<(), String> {
     if rec.header.is_saved_game() {
         return Err("a saved game, not a film".into());
     }
-    let plugins: Vec<&str> = rec.header.active_plugins.iter().map(|p| p.name.as_str()).collect();
-    println!("film: {} ticks recorded, plugins {plugins:?}", rec.tick_commands.len());
+    let plugins: Vec<&str> = rec
+        .header
+        .active_plugins
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    println!(
+        "film: {} ticks recorded, plugins {plugins:?}",
+        rec.tick_commands.len()
+    );
 
     let files = engine_tag_files(data, &plugins);
     if !files.complete() {
@@ -108,7 +132,11 @@ fn run(o: Opts) -> Result<(), String> {
     let vfs = NativeVfs::default_cwd();
     let open = |p: &Path| TagArchive::open(&vfs, &p.to_string_lossy()).ok();
     let archives: Vec<TagArchive> = files.paths.iter().filter_map(|p| open(p)).collect();
-    println!("{} of {} tag files opened", archives.len(), files.paths.len());
+    println!(
+        "{} of {} tag files opened",
+        archives.len(),
+        files.paths.len()
+    );
     let tags = |g: [u8; 4], id: FourCC| {
         archives.iter().rev().find_map(|a| {
             a.find_tag_by_id(FourCC::new(g), id)
@@ -116,13 +144,16 @@ fn run(o: Opts) -> Result<(), String> {
         })
     };
 
-    let mesh_data = tags(*b"mesh", rec.header.mesh_tag_id).ok_or("the film's mesh tag is missing")?;
+    let mesh_data =
+        tags(*b"mesh", rec.header.mesh_tag_id).ok_or("the film's mesh tag is missing")?;
     let mesh = MeshTag::from_bytes(&mesh_data).map_err(|e| format!("mesh: {e}"))?;
     let params = GameParameters::from_film(&film).unwrap_or(GameParameters::COMMAND_LINE);
 
     let mut log = DrawLog {
         out: match &o.draws {
-            Some(p) => Some(BufWriter::new(File::create(p).map_err(|e| format!("{p}: {e}"))?)),
+            Some(p) => Some(BufWriter::new(
+                File::create(p).map_err(|e| format!("{p}: {e}"))?,
+            )),
             None => None,
         },
         count: 0,
@@ -131,16 +162,27 @@ fn run(o: Opts) -> Result<(), String> {
 
     let t0 = Instant::now();
     let mut sim = Simulation::from_film(&film).map_err(|e| format!("film setup: {e}"))?;
-    let map = MapSource { mesh_data: &mesh_data, mesh: &mesh, tags: &tags, params };
+    let map = MapSource {
+        mesh_data: &mesh_data,
+        mesh: &mesh,
+        tags: &tags,
+        params,
+    };
     let role = SetupRole::Game { live: false };
-    sim.load_map(&map, role).map_err(|e| format!("map load: {e:?}"))?;
+    sim.load_map(&map, role)
+        .map_err(|e| format!("map load: {e:?}"))?;
     let monsters = sim.engine.monsters.clone();
     sim.populate_map(&map, role, Some(&monsters));
 
     // Combat definitions come from the two installs with every plugin over them (startup.rs).
     let foundation = data.join("tags");
     let overrides = || -> Vec<TagArchive> {
-        files.paths.iter().filter(|p| !p.starts_with(&foundation)).filter_map(|p| open(p)).collect()
+        files
+            .paths
+            .iter()
+            .filter(|p| !p.starts_with(&foundation))
+            .filter_map(|p| open(p))
+            .collect()
     };
     let install = |name: &str| open(&foundation.join(name)).map(|a| a.with_overrides(overrides()));
     let large = install("large install").ok_or("tags/large install missing")?;
@@ -165,7 +207,10 @@ fn run(o: Opts) -> Result<(), String> {
         }
         sim.drain_combat_events();
         if o.every > 0 && t % o.every == 0 {
-            println!("tick {t} checksum {} rng {}", sim.state_checksum, sim.rng.state);
+            println!(
+                "tick {t} checksum {} rng {}",
+                sim.state_checksum, sim.rng.state
+            );
         }
     }
     let ms = t1.elapsed().as_millis().max(1);
@@ -179,7 +224,11 @@ fn run(o: Opts) -> Result<(), String> {
         ms as f64 / ticks as f64,
         (ticks * 1000 / 30) / ms
     );
-    print!("{}{}", if stopped { "stopped " } else { "running " }, state_line(&sim, log.count));
+    print!(
+        "{}{}",
+        if stopped { "stopped " } else { "running " },
+        state_line(&sim, log.count)
+    );
     Ok(())
 }
 
