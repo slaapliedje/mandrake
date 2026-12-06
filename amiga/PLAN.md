@@ -42,7 +42,7 @@ Later the same day, with our rustc (LLVM 23 + fix):
   functions are declared as returning usize. LLVM also tail-calls across that difference, so the
   target sets `--disable-tail-calls`.
 - Still wrong: formatting of run-time integers and floats (garbage digits), and heap corruption
-  with newlib's malloc (clean with an exec AllocVec debug allocator, `AMIGA_RT_CFLAGS=-DRT_ALLOVEC`).
+  with newlib's malloc (clean with an exec AllocVec debug allocator, `AMIGA_RT_CFLAGS=-DRT_ALLOCVEC`).
   volamos checked: MOVE to/from CCR and unaligned word/long accesses emulate correctly.
 - rustc against LLVM main (24.0.0): crashes compiling compiler_builtins ("Cannot select: i32 =
   mulhu" in libm sqrt), a regression in the M68k backend.
