@@ -61,7 +61,8 @@ LLVM's. Toolchain (all under `~/dev/toolchains/rust-m68k`):
 - `amiga/rust/env.sh` sets it all up; `amiga_cargo build --release` gives a hunk executable.
 - Known GCC bug: `sub.l mem,mem` emitted in proc_macro at -O2 (proc_macro built at -O0; it is never
   linked into 68k programs). Worth reporting upstream once reduced.
-Not yet done: run on the real V4; FPU-backed `f32::sin` etc. come from compiler_builtins' soft libm
+**On the real V4 (2026-12-06, ApolloOS R10, core 12887): same output, bit-identical; the 200k-step
+64-bit loop took 180 ms.** Not yet done: FPU-backed `f32::sin` etc. come from compiler_builtins' soft libm
 (GCC now emits real FPU code for arithmetic).
 
 
