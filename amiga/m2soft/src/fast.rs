@@ -131,17 +131,28 @@ struct Tile {
 /// Per-frame scratch, kept between frames to avoid allocating.
 #[derive(Default)]
 pub struct Scratch {
-    /// Per grid vertex, valid when `stamp` is this frame's: clip position, screen position,
-    /// clip-code bits (`OUT_*`) and the depth sort key (`far_first_key` of w).
-    clip: Vec<[f32; 4]>,
-    screen: Vec<[f32; 2]>,
-    code: Vec<u32>,
-    key: Vec<u32>,
-    stamp: Vec<u32>,
+    /// Per grid vertex, valid when its `stamp` is this frame's. One record per vertex: one bounds
+    /// check and one place in memory per corner.
+    vtx: Vec<Vtx>,
     frame_no: u32,
     /// Sort key in the high half, triangle index in the low half.
-    todo: Vec<u64>,
-    sort_tmp: Vec<u64>,
+    /// Triangles to draw: sort keys and triangle indices, sorted together (two u32 arrays: u64
+    /// arithmetic in the sort was miscompiled for the 68k, see `radix_sort_pairs`).
+    todo_key: Vec<u32>,
+    todo_tri: Vec<u32>,
+    tmp_key: Vec<u32>,
+    tmp_tri: Vec<u32>,
+}
+
+/// A grid vertex this frame: clip position, screen position, clip-code bits (`OUT_*`), the depth
+/// sort key (`far_first_key` of w) and the frame it was computed in.
+#[derive(Clone, Copy, Default)]
+struct Vtx {
+    clip: [f32; 4],
+    screen: [f32; 2],
+    code: u32,
+    key: u32,
+    stamp: u32,
 }
 
 /// Clip-code bits. The first seven: outside a plane (a triangle with all three corners outside
@@ -280,17 +291,14 @@ pub fn draw_landscape_fast(
     let m = &view_proj.cols;
     let planes = frustum(view_proj);
     let n = land.points.len();
-    if scratch.stamp.len() != n {
-        scratch.stamp = vec![0; n];
-        scratch.clip = vec![[0.0; 4]; n];
-        scratch.screen = vec![[0.0; 2]; n];
-        scratch.code = vec![0; n];
-        scratch.key = vec![0; n];
+    if scratch.vtx.len() != n {
+        scratch.vtx = vec![Vtx::default(); n];
         scratch.frame_no = 0;
     }
     scratch.frame_no = scratch.frame_no.wrapping_add(1).max(1);
     let stamp_now = scratch.frame_no;
-    scratch.todo.clear();
+    scratch.todo_key.clear();
+    scratch.todo_tri.clear();
     let mut stats = Stats {
         triangles_in: fast.tris.len() as u32,
         ..Stats::default()
@@ -310,13 +318,14 @@ pub fn draw_landscape_fast(
             let mut key = u32::MAX;
             for &v in &t {
                 let v = v as usize;
-                if scratch.stamp[v] != stamp_now {
+                let vx = &mut scratch.vtx[v];
+                if vx.stamp != stamp_now {
                     let [x, y, z] = land.points[v].position;
                     let c: [f32; 4] =
                         core::array::from_fn(|i| m[0][i] * x + m[1][i] * y + m[2][i] * z + m[3][i]);
                     let w = c[3];
-                    scratch.clip[v] = c;
-                    scratch.code[v] = neg(w - c[0])
+                    vx.clip = c;
+                    vx.code = neg(w - c[0])
                         | neg(w + c[0]) << 1
                         | neg(w - c[1]) << 2
                         | neg(w + c[1]) << 3
@@ -325,36 +334,43 @@ pub fn draw_landscape_fast(
                         | neg(w - 1e-6) << 6
                         | (neg(gx * w - c[0].abs()) | neg(gy * w - c[1].abs())) << 7;
                     let inv = 1.0 / w;
-                    scratch.screen[v] = [(c[0] * inv + 1.0) * hw, (1.0 - c[1] * inv) * hh];
-                    scratch.key[v] = far_first_key(w) as u32;
-                    scratch.stamp[v] = stamp_now;
+                    vx.screen = [(c[0] * inv + 1.0) * hw, (1.0 - c[1] * inv) * hh];
+                    vx.key = far_first_key(w) as u32;
+                    vx.stamp = stamp_now;
                 }
-                code_and &= scratch.code[v];
+                code_and &= vx.code;
                 // Farthest first by the nearest corner: the largest key of the three.
-                key = key.min(!scratch.key[v]);
+                key = key.min(!vx.key);
             }
             if code_and & OUT_PLANES != 0 {
                 continue;
             }
-            scratch.todo.push(u64::from(!key) << 32 | u64::from(ti));
+            scratch.todo_key.push(!key);
+            scratch.todo_tri.push(ti);
         }
     }
     // Farthest first (the original's painter's order).
     // A radix sort: the GCC backend makes every swap in core's sorts a memmove call on the 68k.
-    radix_sort_by_high_word(&mut scratch.todo, &mut scratch.sort_tmp);
+    radix_sort_pairs(
+        &mut scratch.todo_key,
+        &mut scratch.todo_tri,
+        &mut scratch.tmp_key,
+        &mut scratch.tmp_tri,
+    );
 
-    stats.triangles_sorted = scratch.todo.len() as u32;
+    stats.triangles_sorted = scratch.todo_tri.len() as u32;
     let skip = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed);
-    let todo = core::mem::take(&mut scratch.todo);
-    for &key in &todo {
-        let ti = key as u32 as usize;
+    let todo = core::mem::take(&mut scratch.todo_tri);
+    for &ti in &todo {
+        let ti = ti as usize;
         let t = fast.tris[ti];
         // Plain casts: an array `map` is out-of-line helper calls through the GCC backend.
         let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
-        if (scratch.code[a] | scratch.code[b] | scratch.code[c]) & OUT_SLOW == 0 {
+        let vtx = &scratch.vtx;
+        if (vtx[a].code | vtx[b].code | vtx[c].code) & OUT_SLOW == 0 {
             // Inside the guard band and in front of the near plane: no clipping.
             let corner = |k: usize| {
-                let [x, y] = scratch.screen[k];
+                let [x, y] = vtx[k].screen;
                 let [u, v] = land.points[k].uv;
                 [x, y, 0.0, u, v]
             };
@@ -378,7 +394,7 @@ pub fn draw_landscape_fast(
             continue;
         }
         let corner = |k: usize| ClipVertex {
-            pos: scratch.clip[k],
+            pos: vtx[k].clip,
             uv: land.points[k].uv,
         };
         let (corners, n) = clip_near(&[corner(a), corner(b), corner(c)]);
@@ -409,7 +425,7 @@ pub fn draw_landscape_fast(
             }
         }
     }
-    scratch.todo = todo;
+    scratch.todo_tri = todo;
     if let Some(m) = mag {
         m.finish();
     }
@@ -1139,25 +1155,38 @@ fn far_first_key(w: f32) -> u64 {
     u64::from(!ordered)
 }
 
-/// Sort by the high 32 bits, ties kept in input order (so the same order as sorting the whole
-/// u64 when the low halves ascend, as the triangle indices do here). Four 8-bit passes.
-fn radix_sort_by_high_word(v: &mut Vec<u64>, tmp: &mut Vec<u64>) {
-    tmp.clear();
-    tmp.resize(v.len(), 0);
-    for shift in [32u32, 40, 48, 56] {
+/// Sort `keys` ascending, moving `vals` with them; ties keep their input order. Four 8-bit
+/// passes. All u32: the same sort over u64 (key << 32 | value) ran correctly on the PC but was
+/// miscompiled for the 68k when its digit function was inlined (counts past the end).
+fn radix_sort_pairs(
+    keys: &mut Vec<u32>,
+    vals: &mut Vec<u32>,
+    tk: &mut Vec<u32>,
+    tv: &mut Vec<u32>,
+) {
+    let n = keys.len();
+    assert_eq!(vals.len(), n);
+    tk.clear();
+    tk.resize(n, 0);
+    tv.clear();
+    tv.resize(n, 0);
+    for shift in [0u32, 8, 16, 24] {
         let mut count = [0u32; 257];
-        for &x in v.iter() {
-            count[((x >> shift) & 0xff) as usize + 1] += 1;
+        for &k in keys.iter() {
+            count[((k >> shift) & 0xff) as usize + 1] += 1;
         }
         for i in 1..257 {
             count[i] += count[i - 1];
         }
-        for &x in v.iter() {
-            let b = ((x >> shift) & 0xff) as usize;
-            tmp[count[b] as usize] = x;
+        for (&k, &v) in keys.iter().zip(vals.iter()) {
+            let b = ((k >> shift) & 0xff) as usize;
+            let at = count[b] as usize;
+            tk[at] = k;
+            tv[at] = v;
             count[b] += 1;
         }
-        core::mem::swap(v, tmp);
+        core::mem::swap(keys, tk);
+        core::mem::swap(vals, tv);
     }
 }
 
@@ -1174,7 +1203,14 @@ mod tests {
             .collect();
         let mut want = v.clone();
         want.sort_unstable();
-        super::radix_sort_by_high_word(&mut v, &mut Vec::new());
+        let mut keys: Vec<u32> = v.iter().map(|&x| (x >> 32) as u32).collect();
+        let mut vals: Vec<u32> = v.iter().map(|&x| x as u32).collect();
+        super::radix_sort_pairs(&mut keys, &mut vals, &mut Vec::new(), &mut Vec::new());
+        v = keys
+            .iter()
+            .zip(&vals)
+            .map(|(&k, &x)| u64::from(k) << 32 | u64::from(x))
+            .collect();
         assert_eq!(v, want);
     }
 }

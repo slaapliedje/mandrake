@@ -347,3 +347,22 @@ fast and reference paths).
 
 Close-up profile now: draw_landscape_fast 42% (projection, codes, culling, sort, triangle loop),
 fill_fixed 26% (corner sort, edges, steps), mag_rows 12%, UvGrad 8%, frame clear 3%.
+
+### Vertex records and the sort (2026-12-07)
+
+The close-up's hottest pieces were the per-triangle corner loop (a bounds check and a separate
+array for each of a vertex's code, key and stamp) and the radix sort (a variable shift of a u64 is
+a generic 64-bit sequence on the 68k). Per-vertex data is now one `Vtx` record per vertex; the sort
+works on two u32 arrays (keys, triangle indices). PC pictures identical.
+
+**Miscompile found:** the first version kept u64 keys and took each digit as `(x >> 32) as u32 >>
+shift` in an inlined closure. Correct on the PC, wrong on the 68k (a count ran past the array's
+end, caught by a bounds check on the V4). Reproducer: `amiga/rust/bugs/radix_u64.rs` (runs under
+volamos). Not yet narrowed to rustc_codegen_gcc or GCC's m68k backend. It is a reason to keep
+bounds checks on in m68k builds and to test new code paths in volamos before the V4.
+
+| V4, 640x480, Maggie | Before | After |
+|---|---|---|
+| Wide | 38.9 ms | 38.5 ms |
+| Mid | 71.7 ms | 70.4 ms |
+| Close-up with horizon | 157.1 ms | 146.8 ms |
