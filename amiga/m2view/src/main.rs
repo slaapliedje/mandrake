@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -53,6 +53,7 @@ struct Opts {
     mip: bool,
     /// Tiles deeper than this many cells drawn simply (`--lod`); None: all in full.
     lod: Option<f32>,
+    log: Option<String>,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -69,6 +70,7 @@ fn parse_args() -> Result<Opts, String> {
         cpu_sprites: false,
         mip: false,
         lod: None,
+        log: None,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -84,6 +86,7 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--shot" => o.shot = val("--shot")?,
             "--cache" => o.cache = Some(val("--cache")?),
+            "--log" => o.log = Some(args.next().ok_or("--log FILE")?),
             "--lod" => {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
@@ -110,7 +113,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--log FILE]",
     )?;
     o.data = data;
     o.film = film;
@@ -264,9 +267,33 @@ impl SpriteSource {
     }
 }
 
+/// Start-up trace for platforms where m2view crashes before it can report (ApolloOS): each step
+/// appends a line and closes the file, as AROS keeps a file's writes until it is closed.
+static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn trace(step: &str) {
+    if let Some(path) = TRACE.get() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{step}");
+        }
+    }
+}
+
 fn run(o: Opts) -> Result<(), String> {
+    if let Some(path) = &o.log {
+        let _ = std::fs::remove_file(path);
+        let _ = TRACE.set(path.clone());
+    }
+    trace("start");
     let film = std::fs::read(&o.film).map_err(|e| format!("{}: {e}", o.film))?;
+    trace("film read");
     let mut game = m2replay::load(Path::new(&o.data), &film)?;
+    trace("game loaded");
     let tex = game
         .tag(*b".256", game.mesh.landscape_tag)
         .ok_or("the landscape texture is missing")?;
@@ -283,6 +310,7 @@ fn run(o: Opts) -> Result<(), String> {
         None => FastLandscape::new(&land, cols, rows),
     };
     let t_land = t0.elapsed().as_millis();
+    trace("landscape built");
     let cache = match o.cache.as_deref() {
         Some("off") => None,
         Some(d) => Some(Path::new(d).to_path_buf()),
@@ -291,11 +319,13 @@ fn run(o: Opts) -> Result<(), String> {
     if let Some(d) = &cache {
         let _ = std::fs::create_dir_all(d);
     }
+    trace("cache folder ready");
     let t1 = Instant::now();
     let mut mag_land =
         MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
     mag_land.mip = o.mip;
     let t_tiles = t1.elapsed().as_millis();
+    trace("Maggie tiles ready");
     let mag = MaggieSpans { land: &mag_land };
     let t2 = Instant::now();
     let (set, builder) = SpriteSet::build(
@@ -311,7 +341,9 @@ fn run(o: Opts) -> Result<(), String> {
         &[],
     );
     let t_decode = t2.elapsed().as_millis();
+    trace("sprite set built");
     let store = SpriteSource::new(&builder, o.cpu_sprites, cache.as_deref());
+    trace("sprite pages ready");
     let mut sprites = SpriteManager {
         set,
         atlas: Box::new(builder.frame_table()),
@@ -322,6 +354,7 @@ fn run(o: Opts) -> Result<(), String> {
     let mut team_store: Option<SpriteSource> = None;
     let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
     animator.seed_motions(unit_motions(&game.sim, None));
+    trace("animator ready");
     println!(
         "sprites {} ms (decoding {t_decode} ms): {}",
         t2.elapsed().as_millis(),
@@ -347,7 +380,9 @@ fn run(o: Opts) -> Result<(), String> {
     cam.pitch = 0.75;
     let aspect = w as f32 / h as f32;
 
+    trace("frame buffers allocated; opening the screen");
     let mut screen = Screen::open(&bufs[2])?;
+    trace("screen open");
     let start = Instant::now();
     let (mut frames, mut late_ticks) = (0u32, 0u32);
     let (mut sim_time, mut draw_time, mut show_time) =
@@ -407,12 +442,20 @@ fn run(o: Opts) -> Result<(), String> {
         if let Some(t) = follow.target {
             cam.target = t;
         }
+        let early = frames < 2;
+        let ftrace = |step: &str| {
+            if early {
+                trace(&format!("frame {frames}: {step}"));
+            }
+        };
+        ftrace("ticks stepped; drawing the landscape");
         let td = Instant::now();
         let frame = &mut bufs[back];
         frame.clear();
         let vp = cam.view_proj_matrix(aspect);
         draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
         draw_time += td.elapsed();
+        ftrace("landscape drawn");
         let tsp = Instant::now();
         if let Some(new_rows) = sprites.set.team_cache_update(&game.sim) {
             let tt = Instant::now();
@@ -432,6 +475,7 @@ fn run(o: Opts) -> Result<(), String> {
         let mut t = Instant::now();
         let world = drawn_world(&game.sim, &animator, &sprites);
         lap(&mut t, &mut frame_parts[0]);
+        ftrace("drawn world built");
         billboards.clear();
         generate_unit_billboards_into(
             &game.mesh,
@@ -452,6 +496,7 @@ fn run(o: Opts) -> Result<(), String> {
         lap(&mut t, &mut frame_parts[1]);
         finish_sprites_into(&mut billboards, &cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);
+        ftrace("sprite list sorted");
         let stats = draw_sprites(
             frame,
             &vp,
@@ -464,8 +509,10 @@ fn run(o: Opts) -> Result<(), String> {
         billboard_count += billboards.len() as u64;
         lap(&mut t, &mut frame_parts[3]);
         sprite_time += tsp.elapsed();
+        ftrace("sprites drawn");
         let tp = Instant::now();
         screen.present(frame);
+        ftrace("frame shown");
         show_time += tp.elapsed();
         frames += 1;
         if input & 2 != 0 {
