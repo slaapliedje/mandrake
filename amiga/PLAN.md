@@ -153,3 +153,12 @@ Reference: https://github.com/rmahlert/m68k-rust (first pushed 2026-12-06): 41 L
 rustc/std/crate fixes for m68k Linux, confirming the LLVM ABI problems found here (pointers in a0,
 2-byte alignment of 32/64-bit values). Our path stays on the GCC backend; that series is the fallback
 and the reference to cite in the knowledge-base write-up.
+
+**Phase 2 gate PASSED on the real V4 (2026-12-06, CoffinOS, core 12846):** m2replay replays the test
+film to tick 18,000 with the PC's exact end state (checksum 7618014899119316844, rng 3704984991,
+190,323 draws). Setup 5.4 s; **8.6 ms a tick** on average (budget 33 ms), 3x real time, with the
+sim built by GCC at -O2 for 68060 and no tuning yet. Data lives on the V4 at Games:mandrake/data.
+Copying: scp only (CoffinOS rshd has no rcp), about 0.6-1 MB/s; send big files one at a time;
+in zsh write "${H}:Games:..."; use `timeout -s KILL` around rsh.
+Next: phase 3, the frontend (renderer, sound, input), and a longer film with heavy combat to find
+the worst tick.

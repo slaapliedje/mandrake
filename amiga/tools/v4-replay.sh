@@ -11,7 +11,7 @@
 set -eu
 : "${V4_HOST:?set V4_HOST}" "${MANDRAKE_DATA:?set MANDRAKE_DATA}"
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
-R() { timeout 60 rsh -n "$V4_HOST" "$1"; }
+R() { timeout -s KILL 60 rsh -n "$V4_HOST" "$1"; }
 DEST=Games:mandrake
 NEED_MB=700
 T=$(mktemp -d)
