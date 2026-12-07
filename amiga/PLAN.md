@@ -514,8 +514,15 @@ Stages, each leaving the PC client byte-identical:
    modules first listed here (shadowgen, object bounds/history, minimap visibility, interface
    state, fire classification, PassRule, finish_sprites) depend on unit animation, object sprites
    or the frame assembly, so they move with stage 4.
-4. Move the rest: unit_anim, scenery (visual), corpse, object sprites, overlays, unit and scenery
-   billboards, projectiles, particles, lightning, mesh effects, region view, world view.
+4. Move the rest. Done for everything the sprite set holds: drawn objects, object history and
+   bounds, unit animation, shadows, visibility and blips, view choice, decoding, scenery visuals,
+   particles, move markers, corpses, object sprites, local projectiles, lightning, mesh effects,
+   fire classification and the drawing rules, then the set itself. `SpriteManager` holds its
+   atlases as `dyn SpriteAtlas` (`SpriteFrames` + `Any`; the client's world passes downcast to
+   `TextureAtlas`), and the client's `ClientSpriteManager` wraps it with the GPU builds and the
+   world-view cache. About 17,000 lines moved, in eight commits, each byte-checked. Left for
+   stage 5, since they make each frame's list: unit and scenery billboards, overlays, the effect
+   frame builders, region view and world view (`DrawnWorldCache`).
 5. `sprites_for_frame` and `after_tick` carved out of `Myth2World::prepare` and app/tick.rs.
 Check per stage: `mandrake --archive ... --replay cr01 --headless --ticks 300 --screenshot X.png
 --frame-fraction 0.5 --unit-draw-log U --sprite-log S`, all three byte-identical to before;
