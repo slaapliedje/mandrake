@@ -1,3 +1,77 @@
+diff --git a/library/core/src/ptr/mod.rs b/library/core/src/ptr/mod.rs
+index 443b518..4a5db5e 100644
+--- a/library/core/src/ptr/mod.rs
++++ b/library/core/src/ptr/mod.rs
+@@ -667,6 +667,17 @@ pub const unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize) {
+             ub_checks::maybe_is_aligned_and_not_null(src, align, zero_size)
+                 && ub_checks::maybe_is_aligned_and_not_null(dst, align, zero_size)
+         );
++        // m68k (AmigaOS port): GCC expands a memmove inline only up to 4 bytes, so moving one
++        // small element (sorts, `insert`, `remove`) became a library call. Copy it through
++        // scratch space instead: two non-overlapping copies, which GCC turns into register
++        // moves. Reading all of `src` before writing `dst` keeps this right when they overlap.
++        #[cfg(target_arch = "m68k")]
++        if size_of::<T>() > 4 && size_of::<T>() <= 32 && count == 1 {
++            let mut tmp = MaybeUninit::<T>::uninit();
++            crate::intrinsics::copy_nonoverlapping(src, tmp.as_mut_ptr(), 1);
++            crate::intrinsics::copy_nonoverlapping(tmp.as_ptr(), dst, 1);
++            return;
++        }
+         crate::intrinsics::copy(src, dst, count)
+     }
+ }
+@@ -1342,19 +1353,38 @@ pub const fn slice_from_raw_parts_mut<T>(data: *mut T, len: usize) -> *mut [T] {
+ #[rustc_const_stable(feature = "const_swap", since = "1.85.0")]
+ #[rustc_diagnostic_item = "ptr_swap"]
+ pub const unsafe fn swap<T>(x: *mut T, y: *mut T) {
+-    // Give ourselves some scratch space to work with.
+-    // We do not have to worry about drops: `MaybeUninit` does nothing when dropped.
+-    let mut tmp = MaybeUninit::<T>::uninit();
+-
+-    // Perform the swap
+-    // SAFETY: the caller must guarantee that `x` and `y` are
+-    // valid for writes and properly aligned. `tmp` cannot be
+-    // overlapping either `x` or `y` because `tmp` was just allocated
+-    // on the stack as a separate allocation.
+-    unsafe {
+-        copy_nonoverlapping(x, tmp.as_mut_ptr(), 1);
+-        copy(y, x, 1); // `x` and `y` may overlap
+-        copy_nonoverlapping(tmp.as_ptr(), y, 1);
++    // m68k (AmigaOS port): GCC expands a possibly-overlapping copy (`copy`, a memmove) inline
++    // only up to the 4-byte move size, so every larger swap became a memmove call. Read both
++    // values into scratch space first: then every copy is non-overlapping, and small ones are
++    // expanded into register moves. Correct when `x` and `y` overlap, as all reads come first.
++    #[cfg(target_arch = "m68k")]
++    {
++        let mut tx = MaybeUninit::<T>::uninit();
++        let mut ty = MaybeUninit::<T>::uninit();
++        // SAFETY: as below; `tx` and `ty` are separate stack allocations, overlapping nothing.
++        unsafe {
++            copy_nonoverlapping(x, tx.as_mut_ptr(), 1);
++            copy_nonoverlapping(y, ty.as_mut_ptr(), 1);
++            copy_nonoverlapping(ty.as_ptr(), x, 1);
++            copy_nonoverlapping(tx.as_ptr(), y, 1);
++        }
++    }
++    #[cfg(not(target_arch = "m68k"))]
++    {
++        // Give ourselves some scratch space to work with.
++        // We do not have to worry about drops: `MaybeUninit` does nothing when dropped.
++        let mut tmp = MaybeUninit::<T>::uninit();
++
++        // Perform the swap
++        // SAFETY: the caller must guarantee that `x` and `y` are
++        // valid for writes and properly aligned. `tmp` cannot be
++        // overlapping either `x` or `y` because `tmp` was just allocated
++        // on the stack as a separate allocation.
++        unsafe {
++            copy_nonoverlapping(x, tmp.as_mut_ptr(), 1);
++            copy(y, x, 1); // `x` and `y` may overlap
++            copy_nonoverlapping(tmp.as_ptr(), y, 1);
++        }
+     }
+ }
+ 
 diff --git a/library/std/build.rs b/library/std/build.rs
 index 98856b5..bf1f3c6 100644
 --- a/library/std/build.rs

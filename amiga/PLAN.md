@@ -260,3 +260,24 @@ Open: the CPU side (shared by both paths) is now the frame. The shipping questio
 that released code draw through maggie.library, whose ~26 us a polygon would cost more than this
 whole frame at these triangle counts; the direct path needs their agreement or a library call
 that takes ready spans. Building the tiles takes 8.6 s on the V4 (cache them per map).
+
+### memmove calls from core (2026-12-06)
+
+GCC on m68k expands a memmove inline only up to 4 bytes (MOVE_MAX), so through the GCC backend
+every `ptr::swap` and every one-element `ptr::copy` of anything larger (the sorts' insertion and
+partition steps, `Vec::insert`/`remove`) was a call to newlib's memmove. The std patch now gives
+`core::ptr::swap` and `core::ptr::copy` (count 1, 5-32 bytes) an m68k path through scratch
+space: only non-overlapping copies, which GCC expands into moves. Correct for overlap (everything is
+read before anything is written). m2replay: 140 memmove call sites to 103 (the rest are bulk
+moves: rotate, memmove of runs).
+
+Note: cargo's build-std does not notice edits to the std sources; delete
+`amiga/target/m68k-unknown-amigaos/release` after changing the patch.
+
+| Battle film `v4-test-23b1` on the V4 (12,801 ticks) | Before | After |
+|---|---|---|
+| Average tick | 18.4 ms | 16.7 ms |
+| Worst tick | 55.5 ms | 49.0 ms |
+| Ticks over 33.3 ms | 304 | 183 |
+
+Draw log identical to the PC (635,439 draws), same end state.
