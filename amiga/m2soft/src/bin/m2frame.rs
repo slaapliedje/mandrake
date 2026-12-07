@@ -40,6 +40,7 @@ fn run() -> Result<(), String> {
                 );
             }
             "--zbuffer" => order = DepthOrder::ZBuffer,
+            "--debug" => {}
             "--repeat" => {
                 repeat = args
                     .next()
@@ -96,6 +97,11 @@ fn run() -> Result<(), String> {
     cam.yaw = yaw;
     cam.pitch = pitch;
     let vp = cam.view_proj_matrix(size.0 as f32 / size.1 as f32);
+    if std::env::var_os("M2SOFT_DEBUG").is_some() || std::env::args().any(|a| a == "--debug") {
+        println!("eye {:?} fov {} vp {:?}", cam.eye_position(), cam.fov_y, vp.cols);
+        let p = land.points[(land.points.len() / 2) as usize];
+        println!("point {:?} -> {:?}", p.position, vp.transform_point3(p.position));
+    }
     let mut frame = Frame::new(size.0, size.1);
     let t1 = Instant::now();
     let mut stats = Default::default();

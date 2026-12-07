@@ -162,3 +162,15 @@ Copying: scp only (CoffinOS rshd has no rcp), about 0.6-1 MB/s; send big files o
 in zsh write "${H}:Games:..."; use `timeout -s KILL` around rsh.
 Next: phase 3, the frontend (renderer, sound, input), and a longer film with heavy combat to find
 the worst tick.
+
+## Phase 3 progress (2026-12-06)
+
+- Landscape geometry moved into `mandrake_view::landscape_mesh` (shared with mandrake-render).
+- `amiga/m2soft`: CPU landscape renderer. Against the client's screenshot (`--fog off --lighting
+  off --view-camera`), every terrain pixel matches to within one step; the 68k build's frame is
+  byte-identical to the PC build's. PC: 4.7 ms a 640x480 frame (f32, untuned). Not yet: static
+  shadows (scenery/model shade overlays), water, sprites, models.
+- **Target data layout fix**: GCC's m68k ABI aligns f32, f64 and i64 to 2 bytes. The data layout
+  must say so (`i64:16:32-f32:16:32-f64:16:32`), or rustc and GCC disagree about struct offsets:
+  `"2.2".parse::<f32>()` returned 0xcccd0000 (an `Option<f32>` read 2 bytes off). The same fix is
+  patch 01 of rmahlert/m68k-rust. Integer-only code (the sim) was unaffected.
