@@ -187,3 +187,20 @@ the worst tick.
   3.6 s. About 550x the PC time: needs fixed-point spans and Maggie, roughly 100x faster.
 - The V4's frame differs from the PC's in 160 of 307,200 pixels (the 68080's FPU rounds edge cases
   differently from the 68040 emulation, which matched exactly). Rendering only; the sim is integer.
+
+### Profile and first speed-ups (2026-12-06)
+
+pcsamp on the battle film (6,000 ticks): software 64-bit multiply (`__muldi3`) 9.8%, tag-id hashing
+about 18% (each FourCC hashed as a length plus four bytes, every step a 64-bit multiply), memcpy 8.9%,
+projectile flight 9.6%. Fixes: FourCC hashes as one u32, `TagIdHasher` mixes 32 bits on 32-bit
+targets, and the runtime's `__muldi3` uses the 68080's `MULU.L Dh:Dl`. Films unchanged.
+
+| Battle film, 12,000 ticks on the V4 | Before | After |
+|---|---|---|
+| Average tick | 24.8 ms | 18.4 ms |
+| Worst tick (EClock) | 67.3 ms | 55.5 ms |
+| Ticks over 33.3 ms | 2,174 | 304 |
+
+Landscape, fast path (`m2frame --fast`): 389-580 ms a frame at 640x480 on the V4, from 2.6 s;
+99.94-99.97% of pixels identical to the reference. Next: find where the frame time goes (pcsamp on
+m2frame), cut the per-pixel float work left in setup, then try Maggie spans.
