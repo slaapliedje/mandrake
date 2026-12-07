@@ -637,7 +637,7 @@ pub trait SpriteFrames {
     }
 }
 
-impl SpriteFrames for [AtlasFrame] {
+impl SpriteFrames for Vec<AtlasFrame> {
     fn frame(&self, index: usize) -> Option<&AtlasFrame> {
         self.get(index)
     }

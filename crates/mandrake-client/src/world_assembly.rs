@@ -1074,7 +1074,7 @@ impl<'a> Myth2World<'a> {
                 billboard_renderer: gpu.billboard_renderer,
                 atlases: SpriteAtlases {
                     atlas: &sprite_mgr.atlas,
-                    team: sprite_mgr.team_cache.atlas.as_ref(),
+                    team: sprite_mgr.team_cache_atlas.as_ref(),
                 },
                 category2: gpu.category2_batch,
                 reflections: gpu.reflection_batch,

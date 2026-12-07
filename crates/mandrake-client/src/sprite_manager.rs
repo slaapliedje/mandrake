@@ -25,7 +25,7 @@ use mandrake_tag::{
     MeshTag, MonsterSequenceSlot, TagArchive,
 };
 use mandrake_view::{
-    billboard::{BillboardInstance, SpriteFrames},
+    billboard::{AtlasFrame, BillboardInstance, SpriteFrames},
     selection,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,8 +39,32 @@ pub(crate) struct ConnectorVisual {
     pub(crate) frame_index: usize,
 }
 
+/// The client's sprites: the GPU-free `SpriteSet` and its uploaded atlases. Dereferences to the
+/// set.
 pub(crate) struct ClientSpriteManager {
+    pub(crate) set: SpriteSet,
     pub(crate) atlas: TextureAtlas,
+    /// The team-colour rows first drawn after the map load (`update_team_cache`), uploaded.
+    pub(crate) team_cache_atlas: Option<TextureAtlas>,
+}
+
+impl std::ops::Deref for ClientSpriteManager {
+    type Target = SpriteSet;
+    fn deref(&self) -> &SpriteSet {
+        &self.set
+    }
+}
+
+impl std::ops::DerefMut for ClientSpriteManager {
+    fn deref_mut(&mut self) -> &mut SpriteSet {
+        &mut self.set
+    }
+}
+
+/// What the sprite path knows about a map's sprites, without the GPU: visuals per scenery and
+/// unit, frame indices for permutations, team colours and flags, and the effect sprites. Frame
+/// indices are into the frame table its build returns (`SpriteAtlasBuilder::frame_refs`).
+pub(crate) struct SpriteSet {
     pub(crate) scenery_visuals: BTreeMap<FourCC, scenery::SceneryVisual>,
     pub(crate) scenery_objects: scenery::SceneryObjects,
     pub(crate) dynamic_scenery: std::cell::RefCell<Option<(u64, Vec<usize>)>>,
@@ -75,7 +99,7 @@ pub(crate) struct ClientSpriteManager {
     marker_sprites: BTreeMap<i16, move_marker::MarkerSprite>,
 }
 
-impl ClientSpriteManager {
+impl SpriteSet {
     pub(crate) fn unit_sequence_has_velocity_aligned(
         &self,
         collection: FourCC,
@@ -132,7 +156,9 @@ impl ClientSpriteManager {
             None => TeamSprite::Atlas(base),
         })
     }
+}
 
+impl ClientSpriteManager {
     pub(crate) fn update_team_cache(
         &mut self,
         device: &wgpu::Device,
@@ -140,11 +166,12 @@ impl ClientSpriteManager {
         layout: &wgpu::BindGroupLayout,
         sim: &Simulation,
     ) {
+        let set = &mut self.set;
         let world = &sim.engine;
-        let team = &self.scenery_objects.team_colours;
-        let cache = &mut self.team_cache;
+        let team = &set.scenery_objects.team_colours;
+        let cache = &mut set.team_cache;
         let missing = team.any_drawn_row(world, |r| {
-            !self.team_rows.contains(&r)
+            !set.team_rows.contains(&r)
                 && cache.sources.contains_key(&r.0)
                 && !cache.rows.contains(&r)
         });
@@ -154,7 +181,7 @@ impl ClientSpriteManager {
         let drawn: std::collections::BTreeSet<(FourCC, i16)> = team
             .drawn_rows(world)
             .into_iter()
-            .filter(|r| !self.team_rows.contains(r) && cache.sources.contains_key(&r.0))
+            .filter(|r| !set.team_rows.contains(r) && cache.sources.contains_key(&r.0))
             .collect();
         cache.rows = drawn;
         let mut cache_atlas = SpriteAtlasBuilder::default();
@@ -174,7 +201,7 @@ impl ClientSpriteManager {
             atlas.height,
             atlas.layers
         );
-        cache.atlas = Some(atlas);
+        self.team_cache_atlas = Some(atlas);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -259,6 +286,69 @@ impl ClientSpriteManager {
         hd_sprite_packs: &[Arc<TagArchive>],
         progress: Option<&crate::startup::LoadProgress>,
     ) -> Self {
+        let report = |fraction: u16| {
+            if let Some(progress) = progress {
+                progress.set_fraction(fraction);
+            }
+        };
+        let (set, atlas_builder) = SpriteSet::build(
+            small_archive,
+            large_archive,
+            mesh_tag,
+            connectors,
+            interface_collection,
+            engine_groups,
+            mons_postprocess,
+            team_colours,
+            hd_sprites,
+            hd_sprite_packs,
+        );
+        report(76);
+        let unique_image_count = atlas_builder.images.len();
+        let atlas =
+            atlas_builder.build_atlas_with_progress(device, queue, layout, &mut |done, total| {
+                let frac = if total == 0 {
+                    244
+                } else {
+                    76 + ((done as u64 * (244 - 76)) / total as u64) as u16
+                };
+                report(frac);
+            });
+        info!(
+            "Loaded real game sprite atlas: {}x{}x{} px, {} unique images, {} frames ({} scenery archetypes, {} unit archetypes)",
+            atlas.width,
+            atlas.height,
+            atlas.layers,
+            unique_image_count,
+            atlas.frame_count(),
+            set.scenery_visuals.len(),
+            set.unit_visuals.len()
+        );
+        Self {
+            set,
+            atlas,
+            team_cache_atlas: None,
+        }
+    }
+}
+
+impl SpriteSet {
+    /// Decode every sprite the map needs (`mesh_tag`, its connectors, the interface's
+    /// collection) and work out the visuals that index them. The images and frames come back in
+    /// the builder: the client uploads them as its atlas, the V4 keeps them as they are.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        small_archive: &TagArchive,
+        large_archive: Option<&TagArchive>,
+        mesh_tag: &MeshTag,
+        connectors: &MeshConnectorList,
+        interface_collection: Option<&CollectionTag>,
+        engine_groups: Option<&corpse::EngineDeathGroups<'_>>,
+        mons_postprocess: mandrake_sim::mons_postprocess::MonsPostprocess,
+        team_colours: &team_colours::TeamColours,
+        hd_sprites: bool,
+        hd_sprite_packs: &[Arc<TagArchive>],
+    ) -> (Self, SpriteAtlasBuilder) {
         let bounds_tags = |group: [u8; 4], id: FourCC| {
             let from = |a: &TagArchive| {
                 a.find_tag_by_id(FourCC::new(group), id)
@@ -943,21 +1033,8 @@ impl ClientSpriteManager {
             team_colours.rows.len()
         );
 
-        if let Some(progress) = progress {
-            progress.set_fraction(76);
-        }
-        let unique_image_count = atlas_builder.images.len();
-        let atlas =
-            atlas_builder.build_atlas_with_progress(device, queue, layout, &mut |done, total| {
-                if let Some(progress) = progress {
-                    let frac = if total == 0 {
-                        244
-                    } else {
-                        76 + ((done as u64 * (244 - 76)) / total as u64) as u16
-                    };
-                    progress.set_fraction(frac);
-                }
-            });
+        // Anchors depend only on each frame's image size and offset, which the upload keeps.
+        let frame_table = atlas_builder.frame_table();
         let mut local_projectile_sprites = projectile_local::LocalSprites::default();
         for (source, visual, flags) in &local_visuals {
             let frames = visual.frames.len().max(1);
@@ -966,7 +1043,7 @@ impl ClientSpriteManager {
                 visual,
                 source.core,
                 frame_flags(flags, frames),
-                |index| atlas_anchor(&atlas, index),
+                |index| atlas_anchor(&frame_table, index),
             );
         }
         let particle_sprites = particle_visual.map(|(visual, flags, scale, core)| {
@@ -976,26 +1053,14 @@ impl ClientSpriteManager {
                 frame_flags(&flags, frames),
                 scale,
                 core,
-                |index| atlas_anchor(&atlas, index),
+                |index| atlas_anchor(&frame_table, index),
             )
         });
-        info!(
-            "Loaded real game sprite atlas: {}x{}x{} px, {} unique images, {} frames ({} scenery archetypes, {} unit archetypes)",
-            atlas.width,
-            atlas.height,
-            atlas.layers,
-            unique_image_count,
-            atlas.frame_count(),
-            scenery_visuals.len(),
-            unit_visuals.len()
-        );
-
         let velocity_aligned_unit_sequences =
             collect_velocity_aligned_unit_sequences(&unit_visuals);
         let permuted_cores: HashSet<FourCC> = permuted_atlas.keys().map(|&(c, _, _)| c).collect();
 
-        Self {
-            atlas,
+        let set = Self {
             scenery_visuals,
             scenery_objects: scenery::SceneryObjects::default(),
             dynamic_scenery: std::cell::RefCell::new(None),
@@ -1030,9 +1095,12 @@ impl ClientSpriteManager {
             mesh_effect_sprites,
             projfx_log: None,
             marker_sprites,
-        }
+        };
+        (set, atlas_builder)
     }
+}
 
+impl ClientSpriteManager {
     pub(crate) fn marker_billboards(
         &self,
         sprites: &move_marker::LocalSprites,
@@ -1061,8 +1129,7 @@ impl ClientSpriteManager {
     ) -> Self {
         let velocity_aligned_unit_sequences =
             collect_velocity_aligned_unit_sequences(&unit_visuals);
-        Self {
-            atlas,
+        let set = SpriteSet {
             scenery_visuals: BTreeMap::new(),
             scenery_objects: scenery::SceneryObjects::default(),
             dynamic_scenery: std::cell::RefCell::new(None),
@@ -1094,6 +1161,11 @@ impl ClientSpriteManager {
             mesh_effect_sprites: crate::mesh_effect_sprites::MeshEffectSprites::default(),
             projfx_log: None,
             marker_sprites: BTreeMap::new(),
+        };
+        Self {
+            set,
+            atlas,
+            team_cache_atlas: None,
         }
     }
 
@@ -1582,6 +1654,29 @@ impl SpriteAtlasBuilder {
         Some(img_idx)
     }
 
+    /// Every frame as the atlas will hold it, without texture coordinates: each frame's `layer` is
+    /// its own index and its coordinates span the whole of its image.
+    pub(crate) fn frame_table(&self) -> Vec<AtlasFrame> {
+        self.frame_refs
+            .iter()
+            .enumerate()
+            .map(|(index, f)| {
+                let img = &self.images[f.image_index];
+                AtlasFrame {
+                    index,
+                    uv_min: [0.0; 2],
+                    uv_max: [1.0; 2],
+                    width: img.width().max(1),
+                    height: img.height().max(1),
+                    offset_x: f.offset_x,
+                    offset_y: f.offset_y,
+                    layer: index as u32,
+                    shard: 0,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn build_atlas(
         &self,
         device: &wgpu::Device,
@@ -1889,7 +1984,6 @@ pub(crate) struct TeamSpriteCache {
     sources: BTreeMap<FourCC, TeamUnitSprites>,
     rows: std::collections::BTreeSet<(FourCC, i16)>,
     index: BTreeMap<(FourCC, i16, usize), usize>,
-    pub(crate) atlas: Option<TextureAtlas>,
 }
 
 pub(crate) const TEAM_CACHE_FLAG: u32 = 1 << 31;

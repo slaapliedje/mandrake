@@ -190,7 +190,7 @@ impl ObjectSprites for ClientSpriteManager {
         };
         Some(match self.team_sprite(m.colour_row, base) {
             Some(TeamSprite::Cache(index)) => {
-                (self.team_cache.atlas.as_ref()?, index, TEAM_CACHE_FLAG)
+                (self.team_cache_atlas.as_ref()?, index, TEAM_CACHE_FLAG)
             }
             Some(TeamSprite::Atlas(index)) => (&self.atlas, index, 0),
             None => (&self.atlas, self.atlas_index(o, base), 0),
