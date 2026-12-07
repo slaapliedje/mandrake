@@ -453,7 +453,7 @@ pub(super) fn change_owner(
         time: ctx.time,
         host: &mut crate::engine_attack::NoHost,
     }
-    .change_monster_owner(mover.as_mut(), player, rename);
+    .change_monster_owner(mover.as_deref_mut(), player, rename);
     if let Some(slot) = ctx.world.movers.get_mut(m) {
         *slot = mover;
     }

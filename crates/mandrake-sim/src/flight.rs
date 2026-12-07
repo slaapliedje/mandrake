@@ -2394,7 +2394,7 @@ impl Simulation {
                 time,
                 host: self,
             };
-            f(&mut hooks, mv.as_mut())
+            f(&mut hooks, mv.as_deref_mut())
         };
         if let Some(slot) = world.movers.get_mut(v)
             && world.monsters[v].identifier != 0

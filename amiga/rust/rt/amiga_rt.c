@@ -468,3 +468,49 @@ __asm__(
     "    add.l d2,d0\n"
     "    move.l (sp)+,d2\n"
     "    rts\n");
+
+#ifdef AMIGA_RT_PROFILE_MEMCPY
+/* ---- memcpy profiling (build with AMIGA_RT_CFLAGS=-DAMIGA_RT_PROFILE_MEMCPY) ----
+ * Replaces libc's memcpy with one that totals calls and bytes per return address and prints the
+ * heaviest callers to stderr at exit, for finding which code moves large values around. */
+#include <stdio.h>
+#define MP_SLOTS 4096
+static struct { unsigned long pc, calls, bytes; } mp_tab[MP_SLOTS];
+static int mp_registered;
+
+static void mp_report(void)
+{
+    fprintf(stderr, "memcpy-self %08lx\n", (unsigned long)&memcpy);
+    for (int k = 0; k < 40; k++) {
+        int best = -1;
+        for (int i = 0; i < MP_SLOTS; i++)
+            if (mp_tab[i].pc && (best < 0 || mp_tab[i].bytes > mp_tab[best].bytes)) best = i;
+        if (best < 0) break;
+        fprintf(stderr, "memcpy-caller %08lx calls %lu bytes %lu\n", mp_tab[best].pc,
+                mp_tab[best].calls, mp_tab[best].bytes);
+        mp_tab[best].pc = 0;
+    }
+}
+
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    unsigned long pc = (unsigned long)__builtin_return_address(0);
+    unsigned i = (pc >> 1) & (MP_SLOTS - 1);
+    while (mp_tab[i].pc && mp_tab[i].pc != pc) i = (i + 1) & (MP_SLOTS - 1);
+    mp_tab[i].pc = pc;
+    mp_tab[i].calls++;
+    mp_tab[i].bytes += n;
+    if (!mp_registered) {
+        mp_registered = 1;
+        atexit(mp_report);
+    }
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    while (n >= 4) {
+        *(unsigned long *)d = *(const unsigned long *)s;
+        d += 4; s += 4; n -= 4;
+    }
+    while (n--) *d++ = *s++;
+    return dst;
+}
+#endif

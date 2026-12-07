@@ -2418,7 +2418,7 @@ impl WorldHooks<'_, '_> {
             .world
             .movers
             .get(j)
-            .and_then(Option::as_ref)
+            .and_then(Option::as_deref)
             .map(crate::attack_ai::Own::of)
         else {
             return Err(Unmodelled::new(
@@ -2729,7 +2729,7 @@ mod tests {
         w.monsters[1].flags_8 = 0x10_0100;
         w.combat_mut(1).target = 0;
         let stale = crate::collide::tests::mover((20_000, 20_000), (0, 0));
-        w.movers = vec![None, Some(stale)];
+        w.movers = vec![None, Some(Box::new(stale))];
         let (mut rng, mut sites) = (mandrake_math::BungieRng::new(5), Default::default());
         let mut r = EngineRng {
             rng: &mut rng,

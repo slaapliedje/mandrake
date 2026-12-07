@@ -281,3 +281,19 @@ Note: cargo's build-std does not notice edits to the std sources; delete
 | Ticks over 33.3 ms | 304 | 183 |
 
 Draw log identical to the PC (635,439 draws), same end state.
+
+### Boxed movers (2026-12-06)
+
+A memcpy profile (runtime built with `AMIGA_RT_CFLAGS=-DAMIGA_RT_PROFILE_MEMCPY`: its own memcpy
+totals bytes per return address and prints the top callers at exit; map them through `rust.o`
+kept with `AMIGA_LINK_KEEP=1`, as the final link drops local symbols) showed 90% of the copied
+bytes were the 168-byte `EngineMover`, lent from each unit to the engine and back every tick,
+about a dozen copies per monster through the GCC backend's temporaries. `UnitEntity::engine` and
+`EngineWorld::movers` now hold `Box<EngineMover>`, so those moves copy a pointer. No change in
+behaviour: PC draw logs identical for both films (battle to its end, cr01 to tick 18,000), V4 draw
+log identical to the PC.
+
+memcpy: 1.56 GB to 0.24 GB per 6,000 ticks; 10.5% of samples to 1.9%. Whole-film timing on the V4
+varies by about 6% from run to run (16.54 and 15.60 ms a tick for the same build), as large as the
+gain, so the profile is the measure here. Next in the profile: projectile flight 15%, mesh height
+lookups 5.6%, animate_object 4%, update_monsters 4%.

@@ -454,7 +454,7 @@ impl Simulation {
         if world.movers.len() <= i {
             world.movers.resize(i + 1, None);
         }
-        world.movers[i] = Some(mv.clone());
+        world.movers[i] = Some(Box::new(mv.clone()));
         world.move_monster(i, (mv.x, mv.y));
         std::mem::swap(&mut self.rng, rng.rng);
         std::mem::swap(&mut self.engine_sites, rng.sites);
@@ -485,7 +485,7 @@ impl Simulation {
         std::mem::swap(&mut self.rng, rng.rng);
         std::mem::swap(&mut self.engine_sites, rng.sites);
         if let Some(m) = world.movers.get_mut(i).and_then(Option::take) {
-            *mv = m;
+            *mv = *m;
         }
         r
     }
@@ -702,7 +702,7 @@ mod tests {
             Fixed16::ONE,
             Fixed16::ONE,
         );
-        u.engine = Some(collide::tests::mover((10_000, 10_000), (0, 0)));
+        u.engine = Some(Box::new(collide::tests::mover((10_000, 10_000), (0, 0))));
         let mut sim = Simulation::new(1);
         sim.units.insert(id, u);
         sim.set_engine_world(w);

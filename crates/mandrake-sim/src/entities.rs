@@ -113,7 +113,7 @@ pub struct UnitEntity {
     pub movement_speed: Fixed16,
     pub target_unit_id: Option<u32>,
     #[serde(default)]
-    pub engine: Option<crate::engine_move::EngineMover>,
+    pub engine: Option<Box<crate::engine_move::EngineMover>>,
     #[serde(default)]
     pub engine_object: Option<EngineUnitObject>,
 }

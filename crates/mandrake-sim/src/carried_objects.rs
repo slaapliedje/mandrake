@@ -547,7 +547,12 @@ impl EngineWorld {
             mv
         } else {
             let (x, y) = self.monsters[m].position;
-            crate::engine_move::EngineMover::new(movement.clone(), x, y, self.monsters[m].facing)
+            Box::new(crate::engine_move::EngineMover::new(
+                movement.clone(),
+                x,
+                y,
+                self.monsters[m].facing,
+            ))
         };
         let new = &self.monster_definitions[d];
         let (speed, mana_max, mons_flags, field_199) =
@@ -2068,7 +2073,10 @@ mod tests {
         w.monsters[0].team = 0;
         w.monster_definitions[0].flags |= MONS_HAS_INVENTORY;
         w.movers.resize_with(w.monsters.len(), || None);
-        w.movers[0] = Some(crate::collide::tests::mover((10_000, 10_000), (0, 0)));
+        w.movers[0] = Some(Box::new(crate::collide::tests::mover(
+            (10_000, 10_000),
+            (0, 0),
+        )));
         w.combat_mut(0).inventory_size = 9;
         w
     }

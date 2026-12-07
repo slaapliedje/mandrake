@@ -1031,7 +1031,7 @@ pub(crate) mod tests {
         let mut w = world((10_000, 10_000), (20_000, 20_000));
         w.monsters[0].flags = 0x80a2;
         w.monsters[0].flags_8 = 0x10_0000;
-        w.movers = vec![Some(mover((10_000, 10_000), (0, 0))), None];
+        w.movers = vec![Some(Box::new(mover((10_000, 10_000), (0, 0)))), None];
         w.pending_orders.push(crate::map_actions::MovementOrder {
             monster: 0,
             waypoints: vec![(10_000, 10_000)],

@@ -471,7 +471,7 @@ pub struct EngineWorld {
     pub free_objects: std::collections::BTreeSet<i32>,
     pub object_history: crate::flight::ObjectHistoryMap,
     pub combat: Vec<crate::attack_ai::MonsterCombat>,
-    pub movers: Vec<Option<EngineMover>>,
+    pub movers: Vec<Option<Box<EngineMover>>>,
     pub marker_creation: Option<std::sync::Arc<MarkerCreation>>,
     pub monster_def_index: crate::entities::TagIdMap<usize>,
     pub shown_monsters: Vec<usize>,

@@ -2455,7 +2455,7 @@ mod tests {
         );
         let mut mv = crate::collide::tests::mover((2 * 512 + 100, 3 * 512 + 100), (0, 0));
         mv.monster_index = Some(0);
-        unit.engine = Some(mv);
+        unit.engine = Some(Box::new(mv));
         sim.units.insert(42, unit);
 
         let all = sim.scan_objects(None, ScanScope::All);

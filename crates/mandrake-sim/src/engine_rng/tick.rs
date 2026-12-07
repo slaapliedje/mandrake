@@ -51,8 +51,8 @@ impl EngineWorld {
             }
             let mut mover = self.movers.get_mut(i).and_then(Option::take);
             let r = self
-                .celebrate_winner(i, mover.as_mut(), time, rng, host)
-                .and_then(|()| self.replan_walker(i, mover.as_mut(), time));
+                .celebrate_winner(i, mover.as_deref_mut(), time, rng, host)
+                .and_then(|()| self.replan_walker(i, mover.as_deref_mut(), time));
             if let Some(mv) = mover {
                 self.movers[i] = Some(mv);
             }
@@ -309,7 +309,15 @@ impl EngineWorld {
             }
             let shown_before = self.shown_monsters.len();
             let mut mover = self.movers[i].take();
-            let u = self.update_monster(i, mover.as_mut(), rng, terrain, time, &mut actions, host);
+            let u = self.update_monster(
+                i,
+                mover.as_deref_mut(),
+                rng,
+                terrain,
+                time,
+                &mut actions,
+                host,
+            );
             if self.monsters[i].identifier != 0 && !self.shown_monsters[shown_before..].contains(&i)
             {
                 self.movers[i] = mover;

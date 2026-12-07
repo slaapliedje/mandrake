@@ -365,7 +365,7 @@ impl Simulation {
                         mover.set_object_scale(scale);
                     }
                     if let Some(u) = self.units.get_mut(&id) {
-                        u.engine = Some(mover);
+                        u.engine = Some(Box::new(mover));
                         out.attached += 1;
                     }
                 }
@@ -490,7 +490,7 @@ impl Simulation {
                     if let Err(e) = world.changed_movement(i, &mut mover) {
                         self.engine_stop.get_or_insert(e);
                     }
-                    unit.engine = Some(mover);
+                    unit.engine = Some(Box::new(mover));
                 }
                 Err(e) => {
                     self.engine_stop.get_or_insert(engine_rng::Unmodelled::new(
@@ -577,7 +577,7 @@ impl Simulation {
             mover.block = None;
         }
         world.changed_movement(i, &mut mover)?;
-        unit.engine = Some(mover);
+        unit.engine = Some(Box::new(mover));
         units.insert(id, unit);
         Ok(())
     }
