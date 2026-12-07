@@ -1,5 +1,5 @@
-/* The V4 display of m2view: a 16-bit screen whose picture comes from three buffers of our own,
- * shown by writing SAGA's display pointer ($DFF1EC, read back at $DFE1EC; it latches at the next
+/* The V4 display of m2view: a 16-bit screen whose picture comes from the program's own frame
+ * buffers (64-byte aligned, any RAM), shown by writing SAGA's display pointer ($DFF1EC, read back at $DFE1EC; it latches at the next
  * vertical blank). P96 screen buffers flicker on vampiregfx (vampire-v4-dev skill, "Screens").
  * Input: Esc or F10 quits; the files RAM:m2quit and RAM:m2shot (deleted when seen) ask for a quit
  * and a screenshot, for remote runs. */
@@ -15,22 +15,20 @@
 
 #define SAGA_PTR ((volatile ULONG *)0xDFF1EC)
 #define SAGA_PTR_R ((volatile ULONG *)0xDFE1EC)
-#define NBUF 3
 
 struct IntuitionBase *IntuitionBase;
 struct GfxBase *GfxBase;
 static struct Screen *scr;
 static struct Window *win;
-static UBYTE *mem;
-static UWORD *buf[NBUF];
 static UWORD *blank;
 static ULONG old_ptr;
-static int back, polls;
+static int polls;
 
 void v4_screen_close(void);
 
-/* 0 when open; < 0 for the step that failed. mode 0: the best 16-bit mode of w x h. */
-int v4_screen_open(int w, int h, unsigned long mode)
+/* 0 when open; < 0 for the step that failed. mode 0: the best 16-bit mode of w x h. first is
+ * shown until the first v4_screen_show. */
+int v4_screen_open(int w, int h, unsigned long mode, UWORD *first)
 {
     IntuitionBase = (struct IntuitionBase *)OpenLibrary((CONST_STRPTR)"intuition.library", 39);
     GfxBase = (struct GfxBase *)OpenLibrary((CONST_STRPTR)"graphics.library", 39);
@@ -56,29 +54,21 @@ int v4_screen_open(int w, int h, unsigned long mode)
         if (blank)
             SetPointer(win, blank, 1, 16, 0, 0);
     }
-    ULONG size = ((ULONG)w * 2 * h + 63) & ~63UL;
-    mem = (UBYTE *)AllocVec(size * NBUF + 64, MEMF_ANY | MEMF_CLEAR);
-    if (!mem) {
+    if ((ULONG)first & 63) {
         v4_screen_close();
         return -5;
     }
-    for (int i = 0; i < NBUF; i++)
-        buf[i] = (UWORD *)((((ULONG)mem + 63) & ~63UL) + i * size);
     old_ptr = *SAGA_PTR_R;
-    *SAGA_PTR = (ULONG)buf[NBUF - 1];
-    back = 0;
+    *SAGA_PTR = (ULONG)first;
     return 0;
 }
 
-/* The buffer to draw the next frame into (not shown, not waiting to be shown). */
-UWORD *v4_screen_back(void) { return buf[back]; }
-
-/* Show the back buffer from the next vertical blank; only while our screen is in front. */
-void v4_screen_show(void)
+/* Show a frame (64-byte aligned, w x h) from the next vertical blank; only while our screen is in
+ * front. The caller keeps three frames, so the one it draws into next is never on display. */
+void v4_screen_show(UWORD *frame)
 {
-    if (IntuitionBase->FirstScreen == scr)
-        *SAGA_PTR = (ULONG)buf[back];
-    back = (back + 1) % NBUF;
+    if (IntuitionBase->FirstScreen == scr && !((ULONG)frame & 63))
+        *SAGA_PTR = (ULONG)frame;
 }
 
 /* Bit 0: quit asked for; bit 1: a screenshot asked for. */
@@ -120,10 +110,6 @@ void v4_screen_close(void)
     if (blank) {
         FreeVec(blank);
         blank = NULL;
-    }
-    if (mem) {
-        FreeVec(mem);
-        mem = NULL;
     }
     if (GfxBase)
         CloseLibrary((struct Library *)GfxBase);

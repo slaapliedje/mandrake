@@ -25,24 +25,31 @@ pub struct Frame16 {
     pub width: u32,
     pub height: u32,
     pairs: Vec<u32>,
+    /// Where the leading guard words start, so that the pixels start on a 64-byte boundary
+    /// (SAGA shows a frame buffer from such an address).
+    lead: usize,
 }
 
 impl Frame16 {
     pub fn new(width: u32, height: u32) -> Self {
         assert!(width.is_multiple_of(2), "Frame16 needs an even width");
         let n = (width / 2 * height) as usize;
-        let mut pairs = vec![0; n + 2 * GUARD_WORDS];
-        pairs[..GUARD_WORDS].fill(GUARD_VALUE);
-        pairs[GUARD_WORDS + n..].fill(GUARD_VALUE);
+        let mut pairs = vec![0; n + 2 * GUARD_WORDS + 15];
+        let misalign = (pairs.as_ptr() as usize + GUARD_WORDS * 4) % 64;
+        let lead = (64 - misalign) % 64 / 4;
+        pairs[lead..lead + GUARD_WORDS].fill(GUARD_VALUE);
+        pairs[lead + GUARD_WORDS + n..lead + 2 * GUARD_WORDS + n].fill(GUARD_VALUE);
         Self {
             width,
             height,
             pairs,
+            lead,
         }
     }
 
     fn body(&self) -> core::ops::Range<usize> {
-        GUARD_WORDS..self.pairs.len() - GUARD_WORDS
+        let start = self.lead + GUARD_WORDS;
+        start..start + (self.width / 2 * self.height) as usize
     }
 
     pub fn clear(&mut self) {
@@ -54,9 +61,9 @@ impl Frame16 {
     /// it should not).
     pub fn guards_ok(&self) -> bool {
         let r = self.body();
-        self.pairs[..r.start]
+        self.pairs[r.start - GUARD_WORDS..r.start]
             .iter()
-            .chain(&self.pairs[r.end..])
+            .chain(&self.pairs[r.end..r.end + GUARD_WORDS])
             .all(|&w| w == GUARD_VALUE)
     }
 

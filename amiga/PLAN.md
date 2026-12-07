@@ -486,3 +486,6 @@ First run on the V4 (cr01, 640x480, 30 s): **27.6 fps with the film in real time
 never behind). Per frame: sim 5.1 ms, landscape 28.6 ms, copying the frame to the screen 2.1 ms.
 Start-up: 5.8 s game set-up, 12.1 s landscape (mostly the Maggie tiles: cache them).
 Landscape only so far: no units, objects or interface.
+
+m2view now draws into three 64-byte-aligned `Frame16`s and shows them in place (no 600 KB copy
+per frame): **29.7 fps** on the same run (from 27.6), same end frame.

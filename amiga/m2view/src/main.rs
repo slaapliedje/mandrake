@@ -66,39 +66,37 @@ fn parse_args() -> Result<Opts, String> {
     Ok(o)
 }
 
-/// The display: a SAGA screen on the 68k, nothing elsewhere.
+/// The display: a SAGA screen on the 68k, nothing elsewhere. The frames are drawn in place: three
+/// of them, so the one being drawn is neither shown nor waiting to be.
 #[cfg(target_arch = "m68k")]
 mod screen {
+    use m2soft::fast::Frame16;
+
     unsafe extern "C" {
-        fn v4_screen_open(w: i32, h: i32, mode: u32) -> i32;
-        fn v4_screen_back() -> *mut u16;
-        fn v4_screen_show();
+        fn v4_screen_open(w: i32, h: i32, mode: u32, first: *const u16) -> i32;
+        fn v4_screen_show(frame: *const u16);
         fn v4_screen_poll() -> u32;
         fn v4_screen_close();
     }
 
-    pub struct Screen {
-        len: usize,
-    }
+    pub struct Screen;
 
     impl Screen {
-        pub fn open(w: u32, h: u32) -> Result<Self, String> {
-            // SAFETY: plain calls into v4screen.c; it keeps its own state.
-            match unsafe { v4_screen_open(w as i32, h as i32, 0) } {
-                0 => Ok(Self {
-                    len: (w * h) as usize,
-                }),
+        /// `first` is shown until the first `present` (and must outlive the screen).
+        pub fn open(first: &Frame16) -> Result<Self, String> {
+            let (w, h) = (first.width, first.height);
+            // SAFETY: plain calls into v4screen.c; the frame outlives the screen (`run`).
+            match unsafe { v4_screen_open(w as i32, h as i32, 0, first.pixels().as_ptr()) } {
+                0 => Ok(Self),
                 e => Err(format!("no {w}x{h} 16-bit screen (step {e})")),
             }
         }
 
-        pub fn present(&mut self, pixels: &[u16]) {
-            assert_eq!(pixels.len(), self.len);
-            // SAFETY: the back buffer holds w * h pixels and is not being shown.
-            unsafe {
-                core::ptr::copy_nonoverlapping(pixels.as_ptr(), v4_screen_back(), self.len);
-                v4_screen_show();
-            }
+        /// Show `frame` from the next vertical blank. It must outlive the screen and not be
+        /// drawn into until two other frames have been presented after it.
+        pub fn present(&mut self, frame: &Frame16) {
+            // SAFETY: as in `open`.
+            unsafe { v4_screen_show(frame.pixels().as_ptr()) }
         }
 
         /// Bit 0: quit; bit 1: screenshot.
@@ -118,13 +116,15 @@ mod screen {
 
 #[cfg(not(target_arch = "m68k"))]
 mod screen {
+    use m2soft::fast::Frame16;
+
     pub struct Screen;
 
     impl Screen {
-        pub fn open(_w: u32, _h: u32) -> Result<Self, String> {
+        pub fn open(_first: &Frame16) -> Result<Self, String> {
             Ok(Self)
         }
-        pub fn present(&mut self, _pixels: &[u16]) {}
+        pub fn present(&mut self, _frame: &Frame16) {}
         pub fn poll(&mut self) -> u32 {
             0
         }
@@ -184,7 +184,9 @@ fn run(o: Opts) -> Result<(), String> {
     );
 
     let (w, h) = o.size;
-    let mut frame = Frame16::new(w, h);
+    // Declared before the screen, so they are dropped after it closes.
+    let mut bufs = [0; 3].map(|_| Frame16::new(w, h));
+    let mut back = 0;
     let mut scratch = Scratch::default();
     let mut follow = Follow { team, target: None };
     let mut cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
@@ -193,7 +195,7 @@ fn run(o: Opts) -> Result<(), String> {
     cam.pitch = 0.75;
     let aspect = w as f32 / h as f32;
 
-    let mut screen = Screen::open(w, h)?;
+    let mut screen = Screen::open(&bufs[2])?;
     let start = Instant::now();
     let (mut frames, mut late_ticks) = (0u32, 0u32);
     let (mut sim_time, mut draw_time, mut show_time) =
@@ -234,17 +236,19 @@ fn run(o: Opts) -> Result<(), String> {
             cam.target = t;
         }
         let td = Instant::now();
+        let frame = &mut bufs[back];
         frame.clear();
         let vp = cam.view_proj_matrix(aspect);
-        draw_landscape_fast(&land, &fast, &vp, &mut scratch, &mut frame, Some(&mag));
+        draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
         draw_time += td.elapsed();
         let tp = Instant::now();
-        screen.present(frame.pixels());
+        screen.present(frame);
         show_time += tp.elapsed();
         frames += 1;
         if input & 2 != 0 {
-            write_shot(&o.shot, &frame)?;
+            write_shot(&o.shot, frame)?;
         }
+        back = (back + 1) % 3;
         if window.0.elapsed() >= Duration::from_secs(5) {
             let f = frames - window.1;
             println!(
@@ -256,7 +260,7 @@ fn run(o: Opts) -> Result<(), String> {
         }
     }
     drop(screen);
-    if !frame.guards_ok() {
+    if !bufs.iter().all(Frame16::guards_ok) {
         return Err("the frame's guard words were overwritten".into());
     }
     let secs = start.elapsed().as_secs_f64();
@@ -270,7 +274,7 @@ fn run(o: Opts) -> Result<(), String> {
         per(show_time),
         game.sim.current_tick
     );
-    write_shot(&o.shot, &frame)?;
+    write_shot(&o.shot, &bufs[(back + 2) % 3])?;
     Ok(())
 }
 
