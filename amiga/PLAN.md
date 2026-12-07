@@ -540,6 +540,17 @@ First optimisations (2026-12-07), cr01 on the V4: **15.4 fps** (from 13.5).
   copier 2,717 pixels of the frame differ (DXT1 in shading), units otherwise the same.
 - Sprites column 16.4 to 12.7 ms: what is left is building the list, not drawing it.
 
+Unit animation (2026-12-07): m2view now times the parts. Before: per tick step 5.50 ms, animator
+`observe` 7.03 ms, `tick_units` 1.50 ms; per frame `drawn_world` 5.71, billboards 3.99, sort
+1.59, Maggie drawing 1.06. Two causes in `observe`:
+- `read_shapes` asked `Simulation::unit_shape` for each unit, which scans every monster twice:
+  units x monsters a tick. New `Simulation::unit_shapes` (read-only) does one pass.
+- The animator's per-unit tables were `BTreeMap<u32, _>`, about 3 µs a lookup on the 68k.
+  `mandrake_sprites::idmap::IdMap` keeps the values in a table indexed by id (ids are 16-bit
+  monster identifiers) and a sorted id list, so iteration keeps the B-tree's order.
+After: observe 2.37 ms, tick_units 1.02 ms; **20.5 fps** (from 15.2). PC client byte-identical
+(2,745 tests, headless replay identical); the replay's draw log unchanged.
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

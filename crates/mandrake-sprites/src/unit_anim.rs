@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::idmap::IdMap;
 use mandrake_common::FourCC;
 use mandrake_math::Angle512;
 use mandrake_sim::engine_rng::{self, EngineObject, Unmodelled};
@@ -162,11 +163,11 @@ impl EngineIdleUnit {
 
 pub struct EngineIdleModel {
     collections: std::sync::Arc<mandrake_sim::entities::TagIdMap<Vec<SequenceHeader>>>,
-    units: BTreeMap<u32, EngineIdleUnit>,
+    units: IdMap<EngineIdleUnit>,
     order: Vec<u32>,
     stop: Option<(u32, Unmodelled)>,
     ticks: u32,
-    shapes: BTreeMap<u32, ObjectShape>,
+    shapes: IdMap<ObjectShape>,
     visibility: Option<Box<DrawVisibility>>,
     visible: std::sync::Arc<Vec<u32>>,
     mesh_cells: (i32, i32),
@@ -224,11 +225,11 @@ impl EngineIdleModel {
         let visible = std::sync::Arc::new(buffers.visible.clone());
         let mut model = Self {
             collections: std::sync::Arc::new(world.collections.clone()),
-            units: BTreeMap::new(),
+            units: IdMap::new(),
             order: Vec::new(),
             stop: None,
             ticks: 0,
-            shapes: BTreeMap::new(),
+            shapes: IdMap::new(),
             visibility: Some(Box::new(DrawVisibility {
                 buffers,
                 before_tick: seers,
@@ -302,11 +303,10 @@ impl EngineIdleModel {
 
     fn read_shapes(&mut self, sim: &Simulation) {
         self.shapes.clear();
-        for &id in sim.units.keys() {
-            if let Some(shape) = sim.unit_shape(id) {
-                self.shapes.insert(id, shape);
-            }
-        }
+        let shapes = &mut self.shapes;
+        sim.unit_shapes(|id, shape| {
+            shapes.insert(id, shape);
+        });
     }
 
     pub fn shape(&self, id: u32) -> Option<&ObjectShape> {
@@ -443,8 +443,8 @@ pub struct DrawnShape {
 
 #[derive(Clone, Debug, Default)]
 pub struct UnitMotions {
-    units: BTreeMap<u32, ObjectMotion>,
-    ticks_per_frame: BTreeMap<u32, i8>,
+    units: IdMap<ObjectMotion>,
+    ticks_per_frame: IdMap<i8>,
     origin: [f32; 2],
     tick: i32,
 }
@@ -545,15 +545,15 @@ pub struct DrawnUnit {
 
 #[derive(Default)]
 pub struct UnitAnimator {
-    states: BTreeMap<u32, UnitAnim>,
+    states: IdMap<UnitAnim>,
     engine: Option<EngineIdleModel>,
     diverged: BTreeSet<u32>,
     live: UnitMotions,
-    history: BTreeMap<u32, ObjectMotion>,
-    shape_history: BTreeMap<u32, DrawnShape>,
+    history: IdMap<ObjectMotion>,
+    shape_history: IdMap<DrawnShape>,
     renamed: Vec<(u32, u32)>,
     fraction: i32,
-    strides: BTreeMap<u32, Stride>,
+    strides: IdMap<Stride>,
     glide: bool,
     generation: u64,
 }

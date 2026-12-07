@@ -54,6 +54,48 @@ impl Simulation {
         })
     }
 
+    /// Every unit's shape, as `unit_shape` gives them one at a time, in one pass over the
+    /// monsters (in no particular order).
+    pub fn unit_shapes(&self, mut each: impl FnMut(u32, ObjectShape)) {
+        if self.engine_stop.is_some() {
+            return;
+        }
+        let monsters = &self.engine.monsters;
+        // For each id: its first monster, and its first monster that is modelled.
+        let mut found: crate::entities::UnitIdMap<(usize, Option<usize>)> = Default::default();
+        for (i, m) in monsters.iter().enumerate() {
+            let Some(id) = m.unit_key() else {
+                continue;
+            };
+            let e = found.entry(id).or_insert((i, None));
+            if e.1.is_none() && m.unmodelled.is_none() {
+                e.1 = Some(i);
+            }
+        }
+        for (&id, unit) in &self.units {
+            let Some(&(first, Some(modelled))) = found.get(&id) else {
+                continue;
+            };
+            let (f, o) = (&monsters[first], &monsters[modelled].object);
+            if o.sequence == 0xff {
+                continue;
+            }
+            each(
+                id,
+                ObjectShape {
+                    collection: o.collection,
+                    sequence: o.sequence,
+                    frame: o.frame,
+                    view: o.view,
+                    facing: unit.engine.as_ref().map_or(0, |m| m.facing),
+                    permutation: o.permutation,
+                    mirrored: f.mirrored,
+                    z: f.object.z,
+                },
+            );
+        }
+    }
+
     pub fn projectile_objects(&self) -> Vec<crate::ProjectileView> {
         self.projectile_views()
             .into_iter()

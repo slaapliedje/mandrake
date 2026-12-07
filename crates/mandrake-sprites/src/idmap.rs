@@ -1,0 +1,254 @@
+//! A map from unit ids (16-bit monster identifiers widened to u32) for the per-unit animation
+//! state. It replaces `BTreeMap<u32, V>` where every unit is looked up several times a tick: the
+//! values sit in a table indexed by id, and a sorted list of the ids present gives iteration in
+//! the same ascending order as the B-tree, so nothing that walks the map changes order. On the
+//! 68k a B-tree lookup cost about 3 µs; this is an index.
+
+/// Ids must be below this (identifiers are 16 bits; it keeps the table bounded).
+const DENSE: u32 = 1 << 16;
+
+#[derive(Clone, Debug)]
+pub struct IdMap<V> {
+    keys: Vec<u32>,
+    slots: Vec<Option<V>>,
+}
+
+impl<V> Default for IdMap<V> {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            slots: Vec::new(),
+        }
+    }
+}
+
+impl<V: PartialEq> PartialEq for IdMap<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl<V> IdMap<V> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn get(&self, id: &u32) -> Option<&V> {
+        self.slots.get(*id as usize)?.as_ref()
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, id: &u32) -> Option<&mut V> {
+        self.slots.get_mut(*id as usize)?.as_mut()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, id: &u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub fn insert(&mut self, id: u32, value: V) -> Option<V> {
+        assert!(id < DENSE, "unit id {id} out of range");
+        let at = id as usize;
+        if at >= self.slots.len() {
+            self.slots.resize_with(at + 1, || None);
+        }
+        let old = self.slots[at].replace(value);
+        if old.is_none() {
+            // New ids mostly arrive in ascending order: check the end before searching.
+            match self.keys.last() {
+                Some(&last) if last > id => {
+                    let pos = self.keys.partition_point(|&k| k < id);
+                    self.keys.insert(pos, id);
+                }
+                _ => self.keys.push(id),
+            }
+        }
+        old
+    }
+
+    pub fn remove(&mut self, id: &u32) -> Option<V> {
+        let old = self.slots.get_mut(*id as usize)?.take();
+        if old.is_some() {
+            let pos = self.keys.partition_point(|&k| k < *id);
+            self.keys.remove(pos);
+        }
+        old
+    }
+
+    pub fn clear(&mut self) {
+        for &k in &self.keys {
+            self.slots[k as usize] = None;
+        }
+        self.keys.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &u32> + '_ {
+        self.keys.iter()
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + '_ {
+        self.keys.iter().map(|&k| {
+            self.slots[k as usize]
+                .as_ref()
+                .expect("a listed id has a value")
+        })
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&u32, &V)> + '_ {
+        self.keys.iter().map(|k| {
+            (
+                k,
+                self.slots[*k as usize]
+                    .as_ref()
+                    .expect("a listed id has a value"),
+            )
+        })
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut V)> + '_ {
+        let slots = self.slots.as_mut_ptr();
+        let n = self.slots.len();
+        self.keys.iter().map(move |k| {
+            let i = *k as usize;
+            assert!(i < n);
+            // SAFETY: the keys are distinct and in range, so each slot is lent out once.
+            let v = unsafe { &mut *slots.add(i) };
+            (k, v.as_mut().expect("a listed id has a value"))
+        })
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> + '_ {
+        self.iter_mut().map(|(_, v)| v)
+    }
+
+    /// Keep the entries for which `keep` is true, visiting them in ascending id order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&u32, &mut V) -> bool) {
+        let slots = &mut self.slots;
+        self.keys.retain(|&k| {
+            let slot = &mut slots[k as usize];
+            let kept = keep(&k, slot.as_mut().expect("a listed id has a value"));
+            if !kept {
+                *slot = None;
+            }
+            kept
+        });
+    }
+
+    pub fn entry(&mut self, id: u32) -> Entry<'_, V> {
+        Entry { map: self, id }
+    }
+}
+
+pub struct Entry<'a, V> {
+    map: &'a mut IdMap<V>,
+    id: u32,
+}
+
+impl<'a, V> Entry<'a, V> {
+    pub fn or_insert_with(self, make: impl FnOnce() -> V) -> &'a mut V {
+        if !self.map.contains_key(&self.id) {
+            self.map.insert(self.id, make());
+        }
+        self.map.get_mut(&self.id).expect("just inserted")
+    }
+
+    pub fn or_insert(self, value: V) -> &'a mut V {
+        self.or_insert_with(|| value)
+    }
+
+    pub fn or_default(self) -> &'a mut V
+    where
+        V: Default,
+    {
+        self.or_insert_with(V::default)
+    }
+}
+
+impl<V> FromIterator<(u32, V)> for IdMap<V> {
+    fn from_iter<I: IntoIterator<Item = (u32, V)>>(iter: I) -> Self {
+        let mut m = Self::new();
+        m.extend(iter);
+        m
+    }
+}
+
+impl<V> Extend<(u32, V)> for IdMap<V> {
+    fn extend<I: IntoIterator<Item = (u32, V)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+impl<'a, V> IntoIterator for &'a IdMap<V> {
+    type Item = (&'a u32, &'a V);
+    type IntoIter = Box<dyn DoubleEndedIterator<Item = (&'a u32, &'a V)> + 'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+impl<V> std::ops::Index<&u32> for IdMap<V> {
+    type Output = V;
+
+    fn index(&self, id: &u32) -> &V {
+        self.get(id).expect("no entry for this id")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn behaves_as_a_btree_map_under_mixed_operations() {
+        let mut a: IdMap<u32> = IdMap::new();
+        let mut b: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut x = 12345u32;
+        for step in 0..5000u32 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let id = (x >> 8) % 300;
+            match x % 7 {
+                0..=2 => assert_eq!(a.insert(id, step), b.insert(id, step)),
+                3 => assert_eq!(a.remove(&id), b.remove(&id)),
+                4 => {
+                    a.retain(|k, v| (k + *v) % 5 != 0);
+                    b.retain(|k, v| (k + *v) % 5 != 0);
+                }
+                5 => {
+                    *a.entry(id).or_insert(7) += 1;
+                    *b.entry(id).or_insert(7) += 1;
+                }
+                _ => {
+                    for (_, v) in a.iter_mut() {
+                        *v ^= 1;
+                    }
+                    for v in b.values_mut() {
+                        *v ^= 1;
+                    }
+                }
+            }
+            assert_eq!(a.get(&id), b.get(&id));
+            assert_eq!(a.len(), b.len());
+        }
+        assert!(
+            a.iter()
+                .map(|(k, v)| (*k, *v))
+                .eq(b.iter().map(|(k, v)| (*k, *v)))
+        );
+        a.clear();
+        assert!(a.is_empty() && a.get(&5).is_none());
+    }
+}

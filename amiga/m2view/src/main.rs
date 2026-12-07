@@ -327,6 +327,14 @@ fn run(o: Opts) -> Result<(), String> {
     let (mut pass_scratch, mut order) = (SpritePassScratch::default(), SpritePassOrder::default());
     let iface = InterfaceView::default();
     let mut sprite_time = Duration::ZERO;
+    // Where the per-tick and per-frame sprite work goes: [step, observe, tick_units] a tick,
+    // [drawn_world, billboards, sort, draw] a frame.
+    let (mut tick_parts, mut frame_parts) = ([Duration::ZERO; 3], [Duration::ZERO; 4]);
+    let lap = |t: &mut Instant, acc: &mut Duration| {
+        let now = Instant::now();
+        *acc += now - *t;
+        *t = now;
+    };
     let mut sprite_count = 0u64;
     let mut ended = false;
     let mut played = Duration::ZERO;
@@ -352,9 +360,13 @@ fn run(o: Opts) -> Result<(), String> {
                 println!("film ended at tick {}", game.sim.current_tick);
                 break;
             }
+            let mut t = Instant::now();
             m2replay::step(&mut game.sim);
+            lap(&mut t, &mut tick_parts[0]);
             animator.observe(&game.sim);
+            lap(&mut t, &mut tick_parts[1]);
             animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
+            lap(&mut t, &mut tick_parts[2]);
             played += TICK;
             stepped += 1;
         }
@@ -386,7 +398,9 @@ fn run(o: Opts) -> Result<(), String> {
         }
         let ahead = (start.elapsed().saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
         animator.set_fraction(frame_fraction(if ended { 1.0 } else { ahead }));
+        let mut t = Instant::now();
         let world = drawn_world(&game.sim, &animator, &sprites);
+        lap(&mut t, &mut frame_parts[0]);
         billboards.clear();
         shadows.clear();
         generate_unit_billboards_into(
@@ -404,7 +418,9 @@ fn run(o: Opts) -> Result<(), String> {
             &mut billboards,
             &mut shadows,
         );
+        lap(&mut t, &mut frame_parts[1]);
         finish_sprites_into(&mut billboards, &cam, &mut pass_scratch, &mut order);
+        lap(&mut t, &mut frame_parts[2]);
         let stats = draw_sprites(
             frame,
             &vp,
@@ -414,6 +430,7 @@ fn run(o: Opts) -> Result<(), String> {
             team_store.as_ref().map(|t| t.sprites()),
         );
         sprite_count += u64::from(stats.drawn);
+        lap(&mut t, &mut frame_parts[3]);
         sprite_time += tsp.elapsed();
         let tp = Instant::now();
         screen.present(frame);
@@ -449,6 +466,19 @@ fn run(o: Opts) -> Result<(), String> {
         sprite_count as f64 / f64::from(frames.max(1)),
         per(show_time),
         game.sim.current_tick
+    );
+    let ticks = f64::from(game.sim.current_tick.max(1) as u32);
+    let per_tick = |d: Duration| d.as_secs_f64() * 1000.0 / ticks;
+    println!(
+        "per tick: step {:.2} ms, animator observe {:.2} ms, tick_units {:.2} ms; per frame: \
+         drawn_world {:.2} ms, billboards {:.2} ms, sort {:.2} ms, draw {:.2} ms",
+        per_tick(tick_parts[0]),
+        per_tick(tick_parts[1]),
+        per_tick(tick_parts[2]),
+        per(frame_parts[0]),
+        per(frame_parts[1]),
+        per(frame_parts[2]),
+        per(frame_parts[3]),
     );
     write_shot(&o.shot, &bufs[(back + 2) % 3])?;
     Ok(())

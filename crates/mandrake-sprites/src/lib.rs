@@ -10,6 +10,7 @@ pub mod effects;
 pub mod fasthash;
 pub mod fire_kind;
 pub mod frame;
+pub mod idmap;
 pub mod interface_state;
 pub mod lightning_draw;
 pub mod media;
