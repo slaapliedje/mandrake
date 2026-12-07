@@ -313,7 +313,7 @@ impl DrawnWorldCache {
         let mut monsters = Vec::with_capacity(self.monster_slots.len());
         for slot in &self.monster_slots {
             match slot {
-                MonsterTickSlot::Static(Some(obj)) => monsters.push(obj.clone()),
+                MonsterTickSlot::Static(Some(obj)) => monsters.push(*obj),
                 MonsterTickSlot::Static(None) => {}
                 MonsterTickSlot::Dynamic(idx) => {
                     if let Some(obj) = unit_object(&units[*idx], &self.game, animator, sprite_mgr) {

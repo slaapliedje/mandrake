@@ -170,7 +170,7 @@ pub fn interpolated_drawn(history: &DrawnObject, live: &DrawnObject, fraction: i
         sequence: shape.sequence,
         frame: shape.frame,
         view: shape.view,
-        ..live.clone()
+        ..*live
     }
 }
 

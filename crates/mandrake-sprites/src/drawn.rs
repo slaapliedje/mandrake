@@ -7,7 +7,7 @@ use mandrake_sim::views::ObjectKind;
 
 use crate::media;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawnObject {
     pub kind: ObjectKind,
     pub object: i32,

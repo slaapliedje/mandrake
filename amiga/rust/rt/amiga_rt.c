@@ -479,6 +479,28 @@ int __ctzdi2(unsigned long long x)
     return 32 + __builtin_ctz((unsigned long)(x >> 32));
 }
 
+/* ---- floor, ceil, round, trunc with the FPU (see amiga_math.h); the link weakens
+ * compiler_builtins' versions so these win ---- */
+#include "amiga_math.h"
+/* Declared with the arguments' bits (same stack layout as the double or float the caller passes;
+ * the result comes back in fp0 either way) so no denormal is loaded into the FPU. */
+double am_floor(am_u64 b) __asm__("_floor");
+double am_floor(am_u64 b) { return am_round_d(AM_FLOOR, b); }
+double am_ceil(am_u64 b) __asm__("_ceil");
+double am_ceil(am_u64 b) { return am_round_d(AM_CEIL, b); }
+double am_round(am_u64 b) __asm__("_round");
+double am_round(am_u64 b) { return am_round_d(AM_ROUND, b); }
+double am_trunc(am_u64 b) __asm__("_trunc");
+double am_trunc(am_u64 b) { return am_round_d(AM_TRUNC, b); }
+float am_floorf(unsigned b) __asm__("_floorf");
+float am_floorf(unsigned b) { return am_round_f(AM_FLOOR, b); }
+float am_ceilf(unsigned b) __asm__("_ceilf");
+float am_ceilf(unsigned b) { return am_round_f(AM_CEIL, b); }
+float am_roundf(unsigned b) __asm__("_roundf");
+float am_roundf(unsigned b) { return am_round_f(AM_ROUND, b); }
+float am_truncf(unsigned b) __asm__("_truncf");
+float am_truncf(unsigned b) { return am_round_f(AM_TRUNC, b); }
+
 #ifdef AMIGA_RT_PROFILE_MEMCPY
 /* ---- memcpy profiling (build with AMIGA_RT_CFLAGS=-DAMIGA_RT_PROFILE_MEMCPY) ----
  * Replaces libc's memcpy with one that totals calls and bytes per return address and prints the
@@ -491,10 +513,12 @@ static int mp_registered;
 static void mp_report(void)
 {
     fprintf(stderr, "memcpy-self %08lx\n", (unsigned long)&memcpy);
-    for (int k = 0; k < 40; k++) {
+    /* Ranked by an estimate of cycles: a call's overhead (~40) plus about two bytes a cycle. */
+#define MP_COST(e) ((e).calls * 40 + (e).bytes / 2)
+    for (int k = 0; k < 60; k++) {
         int best = -1;
         for (int i = 0; i < MP_SLOTS; i++)
-            if (mp_tab[i].pc && (best < 0 || mp_tab[i].bytes > mp_tab[best].bytes)) best = i;
+            if (mp_tab[i].pc && (best < 0 || MP_COST(mp_tab[i]) > MP_COST(mp_tab[best]))) best = i;
         if (best < 0) break;
         fprintf(stderr, "memcpy-caller %08lx calls %lu bytes %lu\n", mp_tab[best].pc,
                 mp_tab[best].calls, mp_tab[best].bytes);

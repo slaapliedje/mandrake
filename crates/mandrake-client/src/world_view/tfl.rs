@@ -154,7 +154,7 @@ impl TflLiveCache {
                     let mi = self.moving.len() as u32;
                     self.moving.push(MovingTflObject {
                         live_index: li,
-                        history: hist_obj.clone(),
+                        history: *hist_obj,
                     });
                     self.moving_index_of[li] = Some(mi);
                 }
@@ -198,7 +198,7 @@ impl TflLiveCache {
     ) -> DrawnObject {
         let live = &self.live.objects[live_index].1;
         if fraction >= FRACTION_ONE {
-            return live.clone();
+            return *live;
         }
         match moving_slot {
             Some(mi) => {
@@ -207,7 +207,7 @@ impl TflLiveCache {
                 d.position = world_render_position(d.world, cells);
                 d
             }
-            None => live.clone(),
+            None => *live,
         }
     }
 
@@ -219,7 +219,7 @@ impl TflLiveCache {
     ) {
         out.clear();
         out.reserve(self.live.objects.len());
-        out.extend(self.live.objects.iter().map(|(_, o)| o.clone()));
+        out.extend(self.live.objects.iter().map(|(_, o)| *o));
         if fraction < FRACTION_ONE {
             for entry in &self.moving {
                 let mut d = object_history::interpolated_drawn(
@@ -293,7 +293,7 @@ fn interpolate_live_slice(
     let history = replay.history().filter(|_| fraction < FRACTION_ONE);
     let cells = replay.cells_across();
     let Some(history) = history else {
-        return live.iter().map(|(_, o)| o.clone()).collect();
+        return live.iter().map(|(_, o)| *o).collect();
     };
     let hist = &history.objects;
     let mut hi = 0usize;
@@ -311,7 +311,7 @@ fn interpolate_live_slice(
                 d.position = world_render_position(d.world, cells);
                 d
             } else {
-                o.clone()
+                *o
             }
         })
         .collect()

@@ -796,7 +796,7 @@ mod tint_tests {
         after.mirror_x = true;
         let at = |f| crate::object_history::interpolated_drawn(&before, &after, f);
         assert_eq!(at(0), {
-            let mut o = before.clone();
+            let mut o = before;
             o.mirror_x = true;
             o.position = after.position;
             o

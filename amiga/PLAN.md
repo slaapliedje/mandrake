@@ -563,6 +563,27 @@ Where cr01 stands (20.3 fps, ~49 ms a frame): landscape 24.6, ticks 12.8 (step 5
 observe 2.3, tick_units 1.1 a tick), sprite list 9.3 (drawn_world 4.0, billboards 4.2, sort 1.7),
 Maggie sprites 1.1. The sprite list's profile is flat: nothing above 0.6%.
 
+memcpy and rounding (2026-12-07), cr01 20.3 to 21.0 fps (sprite list 11.3 to 9.8 ms a frame):
+- The memcpy profiler (runtime built with `AMIGA_RT_CFLAGS=-DAMIGA_RT_PROFILE_MEMCPY`, now ranked
+  by estimated cycles; mapped with rust.o) found no single culprit this time: ~1.5 ms a frame of
+  small copies, 40-70 per sprite or unit (BillboardInstance, ViewUnit, MonsterTickSlot moved
+  by value). newlib's memcpy is already a 4-long unrolled loop, so the gain is in fewer calls:
+  `ViewUnit` and `DrawnObject` now derive `Copy`, so the drawn-world cache's per-frame clones are
+  one bulk copy each (PC unchanged: headless replay byte-identical).
+- f32/f64 floor, ceil, round and trunc reached compiler_builtins' integer versions (8 calls per
+  sprite in `BillboardInstance::in_engine_view`). The runtime now has its own
+  (`amiga/rust/rt/amiga_math.h`), with compiler_builtins' weakened at link time. They use fintrz
+  only for normal 1 <= |x| < 2^31, because the 68080's FPU, measured with
+  `amiga/tools/probes/roundtest.c` (2M values against libm, bit for bit):
+  - treats denormals as zero (floor(-1e-308) gave -0);
+  - is not exact for large doubles: fintrz, subtraction and compare past about 2^46 drop low
+    bits (trunc(-962338977813632), already whole, gave ...634), and the toolchain's libm, which
+    uses the FPU there, returns wrong floor/ceil/trunc for whole numbers past 2^52.
+  Below 1 and from 2^31 up they work on the bits with integer operations. Result: identical to
+  libm everywhere in the emulator (exact FPU) and everywhere below 2^31 on the V4; above it the
+  V4's libm is the one that is wrong. The sim has no floats, so films are unaffected; the client's
+  f64 maths near or past 2^46 would be inexact on the V4.
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

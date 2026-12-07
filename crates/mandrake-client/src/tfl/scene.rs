@@ -2020,7 +2020,7 @@ impl TflScene {
                     reflected: ObjectRule::reflects(RULES, cell),
                     ..ObjectRule::PLAIN
                 };
-                self.dynamic_objects_scratch.push((o.clone(), rule, true));
+                self.dynamic_objects_scratch.push((*o, rule, true));
             }
         }
 
@@ -2259,7 +2259,7 @@ impl TflScene {
                     continue;
                 };
 
-                let mut drawn = base.clone();
+                let mut drawn = *base;
                 if is_doubled {
                     drawn.frame = self.sprites.doubled_frame(&drawn, live_obj, FRACTION_ONE);
                 }
@@ -2404,7 +2404,7 @@ impl TflScene {
                         if !sprites.decode(map, &drawn) {
                             return None;
                         }
-                        let mut adjusted = drawn.clone();
+                        let mut adjusted = drawn;
                         adjusted.frame = sprites.doubled_frame(&adjusted, live_obj, fraction);
                         shadow_shape_of(sprites, &adjusted, detail)
                     });

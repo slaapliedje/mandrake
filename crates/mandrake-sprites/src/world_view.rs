@@ -117,7 +117,7 @@ impl Default for ViewGame {
 
 pub use crate::unit_anim::{UnitObject, UnitPose};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewUnit {
     pub id: u32,
     pub archetype: FourCC,
