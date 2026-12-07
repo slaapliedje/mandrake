@@ -1146,6 +1146,26 @@ pub fn collect_unit_archetypes_and_morphs(
     )
 }
 
+/// The sound tags of each sequence in a collection (three per sequence).
+pub fn sequence_sound_tags(collection: &[u8]) -> Option<Vec<[Option<FourCC>; 3]>> {
+    const HEADER: usize = 320;
+    let be32 = |o: usize| -> Option<usize> {
+        let b: [u8; 4] = collection.get(o..o + 4)?.try_into().ok()?;
+        Some(i32::from_be_bytes(b).max(0) as usize)
+    };
+    let tag = |o: usize| -> Option<Option<FourCC>> {
+        let b: [u8; 4] = collection.get(o..o + 4)?.try_into().ok()?;
+        Some((u32::from_be_bytes(b) != u32::MAX).then_some(FourCC::new(b)))
+    };
+    let (count, refs) = (be32(0x80)?, be32(0x84)?);
+    (0..count)
+        .map(|i| {
+            let at = HEADER + be32(HEADER + refs + i * 128 + 64)?;
+            Some([tag(at + 0x18)?, tag(at + 0x1c)?, tag(at + 0x20)?])
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

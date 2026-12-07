@@ -191,7 +191,11 @@ that the wgpu client and the Apollo V4 port (`amiga/`) share. It depends on the 
 sequence bounds (`object_bounds`), unit animation (`unit_anim`), sprite shadows (`shadowgen`), view
 choice (`views`), team visibility with the minimap's blips (`visibility`) and sprite decoding
 (`decode`: collections to images and frame tables, team colours, HD substitutes), scenery visuals
-(`scenery`), particles, move markers and the projectile-effects log (`projfx_log`). The client re-exports
+(`scenery`), particles, move markers, the projectile-effects log (`projfx_log`), corpses, object
+sprites, local projectiles, lightning, mesh effects, object shadows, fire classification, the
+drawing rules (`rules`) and the sprite set itself (`sprite_manager`: `SpriteSet` and `SpriteManager`,
+which holds its atlases as `dyn SpriteAtlas`; the client's `ClientSpriteManager` wraps it with the
+uploaded textures and the world-view cache). The client re-exports
 its modules under their old paths.
 
 **mandrake-render**: the wgpu renderer.

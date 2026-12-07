@@ -52,7 +52,6 @@ mod interface_config;
 mod interface_setup;
 mod landscape_edit;
 mod lighting;
-mod lightning_draw;
 mod m3;
 mod m3_audio;
 pub mod m3_hud;
@@ -72,8 +71,11 @@ mod sprite_interp;
 mod sprite_interp_gen;
 mod sprite_log;
 // Moved to mandrake-sprites (shared with the Apollo V4 port); the paths stay `crate::...`.
+#[cfg(test)]
+mod object_sprites_tests;
 pub(crate) use mandrake_sprites::{
-    media, object_bounds, object_history, particles, projfx_log, shadowgen, team_colours, unit_anim,
+    corpse, lightning_draw, media, mesh_effect_sprites, object_bounds, object_history,
+    object_sprites, particles, projectile_local, projfx_log, shadowgen, team_colours, unit_anim,
 };
 mod sprite_manager;
 mod start_camera;
@@ -104,7 +106,6 @@ mod water_ripples_input;
 mod world_assembly;
 mod world_view;
 use controls::user_dirs;
-mod corpse;
 mod film_report;
 mod game_speed;
 mod hud;
@@ -112,12 +113,9 @@ mod interface_state;
 mod key_bindings;
 mod local_input;
 mod map_sound;
-mod mesh_effect_sprites;
 mod mesh_ripple;
 mod minimap;
 mod move_marker;
-mod object_sprites;
-mod projectile_local;
 mod scenery;
 mod scores;
 mod screenshot;

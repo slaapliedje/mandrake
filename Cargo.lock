@@ -1872,6 +1872,7 @@ dependencies = [
  "mandrake-tag",
  "mandrake-view",
  "tracing",
+ "web-time",
 ]
 
 [[package]]

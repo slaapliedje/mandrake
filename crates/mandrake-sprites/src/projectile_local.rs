@@ -23,7 +23,7 @@ use mandrake_view::model_surfaces::WorldFrame;
 use mandrake_view::projectile::{EngineViewRows, InstanceRect, VelocityQuad};
 use mandrake_view::view_region::ViewRegion;
 
-use crate::scenery_billboards::{ObjectShadow, local_projectile_overlay};
+use crate::shadows::{ObjectShadow, local_projectile_overlay};
 use crate::unit_anim::ShadowSprite;
 use mandrake_common::LocalRandom;
 use mandrake_tag::sequence_header::sequence_headers;
@@ -351,7 +351,7 @@ pub struct SurfaceView<'a> {
     pub mirrors: &'a [Option<MirrorGroup>],
 }
 
-pub(crate) fn in_cell_region(region: &ViewRegion, col: i32, row: i32) -> bool {
+pub fn in_cell_region(region: &ViewRegion, col: i32, row: i32) -> bool {
     if row < region.first_row || row > region.last_row {
         return false;
     }
@@ -2037,7 +2037,7 @@ impl LocalProjectiles {
             else {
                 continue;
             };
-            let sounds = crate::map_sound::sequence_sound_tags(&data)
+            let sounds = crate::decode::sequence_sound_tags(&data)
                 .and_then(|q| q.get(usize::from(definition.sequence)).copied())
                 .map_or([false; 3], |t| t.map(|s| s.is_some()));
             local.add_definition(
@@ -2605,11 +2605,11 @@ fn animate(p: &mut Projectile, s: &LocalSequence) -> FrameTick {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LocalBitmap {
-    pub(crate) atlas_index: usize,
-    pub(crate) world_size: [f32; 2],
-    pub(crate) rect: InstanceRect,
-    pub(crate) flags: u32,
+pub struct LocalBitmap {
+    pub atlas_index: usize,
+    pub world_size: [f32; 2],
+    pub rect: InstanceRect,
+    pub flags: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -2690,12 +2690,12 @@ impl LocalSprites {
         }
     }
 
-    pub(crate) fn bitmap(&self, key: &(FourCC, u8), at: usize) -> Option<(LocalBitmap, CoreRef)> {
+    pub fn bitmap(&self, key: &(FourCC, u8), at: usize) -> Option<(LocalBitmap, CoreRef)> {
         let entry = self.sequences.get(key)?;
         Some(((*entry.bitmaps.get(at)?)?, entry.core))
     }
 
-    pub(crate) fn overlay(&self, key: &(FourCC, u8), frame: usize) -> Option<&ShadowSprite> {
+    pub fn overlay(&self, key: &(FourCC, u8), frame: usize) -> Option<&ShadowSprite> {
         self.overlays.get(key)?.get(frame)?.as_ref()
     }
 
@@ -2916,7 +2916,7 @@ impl LocalSprites {
                     .and_then(|f| entry.lighten_frames.get(f))
                     .copied()
                     .unwrap_or(false);
-                let kind = crate::fire_fx::classify_local_surface(
+                let kind = crate::fire_kind::classify_local_surface(
                     s.collection_reference,
                     s.sequence,
                     is_lighten,

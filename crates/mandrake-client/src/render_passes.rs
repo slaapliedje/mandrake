@@ -91,13 +91,9 @@ pub(crate) struct WorldTargets<'v> {
     pub(crate) color_texture: Option<&'v wgpu::Texture>,
 }
 
-pub(crate) type ModelDraw<'r> = (&'r wgpu::BindGroup, &'r ModelMesh);
+pub(crate) use mandrake_sprites::rules::PassRule;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PassRule {
-    Myth2,
-    Tfl,
-}
+pub(crate) type ModelDraw<'r> = (&'r wgpu::BindGroup, &'r ModelMesh);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PassSkips {

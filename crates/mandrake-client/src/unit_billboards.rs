@@ -669,7 +669,7 @@ fn projectile_shadow_uncached(
 
 fn unit_contact_shadow(
     mesh_tag: &MeshTag,
-    sprite_mgr: &ClientSpriteManager,
+    sprite_mgr: &crate::sprite_manager::SpriteManager,
     o: &DrawnObject,
 ) -> Option<ObjectShadow> {
     let m = o.monster.as_ref()?;

@@ -16,7 +16,7 @@ use mandrake_view::view_region::ViewRegion;
 use crate::corpse;
 use crate::media::{self, CoreRef};
 use crate::projectile_local::{LocalSpriteSource, LocalSprites, TagPayload, in_cell_region};
-use crate::scenery_billboards::{ObjectShadow, local_projectile_overlay};
+use crate::shadows::{ObjectShadow, local_projectile_overlay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LightningLook {
@@ -397,7 +397,7 @@ pub struct SegmentScreen<'a> {
 }
 
 impl SegmentScreen<'_> {
-    pub(crate) fn with_camera<R>(
+    pub fn with_camera<R>(
         frame: mandrake_view::model_surfaces::WorldFrame,
         camera: &mandrake_view::camera::Camera,
         aspect: f32,

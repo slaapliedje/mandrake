@@ -7,6 +7,10 @@ license.workspace = true
 # The GPU-free world sprites of Myth II: what the sim's objects look like this frame, as billboard
 # instances in the original draw order, and the decoded sprites they index. Used by the wgpu client
 # and by the Apollo V4 port's software renderer, so it keeps no GPU, window, thread or file code.
+[features]
+# Tests that take minutes (as the client's).
+slow-tests = []
+
 [dependencies]
 mandrake-common.workspace = true
 mandrake-math.workspace = true
@@ -17,3 +21,6 @@ mandrake-view.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 image.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1.1"

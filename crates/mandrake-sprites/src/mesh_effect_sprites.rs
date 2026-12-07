@@ -15,7 +15,7 @@ use mandrake_view::view_region::ViewRegion;
 use crate::lightning_draw::SegmentScreen;
 use crate::media::{self, CoreRef};
 use crate::projectile_local::{LocalSpriteSource, LocalSprites, TagPayload, in_cell_region};
-use crate::sprite_manager::ClientSpriteManager;
+use crate::sprite_manager::SpriteManager;
 
 pub const MESH_EFFECT_FLAG_SPRITES: u32 = 2;
 
@@ -252,8 +252,8 @@ pub fn instances(
     out
 }
 
-pub(crate) fn mesh_effect_billboards(
-    sprite_mgr: &ClientSpriteManager,
+pub fn mesh_effect_billboards(
+    sprite_mgr: &SpriteManager,
     sim: &Simulation,
     camera: &Camera,
     mesh_tag: &MeshTag,

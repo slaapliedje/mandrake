@@ -8,10 +8,11 @@ use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::landscape::StainBitmap;
 use mandrake_view::projectile::{fade_ratio, transfer_transparency};
 
+use crate::decode::{SpriteAtlasBuilder, sequence_frame_visuals_into};
 use crate::object_sprites::ObjectFrame;
 #[cfg(all(test, feature = "slow-tests"))]
 use crate::object_sprites::{DrawnObject, object_instances};
-use crate::sprite_manager::{ClientSpriteManager, SpriteAtlasBuilder, sequence_frame_visuals_into};
+use crate::sprite_manager::SpriteManager;
 use crate::unit_anim::SequenceVisual;
 use mandrake_tag::MarkerEntry;
 
@@ -26,14 +27,14 @@ pub struct CorpseSprites {
 }
 
 impl CorpseSprites {
-    pub(crate) fn sequence_has_velocity_aligned(&self, collection: FourCC, sequence: u8) -> bool {
+    pub fn sequence_has_velocity_aligned(&self, collection: FourCC, sequence: u8) -> bool {
         !self.velocity_aligned_sequences.is_empty()
             && self
                 .velocity_aligned_sequences
                 .contains(&(collection, sequence))
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn insert_sequence(
+    pub fn insert_sequence(
         &mut self,
         coll_id: FourCC,
         coll: &CollectionTag,
@@ -290,7 +291,7 @@ fn walk_projectile(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn load_corpse_sprites(
+pub fn load_corpse_sprites(
     archive: &TagArchive,
     roots: &[FourCC],
     engine: Option<&EngineDeathGroups<'_>>,
@@ -336,10 +337,10 @@ pub(crate) fn load_corpse_sprites(
     sprites
 }
 
-pub use mandrake_sprites::views::object_view;
+pub use crate::views::object_view;
 
 pub struct ProjectileFrame<'a> {
-    pub sprite_mgr: &'a ClientSpriteManager,
+    pub sprite_mgr: &'a SpriteManager,
     pub camera_ground: (i32, i32),
     pub axes: ([f32; 3], [f32; 3], [f32; 3]),
     pub tick: i32,
@@ -358,7 +359,7 @@ pub fn object_transparency(transfer: (u8, u8, u8)) -> u16 {
 }
 
 impl<'a> ProjectileFrame<'a> {
-    pub fn objects(&self) -> ObjectFrame<'a, ClientSpriteManager> {
+    pub fn objects(&self) -> ObjectFrame<'a, SpriteManager> {
         ObjectFrame {
             sprites: self.sprite_mgr,
             camera_ground: self.camera_ground,
@@ -370,7 +371,7 @@ impl<'a> ProjectileFrame<'a> {
     }
 }
 
-pub(crate) fn reflected_origin(
+pub fn reflected_origin(
     mut base: BillboardInstance,
     surface: i16,
     up: [f32; 3],
@@ -398,9 +399,9 @@ pub enum LandscapeEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::SEQUENCE_FLAG_STORED_VIEW;
     #[cfg(feature = "slow-tests")]
     use mandrake_sim::{CombatEvent, Simulation};
-    use mandrake_sprites::views::SEQUENCE_FLAG_STORED_VIEW;
     use mandrake_tag::CollectionSequence;
 
     fn visual(flags: u32, views: u16) -> SequenceVisual {

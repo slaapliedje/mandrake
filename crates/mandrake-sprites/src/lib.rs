@@ -1,16 +1,27 @@
 //! Myth II's world sprites without a GPU: the parts of the client's sprite pipeline that the wgpu
 //! client and the Apollo V4 port share. See docs/rendering.md ("Sprites").
 
+pub mod clock;
+pub mod corpse;
 pub mod decode;
 pub mod drawn;
+pub mod effects;
+pub mod fire_kind;
+pub mod lightning_draw;
 pub mod media;
+pub mod mesh_effect_sprites;
 pub mod move_marker;
 pub mod object_bounds;
 pub mod object_history;
+pub mod object_sprites;
 pub mod particles;
+pub mod projectile_local;
 pub mod projfx_log;
+pub mod rules;
 pub mod scenery;
 pub mod shadowgen;
+pub mod shadows;
+pub mod sprite_manager;
 pub mod team_colours;
 pub mod unit_anim;
 pub mod views;
