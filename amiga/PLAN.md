@@ -174,3 +174,16 @@ the worst tick.
   must say so (`i64:16:32-f32:16:32-f64:16:32`), or rustc and GCC disagree about struct offsets:
   `"2.2".parse::<f32>()` returned 0xcccd0000 (an `Option<f32>` read 2 bytes off). The same fix is
   patch 01 of rmahlert/m68k-rust. Integer-only code (the sim) was unaffected.
+
+### V4 measurements, 2026-12-06 evening (CoffinOS, core 12846)
+
+- **Battle film** (`v4-test-23b1`, coop on 23 battle 1, 80 units, 594,233 draws in 12,000 ticks):
+  exact match with the PC. **24.6 ms a tick on average**; worst tick reported 80 ms, with 3,552 ticks
+  over 33 ms. The per-tick figures look quantised (80.00 ms): our `Instant` is probably 50 Hz
+  (newlib gettimeofday); the average is sound. Next: a precise clock (the 68080's CCC counter or
+  timer.device EClock) and a profile (pcsamp) of the sim. The sim alone uses most of a 33 ms tick
+  in a battle, so it needs optimising as well as the renderer.
+- **Landscape, f32 first version**: 2.6 s a 640x480 frame (painter's) / 2.7 s (z-buffer), loaded in
+  3.6 s. About 550x the PC time: needs fixed-point spans and Maggie, roughly 100x faster.
+- The V4's frame differs from the PC's in 160 of 307,200 pixels (the 68080's FPU rounds edge cases
+  differently from the 68040 emulation, which matched exactly). Rendering only; the sim is integer.
