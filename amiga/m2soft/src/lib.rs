@@ -31,6 +31,28 @@ pub struct Landscape {
 }
 
 impl Landscape {
+    /// The landscape of a map from its mesh tag and its landscape `.256` tag (the client's
+    /// texels, no water flags).
+    pub fn from_tags(mesh_data: &[u8], mesh: &MeshTag, dot256: &[u8]) -> Result<Self, String> {
+        let lod = MeshLod::from_mesh_bytes(mesh_data, mesh.cell_width, mesh.cell_height);
+        let tex = mandrake_tag::collection::TerrainTexture::from_dot256(
+            dot256,
+            mesh.submesh_w.into(),
+            mesh.submesh_h.into(),
+        )
+        .map_err(|e| format!("landscape: {e}"))?;
+        let texels =
+            mandrake_view::landscape::LandscapeTexels::new(&tex, &mesh.landscape_shading).rgba(&[]);
+        Ok(Self::new(
+            mesh,
+            lod.as_ref(),
+            0,
+            texels,
+            tex.width,
+            tex.height,
+        ))
+    }
+
     /// `texels` as `LandscapeTexels::rgba` gives them; `mesh_flags` as the client's map media
     /// has them (0 for a map without water).
     pub fn new(

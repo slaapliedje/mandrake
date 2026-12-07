@@ -16,11 +16,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use mandrake_common::{FourCC, NativeVfs};
-use mandrake_rec::Recording;
-use mandrake_sim::engine_rng::{DRAW_LOG, GameParameters};
-use mandrake_sim::{MapSource, SetupRole, Simulation};
-use mandrake_tag::{MeshTag, TagArchive, engine_tag_files};
+use mandrake_sim::Simulation;
+use mandrake_sim::engine_rng::DRAW_LOG;
 
 struct Opts {
     data: String,
@@ -105,50 +102,7 @@ impl DrawLog {
 }
 
 fn run(o: Opts) -> Result<(), String> {
-    let data = Path::new(&o.data);
     let film = std::fs::read(&o.film).map_err(|e| format!("{}: {e}", o.film))?;
-    let rec = Recording::from_bytes(&film).map_err(|e| format!("{}: {e}", o.film))?;
-    if rec.header.is_saved_game() {
-        return Err("a saved game, not a film".into());
-    }
-    let plugins: Vec<&str> = rec
-        .header
-        .active_plugins
-        .iter()
-        .map(|p| p.name.as_str())
-        .collect();
-    println!(
-        "film: {} ticks recorded, plugins {plugins:?}",
-        rec.tick_commands.len()
-    );
-
-    let files = engine_tag_files(data, &plugins);
-    if !files.complete() {
-        println!(
-            "warning: not the engine's tag set (missing patches {:?}, plugins {:?})",
-            files.missing_patches, files.missing_plugins
-        );
-    }
-    let vfs = NativeVfs::default_cwd();
-    let open = |p: &Path| TagArchive::open(&vfs, &p.to_string_lossy()).ok();
-    let archives: Vec<TagArchive> = files.paths.iter().filter_map(|p| open(p)).collect();
-    println!(
-        "{} of {} tag files opened",
-        archives.len(),
-        files.paths.len()
-    );
-    let tags = |g: [u8; 4], id: FourCC| {
-        archives.iter().rev().find_map(|a| {
-            a.find_tag_by_id(FourCC::new(g), id)
-                .and_then(|e| a.get_tag_data(e).ok())
-        })
-    };
-
-    let mesh_data =
-        tags(*b"mesh", rec.header.mesh_tag_id).ok_or("the film's mesh tag is missing")?;
-    let mesh = MeshTag::from_bytes(&mesh_data).map_err(|e| format!("mesh: {e}"))?;
-    let params = GameParameters::from_film(&film).unwrap_or(GameParameters::COMMAND_LINE);
-
     let mut log = DrawLog {
         out: match &o.draws {
             Some(p) => Some(BufWriter::new(
@@ -159,37 +113,9 @@ fn run(o: Opts) -> Result<(), String> {
         count: 0,
     };
     DRAW_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
-
-    let t0 = Instant::now();
-    let mut sim = Simulation::from_film(&film).map_err(|e| format!("film setup: {e}"))?;
-    let map = MapSource {
-        mesh_data: &mesh_data,
-        mesh: &mesh,
-        tags: &tags,
-        params,
-    };
-    let role = SetupRole::Game { live: false };
-    sim.load_map(&map, role)
-        .map_err(|e| format!("map load: {e:?}"))?;
-    let monsters = sim.engine.monsters.clone();
-    sim.populate_map(&map, role, Some(&monsters));
-
-    // Combat definitions come from the two installs with every plugin over them (startup.rs).
-    let foundation = data.join("tags");
-    let overrides = || -> Vec<TagArchive> {
-        files
-            .paths
-            .iter()
-            .filter(|p| !p.starts_with(&foundation))
-            .filter_map(|p| open(p))
-            .collect()
-    };
-    let install = |name: &str| open(&foundation.join(name)).map(|a| a.with_overrides(overrides()));
-    let large = install("large install").ok_or("tags/large install missing")?;
-    let small = install("small install").ok_or("tags/small install missing")?;
-    sim.load_combat_definitions(&[&large, &small]);
-    let setup_ms = t0.elapsed().as_millis();
-    println!("setup {setup_ms} ms, {} units", sim.units.len());
+    let game = m2replay::load(Path::new(&o.data), &film)?;
+    let mut sim = game.sim;
+    println!("setup {} ms, {} units", game.setup_ms, sim.units.len());
 
     let t1 = Instant::now();
     let mut stopped = false;
@@ -203,7 +129,7 @@ fn run(o: Opts) -> Result<(), String> {
         log.flush(-1).map_err(|e| e.to_string())?;
         let t = sim.current_tick;
         let ts = Instant::now();
-        sim.step();
+        m2replay::step(&mut sim);
         let us = ts.elapsed().as_micros();
         if us > worst.1 {
             worst = (t, us);
@@ -212,10 +138,6 @@ fn run(o: Opts) -> Result<(), String> {
             over_budget += 1;
         }
         log.flush(t.into()).map_err(|e| e.to_string())?;
-        if let Some(actions) = &mut sim.engine.map_actions {
-            actions.camera_actions.clear();
-        }
-        sim.drain_combat_events();
         if o.every > 0 && t % o.every == 0 {
             println!(
                 "tick {t} checksum {} rng {}",

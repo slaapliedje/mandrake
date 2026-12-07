@@ -9,11 +9,8 @@ use std::time::Instant;
 
 use m2soft::{DepthOrder, Frame, Landscape, draw_landscape};
 use mandrake_common::{FourCC, NativeVfs};
-use mandrake_tag::collection::TerrainTexture;
-use mandrake_tag::mesh::MeshLod;
 use mandrake_tag::{MeshTag, TagArchive, engine_tag_files};
 use mandrake_view::camera::Camera;
-use mandrake_view::landscape::LandscapeTexels;
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -88,19 +85,15 @@ fn run() -> Result<(), String> {
     };
     let mesh_data = tags(*b"mesh", FourCC::new(id)).ok_or("mesh tag not found")?;
     let mesh = MeshTag::from_bytes(&mesh_data).map_err(|e| format!("mesh: {e}"))?;
-    let lod = MeshLod::from_mesh_bytes(&mesh_data, mesh.cell_width, mesh.cell_height);
     let tex_data = tags(*b".256", mesh.landscape_tag).ok_or("landscape texture not found")?;
-    let tex = TerrainTexture::from_dot256(&tex_data, mesh.submesh_w.into(), mesh.submesh_h.into())
-        .map_err(|e| format!("landscape: {e}"))?;
-    let texels = LandscapeTexels::new(&tex, &mesh.landscape_shading).rgba(&[]);
-    let land = Landscape::new(&mesh, lod.as_ref(), 0, texels, tex.width, tex.height);
+    let land = Landscape::from_tags(&mesh_data, &mesh, &tex_data)?;
     println!(
         "{}x{} cells, {} triangles, texture {}x{}; loaded in {} ms",
         mesh.cell_width,
         mesh.cell_height,
         land.triangles.len(),
-        tex.width,
-        tex.height,
+        land.tex_w,
+        land.tex_h,
         t0.elapsed().as_millis()
     );
 

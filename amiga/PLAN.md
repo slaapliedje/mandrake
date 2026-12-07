@@ -471,3 +471,18 @@ V4 frames byte-identical to the previous V4 frames; PC unchanged (the PC keeps t
 | Wide | 30.2 ms | 28.9 ms |
 | Mid | 51.0 ms | 47.8 ms |
 | Close-up with horizon | 102.3 ms | 91.9 ms |
+
+### On screen: m2view (2026-12-07)
+
+`amiga/m2view` replays a film on a V4 screen: the sim at 30 ticks a second (at most 4 ticks per
+drawn frame; past that the film slows down), the landscape through the Maggie path, the camera
+easing towards the middle of team 0's units (the recording player's). The display is
+`c/v4screen.c` (gcc16, built by build.rs and linked as a `.obj`): a 16-bit screen shown from three
+buffers of our own through SAGA's pointer, Esc / F10 / `RAM:m2quit` to quit, `RAM:m2shot` for a
+screenshot. Off the 68k it draws off screen and writes the last frame. `m2replay` is now a
+library too (`load`, `step`), shared by both tools; the replay's draw log is unchanged.
+
+First run on the V4 (cr01, 640x480, 30 s): **27.6 fps with the film in real time** (899 ticks,
+never behind). Per frame: sim 5.1 ms, landscape 28.6 ms, copying the frame to the screen 2.1 ms.
+Start-up: 5.8 s game set-up, 12.1 s landscape (mostly the Maggie tiles: cache them).
+Landscape only so far: no units, objects or interface.

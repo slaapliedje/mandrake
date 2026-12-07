@@ -1,0 +1,11 @@
+[package]
+name = "m2view"
+description = "Film replay on a V4 screen for the Apollo V4 port: the sim crates and m2soft's Maggie landscape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+m2replay = { path = "../m2replay" }
+m2soft = { path = "../m2soft" }
+mandrake-view.workspace = true
