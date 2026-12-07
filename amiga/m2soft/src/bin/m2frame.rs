@@ -18,6 +18,7 @@ use mandrake_view::landscape::LandscapeTexels;
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut pos = Vec::new();
+    let mut fast = false;
     let (mut camera, mut size, mut order, mut repeat) =
         (None, (640u32, 480u32), DepthOrder::Painter, 1u32);
     while let Some(a) = args.next() {
@@ -40,6 +41,7 @@ fn run() -> Result<(), String> {
                 );
             }
             "--zbuffer" => order = DepthOrder::ZBuffer,
+            "--fast" => fast = true,
             "--debug" => {}
             "--repeat" => {
                 repeat = args
@@ -98,16 +100,32 @@ fn run() -> Result<(), String> {
     cam.pitch = pitch;
     let vp = cam.view_proj_matrix(size.0 as f32 / size.1 as f32);
     if std::env::var_os("M2SOFT_DEBUG").is_some() || std::env::args().any(|a| a == "--debug") {
-        println!("eye {:?} fov {} vp {:?}", cam.eye_position(), cam.fov_y, vp.cols);
+        println!(
+            "eye {:?} fov {} vp {:?}",
+            cam.eye_position(),
+            cam.fov_y,
+            vp.cols
+        );
         let p = land.points[(land.points.len() / 2) as usize];
-        println!("point {:?} -> {:?}", p.position, vp.transform_point3(p.position));
+        println!(
+            "point {:?} -> {:?}",
+            p.position,
+            vp.transform_point3(p.position)
+        );
     }
     let mut frame = Frame::new(size.0, size.1);
     let t1 = Instant::now();
     let mut stats = Default::default();
+    let fl = fast.then(|| {
+        m2soft::fast::FastLandscape::new(&land, mesh.cell_width.into(), mesh.cell_height.into())
+    });
+    let mut scratch = m2soft::fast::Scratch::default();
     for _ in 0..repeat {
         frame.clear();
-        stats = draw_landscape(&land, &vp, order, &mut frame);
+        stats = match &fl {
+            Some(fl) => m2soft::fast::draw_landscape_fast(&land, fl, &vp, &mut scratch, &mut frame),
+            None => draw_landscape(&land, &vp, order, &mut frame),
+        };
     }
     let ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(repeat);
     println!("{stats:?}; {ms:.2} ms a frame");

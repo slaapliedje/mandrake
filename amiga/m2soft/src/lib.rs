@@ -10,6 +10,8 @@
 //!
 //! This first version uses f32 and favours being right over being fast.
 
+pub mod fast;
+
 use mandrake_tag::MeshTag;
 use mandrake_tag::mesh::MeshLod;
 use mandrake_view::camera::Mat4;
@@ -94,9 +96,9 @@ impl Frame {
 }
 
 #[derive(Clone, Copy)]
-struct ClipVertex {
-    pos: [f32; 4],
-    uv: [f32; 2],
+pub(crate) struct ClipVertex {
+    pub(crate) pos: [f32; 4],
+    pub(crate) uv: [f32; 2],
 }
 
 /// Counts from one frame, for timing and checks.
@@ -185,7 +187,7 @@ pub fn draw_landscape(
 }
 
 /// Clip a triangle against the near plane (z >= 0 in a zero-to-one projection), as the GPU does.
-fn clip_near(v: &[ClipVertex; 3]) -> Vec<ClipVertex> {
+pub(crate) fn clip_near(v: &[ClipVertex; 3]) -> Vec<ClipVertex> {
     let mut out = Vec::with_capacity(4);
     for i in 0..3 {
         let a = v[i];
@@ -208,7 +210,7 @@ fn clip_near(v: &[ClipVertex; 3]) -> Vec<ClipVertex> {
 }
 
 /// Screen x, y (pixels, y down), depth z/w, u, v.
-fn to_screen(c: &ClipVertex, f: &Frame) -> [f32; 5] {
+pub(crate) fn to_screen(c: &ClipVertex, f: &Frame) -> [f32; 5] {
     let inv = 1.0 / c.pos[3];
     [
         (c.pos[0] * inv + 1.0) * 0.5 * f.width as f32,
@@ -219,7 +221,7 @@ fn to_screen(c: &ClipVertex, f: &Frame) -> [f32; 5] {
     ]
 }
 
-fn signed_area(p: &[[f32; 5]]) -> f32 {
+pub(crate) fn signed_area(p: &[[f32; 5]]) -> f32 {
     let mut a = 0.0;
     for i in 0..p.len() {
         let (q, r) = (p[i], p[(i + 1) % p.len()]);
@@ -262,8 +264,8 @@ impl UvPlane {
 }
 
 /// The software renderer's neighbour for each quarter-texel position (terrain.wgsl).
-const NEIGHBOUR_DX: u32 = 0x9194_9464;
-const NEIGHBOUR_DY: u32 = 0x6a95_5401;
+pub(crate) const NEIGHBOUR_DX: u32 = 0x9194_9464;
+pub(crate) const NEIGHBOUR_DY: u32 = 0x6a95_5401;
 
 fn raster(
     land: &Landscape,
