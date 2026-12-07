@@ -509,12 +509,7 @@ fn atlas_frames(
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AtlasFrameRef {
-    pub image_index: usize,
-    pub offset_x: i16,
-    pub offset_y: i16,
-}
+pub use mandrake_view::billboard::AtlasFrameRef;
 
 fn sharded_atlas_frames(
     images: &[image::RgbaImage],

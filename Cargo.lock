@@ -1863,6 +1863,7 @@ dependencies = [
 name = "mandrake-sprites"
 version = "0.1.0"
 dependencies = [
+ "image",
  "mandrake-common",
  "mandrake-math",
  "mandrake-rec",

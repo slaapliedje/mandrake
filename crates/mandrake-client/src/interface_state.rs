@@ -14,8 +14,6 @@ pub const PALETTE_FLAG_DEFINITION_COLORED: i16 = 0x10;
 pub const PALETTE_FLAG_HUNTED: i16 = 0x20;
 pub const MARKER_FLAG_OUTER_FRAME: u32 = 0x10;
 
-pub const MONS_CLASS_OFFSET: usize = 0x1b6;
-
 pub fn placed_monster_flags(palette_flags: i16, marker_flags: u32, game_type: u16) -> (u32, u32) {
     let (mut flags, mut flags8) = (0u32, 0u32);
     if palette_flags & PALETTE_FLAG_ALLY_COLORED != 0 {

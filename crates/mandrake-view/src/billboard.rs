@@ -619,6 +619,14 @@ pub fn select_sprite_view_symmetrical(
 
 /// Where each sprite frame is and how big: the GPU atlas on the PC, a plain frame table where
 /// sprites are drawn without one. Everything that places sprites goes through this.
+/// Where an atlas frame's pixels come from: one of the shared images, at an offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtlasFrameRef {
+    pub image_index: usize,
+    pub offset_x: i16,
+    pub offset_y: i16,
+}
+
 pub trait SpriteFrames {
     fn frame(&self, index: usize) -> Option<&AtlasFrame>;
 

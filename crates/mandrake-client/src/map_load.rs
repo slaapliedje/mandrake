@@ -11,27 +11,7 @@ const MODEL_ARCHIVE_NAMES: [&str; 1] = ["medium install"];
 
 pub(crate) static MODEL_ARCHIVES: std::sync::OnceLock<Vec<TagArchive>> = std::sync::OnceLock::new();
 
-pub(crate) static INTERNATIONAL_SMALL: std::sync::OnceLock<Option<TagArchive>> =
-    std::sync::OnceLock::new();
-
-pub(crate) fn find_tag_data(
-    small_archive: &TagArchive,
-    large_archive: Option<&TagArchive>,
-    group: [u8; 4],
-    id: FourCC,
-    large_first: bool,
-) -> Option<Vec<u8>> {
-    let intl = INTERNATIONAL_SMALL.get().and_then(Option::as_ref);
-    let archives = if large_first {
-        [large_archive, Some(small_archive), intl]
-    } else {
-        [Some(small_archive), large_archive, intl]
-    };
-    archives.into_iter().flatten().find_map(|a| {
-        a.find_tag_by_id(FourCC::new(group), id)
-            .and_then(|e| a.get_tag_data(e).ok())
-    })
-}
+pub(crate) use mandrake_sprites::decode::{INTERNATIONAL_SMALL, find_tag_data};
 
 pub(crate) fn open_model_archives(archive_path: &Path) -> Vec<TagArchive> {
     let vfs = mandrake_common::game_vfs();
