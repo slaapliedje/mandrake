@@ -17,4 +17,6 @@ export __CARGO_TESTS_ONLY_SRC_ROOT=$T/src-amiga/library
 export AMIGA_TARGET=$AMIGA_RUST_DIR/m68k-unknown-amigaos.json
 # GCC 17 (rust-lang fork) emits an invalid `sub.l mem,mem` in proc_macro at -O2. proc_macro is
 # never linked into a 68k program, so build-std builds it unoptimized.
+# The C runtime is compiled when the wrapper links, which cargo does not track: after changing
+# rt/amiga_rt.c, touch the program's main.rs (or cargo clean) so it relinks.
 amiga_cargo() { cargo "$@" --config 'profile.release.package.proc_macro.opt-level=0' --config 'profile.dev.package.proc_macro.opt-level=0' --target "$AMIGA_TARGET" -Zbuild-std=std,panic_abort -Zjson-target-spec; }

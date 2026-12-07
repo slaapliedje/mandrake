@@ -309,9 +309,43 @@ int __amiga_rt_getenv(const char *name, char *buf, unsigned long len)
 
 /* ---- time ---- */
 
-/* Monotonic time: whole seconds and nanoseconds, from the EClock through gettimeofday's base. */
+/* Monotonic time from timer.device's EClock (ReadEClock: a 64-bit count and its rate), which
+ * resolves well under a microsecond; gettimeofday's base only ticks at 50 Hz here. Falls back to
+ * gettimeofday if the device can't be opened. */
+#include <devices/timer.h>
+#include <proto/timer.h>
+struct Device *TimerBase;
+static struct timerequest rt_timer_req;
+static int rt_timer_state; /* 0 untried, 1 open, -1 failed */
+
+static void rt_timer_close(void)
+{
+    if (rt_timer_state == 1) {
+        CloseDevice((struct IORequest *)&rt_timer_req);
+        rt_timer_state = 0;
+    }
+}
+
 void __amiga_rt_monotonic(unsigned long *secs, unsigned long *nanos)
 {
+    if (rt_timer_state == 0) {
+        memset(&rt_timer_req, 0, sizeof rt_timer_req);
+        if (OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_ECLOCK, (struct IORequest *)&rt_timer_req, 0) == 0) {
+            TimerBase = rt_timer_req.tr_node.io_Device;
+            rt_timer_state = 1;
+            atexit(rt_timer_close);
+        } else {
+            rt_timer_state = -1;
+        }
+    }
+    if (rt_timer_state == 1) {
+        struct EClockVal ev;
+        unsigned long freq = ReadEClock(&ev);
+        unsigned long long t = ((unsigned long long)ev.ev_hi << 32) | ev.ev_lo;
+        *secs = (unsigned long)(t / freq);
+        *nanos = (unsigned long)((t % freq) * 1000000000ULL / freq);
+        return;
+    }
     struct timeval tv;
     gettimeofday(&tv, 0);
     *secs = (unsigned long)tv.tv_sec;
