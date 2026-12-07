@@ -193,6 +193,8 @@ fn run(o: Opts) -> Result<(), String> {
 
     let t1 = Instant::now();
     let mut stopped = false;
+    let mut worst = (0u32, 0u128);
+    let mut over_budget = 0u32;
     while o.ticks.is_none_or(|n| sim.current_tick < n) {
         if sim.ticks_stopped() || sim.engine_stop.is_some() {
             stopped = true;
@@ -200,7 +202,15 @@ fn run(o: Opts) -> Result<(), String> {
         }
         log.flush(-1).map_err(|e| e.to_string())?;
         let t = sim.current_tick;
+        let ts = Instant::now();
         sim.step();
+        let us = ts.elapsed().as_micros();
+        if us > worst.1 {
+            worst = (t, us);
+        }
+        if us > 33_333 {
+            over_budget += 1;
+        }
         log.flush(t.into()).map_err(|e| e.to_string())?;
         if let Some(actions) = &mut sim.engine.map_actions {
             actions.camera_actions.clear();
@@ -223,6 +233,11 @@ fn run(o: Opts) -> Result<(), String> {
         sim.current_tick,
         ms as f64 / ticks as f64,
         (ticks * 1000 / 30) / ms
+    );
+    println!(
+        "worst tick {} took {:.2} ms; {over_budget} ticks over 33.3 ms",
+        worst.0,
+        worst.1 as f64 / 1000.0
     );
     print!(
         "{}{}",
