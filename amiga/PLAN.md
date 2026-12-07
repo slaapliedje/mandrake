@@ -506,11 +506,14 @@ on the sim), used by the PC client and m2view. The atlas is the only GPU tie on 
 it; the V4 gives each frame its own id in `layer`. `image::RgbaImage` becomes a plain image type.
 
 Stages, each leaving the PC client byte-identical:
-0. `--sprite-log FILE` (headless): every world frame's billboards, order and shadows as bytes.
-1. `SpriteFrames` instead of `TextureAtlas` on the sprite path.
-2. Sprite decoding split from the GPU upload; no `image`; `find_tag_data` takes archives.
-3. New crate; move the leaf modules (media, team colours, shadowgen, object bounds/history,
-   minimap visibility, interface state, fire classification, PassRule, finish_sprites).
+0. `--sprite-log FILE` (headless): every world frame's billboards, order and shadows as bytes. Done.
+1. `SpriteFrames` instead of `TextureAtlas` on the sprite path. Done.
+2. Sprite decoding split from the GPU upload (`SpriteSet`). Done. The `image` crate stays: it
+   builds and runs on the 68k.
+3. New crate `mandrake-sprites` with the true leaves, media and team colours. Done. The other
+   modules first listed here (shadowgen, object bounds/history, minimap visibility, interface
+   state, fire classification, PassRule, finish_sprites) depend on unit animation, object sprites
+   or the frame assembly, so they move with stage 4.
 4. Move the rest: unit_anim, scenery (visual), corpse, object sprites, overlays, unit and scenery
    billboards, projectiles, particles, lightning, mesh effects, region view, world view.
 5. `sprites_for_frame` and `after_tick` carved out of `Myth2World::prepare` and app/tick.rs.

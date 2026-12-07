@@ -1,0 +1,16 @@
+[package]
+name = "mandrake-sprites"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The GPU-free world sprites of Myth II: what the sim's objects look like this frame, as billboard
+# instances in the original draw order, and the decoded sprites they index. Used by the wgpu client
+# and by the Apollo V4 port's software renderer, so it keeps no GPU, window, thread or file code.
+[dependencies]
+mandrake-common.workspace = true
+mandrake-math.workspace = true
+mandrake-tag.workspace = true
+mandrake-sim.workspace = true
+mandrake-view.workspace = true
+tracing.workspace = true

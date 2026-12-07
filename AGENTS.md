@@ -109,8 +109,9 @@ of that budget and measure it with `mandrake --replay FILM --frame-budget 10` (s
   no window, GPU, audio or sockets.
 - **The session sees only the network's data.** `mandrake-session` uses `mandrake-net`'s data types, never its
   sockets.
-- **`mandrake-view` and `mandrake-dialogs` have no wgpu.** GPU passes live in `mandrake-render` and
-  `mandrake-m3-render`.
+- **`mandrake-view`, `mandrake-sprites` and `mandrake-dialogs` have no wgpu.** GPU passes live in
+  `mandrake-render` and `mandrake-m3-render`. `mandrake-sprites` also builds for the Apollo V4
+  (`amiga/`): no threads, windows or file I/O in it.
 - **`mandrake-audio` has no audio device.** It owns the software mixer and `SoundManager`; `mandrake-client`
   opens the OS audio output.
 - **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` have zero

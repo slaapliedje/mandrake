@@ -10,6 +10,7 @@ members = [
     "crates/mandrake-tfl-sim",
     "crates/mandrake-m3-sim",
     "crates/mandrake-view",
+    "crates/mandrake-sprites",
     "crates/mandrake-render",
     "crates/mandrake-m3-render",
     "crates/mandrake-audio",
@@ -69,6 +70,7 @@ mandrake-sim = { path = "crates/mandrake-sim" }
 mandrake-tfl-sim = { path = "crates/mandrake-tfl-sim" }
 mandrake-m3-sim = { path = "crates/mandrake-m3-sim" }
 mandrake-view = { path = "crates/mandrake-view" }
+mandrake-sprites = { path = "crates/mandrake-sprites" }
 mandrake-render = { path = "crates/mandrake-render" }
 mandrake-m3-render = { path = "crates/mandrake-m3-render" }
 mandrake-audio = { path = "crates/mandrake-audio" }

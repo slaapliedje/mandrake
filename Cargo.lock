@@ -1665,6 +1665,7 @@ dependencies = [
  "mandrake-session",
  "mandrake-sim",
  "mandrake-smacker",
+ "mandrake-sprites",
  "mandrake-tag",
  "mandrake-tfl-sim",
  "mandrake-view",
@@ -1856,6 +1857,18 @@ name = "mandrake-smacker"
 version = "0.1.0"
 dependencies = [
  "mandrake-common",
+]
+
+[[package]]
+name = "mandrake-sprites"
+version = "0.1.0"
+dependencies = [
+ "mandrake-common",
+ "mandrake-math",
+ "mandrake-sim",
+ "mandrake-tag",
+ "mandrake-view",
+ "tracing",
 ]
 
 [[package]]

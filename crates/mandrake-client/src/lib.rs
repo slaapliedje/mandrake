@@ -71,6 +71,8 @@ mod sprite_interp;
 #[cfg(not(target_arch = "wasm32"))]
 mod sprite_interp_gen;
 mod sprite_log;
+// Moved to mandrake-sprites (shared with the Apollo V4 port); the paths stay `crate::...`.
+pub(crate) use mandrake_sprites::{media, team_colours};
 mod sprite_manager;
 mod start_camera;
 mod startup;
@@ -108,7 +110,6 @@ mod interface_state;
 mod key_bindings;
 mod local_input;
 mod map_sound;
-mod media;
 mod mesh_effect_sprites;
 mod mesh_ripple;
 mod minimap;
@@ -126,7 +127,6 @@ mod selection_input;
 mod selection_rules;
 mod settings;
 mod shadowgen;
-mod team_colours;
 mod ui_scale;
 mod unit_anim;
 mod unit_info;

@@ -23,6 +23,7 @@ mandrake-common.workspace = true
 mandrake-conf.workspace = true
 mandrake-math.workspace = true
 mandrake-tag.workspace = true
+mandrake-sprites.workspace = true
 mandrake-rec.workspace = true
 mandrake-session.workspace = true
 mandrake-net.workspace = true

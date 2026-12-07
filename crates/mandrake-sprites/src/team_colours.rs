@@ -6,7 +6,7 @@ use mandrake_tag::MeshTag;
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::warn;
 
-pub(crate) const CUSTOM_CORE_DRAW: u32 = mandrake_sim::draw_site::CUSTOM_CORE;
+pub const CUSTOM_CORE_DRAW: u32 = mandrake_sim::draw_site::CUSTOM_CORE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TeamTable {

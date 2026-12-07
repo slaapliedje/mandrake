@@ -63,6 +63,7 @@ mandrake-smacker    (none)
 mandrake-mov        (none)
 mandrake-audio      -> mandrake-common, mandrake-math, mandrake-tag
 mandrake-view       -> mandrake-common, mandrake-math, mandrake-tag
+mandrake-sprites    -> mandrake-common, mandrake-math, mandrake-tag, mandrake-sim, mandrake-view
 mandrake-net        -> mandrake-common, mandrake-rec
 mandrake-sim        -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
 mandrake-tfl-sim    -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
@@ -77,7 +78,8 @@ mandrake-server     -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim
 mandrake-reports    -> mandrake-common
 mandrake-client     -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
                        mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-render, mandrake-m3-render,
-                       mandrake-view, mandrake-audio, mandrake-dialogs, mandrake-smacker, mandrake-mov
+                       mandrake-view, mandrake-sprites, mandrake-audio, mandrake-dialogs, mandrake-smacker,
+                       mandrake-mov
 mandrake-web        -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim (+ mandrake-client on wasm32)
 m2-tag-dump         -> mandrake-common, mandrake-tag, mandrake-sim, mandrake-rec
 m2-rec-dump         -> mandrake-rec
@@ -88,8 +90,8 @@ The graph keeps some boundaries, so keep them when you change code:
 - The simulations (`mandrake-sim`, `mandrake-tfl-sim`, `mandrake-m3-sim`) have no window, GPU, audio
   or network code.
 - `mandrake-session` knows only the data types of `mandrake-net`, never its sockets.
-- `mandrake-view` and `mandrake-dialogs` have no wgpu. They describe pictures as data, and
-  `mandrake-render` / `mandrake-m3-render` draw them.
+- `mandrake-view`, `mandrake-sprites` and `mandrake-dialogs` have no wgpu. They describe pictures as
+  data, and `mandrake-render` / `mandrake-m3-render` draw them.
 - `mandrake-audio` has no device. It owns the software mixer and `SoundManager`; the client opens the
   output device.
 - `mandrake-smacker` and `mandrake-mov` have no workspace dependencies.
@@ -180,6 +182,12 @@ selection and the original draw order (`billboard`), selection frames and bars (
 regions, water behaviour (`media`), model surface rules, the `InterfacePicture` data that
 dialogs produce, and Myth III's GPU-free skeletal skinning, lighting, terrain, water, and ground
 sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth3.md](myth3.md).
+
+**mandrake-sprites**: Myth II's world sprites without a GPU, the part of the client's sprite pipeline
+that the wgpu client and the Apollo V4 port (`amiga/`) share. It depends on the sim, which
+`mandrake-view` must not. It is being filled from `mandrake-client` in stages (see
+`amiga/PLAN.md`); so far it holds water and media behaviour for sprites (`media`) and team colours
+(`team_colours`). The client re-exports its modules under their old paths.
 
 **mandrake-render**: the wgpu renderer.
 - Renderers: `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `OverlayRenderer`, `FireShading`
@@ -311,7 +319,7 @@ wall clock ──► 30 Hz input polls ──► game ticks (speed x polls) ─�
 | **plugin** | An add-on archive in `plugins/` (maps, patches, interface art). A film or game names the plugins it needs |
 | **`.256` / collection** | A sprite or texture collection (8-bit art with shading tables) |
 | **mesh** | A map: landscape, objects, map actions. Its id names the map (`cr01` is Salvation) |
-| **media** | Water or other liquid on a map. `crates/mandrake-client/src/media.rs` and `mandrake_view::media` are about water, not multimedia |
+| **media** | Water or other liquid on a map. `mandrake_sprites::media` and `mandrake_view::media` are about water, not multimedia |
 | **film / recording** | A recorded game: the header plus every command by tick. Replaying it re-simulates the game |
 | **tick** | One 1/30 s step of the simulation |
 | **poll** | One 30 Hz read of the input. With game speed, polls and ticks differ |
