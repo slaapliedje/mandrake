@@ -349,7 +349,8 @@ pub fn draw_landscape_fast(
     for &key in &todo {
         let ti = key as u32 as usize;
         let t = fast.tris[ti];
-        let [a, b, c] = t.map(|k| k as usize);
+        // Plain casts: an array `map` is out-of-line helper calls through the GCC backend.
+        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
         if (scratch.code[a] | scratch.code[b] | scratch.code[c]) & OUT_SLOW == 0 {
             // Inside the guard band and in front of the near plane: no clipping.
             let corner = |k: usize| {
@@ -369,9 +370,9 @@ pub fn draw_landscape_fast(
             stats.triangles_drawn += 1;
             if skip < 2 {
                 let mt = mag.map(|m| (m, m.land.tri(ti)));
-                stats.pixels += match fill_fixed(fast, frame, &uv, [p, q, r], true, mt) {
+                stats.pixels += match fill_fixed(fast, frame, &uv, &[p, q, r], true, mt) {
                     Some(n) => n,
-                    None => fill(fast, frame, &uv, [p, q, r]),
+                    None => fill(fast, frame, &uv, &[p, q, r]),
                 };
             }
             continue;
@@ -380,12 +381,13 @@ pub fn draw_landscape_fast(
             pos: scratch.clip[k],
             uv: land.points[k].uv,
         };
-        let poly = clip_near(&[corner(a), corner(b), corner(c)]);
+        let (corners, n) = clip_near(&[corner(a), corner(b), corner(c)]);
+        let poly = &corners[..n];
         if poly.len() < 3 {
             continue;
         }
         let mut screen = [[0.0f32; 5]; 4];
-        for (s, c) in screen.iter_mut().zip(&poly) {
+        for (s, c) in screen.iter_mut().zip(poly) {
             *s = to_screen(c, frame.width, frame.height);
         }
         let screen = &screen[..poly.len()];
@@ -400,9 +402,9 @@ pub fn draw_landscape_fast(
             if skip < 2 {
                 let tri = [screen[0], screen[k], screen[k + 1]];
                 let mt = mag.map(|m| (m, m.land.tri(ti)));
-                stats.pixels += match fill_fixed(fast, frame, &uv, tri, false, mt) {
+                stats.pixels += match fill_fixed(fast, frame, &uv, &tri, false, mt) {
                     Some(n) => n,
-                    None => fill(fast, frame, &uv, tri),
+                    None => fill(fast, frame, &uv, &tri),
                 };
             }
         }
@@ -452,7 +454,7 @@ impl UvGrad {
 
 /// Fill one screen triangle (corners clockwise on screen) as spans; pixel centres at +0.5, a
 /// pixel is drawn when its centre is in [left edge, right edge) and [top, bottom).
-fn fill(f: &FastLandscape, frame: &mut Frame16, uv: &UvGrad, t: [[f32; 5]; 3]) -> u64 {
+fn fill(f: &FastLandscape, frame: &mut Frame16, uv: &UvGrad, t: &[[f32; 5]; 3]) -> u64 {
     let mut p = [(t[0][0], t[0][1]), (t[1][0], t[1][1]), (t[2][0], t[2][1])];
     p.sort_by(|a, b| a.1.total_cmp(&b.1));
     let [(x0, y0), (x1, y1), (x2, y2)] = p;
@@ -566,12 +568,12 @@ fn fill_fixed(
     f: &FastLandscape,
     frame: &mut Frame16,
     uv: &UvGrad,
-    t: [[f32; 5]; 3],
+    t: &[[f32; 5]; 3],
     guarded: bool,
     mag: Option<(&crate::maggie::MaggieSpans, crate::maggie::MagTri)>,
 ) -> Option<u64> {
     if !guarded {
-        for c in &t {
+        for c in t {
             if !(c[0] > -GUARD && c[0] < GUARD && c[1] > -GUARD && c[1] < GUARD) {
                 return None;
             }

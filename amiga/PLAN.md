@@ -330,3 +330,20 @@ extended precision, as before).
 
 Next: the per-triangle set-up (UvGrad, edge set-up, corner sort) and the vertex stage, which the
 close-up is made of; the frame clear (Maggie could clear, or skip it where terrain covers).
+
+### Set-up copies (2026-12-07)
+
+The close-up's profile had 7.5% memcpy and 6% array-`map` helpers: `fill_fixed`/`fill` took the
+triangle as a 60-byte value (a memcpy call on the 68k), `clip_near` allocated a Vec for every
+triangle crossing the near plane, and `t.map(|k| k as usize)` became out-of-line `try_map`/`Drain`
+calls. Now a reference, a fixed array and three casts. PC pictures identical (3 cameras x Maggie,
+fast and reference paths).
+
+| V4, 640x480, Maggie | Before | After |
+|---|---|---|
+| Wide | 43.8 ms | 38.9 ms |
+| Mid | 83.0 ms | 71.7 ms |
+| Close-up with horizon | 181.6 ms | 157.1 ms |
+
+Close-up profile now: draw_landscape_fast 42% (projection, codes, culling, sort, triangle loop),
+fill_fixed 26% (corner sort, edges, steps), mag_rows 12%, UvGrad 8%, frame clear 3%.

@@ -172,7 +172,8 @@ pub fn draw_landscape(
             pos: clip[k as usize],
             uv: land.points[k as usize].uv,
         });
-        let poly = clip_near(&v);
+        let (corners, n) = clip_near(&v);
+        let poly = &corners[..n];
         if poly.len() < 3 {
             continue;
         }
@@ -205,14 +206,21 @@ pub fn draw_landscape(
 }
 
 /// Clip a triangle against the near plane (z >= 0 in a zero-to-one projection), as the GPU does.
-pub(crate) fn clip_near(v: &[ClipVertex; 3]) -> Vec<ClipVertex> {
-    let mut out = Vec::with_capacity(4);
+/// The triangle clipped to the near plane: up to four corners, in the first `n` of the array (no
+/// allocation: this runs for every triangle crossing the near plane).
+pub(crate) fn clip_near(v: &[ClipVertex; 3]) -> ([ClipVertex; 4], usize) {
+    let mut out = [v[0]; 4];
+    let mut n = 0;
+    let mut push = |c: ClipVertex| {
+        out[n] = c;
+        n += 1;
+    };
     for i in 0..3 {
         let a = v[i];
         let b = v[(i + 1) % 3];
         let (da, db) = (a.pos[2], b.pos[2]);
         if da >= 0.0 {
-            out.push(a);
+            push(a);
         }
         if (da >= 0.0) != (db >= 0.0) {
             let t = da / (da - db);
@@ -221,10 +229,10 @@ pub(crate) fn clip_near(v: &[ClipVertex; 3]) -> Vec<ClipVertex> {
             let (wa, wb) = (a.pos[3], b.pos[3]);
             let uv =
                 core::array::from_fn(|k| (a.uv[k] * wa * (1.0 - t) + b.uv[k] * wb * t) / pos[3]);
-            out.push(ClipVertex { pos, uv });
+            push(ClipVertex { pos, uv });
         }
     }
-    out
+    (out, n)
 }
 
 /// Screen x, y (pixels, y down), depth z/w, u, v.
