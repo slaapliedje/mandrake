@@ -7,6 +7,7 @@ pub mod connector;
 pub mod interface_bitmap;
 pub mod interface_picture;
 pub mod landscape;
+pub mod landscape_mesh;
 pub mod m3;
 pub mod media;
 pub mod mesh_pick;

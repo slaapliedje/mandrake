@@ -4,6 +4,12 @@ use core::ops::Range;
 use mandrake_tag::mesh::{
     LOD_CELL_DRAWN_SHIFT, LOD_EDGE_SUBDIVIDED_MASK, LOD_MEDIA_SHIFT, MeshLod,
 };
+use mandrake_view::landscape_mesh::{
+    LOD_FAN_SIDES, block_diagonal, block_word, wound_block_triangles,
+};
+pub use mandrake_view::landscape_mesh::{
+    LodTriangle, block_triangles, landscape_triangles, lod_block_triangles,
+};
 use wgpu::util::DeviceExt;
 
 #[path = "mesh_ripple.rs"]
@@ -24,53 +30,6 @@ fn cell_render_height(cell: &mandrake_tag::mesh::Myth2Cell, mesh_flags: u32) -> 
 
 pub fn is_media_triangle(flags: u16, triangle: usize) -> bool {
     flags & if triangle == 0 { 0x0800 } else { 0x1000 } != 0
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LodTriangle {
-    pub corners: [(u32, u32); 3],
-    pub media: bool,
-}
-
-const LOD_FAN_SIDES: [[(u32, u32); 4]; 4] = [
-    [(1, 1), (2, 0), (1, 0), (0, 0)],
-    [(1, 1), (2, 2), (2, 1), (2, 0)],
-    [(1, 1), (0, 2), (1, 2), (2, 2)],
-    [(1, 1), (0, 0), (0, 1), (0, 2)],
-];
-
-pub fn lod_block_triangles(word: u16, col: u32, row: u32) -> Vec<LodTriangle> {
-    let bit = |b: u32| u32::from(word) >> b & 1 != 0;
-    let tri = |corners: [(u32, u32); 3], media_bit: u32| LodTriangle {
-        corners,
-        media: bit(media_bit),
-    };
-    if word & LOD_EDGE_SUBDIVIDED_MASK == 0 {
-        let v = if block_diagonal(col, row) == 0 {
-            [(2, 2), (2, 0), (0, 0), (0, 2)]
-        } else {
-            [(2, 0), (0, 0), (0, 2), (2, 2)]
-        };
-        return vec![
-            tri([v[0], v[1], v[2]], LOD_MEDIA_SHIFT),
-            tri([v[2], v[3], v[0]], LOD_MEDIA_SHIFT),
-        ];
-    }
-    let mut out = Vec::with_capacity(8);
-    for (s, [c, a, mid, b]) in LOD_FAN_SIDES.iter().copied().enumerate() {
-        let s = s as u32;
-        if bit(s) {
-            if bit(LOD_CELL_DRAWN_SHIFT + ((s + 1) & 3)) {
-                out.push(tri([c, a, mid], LOD_MEDIA_SHIFT + 1 + 2 * s));
-            }
-            if bit(LOD_CELL_DRAWN_SHIFT + s) {
-                out.push(tri([c, mid, b], LOD_MEDIA_SHIFT + 2 * s));
-            }
-        } else {
-            out.push(tri([c, a, b], LOD_MEDIA_SHIFT + 2 * s));
-        }
-    }
-    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,10 +78,6 @@ pub fn detail_block_halves(word: u16) -> Vec<DetailHalf> {
 
 pub type AveragedVertex = ((u32, u32), [(u32, u32); 2]);
 
-fn block_diagonal(col: u32, row: u32) -> u32 {
-    ((row ^ col) >> 1) & 1
-}
-
 pub fn detail_block_averaged(word: u16, col: u32, row: u32) -> Vec<AveragedVertex> {
     let side = |s: usize| {
         let [_, a, mid, b] = LOD_FAN_SIDES[s];
@@ -167,68 +122,6 @@ pub fn detail_block_word(
     row: u32,
 ) -> u16 {
     block_word(mesh, lod, col, row)
-}
-
-fn block_word(mesh: &mandrake_tag::MeshTag, lod: Option<&MeshLod>, col: u32, row: u32) -> u16 {
-    lod.and_then(|l| l.word((col / 2) as usize, (row / 2) as usize))
-        .unwrap_or_else(|| {
-            let f = |dc: u32, dr: u32| {
-                mesh.cell_at((col + dc) as usize, (row + dr) as usize)
-                    .map_or(0, |c| c.flags)
-            };
-            0x00ff
-                | mandrake_tag::mesh::lod_media_bits_from_cells(f(0, 0), f(1, 0), f(1, 1), f(0, 1))
-        })
-}
-
-pub fn block_triangles(
-    mesh: &mandrake_tag::MeshTag,
-    lod: Option<&MeshLod>,
-    col: u32,
-    row: u32,
-) -> impl Iterator<Item = ([(u32, u32); 3], bool)> {
-    lod_block_triangles(block_word(mesh, lod, col, row), col, row)
-        .into_iter()
-        .map(move |t| (t.corners.map(|(dc, dr)| (col + dc, row + dr)), t.media))
-}
-
-pub fn landscape_triangles(
-    mesh: &mandrake_tag::MeshTag,
-    lod: Option<&MeshLod>,
-) -> Vec<([u32; 3], bool)> {
-    let (cols, rows) = (u32::from(mesh.cell_width), u32::from(mesh.cell_height));
-    let vw = cols + 1;
-    let mut out = Vec::with_capacity((cols * rows * 2) as usize);
-    for by in 0..rows / 2 {
-        for bx in 0..cols / 2 {
-            let word = block_word(mesh, lod, 2 * bx, 2 * by);
-            out.extend(wound_block_triangles(word, 2 * bx, 2 * by, vw));
-        }
-    }
-    out
-}
-
-fn wound_block_triangles(
-    word: u16,
-    col: u32,
-    row: u32,
-    vw: u32,
-) -> impl Iterator<Item = ([u32; 3], bool)> {
-    lod_block_triangles(word, col, row)
-        .into_iter()
-        .map(move |t| {
-            let p = t.corners.map(|(dc, dr)| (col + dc, row + dr));
-            let turn = |a: (u32, u32), b: (u32, u32), c: (u32, u32)| {
-                let (ax, ay) = (a.0 as i64, a.1 as i64);
-                (b.0 as i64 - ax) * (c.1 as i64 - ay) - (b.1 as i64 - ay) * (c.0 as i64 - ax)
-            };
-            let p = if turn(p[0], p[1], p[2]) < 0 {
-                [p[0], p[2], p[1]]
-            } else {
-                p
-            };
-            (p.map(|(c, r)| r * vw + c), t.media)
-        })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1795,35 +1688,14 @@ pub fn grid_vertices(
     cell_size: f32,
     mesh_flags: u32,
 ) -> Vec<TerrainVertex> {
-    let cols = mesh.cell_width as u32;
-    let rows = mesh.cell_height as u32;
-    let vw = cols + 1;
-    let vh = rows + 1;
-    let (half_w, half_d) = cols_half(mesh, cell_size);
-    let height = |c: &mandrake_tag::mesh::Myth2Cell| cell_render_height(c, mesh_flags);
-
-    let mut vertices = Vec::with_capacity((vw * vh) as usize);
-    for r in 0..vh {
-        for c in 0..vw {
-            let x = half_w - (c as f32 * cell_size);
-            let z = (r as f32 * cell_size) - half_d;
-
-            let cx = (c as usize).min(mesh.cell_width as usize - 1);
-            let cy = (r as usize).min(mesh.cell_height as usize - 1);
-            let cell = mesh.cell_at(cx, cy).copied().unwrap_or_default();
-            let y = height(&cell);
-
-            let u = c as f32 / cols as f32;
-            let v = r as f32 / rows as f32;
-
-            vertices.push(TerrainVertex {
-                position: [x, y, z],
-                uv: [u, v],
-                cell_flags: cell.flags as u32,
-            });
-        }
-    }
-    vertices
+    mandrake_view::landscape_mesh::grid_points(mesh, cell_size, mesh_flags)
+        .into_iter()
+        .map(|p| TerrainVertex {
+            position: p.position,
+            uv: p.uv,
+            cell_flags: u32::from(p.cell_flags),
+        })
+        .collect()
 }
 
 pub fn media_vertices(mesh: &mandrake_tag::MeshTag, mesh_flags: u32) -> Vec<MediaVertex> {
