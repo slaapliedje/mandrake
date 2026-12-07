@@ -18,6 +18,7 @@ name = "mandrake"
 path = "src/main.rs"
 
 [dependencies]
+bytemuck.workspace = true
 mandrake-common.workspace = true
 mandrake-conf.workspace = true
 mandrake-math.workspace = true

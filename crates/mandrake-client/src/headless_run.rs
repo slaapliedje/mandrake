@@ -24,6 +24,15 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 
 pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
+    if let Some(p) = &args.sprite_log {
+        crate::sprite_log::open(p)?;
+    }
+    let result = run_headless_inner(args, start);
+    crate::sprite_log::close()?;
+    result
+}
+
+fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
     if let Some(spec) = args.capture_spec() {
         return crate::headless_video::run_myth2_video_capture(args, start, spec);
     }

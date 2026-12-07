@@ -70,6 +70,7 @@ mod scenery_billboards;
 mod sprite_interp;
 #[cfg(not(target_arch = "wasm32"))]
 mod sprite_interp_gen;
+mod sprite_log;
 mod sprite_manager;
 mod start_camera;
 mod startup;

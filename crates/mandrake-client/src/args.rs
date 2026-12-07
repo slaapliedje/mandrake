@@ -284,6 +284,14 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "FILE",
+        help = "Test hook (headless): write every world frame's sprite list (billboards, draw \
+                order, shadows) as bytes, to compare two builds"
+    )]
+    pub(crate) sprite_log: Option<PathBuf>,
+
+    #[arg(
+        long,
         value_name = "RATIO",
         default_value_t = 0.0,
         help = "Test hook (headless): draw the frame this part of a tick (0..=1) after the last \

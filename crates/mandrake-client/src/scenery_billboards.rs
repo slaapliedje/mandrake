@@ -135,6 +135,20 @@ pub(crate) struct ObjectShadow {
 }
 
 impl ObjectShadow {
+    /// The `--sprite-log` record: every field, the pixels included.
+    pub(crate) fn log_bytes(&self, b: &mut Vec<u8>) {
+        let s = &self.shadow;
+        for v in [self.x, self.y, s.offset_x, s.offset_y] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(s.flags.to_le_bytes());
+        for v in [self.intensity, s.width, s.height] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend((s.pixels.len() as u32).to_le_bytes());
+        b.extend_from_slice(&s.pixels);
+    }
+
     pub(crate) fn origin(&self) -> (i32, i32) {
         (
             self.x + (self.shadow.offset_x >> 10),

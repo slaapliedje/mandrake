@@ -311,6 +311,7 @@ impl<'a> WorldFrame<'a> {
         terrain_renderer
             .update_uniforms(queue, &world_uniforms(feed.camera, feed.size, &feed.look));
         let (billboards, sprite_order) = assemble_world(feed.rules, feed.camera, feed.lists);
+        crate::sprite_log::record(&billboards, &sprite_order, &feed.shadows);
         lap(clock, Lap::Billboards);
         landscape(feed.shadows);
         lap(clock, Lap::LandscapeUpload);

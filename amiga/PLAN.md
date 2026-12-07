@@ -495,3 +495,25 @@ Maggie tiles are cached on disk (`MaggieLandscape::with_cache`; `m2view --cache`
 texels and sizes (little-endian words, so the PC and the V4 name it the same). Pictures from
 the cache are byte-identical to freshly encoded ones. V4 start-up on cr01: the tiles take 1.4 s
 from the cache instead of 8.9 s; what is left is 5.2 s game set-up and 4.5 s landscape texels.
+
+## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
+
+The client's world-sprite list (animation, object history, world view, sprite list in the original
+draw order, shadows, sprite decoding) moves out of `mandrake-client` into a new GPU-free crate,
+`mandrake-sprites` (common, math, tag, sim, view; not into `mandrake-view`, which must not depend
+on the sim), used by the PC client and m2view. The atlas is the only GPU tie on the path
+(`atlas.frame(i)` -> `AtlasFrame`): a `SpriteFrames` trait in `mandrake_view::billboard` replaces
+it; the V4 gives each frame its own id in `layer`. `image::RgbaImage` becomes a plain image type.
+
+Stages, each leaving the PC client byte-identical:
+0. `--sprite-log FILE` (headless): every world frame's billboards, order and shadows as bytes.
+1. `SpriteFrames` instead of `TextureAtlas` on the sprite path.
+2. Sprite decoding split from the GPU upload; no `image`; `find_tag_data` takes archives.
+3. New crate; move the leaf modules (media, team colours, shadowgen, object bounds/history,
+   minimap visibility, interface state, fire classification, PassRule, finish_sprites).
+4. Move the rest: unit_anim, scenery (visual), corpse, object sprites, overlays, unit and scenery
+   billboards, projectiles, particles, lightning, mesh effects, region view, world view.
+5. `sprites_for_frame` and `after_tick` carved out of `Myth2World::prepare` and app/tick.rs.
+Check per stage: `mandrake --archive ... --replay cr01 --headless --ticks 300 --screenshot X.png
+--frame-fraction 0.5 --unit-draw-log U --sprite-log S`, all three byte-identical to before;
+tests, clippy, the web build (nightly toolchain in ~/dev/toolchains/rust-m68k has wasm32).
