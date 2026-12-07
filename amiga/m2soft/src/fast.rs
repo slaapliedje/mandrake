@@ -651,6 +651,44 @@ fn fill_fixed(
             }
             (y_end, Edge::new(x1, y1, x2, y2, v2 - v1, mid))
         };
+        if let Some((m, t)) = &mag
+            && !skip_pixels
+            && py < end
+        {
+            let (l, r) = if long_left {
+                (&mut long, &mut short)
+            } else {
+                (&mut short, &mut long)
+            };
+            let base = frame.pixels_mut().as_mut_ptr();
+            // u at pixel xs of a row is u_row + dudx (xs - xa) - u_origin: fold the constant part
+            // into the row value (wrapping, so every u is exactly as before).
+            let fold_u = dudx.wrapping_mul(xa).wrapping_add(t.u_origin);
+            let fold_v = dvdx.wrapping_mul(xa).wrapping_add(t.v_origin);
+            let mut st = MagRows {
+                dxl: l.dx,
+                dxr: r.dx,
+                dudy,
+                dvdy,
+                row_bytes: (width * 2) as i32,
+                // SAFETY (both): rows py..end are inside the frame.
+                row_end: unsafe { base.add(end as usize * width) },
+                w,
+                xl: l.x,
+                xr: r.x,
+                ur: u_row.wrapping_sub(fold_u),
+                vr: v_row.wrapping_sub(fold_v),
+                dudx,
+                dvdx,
+                row: unsafe { base.add(py as usize * width) },
+            };
+            // SAFETY: the rows are inside the frame and each span is clamped to 0..w.
+            n += u64::from(unsafe { mag_rows(m, t, &mut st) });
+            (l.x, r.x) = (st.xl, st.xr);
+            u_row = st.ur.wrapping_add(fold_u);
+            v_row = st.vr.wrapping_add(fold_v);
+            py = end;
+        }
         while py < end {
             let (xl, xr) = if long_left {
                 (long.x, short.x)
@@ -704,6 +742,138 @@ fn fill_fixed(
     }
     Some(n)
 }
+
+/// The state of `mag_rows`, shared with its assembly version: keep the field order.
+#[repr(C)]
+struct MagRows {
+    dxl: i32,
+    dxr: i32,
+    dudy: i32,
+    dvdy: i32,
+    row_bytes: i32,
+    row_end: *mut u16,
+    w: i32,
+    xl: i32,
+    xr: i32,
+    ur: i32,
+    vr: i32,
+    dudx: i32,
+    dvdx: i32,
+    row: *mut u16,
+}
+
+/// Maggie spans for the rows from `st.row` to `st.row_end` (at least one) of a triangle half:
+/// each row's span runs from ceil(xl - 0.5) to ceil(xr - 0.5) clamped to 0..w, with u = ur + dudx x
+/// (v likewise). Updates xl, xr, ur, vr and row; returns the pixel count.
+///
+/// # Safety
+/// The rows must be inside the frame, and the triangle's texture set (`MaggieSpans::triangle`).
+#[cfg(not(target_arch = "m68k"))]
+unsafe fn mag_rows(
+    m: &crate::maggie::MaggieSpans,
+    t: &crate::maggie::MagTri,
+    st: &mut MagRows,
+) -> u32 {
+    let mut n = 0u32;
+    loop {
+        let xs = ((st.xl.wrapping_add(0x7fff)) >> 16).max(0);
+        let xe = ((st.xr.wrapping_add(0x7fff)) >> 16).min(st.w);
+        if xs < xe {
+            n += (xe - xs) as u32;
+            SPANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let u = st.ur.wrapping_add(st.dudx.wrapping_mul(xs));
+            let v = st.vr.wrapping_add(st.dvdx.wrapping_mul(xs));
+            // SAFETY: the caller's contract; xs < xe <= w.
+            unsafe { m.span(st.row.add(xs as usize), xe - xs, u, v, t, st.dudx, st.dvdx) };
+        }
+        st.xl = st.xl.wrapping_add(st.dxl);
+        st.xr = st.xr.wrapping_add(st.dxr);
+        st.ur = st.ur.wrapping_add(st.dudy);
+        st.vr = st.vr.wrapping_add(st.dvdy);
+        // SAFETY: the caller's contract (row_end is a row start inside or just past the frame).
+        st.row = unsafe { st.row.byte_add(st.row_bytes as usize) };
+        if st.row == st.row_end {
+            return n;
+        }
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_mag_rows(st: *mut MagRows) -> u32;
+}
+
+#[cfg(target_arch = "m68k")]
+#[inline(always)]
+unsafe fn mag_rows(
+    _m: &crate::maggie::MaggieSpans,
+    _t: &crate::maggie::MagTri,
+    st: &mut MagRows,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { m2soft_mag_rows(st) }
+}
+
+// The loop of `mag_rows` for the 68080, with Maggie's registers ($DFF250 + offset) written
+// directly: pixDest (4), uCoord (32), vCoord (36), then startLength (14), which starts the span.
+// a0 = state, a1 = row, a2 = Maggie, a4 = pixel count; d0 xl, d1 xr, d2 ur, d3 vr, d4 dudx,
+// d5 dvdx; d6, d7, a3, a5 scratch. (x + 0x7fff) >> 16 is add, swap, ext.l (ext sets N for the
+// clamp at 0).
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_mag_rows",
+    "m2soft_mag_rows:",
+    "    movem.l %d2-%d7/%a2-%a5,-(%sp)",
+    "    move.l 44(%sp),%a0",
+    "    movem.l 28(%a0),%d0-%d5",
+    "    move.l 52(%a0),%a1",
+    "    lea 0xdff250,%a2",
+    "    sub.l %a4,%a4",
+    "1:",
+    "    move.l %d0,%d6",
+    "    add.l #0x7fff,%d6",
+    "    swap %d6",
+    "    ext.l %d6",
+    "    bpl.s 2f",
+    "    moveq #0,%d6",
+    "2:",
+    "    move.l %d1,%d7",
+    "    add.l #0x7fff,%d7",
+    "    swap %d7",
+    "    ext.l %d7",
+    "    cmp.l 24(%a0),%d7",
+    "    ble.s 3f",
+    "    move.l 24(%a0),%d7",
+    "3:",
+    "    sub.l %d6,%d7",
+    "    ble.s 4f",
+    "    add.l %d7,%a4",
+    "    move.l %d7,%a5",
+    "    lea (%a1,%d6.l*2),%a3",
+    "    move.l %d4,%d7",
+    "    muls.l %d6,%d7",
+    "    add.l %d2,%d7",
+    "    muls.l %d5,%d6",
+    "    add.l %d3,%d6",
+    "    move.l %a3,4(%a2)",
+    "    move.l %d7,32(%a2)",
+    "    move.l %d6,36(%a2)",
+    "    move.w %a5,14(%a2)",
+    "4:",
+    "    add.l (%a0),%d0",
+    "    add.l 4(%a0),%d1",
+    "    add.l 8(%a0),%d2",
+    "    add.l 12(%a0),%d3",
+    "    add.l 16(%a0),%a1",
+    "    cmp.l 20(%a0),%a1",
+    "    bne.w 1b",
+    "    movem.l %d0-%d3,28(%a0)",
+    "    move.l %a1,52(%a0)",
+    "    move.l %a4,%d0",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a5",
+    "    rts",
+);
 
 /// Per-channel (a + b + 1) / 2 of two RGB565 texels, all three channels at once.
 #[inline(always)]

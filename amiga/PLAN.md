@@ -311,3 +311,22 @@ order on the 68k (and wasm32) now differs from the PC; the V4 draw log is still 
 
 Profile shares: FourCC hashing 3.4% to 0.7%, trailing_zeros 1.0% to 0, __muldi3 1.0% to 0.45%.
 Battle film: 16.01 ms a tick, 155 ticks over 33.3 ms (within the run-to-run noise of ~6%).
+
+### Maggie rows in assembly (2026-12-07)
+
+pcsamp on `m2frame --maggie` (mid camera, frame loop only): fill_fixed 48%, draw_landscape_fast
+24% (projection, culling, sorting), UvGrad::new 7%, Frame16::clear 5%, array `map` helpers not
+inlined 5%. Little of fill_fixed was waiting on Maggie; its row loop spilled most of its state to
+the stack. `mag_rows` (assembly on the 68k, Rust on the PC) walks a triangle half's rows with
+everything in registers and writes the four span registers. PC stand-in pictures byte-identical
+for all three cameras; the V4 frame differs from the earlier one in 12 pixels (float set-up at
+extended precision, as before).
+
+| V4, 640x480, Maggie | Before | After |
+|---|---|---|
+| Wide | 48.6 ms | 43.8 ms |
+| Mid | 93.8 ms | 83.0 ms |
+| Close-up with horizon | 181.5 ms | 181.6 ms |
+
+Next: the per-triangle set-up (UvGrad, edge set-up, corner sort) and the vertex stage, which the
+close-up is made of; the frame clear (Maggie could clear, or skip it where terrain covers).
