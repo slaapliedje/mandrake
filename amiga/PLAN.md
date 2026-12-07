@@ -513,6 +513,17 @@ animator's `observe` and `tick_units` cost ~8 ms a tick), landscape 28.6 ms, spr
 14 sprites (so the list building, not the drawing). Start-up: the sprite set takes 18.5 s
 (7,571 images, 26 MB in RGB565). All three are the next things to profile.
 
+Profile (pcsamp, 5 kHz, the same run). Play, per ~80 ms frame: m2soft 39% (Maggie rows 14.5%,
+`Frame16::clear` 5.9% = ~4.7 ms, triangle set-up 5.1%, `draw_sprites` 4.1% = ~3.3 ms for 14
+sprites: its 16.16 steps are i64, which the 68k does slowly), mandrake_sim 17%, mandrake_sprites
+19% (counting the B-tree code compiled for its types: most of it is `BTreeMap<u32, _>` lookups by
+unit id in the animator, the idle model and the object history, several per unit per tick and
+frame), allocator 2.4%, memcpy 3.1%, SipHash 2.2%. Start-up (the 17.5 s sprite-set build): 35% is
+SipHash over `PaletteImageKey`, whose derived `Hash` feeds the default hasher a 256-colour palette
+one `[u8; 4]` at a time on every image lookup; bitmap decoding 21%, paletted decode 6.4%, and
+m2view's own RGBA-to-RGB565 conversion 8.5%. (pcsamp.py's `--last` counts back from the end of
+the run whatever `--skip` says: cut a window out of the .pcs file for a middle stretch.)
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original
