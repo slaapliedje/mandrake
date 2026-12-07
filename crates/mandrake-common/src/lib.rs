@@ -44,8 +44,25 @@ pub enum M2Error {
 }
 
 /// Represents a Bungie 4-character code (FourCC), stored as big-endian bytes.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FourCC(pub [u8; 4]);
+
+/// The bytes' order as one big-endian word: the same order as comparing the bytes in turn (what
+/// a derive gives), but one compare instead of a `memcmp` call on the 68k. Tag ids key sorted
+/// maps throughout the sim and the sprite code.
+impl Ord for FourCC {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        u32::from_be_bytes(self.0).cmp(&u32::from_be_bytes(other.0))
+    }
+}
+
+impl PartialOrd for FourCC {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// One word, not a length and four bytes: tag ids are hashed on every tag lookup in the sim, and
 /// on 32-bit targets (the Apollo V4 port) each hasher step is a costly 64-bit multiply.
@@ -413,6 +430,19 @@ impl VirtualFileSystem for MemoryVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fourcc_orders_as_its_bytes_in_turn() {
+        let mut x = 0x2545_f491u32;
+        for _ in 0..10_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let (a, b) = (x.to_le_bytes(), x.rotate_left(7).to_be_bytes());
+            assert_eq!(FourCC(a).cmp(&FourCC(b)), a.cmp(&b));
+            assert_eq!(FourCC(a).cmp(&FourCC(a)), a.cmp(&a));
+        }
+    }
 
     /// Non-printing bytes print escaped, so a stop message never shows raw NULs.
     #[test]

@@ -366,6 +366,7 @@ fn run(o: Opts) -> Result<(), String> {
         *t = now;
     };
     let mut sprite_count = 0u64;
+    let mut billboard_count = 0u64;
     let mut ended = false;
     let mut played = Duration::ZERO;
     loop {
@@ -460,6 +461,7 @@ fn run(o: Opts) -> Result<(), String> {
             team_store.as_ref().map(|t| t.sprites()),
         );
         sprite_count += u64::from(stats.drawn);
+        billboard_count += billboards.len() as u64;
         lap(&mut t, &mut frame_parts[3]);
         sprite_time += tsp.elapsed();
         let tp = Instant::now();
@@ -488,12 +490,13 @@ fn run(o: Opts) -> Result<(), String> {
     let per = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(frames.max(1));
     println!(
         "{frames} frames in {secs:.1} s: {:.1} fps; per frame sim {:.1} ms, draw {:.1} ms, \
-         sprites {:.1} ms ({:.0} drawn), show {:.1} ms; {} ticks, {late_ticks} times behind",
+         sprites {:.1} ms ({:.0} drawn of {:.0}), show {:.1} ms; {} ticks, {late_ticks} times behind",
         f64::from(frames) / secs,
         per(sim_time),
         per(draw_time),
         per(sprite_time),
         sprite_count as f64 / f64::from(frames.max(1)),
+        billboard_count as f64 / f64::from(frames.max(1)),
         per(show_time),
         game.sim.current_tick
     );
