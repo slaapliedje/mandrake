@@ -14,7 +14,58 @@ use core::ops::Range;
 
 use mandrake_view::camera::Mat4;
 
-use crate::{ClipVertex, Frame, Landscape, Stats, clip_near, signed_area, to_screen};
+use crate::{ClipVertex, Landscape, Stats, clip_near, signed_area, to_screen};
+
+/// An RGB565 frame, the V4 screen's format. Width must be even: pixels are stored in pairs, so a
+/// 2-pixel span (the original renderer's unit) is one aligned 32-bit store.
+pub struct Frame16 {
+    pub width: u32,
+    pub height: u32,
+    pairs: Vec<u32>,
+}
+
+impl Frame16 {
+    pub fn new(width: u32, height: u32) -> Self {
+        assert!(width.is_multiple_of(2), "Frame16 needs an even width");
+        Self {
+            width,
+            height,
+            pairs: vec![0; (width / 2 * height) as usize],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pairs.fill(0);
+    }
+
+    pub fn pixels(&self) -> &[u16] {
+        // SAFETY: a u32 is two u16s, with stricter alignment; the length doubles.
+        unsafe { core::slice::from_raw_parts(self.pairs.as_ptr().cast(), self.pairs.len() * 2) }
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u16] {
+        // SAFETY: as in `pixels`.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.pairs.as_mut_ptr().cast(), self.pairs.len() * 2)
+        }
+    }
+
+    /// Binary PPM (P6), each channel widened by repeating its top bits.
+    pub fn ppm(&self) -> Vec<u8> {
+        let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+        out.reserve(self.pixels().len() * 3);
+        for &p in self.pixels() {
+            let (r, g, b) = ((p >> 11) as u8, (p >> 5 & 63) as u8, (p & 31) as u8);
+            out.extend_from_slice(&[r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]);
+        }
+        out
+    }
+}
+
+/// RGB565 from 8-bit channels (truncated, as a 16-bit screen shows them).
+pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3)
+}
 
 const TILE: u32 = 8;
 
@@ -22,12 +73,28 @@ const TILE: u32 = 8;
 pub struct FastLandscape {
     tiles: Vec<Tile>,
     tris: Vec<[u32; 3]>,
-    texels: Vec<u32>,
+    texels: Vec<u16>,
     tex_w: i32,
     tex_h: i32,
     /// The 16 (quarter-texel x, y) positions' neighbour, as a texel offset pair.
     neighbour: [(i32, i32); 16],
+    /// The texels with a border of `PAD` copies of the edge texels on every side (the same as
+    /// clamping), so the inner loop needs no clamps. Row length `pad_stride`.
+    padded: Vec<u16>,
+    pad_stride: i32,
+    /// `neighbour` as offsets in `padded`.
+    pad_neighbour: [i32; 16],
 }
+
+const PAD: i32 = 2;
+
+/// For timing the stages: 0 draws everything, 1 walks rows but draws no pixels, 2 also skips the
+/// row walk (set up and sort only).
+pub static SKIP_STAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Screen coordinates (pixels) beyond which a triangle takes the float path.
+const GUARD: f32 = 4096.0;
+/// Texture gradients (texels a pixel) beyond which a triangle takes the float path.
+const MAX_GRAD: f32 = 1024.0;
 
 struct Tile {
     tris: Range<u32>,
@@ -38,10 +105,33 @@ struct Tile {
 /// Per-frame scratch, kept between frames to avoid allocating.
 #[derive(Default)]
 pub struct Scratch {
+    /// Per grid vertex, valid when `stamp` is this frame's: clip position, screen position,
+    /// clip-code bits (`OUT_*`) and the depth sort key (`far_first_key` of w).
     clip: Vec<[f32; 4]>,
+    screen: Vec<[f32; 2]>,
+    code: Vec<u32>,
+    key: Vec<u32>,
     stamp: Vec<u32>,
     frame_no: u32,
-    todo: Vec<(f32, u32)>,
+    /// Sort key in the high half, triangle index in the low half.
+    todo: Vec<u64>,
+    sort_tmp: Vec<u64>,
+}
+
+/// Clip-code bits. The first seven: outside a plane (a triangle with all three corners outside
+/// the same one is not drawn). `OUT_SLOW`: needs near clipping or is beyond the guard band, so
+/// the triangle takes the float path.
+const OUT_PLANES: u32 = 0x7f;
+const OUT_NEAR: u32 = 1 << 4;
+const OUT_W: u32 = 1 << 6;
+const OUT_GUARD: u32 = 1 << 7;
+const OUT_SLOW: u32 = OUT_NEAR | OUT_W | OUT_GUARD;
+
+/// 1 when `v` is negative (its sign bit): a test without a float compare-and-branch, which costs
+/// about 15 cycles on the 68080.
+#[inline(always)]
+fn neg(v: f32) -> u32 {
+    v.to_bits() >> 31
 }
 
 impl FastLandscape {
@@ -79,12 +169,12 @@ impl FastLandscape {
                 max,
             });
         }
-        let texels = land
+        let texels: Vec<u16> = land
             .texels
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))
+            .map(|p| rgb565(p[0], p[1], p[2]))
             .collect();
         let neighbour = core::array::from_fn(|i| {
             let shift = (i * 2) as u32;
@@ -93,7 +183,20 @@ impl FastLandscape {
                 ((crate::NEIGHBOUR_DY >> shift) & 3) as i32 - 1,
             )
         });
+        let (tw, th) = (land.tex_w as i32, land.tex_h as i32);
+        let pad_stride = tw + 2 * PAD;
+        let mut padded = Vec::with_capacity((pad_stride * (th + 2 * PAD)) as usize);
+        for y in -PAD..th + PAD {
+            let row = (y.clamp(0, th - 1) * tw) as usize;
+            for x in -PAD..tw + PAD {
+                padded.push(texels[row + x.clamp(0, tw - 1) as usize]);
+            }
+        }
+        let pad_neighbour = neighbour.map(|(dx, dy)| dy * pad_stride + dx);
         Self {
+            padded,
+            pad_stride,
+            pad_neighbour,
             tiles,
             tris,
             texels,
@@ -136,13 +239,17 @@ pub fn draw_landscape_fast(
     fast: &FastLandscape,
     view_proj: &Mat4,
     scratch: &mut Scratch,
-    frame: &mut Frame,
+    frame: &mut Frame16,
 ) -> Stats {
     let m = &view_proj.cols;
     let planes = frustum(view_proj);
-    if scratch.stamp.len() != land.points.len() {
-        scratch.stamp = vec![0; land.points.len()];
-        scratch.clip = vec![[0.0; 4]; land.points.len()];
+    let n = land.points.len();
+    if scratch.stamp.len() != n {
+        scratch.stamp = vec![0; n];
+        scratch.clip = vec![[0.0; 4]; n];
+        scratch.screen = vec![[0.0; 2]; n];
+        scratch.code = vec![0; n];
+        scratch.key = vec![0; n];
         scratch.frame_no = 0;
     }
     scratch.frame_no = scratch.frame_no.wrapping_add(1).max(1);
@@ -152,55 +259,96 @@ pub fn draw_landscape_fast(
         triangles_in: fast.tris.len() as u32,
         ..Stats::default()
     };
+    let (hw, hh) = (0.5 * frame.width as f32, 0.5 * frame.height as f32);
+    // The guard band in NDC units (|x / w| <= g), kept inside GUARD pixels.
+    let (gx, gy) = ((GUARD - 64.0) / hw - 1.0, (GUARD - 64.0) / hh - 1.0);
 
     for tile in &fast.tiles {
         if box_outside(&planes, tile.min, tile.max) {
             continue;
         }
+        stats.triangles_tested += tile.tris.len() as u32;
         for ti in tile.tris.clone() {
             let t = fast.tris[ti as usize];
-            let mut w = [0.0f32; 3];
-            let mut cl = [[0.0f32; 4]; 3];
-            for (k, &v) in t.iter().enumerate() {
+            let mut code_and = !0u32;
+            let mut key = u32::MAX;
+            for &v in &t {
                 let v = v as usize;
                 if scratch.stamp[v] != stamp_now {
                     let [x, y, z] = land.points[v].position;
-                    scratch.clip[v] =
+                    let c: [f32; 4] =
                         core::array::from_fn(|i| m[0][i] * x + m[1][i] * y + m[2][i] * z + m[3][i]);
+                    let w = c[3];
+                    scratch.clip[v] = c;
+                    scratch.code[v] = neg(w - c[0])
+                        | neg(w + c[0]) << 1
+                        | neg(w - c[1]) << 2
+                        | neg(w + c[1]) << 3
+                        | neg(c[2]) << 4
+                        | neg(w - c[2]) << 5
+                        | neg(w - 1e-6) << 6
+                        | (neg(gx * w - c[0].abs()) | neg(gy * w - c[1].abs())) << 7;
+                    let inv = 1.0 / w;
+                    scratch.screen[v] = [(c[0] * inv + 1.0) * hw, (1.0 - c[1] * inv) * hh];
+                    scratch.key[v] = far_first_key(w) as u32;
                     scratch.stamp[v] = stamp_now;
                 }
-                cl[k] = scratch.clip[v];
-                w[k] = cl[k][3];
+                code_and &= scratch.code[v];
+                // Farthest first by the nearest corner: the largest key of the three.
+                key = key.min(!scratch.key[v]);
             }
-            if (0..3).all(|k| cl[k][2] > w[k])
-                || (0..3).all(|k| w[k] <= 0.0)
-                || (0..3).all(|k| cl[k][0] > w[k])
-                || (0..3).all(|k| cl[k][0] < -w[k])
-                || (0..3).all(|k| cl[k][1] > w[k])
-                || (0..3).all(|k| cl[k][1] < -w[k])
-            {
+            if code_and & OUT_PLANES != 0 {
                 continue;
             }
-            scratch.todo.push((w[0].min(w[1]).min(w[2]), ti));
+            scratch.todo.push(u64::from(!key) << 32 | u64::from(ti));
         }
     }
     // Farthest first (the original's painter's order).
-    scratch.todo.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    // A radix sort: the GCC backend makes every swap in core's sorts a memmove call on the 68k.
+    radix_sort_by_high_word(&mut scratch.todo, &mut scratch.sort_tmp);
 
+    stats.triangles_sorted = scratch.todo.len() as u32;
+    let skip = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed);
     let todo = core::mem::take(&mut scratch.todo);
-    for &(_, ti) in &todo {
-        let t = fast.tris[ti as usize];
-        let v = t.map(|k| ClipVertex {
-            pos: scratch.clip[k as usize],
-            uv: land.points[k as usize].uv,
-        });
-        let poly = clip_near(&v);
+    for &key in &todo {
+        let t = fast.tris[key as u32 as usize];
+        let [a, b, c] = t.map(|k| k as usize);
+        if (scratch.code[a] | scratch.code[b] | scratch.code[c]) & OUT_SLOW == 0 {
+            // Inside the guard band and in front of the near plane: no clipping.
+            let corner = |k: usize| {
+                let [x, y] = scratch.screen[k];
+                let [u, v] = land.points[k].uv;
+                [x, y, 0.0, u, v]
+            };
+            let (p, q, r) = (corner(a), corner(b), corner(c));
+            // Front faces turn clockwise on screen (y down): negative area.
+            let area = (q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1]);
+            if neg(area) == 0 {
+                continue;
+            }
+            let Some(uv) = UvGrad::new(fast, &p, &q, &r) else {
+                continue;
+            };
+            stats.triangles_drawn += 1;
+            if skip < 2 {
+                stats.pixels += match fill_fixed(fast, frame, &uv, [p, q, r], true) {
+                    Some(n) => n,
+                    None => fill(fast, frame, &uv, [p, q, r]),
+                };
+            }
+            continue;
+        }
+        let corner = |k: usize| ClipVertex {
+            pos: scratch.clip[k],
+            uv: land.points[k].uv,
+        };
+        let poly = clip_near(&[corner(a), corner(b), corner(c)]);
         if poly.len() < 3 {
             continue;
         }
         let mut screen = [[0.0f32; 5]; 4];
         for (s, c) in screen.iter_mut().zip(&poly) {
-            *s = to_screen(c, frame);
+            *s = to_screen(c, frame.width, frame.height);
         }
         let screen = &screen[..poly.len()];
         if signed_area(screen) >= 0.0 {
@@ -211,7 +359,13 @@ pub fn draw_landscape_fast(
         };
         stats.triangles_drawn += 1;
         for k in 1..screen.len() - 1 {
-            stats.pixels += fill(fast, frame, &uv, [screen[0], screen[k], screen[k + 1]]);
+            if skip < 2 {
+                let tri = [screen[0], screen[k], screen[k + 1]];
+                stats.pixels += match fill_fixed(fast, frame, &uv, tri, false) {
+                    Some(n) => n,
+                    None => fill(fast, frame, &uv, tri),
+                };
+            }
         }
     }
     scratch.todo = todo;
@@ -256,7 +410,7 @@ impl UvGrad {
 
 /// Fill one screen triangle (corners clockwise on screen) as spans; pixel centres at +0.5, a
 /// pixel is drawn when its centre is in [left edge, right edge) and [top, bottom).
-fn fill(f: &FastLandscape, frame: &mut Frame, uv: &UvGrad, t: [[f32; 5]; 3]) -> u64 {
+fn fill(f: &FastLandscape, frame: &mut Frame16, uv: &UvGrad, t: [[f32; 5]; 3]) -> u64 {
     let mut p = [(t[0][0], t[0][1]), (t[1][0], t[1][1]), (t[2][0], t[2][1])];
     p.sort_by(|a, b| a.1.total_cmp(&b.1));
     let [(x0, y0), (x1, y1), (x2, y2)] = p;
@@ -312,14 +466,13 @@ fn fill(f: &FastLandscape, frame: &mut Frame, uv: &UvGrad, t: [[f32; 5]; 3]) -> 
             let (nx, ny) = f.neighbour[q];
             let a = f.texels[(iy.clamp(0, th) * f.tex_w + ix.clamp(0, tw)) as usize];
             let b = f.texels[((iy + ny).clamp(0, th) * f.tex_w + (ix + nx).clamp(0, tw)) as usize];
-            // Per-channel (a + b + 1) / 2, all three channels at once.
-            let c = (a | b) - (((a ^ b) & 0x00fe_fefe) >> 1);
+            let c = average(a, b);
             if px >= xs {
-                frame.pixels[row + px as usize] = c;
+                frame.pixels_mut()[row + px as usize] = c;
                 n += 1;
             }
             if px + 1 < xe {
-                frame.pixels[row + px as usize + 1] = c;
+                frame.pixels_mut()[row + px as usize + 1] = c;
                 n += 1;
             }
             px += 2;
@@ -328,4 +481,305 @@ fn fill(f: &FastLandscape, frame: &mut Frame, uv: &UvGrad, t: [[f32; 5]; 3]) -> 
         }
     }
     n
+}
+
+/// 16.16 from a float known to be in range (the guard checks make it so): no saturating checks.
+#[inline(always)]
+fn fx(v: f32) -> i32 {
+    // SAFETY: callers keep |v| well under 32768 (screen guard band, MAX_GRAD, texture size).
+    unsafe { (v * 65536.0).to_int_unchecked::<i32>() }
+}
+
+struct Edge {
+    x: i32,
+    dx: i32,
+}
+
+impl Edge {
+    /// The edge (xa, ya)-(xb, yb) at the centre of row `r` (which it must cross), stepping a row
+    /// at a time. `dy16` is yb - ya in 16.16, known positive.
+    #[inline(always)]
+    fn new(xa: f32, ya: f32, xb: f32, yb: f32, dy16: i32, r: i32) -> Self {
+        let rc = r as f32 + 0.5;
+        if dy16 < 0x8000 {
+            // Under half a row: it crosses one row centre at most, and no step is needed.
+            return Self {
+                x: fx(xa + (xb - xa) * ((rc - ya) / (yb - ya))),
+                dx: 0,
+            };
+        }
+        // |slope| < 2 GUARD here, so its 16.16 form fits.
+        let s = (xb - xa) / (yb - ya);
+        Self {
+            x: fx(xa + s * (rc - ya)),
+            dx: fx(s),
+        }
+    }
+}
+
+/// `fill` with integer edge walking and a clamp-free texel loop. The same pixel rules and texture
+/// positions (to 16.16 rounding). None when the triangle is outside the guard band or its texture
+/// gradient is extreme: then the float `fill` draws it.
+fn fill_fixed(
+    f: &FastLandscape,
+    frame: &mut Frame16,
+    uv: &UvGrad,
+    t: [[f32; 5]; 3],
+    guarded: bool,
+) -> Option<u64> {
+    if !guarded {
+        for c in &t {
+            if !(c[0] > -GUARD && c[0] < GUARD && c[1] > -GUARD && c[1] < GUARD) {
+                return None;
+            }
+        }
+    }
+    if !(uv.dudx.abs() < MAX_GRAD
+        && uv.dudy.abs() < MAX_GRAD
+        && uv.dvdx.abs() < MAX_GRAD
+        && uv.dvdy.abs() < MAX_GRAD)
+    {
+        return None;
+    }
+    // Corners by height (16.16 integers compared), ties kept in order. Plain locals: slice swaps
+    // become memmove on the 68k.
+    let c = |k: usize| (t[k][0], t[k][1], fx(t[k][1]));
+    let ((mut x0, mut y0, mut v0), (mut x1, mut y1, mut v1), (mut x2, mut y2, mut v2)) =
+        (c(0), c(1), c(2));
+    if v1 < v0 {
+        (x0, y0, v0, x1, y1, v1) = (x1, y1, v1, x0, y0, v0);
+    }
+    if v2 < v1 {
+        (x1, y1, v1, x2, y2, v2) = (x2, y2, v2, x1, y1, v1);
+    }
+    if v1 < v0 {
+        (x0, y0, v0, x1, y1, v1) = (x1, y1, v1, x0, y0, v0);
+    }
+    let (w, h) = (frame.width as i32, frame.height as i32);
+    // ceil(y - 0.5): the first row whose centre is at or below y.
+    let row = |y16: i32| (y16 + 0x7fff) >> 16;
+    let y_start = row(v0).max(0);
+    let y_end = row(v2).min(h);
+    if y_start >= y_end || v2 <= v0 {
+        return Some(0);
+    }
+    // Is the long edge (0->2) left of corner 1? The sign of a cross product, without a compare.
+    let long_left = neg((x2 - x0) * (y1 - y0) - (x1 - x0) * (y2 - y0)) != 0;
+    let mut long = Edge::new(x0, y0, x2, y2, v2 - v0, y_start);
+    let mid = row(v1).clamp(y_start, y_end);
+
+    // Texture position at (xa, row): stepped a row at a time, then moved along the row by
+    // multiplying. Wrapping arithmetic is exact as long as the final position fits, which it
+    // does near the triangle.
+    let xa = x0 as i32;
+    let mut u_row = fx(uv.u0 + uv.dudx * xa as f32 + uv.dudy * y_start as f32);
+    let mut v_row = fx(uv.v0 + uv.dvdx * xa as f32 + uv.dvdy * y_start as f32);
+    // Steps rounded to nearest: they accumulate over a span or a triangle.
+    let step = |g: f32| {
+        fx(g + if g < 0.0 {
+            -0.5 / 65536.0
+        } else {
+            0.5 / 65536.0
+        })
+    };
+    let (dudx, dudy, dvdx, dvdy) = (step(uv.dudx), step(uv.dudy), step(uv.dvdx), step(uv.dvdy));
+    let (lo, hu, hv) = (-(1 << 16), (f.tex_w + 1) << 16, (f.tex_h + 1) << 16);
+    let in_pad = |a: i32, b: i32, hi: i32| a >= lo && a < hi && b >= lo && b < hi;
+    let stride = f.pad_stride;
+    // SAFETY: the origin is inside `padded` (PAD rows and columns in).
+    let tex = unsafe { f.padded.as_ptr().offset((PAD * stride + PAD) as isize) };
+    let width = frame.width as usize;
+
+    let skip_pixels = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed) >= 1;
+    let mut n = 0u64;
+    let mut py = y_start;
+    for half in 0..2 {
+        let (end, mut short) = if half == 0 {
+            if mid == y_start {
+                continue;
+            }
+            (mid, Edge::new(x0, y0, x1, y1, v1 - v0, y_start))
+        } else {
+            if mid == y_end {
+                break;
+            }
+            (y_end, Edge::new(x1, y1, x2, y2, v2 - v1, mid))
+        };
+        while py < end {
+            let (xl, xr) = if long_left {
+                (long.x, short.x)
+            } else {
+                (short.x, long.x)
+            };
+            let xs = ((xl + 0x7fff) >> 16).max(0);
+            let xe = ((xr + 0x7fff) >> 16).min(w);
+            if xs < xe {
+                n += (xe - xs) as u64;
+                // terrain.wgsl samples at the 2-pixel span's left edge: (x & !1, y).
+                let sx = xs & !1;
+                let u = u_row.wrapping_add(dudx.wrapping_mul(sx - xa));
+                let v = v_row.wrapping_add(dvdx.wrapping_mul(sx - xa));
+                let (du, dv) = (dudx.wrapping_mul(2), dvdx.wrapping_mul(2));
+                let pairs = (xe - sx + 1) >> 1;
+                let ul = u.wrapping_add(du.wrapping_mul(pairs - 1));
+                let vl = v.wrapping_add(dv.wrapping_mul(pairs - 1));
+                let r = py as usize * width;
+                let out = &mut frame.pixels_mut()[r + sx as usize..r + xe as usize];
+                if skip_pixels {
+                } else if in_pad(u, ul, hu) && in_pad(v, vl, hv) {
+                    // SAFETY: u and v start and end inside the padding and move linearly, so
+                    // every texel read (and its neighbour, one texel away) is inside `padded`.
+                    unsafe {
+                        span_padded(out, sx < xs, tex, stride, &f.pad_neighbour, u, v, du, dv)
+                    };
+                } else {
+                    span_clamped(f, out, sx < xs, u, v, du, dv);
+                }
+            }
+            long.x = long.x.wrapping_add(long.dx);
+            short.x = short.x.wrapping_add(short.dx);
+            u_row = u_row.wrapping_add(dudy);
+            v_row = v_row.wrapping_add(dvdy);
+            py += 1;
+        }
+    }
+    Some(n)
+}
+
+/// Per-channel (a + b + 1) / 2 of two RGB565 texels, all three channels at once.
+#[inline(always)]
+fn average(a: u16, b: u16) -> u16 {
+    (a | b) - (((a ^ b) & 0xf7de) >> 1)
+}
+
+/// The pixels of one span, from the 2-pixel pair at its left (`skip_first`: that pair's left
+/// pixel is outside the triangle). Kept out of line so its handful of values stay in registers.
+///
+/// # Safety
+/// Every 16.16 position u + k du, v + k dv for the span's pairs, and one texel around it, must
+/// lie inside the padded texture that `tex` (its texel 0, 0) belongs to.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+unsafe fn span_padded(
+    out: &mut [u16],
+    skip_first: bool,
+    tex: *const u16,
+    stride: i32,
+    neighbour: &[i32; 16],
+    mut u: i32,
+    mut v: i32,
+    du: i32,
+    dv: i32,
+) {
+    let texel = |u: i32, v: i32| -> u16 {
+        let i = ((v >> 16) * stride + (u >> 16)) as isize;
+        let q = (((v >> 12) & 12) | ((u >> 14) & 3)) as usize;
+        // SAFETY: the caller's contract.
+        unsafe { average(*tex.offset(i), *tex.offset(i + neighbour[q] as isize)) }
+    };
+    let len = out.len();
+    let p = out.as_mut_ptr();
+    let mut k = 0usize;
+    if skip_first {
+        // SAFETY: a skipped first pixel means the span holds at least two.
+        unsafe { *p.add(1) = texel(u, v) };
+        u = u.wrapping_add(du);
+        v = v.wrapping_add(dv);
+        k = 2;
+    }
+    while k + 1 < len {
+        let c = u32::from(texel(u, v));
+        // SAFETY: k + 1 < len, and k is even from a span start that is even in a row of even
+        // length in a u32-aligned buffer (Frame16), so the pair is one aligned u32.
+        unsafe { *p.add(k).cast::<u32>() = c << 16 | c };
+        k += 2;
+        u = u.wrapping_add(du);
+        v = v.wrapping_add(dv);
+    }
+    if k < len {
+        // SAFETY: k < len.
+        unsafe { *p.add(k) = texel(u, v) };
+    }
+}
+
+/// `span_padded` for a span whose texture position leaves the padding: clamped lookups.
+#[cold]
+fn span_clamped(
+    f: &FastLandscape,
+    out: &mut [u16],
+    skip_first: bool,
+    mut u: i32,
+    mut v: i32,
+    du: i32,
+    dv: i32,
+) {
+    let (tw, th) = (f.tex_w - 1, f.tex_h - 1);
+    let mut k = 0usize;
+    while k < out.len() {
+        let (ix, iy) = (u >> 16, v >> 16);
+        let (nx, ny) = f.neighbour[(((v >> 12) & 12) | ((u >> 14) & 3)) as usize];
+        let a = f.texels[(iy.clamp(0, th) * f.tex_w + ix.clamp(0, tw)) as usize];
+        let b = f.texels[((iy + ny).clamp(0, th) * f.tex_w + (ix + nx).clamp(0, tw)) as usize];
+        let c = average(a, b);
+        if k > 0 || !skip_first {
+            out[k] = c;
+        }
+        if k + 1 < out.len() {
+            out[k + 1] = c;
+        }
+        k += 2;
+        u = u.wrapping_add(du);
+        v = v.wrapping_add(dv);
+    }
+}
+
+/// A u32 that sorts ascending as `w` sorts descending (farthest first), for any finite w.
+fn far_first_key(w: f32) -> u64 {
+    let b = w.to_bits();
+    let ordered = if b & 0x8000_0000 != 0 {
+        !b
+    } else {
+        b | 0x8000_0000
+    };
+    u64::from(!ordered)
+}
+
+/// Sort by the high 32 bits, ties kept in input order (so the same order as sorting the whole
+/// u64 when the low halves ascend, as the triangle indices do here). Four 8-bit passes.
+fn radix_sort_by_high_word(v: &mut Vec<u64>, tmp: &mut Vec<u64>) {
+    tmp.clear();
+    tmp.resize(v.len(), 0);
+    for shift in [32u32, 40, 48, 56] {
+        let mut count = [0u32; 257];
+        for &x in v.iter() {
+            count[((x >> shift) & 0xff) as usize + 1] += 1;
+        }
+        for i in 1..257 {
+            count[i] += count[i - 1];
+        }
+        for &x in v.iter() {
+            let b = ((x >> shift) & 0xff) as usize;
+            tmp[count[b] as usize] = x;
+            count[b] += 1;
+        }
+        core::mem::swap(v, tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn radix_sort_matches_sort() {
+        let mut seed = 12345u32;
+        let mut v: Vec<u64> = (0..5000u32)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                u64::from(seed % 700) << 32 | u64::from(i)
+            })
+            .collect();
+        let mut want = v.clone();
+        want.sort_unstable();
+        super::radix_sort_by_high_word(&mut v, &mut Vec::new());
+        assert_eq!(v, want);
+    }
 }

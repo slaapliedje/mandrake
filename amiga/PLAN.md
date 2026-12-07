@@ -204,3 +204,26 @@ targets, and the runtime's `__muldi3` uses the 68080's `MULU.L Dh:Dl`. Films unc
 Landscape, fast path (`m2frame --fast`): 389-580 ms a frame at 640x480 on the V4, from 2.6 s;
 99.94-99.97% of pixels identical to the reference. Next: find where the frame time goes (pcsamp on
 m2frame), cut the per-pixel float work left in setup, then try Maggie spans.
+
+### Landscape fast path, second round (2026-12-06)
+
+What the V4 profiles found, and what was done:
+- `FastLandscape::new` (the padded texture) was inside m2frame's timed loop; moved out (1.3 s once
+  per map).
+- Core's sorts swap through `memmove` calls under the GCC backend, even for `u64` (16% of a
+  frame): a radix sort instead, same order. The same lowering probably costs the sim (memcpy and
+  memmove were 11% of a battle tick): look at `ptr::swap` in rustc_codegen_gcc.
+- Float compare-and-branch costs ~15 cycles: vertices are projected once with clip codes built
+  from sign bits; triangles are culled with integer ANDs; corner sort and edge set-up in 16.16.
+- RGB565 output and texels (the V4 screen format); a pixel pair is one 32-bit store. Every pixel
+  is within one 565 step of the reference.
+
+| V4, 640x480 | Setup | Rows | Pixels | Frame |
+|---|---|---|---|---|
+| Wide | 24 ms | 12 ms | 86 ms | 122 ms |
+| Mid | 39 ms | 31 ms | 122 ms | 192 ms |
+| Close-up with horizon | 91 ms | 50 ms | 122 ms | 263 ms |
+
+The pixel loop is now instruction-bound (~28 instructions and ~55 cycles a pair: a multiply by
+the stride, three ALU-to-address bubbles, a multiply to build the pair), not memory-bound:
+halving the texture changed nothing.

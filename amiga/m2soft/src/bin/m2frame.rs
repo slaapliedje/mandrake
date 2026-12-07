@@ -42,6 +42,12 @@ fn run() -> Result<(), String> {
             }
             "--zbuffer" => order = DepthOrder::ZBuffer,
             "--fast" => fast = true,
+            "--skip-stage" => m2soft::fast::SKIP_STAGE.store(
+                args.next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--skip-stage needs 0, 1 or 2")?,
+                core::sync::atomic::Ordering::Relaxed,
+            ),
             "--debug" => {}
             "--repeat" => {
                 repeat = args
@@ -114,22 +120,36 @@ fn run() -> Result<(), String> {
         );
     }
     let mut frame = Frame::new(size.0, size.1);
-    let t1 = Instant::now();
-    let mut stats = Default::default();
+    let mut frame16 = m2soft::fast::Frame16::new(size.0, if fast { size.1 } else { 0 });
+    if fast {
+        frame = frame.without_depth();
+    }
+    let t_fast = Instant::now();
     let fl = fast.then(|| {
         m2soft::fast::FastLandscape::new(&land, mesh.cell_width.into(), mesh.cell_height.into())
     });
+    if fast {
+        println!("fast tables built in {} ms", t_fast.elapsed().as_millis());
+    }
+    let t1 = Instant::now();
+    let mut stats = Default::default();
     let mut scratch = m2soft::fast::Scratch::default();
     for _ in 0..repeat {
-        frame.clear();
         stats = match &fl {
-            Some(fl) => m2soft::fast::draw_landscape_fast(&land, fl, &vp, &mut scratch, &mut frame),
-            None => draw_landscape(&land, &vp, order, &mut frame),
+            Some(fl) => {
+                frame16.clear();
+                m2soft::fast::draw_landscape_fast(&land, fl, &vp, &mut scratch, &mut frame16)
+            }
+            None => {
+                frame.clear();
+                draw_landscape(&land, &vp, order, &mut frame)
+            }
         };
     }
     let ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(repeat);
     println!("{stats:?}; {ms:.2} ms a frame");
-    std::fs::write(&out, frame.ppm()).map_err(|e| format!("{out}: {e}"))
+    let ppm = if fast { frame16.ppm() } else { frame.ppm() };
+    std::fs::write(&out, ppm).map_err(|e| format!("{out}: {e}"))
 }
 
 fn main() -> ExitCode {

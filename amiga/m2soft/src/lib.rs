@@ -79,6 +79,12 @@ impl Frame {
         }
     }
 
+    /// Drop the depth buffer, for painter's-order drawing (nothing to clear each frame).
+    pub fn without_depth(mut self) -> Self {
+        self.depth = Vec::new();
+        self
+    }
+
     pub fn clear(&mut self) {
         self.pixels.fill(0);
         self.depth.fill(f32::INFINITY);
@@ -106,6 +112,10 @@ pub(crate) struct ClipVertex {
 pub struct Stats {
     pub triangles_in: u32,
     pub triangles_drawn: u32,
+    /// Fast path: triangles in tiles inside the frustum, and those left after the per-triangle
+    /// culling (sorted and set up).
+    pub triangles_tested: u32,
+    pub triangles_sorted: u32,
     pub pixels: u64,
 }
 
@@ -161,7 +171,10 @@ pub fn draw_landscape(
         if poly.len() < 3 {
             continue;
         }
-        let screen: Vec<[f32; 5]> = poly.iter().map(|c| to_screen(c, frame)).collect();
+        let screen: Vec<[f32; 5]> = poly
+            .iter()
+            .map(|c| to_screen(c, frame.width, frame.height))
+            .collect();
         // Front faces turn counter-clockwise in NDC (y up), so clockwise on screen (y down).
         let area = signed_area(&screen);
         if area >= 0.0 {
@@ -210,11 +223,11 @@ pub(crate) fn clip_near(v: &[ClipVertex; 3]) -> Vec<ClipVertex> {
 }
 
 /// Screen x, y (pixels, y down), depth z/w, u, v.
-pub(crate) fn to_screen(c: &ClipVertex, f: &Frame) -> [f32; 5] {
+pub(crate) fn to_screen(c: &ClipVertex, width: u32, height: u32) -> [f32; 5] {
     let inv = 1.0 / c.pos[3];
     [
-        (c.pos[0] * inv + 1.0) * 0.5 * f.width as f32,
-        (1.0 - c.pos[1] * inv) * 0.5 * f.height as f32,
+        (c.pos[0] * inv + 1.0) * 0.5 * width as f32,
+        (1.0 - c.pos[1] * inv) * 0.5 * height as f32,
         c.pos[2] * inv,
         c.uv[0],
         c.uv[1],
