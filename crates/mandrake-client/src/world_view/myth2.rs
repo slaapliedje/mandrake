@@ -14,7 +14,6 @@ use crate::minimap;
 use crate::object_history;
 use crate::object_sprites::{DrawnObject, MonsterDraw, ObjectKind};
 use crate::projfx_log::ProjfxLog;
-use crate::scenery::SceneryObject;
 use crate::sprite_manager::ClientSpriteManager;
 use crate::unit_anim;
 use crate::unit_billboards;
@@ -628,24 +627,7 @@ pub(crate) fn scenery_view(
     })
 }
 
-pub(crate) fn scenery_object(
-    s: &mandrake_sim::engine_rng::EngineScenery,
-    flags: &mandrake_sim::flags::FlagData,
-) -> SceneryObject {
-    SceneryObject {
-        flag_team: (s.object.kind == mandrake_sim::flags::OBJECT_KIND_FLAG)
-            .then(|| flags.flag(s.object.owner))
-            .flatten()
-            .map(|f| f.team),
-        scale: s.object.scale.clamp(0, i32::from(u16::MAX)) as u16,
-        frame: s.object.frame.max(0) as usize,
-        view: usize::from(s.object.view),
-        tick: s.object.tick,
-        permutation: s.object.permutation,
-        sequence: s.object.sequence,
-        kind: s.object.kind,
-    }
-}
+pub(crate) use mandrake_sprites::scenery::scenery_object;
 
 pub(crate) fn minimap_start(sim: &Simulation) -> Option<MinimapStart> {
     let world = &sim.engine;

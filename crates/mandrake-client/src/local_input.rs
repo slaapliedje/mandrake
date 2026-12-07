@@ -1,6 +1,6 @@
-use mandrake_sim::engine_rng::{EngineWorld, MoveClick, Unmodelled};
+use mandrake_sim::Simulation;
+use mandrake_sim::engine_rng::EngineWorld;
 use mandrake_sim::map_actions::InputAction as EngineAction;
-use mandrake_sim::{LocalMovement, Simulation};
 
 use crate::controls::MythKey;
 use crate::selection_input::{ActionFlags, InputAction};
@@ -29,21 +29,6 @@ pub fn sniff_polled_action(
 ) -> Option<InputAction> {
     sim.local_input_action(&engine_action(action.flags, actions))
         .then_some(action)
-}
-
-pub fn ground_move_click(
-    sim: &mut Simulation,
-    selection: &[u32],
-    point: (i32, i32),
-    facing: Option<u16>,
-    add_waypoint: bool,
-) -> Result<Option<LocalMovement>, Unmodelled> {
-    sim.local_move_click(
-        selection,
-        MoveClick::Ground(point.0, point.1),
-        facing,
-        add_waypoint,
-    )
 }
 
 pub const PRESET_COUNT: usize = 16;

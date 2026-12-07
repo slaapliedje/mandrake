@@ -10,7 +10,6 @@ use crate::media;
 use crate::minimap::{BlipMonster, BlipRules, VisibilityMonster};
 use crate::object_sprites::DrawnObject;
 use crate::render_passes::PassRule;
-use crate::scenery::SceneryObject;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClientRules {
@@ -253,9 +252,4 @@ pub struct MinimapStart {
     pub view: MinimapView,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ViewScenery {
-    pub marker: usize,
-    pub deleted: bool,
-    pub object: SceneryObject,
-}
+pub use mandrake_sprites::scenery::ViewScenery;

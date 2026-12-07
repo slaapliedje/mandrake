@@ -15,4 +15,5 @@ mandrake-rec.workspace = true
 mandrake-sim.workspace = true
 mandrake-view.workspace = true
 tracing.workspace = true
+anyhow.workspace = true
 image.workspace = true

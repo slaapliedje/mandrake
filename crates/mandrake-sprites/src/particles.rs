@@ -131,7 +131,7 @@ fn target_count(count: i16, intensity: u16) -> i16 {
     ((i32::from(count) * i32::from(intensity)) >> 16) as i16
 }
 
-pub(crate) fn ambient_volume(active: i16, count: i16) -> i16 {
+pub fn ambient_volume(active: i16, count: i16) -> i16 {
     if count == 0 {
         return 0;
     }
@@ -410,7 +410,7 @@ impl ParticleField {
     }
 
     #[cfg(test)]
-    pub(crate) fn active(&self) -> i16 {
+    pub fn active(&self) -> i16 {
         self.active
     }
 }
