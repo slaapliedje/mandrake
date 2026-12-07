@@ -426,13 +426,7 @@ pub struct ScenerySprite {
     pub flip_x: bool,
 }
 
-pub fn camera_relative_angle(object: (i32, i32), facing: u16, camera: (i32, i32)) -> u16 {
-    mandrake_math::engine::arctangent(
-        camera.0.wrapping_sub(object.0),
-        camera.1.wrapping_sub(object.1),
-    )
-    .wrapping_sub(facing)
-}
+pub use mandrake_sprites::views::camera_relative_angle;
 
 pub fn engine_ground_point(mesh: &MeshTag, render_xz: [f32; 2]) -> (i32, i32) {
     engine_ground_point_in(mesh.cell_width, mesh.cell_height, render_xz)

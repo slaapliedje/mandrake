@@ -3,10 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use mandrake_common::FourCC;
 use mandrake_sim::flight::Stain;
 use mandrake_tag::collection::INSTANCE_FLAG_VELOCITY_ALIGNED;
-use mandrake_tag::{
-    CollectionTag, ProjectileDefinition, ProjectileGroupDefinition, TagArchive,
-    view_for_relative_angle,
-};
+use mandrake_tag::{CollectionTag, ProjectileDefinition, ProjectileGroupDefinition, TagArchive};
 use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::landscape::StainBitmap;
 use mandrake_view::projectile::{fade_ratio, transfer_transparency};
@@ -17,8 +14,6 @@ use crate::object_sprites::{DrawnObject, object_instances};
 use crate::sprite_manager::{ClientSpriteManager, SpriteAtlasBuilder, sequence_frame_visuals_into};
 use crate::unit_anim::SequenceVisual;
 use mandrake_tag::MarkerEntry;
-
-pub const SEQUENCE_FLAG_STORED_VIEW: u32 = 4;
 
 const MAX_DEPTH: usize = 4;
 
@@ -341,21 +336,7 @@ pub(crate) fn load_corpse_sprites(
     sprites
 }
 
-pub fn object_view(
-    sequence: &SequenceVisual,
-    stored_view: u8,
-    relative: u16,
-    mirrored: bool,
-) -> (usize, bool) {
-    let seq = &sequence.sequence;
-    let nv = usize::from(seq.num_views).max(1);
-    let view = if seq.flags & SEQUENCE_FLAG_STORED_VIEW != 0 {
-        usize::from(stored_view) % nv
-    } else {
-        view_for_relative_angle(relative, nv, mirrored)
-    };
-    seq.resolve_view(view)
-}
+pub use mandrake_sprites::views::object_view;
 
 pub struct ProjectileFrame<'a> {
     pub sprite_mgr: &'a ClientSpriteManager,
@@ -419,6 +400,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "slow-tests")]
     use mandrake_sim::{CombatEvent, Simulation};
+    use mandrake_sprites::views::SEQUENCE_FLAG_STORED_VIEW;
     use mandrake_tag::CollectionSequence;
 
     fn visual(flags: u32, views: u16) -> SequenceVisual {

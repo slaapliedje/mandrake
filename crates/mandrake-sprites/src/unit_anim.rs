@@ -11,10 +11,50 @@ use mandrake_tag::{
 };
 use tracing::{info, warn};
 
-use crate::world_view::UnitPose;
-
-use crate::minimap;
 use crate::object_history::{MYTH2_STRIDE_JUMP, ObjectMotion, Stride, shows_history_shape};
+use crate::visibility;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitObject {
+    pub scale: u16,
+    pub vitality: i16,
+    pub permutation: i16,
+}
+
+pub trait UnitPose {
+    fn id(&self) -> u32;
+    fn position(&self) -> [f32; 3];
+    fn engine_facing(&self) -> u16;
+    fn state_slot(&self) -> MonsterSequenceSlot;
+    fn object(&self) -> Option<UnitObject>;
+}
+
+// Here rather than in the client: the orphan rule wants the trait's crate or the type's.
+impl UnitPose for mandrake_sim::UnitEntity {
+    fn id(&self) -> u32 {
+        self.id
+    }
+    fn position(&self) -> [f32; 3] {
+        [
+            self.position.x.to_f32(),
+            self.position.y.to_f32(),
+            self.position.z.to_f32(),
+        ]
+    }
+    fn engine_facing(&self) -> u16 {
+        client_facing_to_engine(self.facing)
+    }
+    fn state_slot(&self) -> MonsterSequenceSlot {
+        slot_for_state(self.state)
+    }
+    fn object(&self) -> Option<UnitObject> {
+        self.engine_object.map(|o| UnitObject {
+            scale: o.scale,
+            vitality: o.vitality,
+            permutation: o.permutation,
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewSprite {
@@ -88,7 +128,7 @@ pub fn select_view(
     relative: u16,
     mirrored: bool,
 ) -> Option<(&ViewSprite, bool)> {
-    let (stored, flip) = crate::corpse::object_view(visual, stored_view, relative, mirrored);
+    let (stored, flip) = crate::views::object_view(visual, stored_view, relative, mirrored);
     let frame = visual.frames.get(frame % visual.frames.len().max(1))?;
     frame
         .views
@@ -157,8 +197,8 @@ impl Clone for EngineIdleModel {
 }
 
 struct DrawVisibility {
-    buffers: minimap::Visibility,
-    before_tick: Vec<minimap::VisibilityMonster>,
+    buffers: visibility::Visibility,
+    before_tick: Vec<visibility::VisibilityMonster>,
 }
 
 impl std::fmt::Debug for EngineIdleModel {
@@ -174,11 +214,11 @@ impl std::fmt::Debug for EngineIdleModel {
 impl EngineIdleModel {
     pub fn new(sim: &Simulation) -> Option<Self> {
         let world = &sim.engine;
-        let seers = crate::world_view::myth2::visibility_monsters(world);
-        let mut buffers = minimap::Visibility::new(world.mesh_cells.0, world.mesh_cells.1);
+        let seers = crate::visibility::visibility_monsters(world);
+        let mut buffers = visibility::Visibility::new(world.mesh_cells.0, world.mesh_cells.1);
         buffers.build_initial(
             &seers,
-            crate::world_view::myth2::local_team(world),
+            crate::visibility::local_team(world),
             world.game_options,
         );
         let visible = std::sync::Arc::new(buffers.visible.clone());
@@ -231,13 +271,13 @@ impl EngineIdleModel {
         state.buffers.update(
             time,
             &state.before_tick,
-            crate::world_view::myth2::local_team(world),
+            crate::visibility::local_team(world),
             world.game_options,
         );
         if time & 0x3f == 0 {
             self.visible = std::sync::Arc::new(state.buffers.visible.clone());
         }
-        state.before_tick = crate::world_view::myth2::visibility_monsters(world);
+        state.before_tick = crate::visibility::visibility_monsters(world);
     }
 
     pub fn object_visibility(
@@ -245,13 +285,19 @@ impl EngineIdleModel {
         flags: u32,
         kind: u8,
         (x, y): (i32, i32),
-    ) -> minimap::ObjectVisibility {
-        let bits = minimap::visible_cell_bits(&self.visible, self.mesh_cells, x >> 9, y >> 9);
-        minimap::local_object_visibility(flags, kind, bits, self.game_type, self.gameplay_version)
+    ) -> visibility::ObjectVisibility {
+        let bits = visibility::visible_cell_bits(&self.visible, self.mesh_cells, x >> 9, y >> 9);
+        visibility::local_object_visibility(
+            flags,
+            kind,
+            bits,
+            self.game_type,
+            self.gameplay_version,
+        )
     }
 
     pub fn cell_bits(&self, x: i32, y: i32) -> u32 {
-        minimap::visible_cell_bits(&self.visible, self.mesh_cells, x >> 9, y >> 9) & 3
+        visibility::visible_cell_bits(&self.visible, self.mesh_cells, x >> 9, y >> 9) & 3
     }
 
     fn read_shapes(&mut self, sim: &Simulation) {
@@ -422,7 +468,7 @@ impl UnitMotions {
     }
 }
 
-pub(crate) fn client_facing_to_engine(facing: Angle512) -> u16 {
+pub fn client_facing_to_engine(facing: Angle512) -> u16 {
     ((256 - i32::from(facing.to_raw())).rem_euclid(512) as u16) << 7
 }
 
@@ -492,7 +538,7 @@ pub struct DrawnUnit {
     pub flags: u32,
     pub mirrored: bool,
     pub bob_height: i32,
-    pub visibility: Option<minimap::ObjectVisibility>,
+    pub visibility: Option<visibility::ObjectVisibility>,
     pub hidden: bool,
     pub bounds_sequences: (Option<usize>, Option<usize>, i32),
 }
@@ -763,7 +809,7 @@ impl UnitAnimator {
 
     pub fn relative_angle(&self, unit: &(impl UnitPose + ?Sized), camera_eye: [f32; 3]) -> u16 {
         let [x, y, _] = self.drawn_world(unit);
-        crate::scenery::camera_relative_angle(
+        crate::views::camera_relative_angle(
             (x, y),
             self.drawn_facing(unit),
             self.camera_ground_point(camera_eye),
@@ -1042,7 +1088,7 @@ impl UnitAnimator {
         }
     }
 
-    pub(crate) fn engine_model(&self) -> Option<&EngineIdleModel> {
+    pub fn engine_model(&self) -> Option<&EngineIdleModel> {
         self.engine.as_ref()
     }
 
@@ -1056,7 +1102,7 @@ impl UnitAnimator {
         no_shape || self.visibility(id).is_some_and(|v| !v.drawn)
     }
 
-    pub fn visibility(&self, id: u32) -> Option<minimap::ObjectVisibility> {
+    pub fn visibility(&self, id: u32) -> Option<visibility::ObjectVisibility> {
         let engine = self.engine.as_ref()?;
         let unit = engine.unit(id)?;
         let at = self.live.units.get(&id)?.world;
@@ -1069,7 +1115,7 @@ impl UnitAnimator {
         flags: u32,
         kind: u8,
         at: (i32, i32),
-    ) -> Option<minimap::ObjectVisibility> {
+    ) -> Option<visibility::ObjectVisibility> {
         let engine = self.engine.as_ref()?;
         Some(engine.object_visibility(flags, kind, at))
     }

@@ -178,20 +178,7 @@ impl Default for ViewGame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnitObject {
-    pub scale: u16,
-    pub vitality: i16,
-    pub permutation: i16,
-}
-
-pub trait UnitPose {
-    fn id(&self) -> u32;
-    fn position(&self) -> [f32; 3];
-    fn engine_facing(&self) -> u16;
-    fn state_slot(&self) -> MonsterSequenceSlot;
-    fn object(&self) -> Option<UnitObject>;
-}
+pub use mandrake_sprites::unit_anim::{UnitObject, UnitPose};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewUnit {

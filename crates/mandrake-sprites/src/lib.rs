@@ -5,4 +5,8 @@ pub mod drawn;
 pub mod media;
 pub mod object_bounds;
 pub mod object_history;
+pub mod shadowgen;
 pub mod team_colours;
+pub mod unit_anim;
+pub mod views;
+pub mod visibility;

@@ -1,12 +1,10 @@
 use mandrake_math::Fixed16;
 use mandrake_sim::{CombatEvent, Simulation, UnitEntity};
-use mandrake_tag::MonsterSequenceSlot;
 
 use std::collections::HashMap;
 
 use super::{
-    MinimapStart, MinimapView, UnitObject, UnitPose, ViewGame, ViewMonster, ViewScenery, ViewUnit,
-    WorldView,
+    MinimapStart, MinimapView, UnitPose, ViewGame, ViewMonster, ViewScenery, ViewUnit, WorldView,
 };
 use crate::corpse::LandscapeEdit;
 use crate::interface_state;
@@ -610,32 +608,6 @@ pub(crate) fn unit_object(
     })
 }
 
-impl UnitPose for UnitEntity {
-    fn id(&self) -> u32 {
-        self.id
-    }
-    fn position(&self) -> [f32; 3] {
-        [
-            self.position.x.to_f32(),
-            self.position.y.to_f32(),
-            self.position.z.to_f32(),
-        ]
-    }
-    fn engine_facing(&self) -> u16 {
-        unit_anim::client_facing_to_engine(self.facing)
-    }
-    fn state_slot(&self) -> MonsterSequenceSlot {
-        unit_anim::slot_for_state(self.state)
-    }
-    fn object(&self) -> Option<UnitObject> {
-        self.engine_object.map(|o| UnitObject {
-            scale: o.scale,
-            vitality: o.vitality,
-            permutation: o.permutation,
-        })
-    }
-}
-
 pub(crate) fn minimap_view(sim: &Simulation) -> Option<MinimapView> {
     let world = &sim.engine;
     Some(MinimapView {
@@ -725,33 +697,7 @@ pub(crate) fn team_blip_colors(players: &mandrake_sim::players::Players) -> Vec<
     minimap::team_blip_colors(&claimed)
 }
 
-pub fn visibility_monsters(
-    world: &mandrake_sim::engine_rng::EngineWorld,
-) -> Vec<minimap::VisibilityMonster> {
-    world
-        .monsters
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let def = world.monster_definitions.get(m.definition);
-            minimap::VisibilityMonster {
-                used: m.identifier != 0,
-                flag_8_2: m.flags_8 & 2 != 0,
-                flag_7_40: m.flags & 0x4000_0000 != 0,
-                class: def.map_or(0, |d| d.field_1b6),
-                stencil: def.map_or(-1, |d| d.ai.word(0x1f0)),
-                marker_flag_8: world.combat(i).marker_flags & 8 != 0,
-                team: m.team,
-                object_flag_80: m.object.flags & 0x80 != 0,
-                position: m.position,
-            }
-        })
-        .collect()
-}
-
-pub fn local_team(world: &mandrake_sim::engine_rng::EngineWorld) -> i16 {
-    world.local_team()
-}
+pub use mandrake_sprites::visibility::{local_team, visibility_monsters};
 
 pub fn solo_replay(world: &mandrake_sim::engine_rng::EngineWorld) -> bool {
     world.replay.is_some_and(|r| r.solo)

@@ -187,8 +187,10 @@ sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth
 that the wgpu client and the Apollo V4 port (`amiga/`) share. It depends on the sim, which
 `mandrake-view` must not. It is being filled from `mandrake-client` in stages (see
 `amiga/PLAN.md`); so far it holds water and media behaviour for sprites (`media`) and team colours
-(`team_colours`), the drawn-object data (`drawn`), interpolation between ticks (`object_history`)
-and sequence bounds (`object_bounds`). The client re-exports its modules under their old paths.
+(`team_colours`), the drawn-object data (`drawn`), interpolation between ticks (`object_history`),
+sequence bounds (`object_bounds`), unit animation (`unit_anim`), sprite shadows (`shadowgen`), view
+choice (`views`) and team visibility with the minimap's blips (`visibility`). The client re-exports
+its modules under their old paths.
 
 **mandrake-render**: the wgpu renderer.
 - Renderers: `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `OverlayRenderer`, `FireShading`

@@ -72,7 +72,9 @@ mod sprite_interp;
 mod sprite_interp_gen;
 mod sprite_log;
 // Moved to mandrake-sprites (shared with the Apollo V4 port); the paths stay `crate::...`.
-pub(crate) use mandrake_sprites::{media, object_bounds, object_history, team_colours};
+pub(crate) use mandrake_sprites::{
+    media, object_bounds, object_history, shadowgen, team_colours, unit_anim,
+};
 mod sprite_manager;
 mod start_camera;
 mod startup;
@@ -124,9 +126,7 @@ mod screenshot;
 mod selection_input;
 mod selection_rules;
 mod settings;
-mod shadowgen;
 mod ui_scale;
-mod unit_anim;
 mod unit_info;
 mod video_capture;
 mod win_hdr;
