@@ -414,3 +414,24 @@ forward is hand-scheduled assembly (the vertex kernel's approach), or fewer tria
   This is also why V4 frames differ from PC frames by a few levels. It matters to anything that
   needs float results to be reproducible across builds or machines: the sim is integer-only, so
   films and network games are not affected.
+
+### Triangle set-up in assembly (2026-12-07)
+
+`m2soft_tri_setup` (68080 assembly in fast.rs) replaces the set-up for guarded triangles on the
+Maggie path: texture gradients (one divide, then four products), corner sort in integer
+registers during the divide, the three edges (three divides), texture steps and row starts, and
+both halves' row state for `m2soft_mag_rows`. `tri_setup_ref` is the Rust version and the PC's;
+`tritest` compares them. Differences by design: one edge formula, the row start as
+au + gu (xa - ax) + gv (ys - ay) (no cancellation), extended precision throughout.
+
+Checked: statuses and edges agree on 20,000 random triangles (in volamos and on the V4); against
+an exact plane the kernel's texture error at a triangle's centre is at most 0.002 texel (the
+single-precision Rust: 0.21 in volamos, 0.007 on the V4). PC pictures unchanged (the PC uses the
+Rust); V4 frames differ from the previous V4 frames in under 500 pixels by at most 9 levels.
+
+| V4 | Rust | Assembly |
+|---|---|---|
+| Set-up per triangle (tritest) | 10.6 us | 6.0 us |
+| Wide frame | 36.8 ms | 32.6 ms |
+| Mid frame | 67.8 ms | 56.4 ms |
+| Close-up frame | 139.5 ms | 117.5 ms |

@@ -658,6 +658,50 @@ pub fn draw_landscape_fast(
             if neg(area) == 0 {
                 continue;
             }
+            if let Some(m) = mag {
+                let mt = m.land.tri(ti);
+                let tin = TriIn {
+                    c: [
+                        [p[0], p[1], p[3], p[4]],
+                        [q[0], q[1], q[3], q[4]],
+                        [r[0], r[1], r[3], r[4]],
+                    ],
+                };
+                let ctx = TriCtx {
+                    tex_w: fast.tex_w as f32,
+                    tex_h: fast.tex_h as f32,
+                    w: frame.width as i32,
+                    h: frame.height as i32,
+                    base: frame.pixels_mut().as_mut_ptr(),
+                    u_origin: mt.u_origin,
+                    v_origin: mt.v_origin,
+                };
+                let mut out = TriOut::default();
+                tri_setup(&tin, &ctx, &mut out);
+                match out.status {
+                    -2 => continue,
+                    -1 => {
+                        let Some(uv) = UvGrad::new(fast, &p, &q, &r) else {
+                            continue;
+                        };
+                        stats.triangles_drawn += 1;
+                        if skip < 2 {
+                            stats.pixels += fill(fast, frame, &uv, &[p, q, r]);
+                        }
+                    }
+                    halves => {
+                        stats.triangles_drawn += 1;
+                        if skip < 1 {
+                            m.triangle(&mt, out.dudx, out.dvdx);
+                            for h in &mut out.h[..halves as usize] {
+                                // SAFETY: tri_setup keeps the rows inside the frame.
+                                stats.pixels += u64::from(unsafe { mag_rows(m, &mt, h) });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(uv) = UvGrad::new(fast, &p, &q, &r) else {
                 continue;
             };
@@ -722,6 +766,10 @@ struct UvGrad {
 
 impl UvGrad {
     fn new(f: &FastLandscape, a: &[f32; 5], b: &[f32; 5], c: &[f32; 5]) -> Option<Self> {
+        Self::with_size(f.tex_w as f32, f.tex_h as f32, a, b, c)
+    }
+
+    fn with_size(tw: f32, th: f32, a: &[f32; 5], b: &[f32; 5], c: &[f32; 5]) -> Option<Self> {
         let (e1x, e1y, e2x, e2y) = (b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]);
         let det = e1x * e2y - e2x * e1y;
         if det.abs() < 1e-12 {
@@ -733,8 +781,8 @@ impl UvGrad {
             let dy = (d2 * e1x - d1 * e2x) / det;
             (fa * scale - dx * a[0] - dy * a[1], dx, dy)
         };
-        let (u0, dudx, dudy) = plane(a[3], b[3], c[3], f.tex_w as f32);
-        let (v0, dvdx, dvdy) = plane(a[4], b[4], c[4], f.tex_h as f32);
+        let (u0, dudx, dudy) = plane(a[3], b[3], c[3], tw);
+        let (v0, dvdx, dvdy) = plane(a[4], b[4], c[4], th);
         Some(Self {
             u0,
             dudx,
@@ -1039,9 +1087,732 @@ fn fill_fixed(
     Some(n)
 }
 
-/// The state of `mag_rows`, shared with its assembly version: keep the field order.
+/// A guarded triangle for `tri_setup`: x, y, u, v (u, v 0..1) for each corner, in the mesh's
+/// order. Shared with `c/tri_setup.c`.
 #[repr(C)]
-struct MagRows {
+pub struct TriIn {
+    pub c: [[f32; 4]; 3],
+}
+
+/// The frame and texture for `tri_setup`. Shared with `c/tri_setup.c`.
+#[repr(C)]
+pub struct TriCtx {
+    pub tex_w: f32,
+    pub tex_h: f32,
+    pub w: i32,
+    pub h: i32,
+    pub base: *mut u16,
+    pub u_origin: i32,
+    pub v_origin: i32,
+}
+
+/// What `tri_setup` produced: status -2 (degenerate: skip), -1 (texture gradient too steep: the
+/// float `fill` draws it) or the number of halves in `h`, with the texture steps for Maggie.
+#[repr(C)]
+pub struct TriOut {
+    pub status: i32,
+    pub dudx: i32,
+    pub dvdx: i32,
+    pub h: [MagRows; 2],
+}
+
+impl Default for TriOut {
+    fn default() -> Self {
+        let rows = MagRows {
+            dxl: 0,
+            dxr: 0,
+            dudy: 0,
+            dvdy: 0,
+            row_bytes: 0,
+            row_end: core::ptr::null_mut(),
+            w: 0,
+            xl: 0,
+            xr: 0,
+            ur: 0,
+            vr: 0,
+            dudx: 0,
+            dvdx: 0,
+            row: core::ptr::null_mut(),
+        };
+        Self {
+            status: 0,
+            dudx: 0,
+            dvdx: 0,
+            h: [rows, rows],
+        }
+    }
+}
+
+/// The Maggie path's set-up of a guarded triangle (corners inside the guard band, any winding):
+/// `UvGrad::new` and `fill_fixed` up to its row loops, giving the row state of each half. The
+/// reference for the C kernel; the 68k uses the kernel.
+pub fn tri_setup_ref(t: &TriIn, k: &TriCtx, o: &mut TriOut) {
+    let corner = |i: usize| [t.c[i][0], t.c[i][1], 0.0, t.c[i][2], t.c[i][3]];
+    let (a, b, c) = (corner(0), corner(1), corner(2));
+    let Some(uv) = UvGrad::with_size(k.tex_w, k.tex_h, &a, &b, &c) else {
+        o.status = -2;
+        return;
+    };
+    if !(uv.dudx.abs() < MAX_GRAD
+        && uv.dudy.abs() < MAX_GRAD
+        && uv.dvdx.abs() < MAX_GRAD
+        && uv.dvdy.abs() < MAX_GRAD)
+    {
+        o.status = -1;
+        return;
+    }
+    let cr = |i: usize| (t.c[i][0], t.c[i][1], fx(t.c[i][1]));
+    let ((mut x0, mut y0, mut v0), (mut x1, mut y1, mut v1), (mut x2, mut y2, mut v2)) =
+        (cr(0), cr(1), cr(2));
+    if v1 < v0 {
+        (x0, y0, v0, x1, y1, v1) = (x1, y1, v1, x0, y0, v0);
+    }
+    if v2 < v1 {
+        (x1, y1, v1, x2, y2, v2) = (x2, y2, v2, x1, y1, v1);
+    }
+    if v1 < v0 {
+        (x0, y0, v0, x1, y1, v1) = (x1, y1, v1, x0, y0, v0);
+    }
+    let row = |y16: i32| (y16 + 0x7fff) >> 16;
+    let y_start = row(v0).max(0);
+    let y_end = row(v2).min(k.h);
+    o.status = 0;
+    if y_start >= y_end || v2 <= v0 {
+        return;
+    }
+    let long_left = neg((x2 - x0) * (y1 - y0) - (x1 - x0) * (y2 - y0)) != 0;
+    let long = Edge::new(x0, y0, x2, y2, v2 - v0, y_start);
+    let mid = row(v1).clamp(y_start, y_end);
+    let xa = x0 as i32;
+    let u_row = fx(uv.u0 + uv.dudx * xa as f32 + uv.dudy * y_start as f32);
+    let v_row = fx(uv.v0 + uv.dvdx * xa as f32 + uv.dvdy * y_start as f32);
+    let step = |g: f32| {
+        fx(g + if g < 0.0 {
+            -0.5 / 65536.0
+        } else {
+            0.5 / 65536.0
+        })
+    };
+    let (dudx, dudy, dvdx, dvdy) = (step(uv.dudx), step(uv.dudy), step(uv.dvdx), step(uv.dvdy));
+    o.dudx = dudx;
+    o.dvdx = dvdx;
+    let fold_u = dudx.wrapping_mul(xa).wrapping_add(k.u_origin);
+    let fold_v = dvdx.wrapping_mul(xa).wrapping_add(k.v_origin);
+    let mut n = 0;
+    for half in 0..2 {
+        let (from, end, sh) = if half == 0 {
+            if mid == y_start {
+                continue;
+            }
+            (y_start, mid, Edge::new(x0, y0, x1, y1, v1 - v0, y_start))
+        } else {
+            if mid == y_end {
+                break;
+            }
+            (mid, y_end, Edge::new(x1, y1, x2, y2, v2 - v1, mid))
+        };
+        let rows = from - y_start;
+        let lg = Edge {
+            x: long.x.wrapping_add(long.dx.wrapping_mul(rows)),
+            dx: long.dx,
+        };
+        let (l, r) = if long_left { (&lg, &sh) } else { (&sh, &lg) };
+        o.h[n] = MagRows {
+            dxl: l.dx,
+            dxr: r.dx,
+            dudy,
+            dvdy,
+            row_bytes: k.w * 2,
+            row_end: k.base.wrapping_add((end * k.w) as usize),
+            w: k.w,
+            xl: l.x,
+            xr: r.x,
+            ur: u_row
+                .wrapping_add(dudy.wrapping_mul(rows))
+                .wrapping_sub(fold_u),
+            vr: v_row
+                .wrapping_add(dvdy.wrapping_mul(rows))
+                .wrapping_sub(fold_v),
+            dudx,
+            dvdx,
+            row: k.base.wrapping_add((from * k.w) as usize),
+        };
+        n += 1;
+    }
+    o.status = n as i32;
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_tri_setup(t: *const TriIn, k: *const TriCtx, o: *mut TriOut);
+}
+
+/// The set-up used for drawing: `m2soft_tri_setup` (68080 assembly) on the 68k, the Rust
+/// reference elsewhere.
+#[cfg(target_arch = "m68k")]
+pub fn tri_setup_kernel(t: &TriIn, k: &TriCtx, o: &mut TriOut) {
+    // SAFETY: plain data in and out; the kernel only writes `o`.
+    unsafe { m2soft_tri_setup(t, k, o) }
+}
+
+#[cfg(not(target_arch = "m68k"))]
+pub use tri_setup_ref as tri_setup_kernel;
+
+// The triangle set-up of `tri_setup_ref` for the 68080. Differences from the Rust (all within
+// the self-test's tolerances): one edge formula, s = dx / dy and x = xa + s (rc - ya), for both of
+// the Rust's cases; the row-start texture position as au + gu (xa - ax) + gv (ys - ay) (no
+// cancellation); steps rounded as trunc(g 65536 +- 0.5); extended precision between the values
+// the Rust also keeps as f32 (stored here as single). Float tests are on the bits.
+// Arguments on the stack: t, k, o. a0 t, a1 k, a2 o, a6 the scratch area (offsets below);
+// d1-d3 the corners' 16.16 heights, sorted with a3-a5 pointing at the corners; d4 first row,
+// d5 end row, d6 middle row, d7 sign bit set when the long edge is on the left.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_tri_setup",
+    "m2soft_tri_setup:",
+    "    fmovem.x %fp2-%fp7,-(%sp)",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    lea -104(%sp),%sp",
+    "    move.l %sp,%a6",
+    "    move.l 224(%sp),%a0",
+    "    move.l 228(%sp),%a1",
+    "    move.l 232(%sp),%a2",
+    // corner heights in 16.16, truncated
+    "    fmove.s 4(%a0),%fp0",
+    "    fmove.s 20(%a0),%fp1",
+    "    fmove.s 36(%a0),%fp2",
+    "    fmul.s #0x47800000,%fp0",
+    "    fmul.s #0x47800000,%fp1",
+    "    fmul.s #0x47800000,%fp2",
+    "    fintrz.x %fp0,%fp0",
+    "    fintrz.x %fp1,%fp1",
+    "    fintrz.x %fp2,%fp2",
+    "    fmove.l %fp0,%d1",
+    "    fmove.l %fp1,%d2",
+    "    fmove.l %fp2,%d3",
+    // the plane's edges (fp2-fp5: e1x e1y e2x e2y) and the texture differences (scratch 16-28)
+    "    fmove.s (%a0),%fp0",
+    "    fmove.s 4(%a0),%fp1",
+    "    fmove.s 16(%a0),%fp2",
+    "    fmove.s 20(%a0),%fp3",
+    "    fmove.s 32(%a0),%fp4",
+    "    fmove.s 36(%a0),%fp5",
+    "    fmove.s 8(%a0),%fp6",
+    "    fmove.s 24(%a0),%fp7",
+    "    fsub.x %fp0,%fp2",
+    "    fsub.x %fp1,%fp3",
+    "    fsub.x %fp0,%fp4",
+    "    fsub.x %fp1,%fp5",
+    "    fsub.x %fp6,%fp7",
+    "    fmove.s 40(%a0),%fp0",
+    "    fmove.s 12(%a0),%fp1",
+    "    fsub.x %fp6,%fp0",
+    "    fmove.s 28(%a0),%fp6",
+    "    fsub.x %fp1,%fp6",
+    "    fneg.x %fp1",
+    "    fadd.s 44(%a0),%fp1",
+    "    fmul.s (%a1),%fp7",
+    "    fmul.s (%a1),%fp0",
+    "    fmul.s 4(%a1),%fp6",
+    "    fmul.s 4(%a1),%fp1",
+    "    fmove.s %fp7,16(%a6)",
+    "    fmove.s %fp0,20(%a6)",
+    "    fmove.s %fp6,24(%a6)",
+    "    fmove.s %fp1,28(%a6)",
+    // det = e1x e2y - e2x e1y; tiny: degenerate
+    "    fmove.x %fp2,%fp0",
+    "    fmul.x %fp5,%fp0",
+    "    fmove.x %fp4,%fp1",
+    "    fmul.x %fp3,%fp1",
+    "    fsub.x %fp1,%fp0",
+    "    fmove.s %fp0,%d0",
+    "    and.l #0x7fffffff,%d0",
+    "    cmp.l #0x2b8cbccc,%d0",
+    "    bcs.w 90f",
+    "    fmove.l #1,%fp1",
+    "    fdiv.x %fp0,%fp1",
+    // while it divides: sort the corners by height (ties kept), rows
+    "    move.l %a0,%a3",
+    "    lea 16(%a0),%a4",
+    "    lea 32(%a0),%a5",
+    "    cmp.l %d1,%d2",
+    "    bge.s 1f",
+    "    exg %d1,%d2",
+    "    exg %a3,%a4",
+    "1:  cmp.l %d2,%d3",
+    "    bge.s 2f",
+    "    exg %d2,%d3",
+    "    exg %a4,%a5",
+    "2:  cmp.l %d1,%d2",
+    "    bge.s 3f",
+    "    exg %d1,%d2",
+    "    exg %a3,%a4",
+    "3:  move.l %d1,%d4",
+    "    add.l #0x7fff,%d4",
+    "    swap %d4",
+    "    ext.l %d4",
+    "    bpl.s 4f",
+    "    moveq #0,%d4",
+    "4:  move.l %d3,%d5",
+    "    add.l #0x7fff,%d5",
+    "    swap %d5",
+    "    ext.l %d5",
+    "    cmp.l 12(%a1),%d5",
+    "    ble.s 5f",
+    "    move.l 12(%a1),%d5",
+    "5:  move.l %d2,%d6",
+    "    add.l #0x7fff,%d6",
+    "    swap %d6",
+    "    ext.l %d6",
+    "    cmp.l %d4,%d6",
+    "    bge.s 6f",
+    "    move.l %d4,%d6",
+    "6:  cmp.l %d5,%d6",
+    "    ble.s 7f",
+    "    move.l %d5,%d6",
+    // gradients: A..D = (e2y, e1y, e1x, e2x) / det; gu = (du1 A - du2 B, du2 C - du1 D)
+    "7:  fmul.x %fp1,%fp2",
+    "    fmul.x %fp1,%fp3",
+    "    fmul.x %fp1,%fp4",
+    "    fmul.x %fp1,%fp5",
+    "    fmove.s 16(%a6),%fp0",
+    "    fmul.x %fp5,%fp0",
+    "    fmove.s 20(%a6),%fp1",
+    "    fmul.x %fp3,%fp1",
+    "    fmove.s 20(%a6),%fp6",
+    "    fmul.x %fp2,%fp6",
+    "    fmove.s 16(%a6),%fp7",
+    "    fmul.x %fp4,%fp7",
+    "    fsub.x %fp1,%fp0",
+    "    fsub.x %fp7,%fp6",
+    "    fmove.s 24(%a6),%fp1",
+    "    fmul.x %fp5,%fp1",
+    "    fmove.s 28(%a6),%fp7",
+    "    fmul.x %fp3,%fp7",
+    "    fmove.s %fp0,(%a6)",
+    "    fmove.s %fp6,4(%a6)",
+    "    fmove.s 28(%a6),%fp0",
+    "    fmul.x %fp2,%fp0",
+    "    fmove.s 24(%a6),%fp6",
+    "    fmul.x %fp4,%fp6",
+    "    fsub.x %fp7,%fp1",
+    "    fsub.x %fp6,%fp0",
+    "    fmove.s %fp1,8(%a6)",
+    "    fmove.s %fp0,12(%a6)",
+    // any gradient of 1024 texels a pixel or more (or NaN): the float fill draws it
+    "    move.l #0x7fffffff,%d0",
+    "    and.l (%a6),%d0",
+    "    cmp.l #0x44800000,%d0",
+    "    bcc.w 91f",
+    "    move.l #0x7fffffff,%d0",
+    "    and.l 4(%a6),%d0",
+    "    cmp.l #0x44800000,%d0",
+    "    bcc.w 91f",
+    "    move.l #0x7fffffff,%d0",
+    "    and.l 8(%a6),%d0",
+    "    cmp.l #0x44800000,%d0",
+    "    bcc.w 91f",
+    "    move.l #0x7fffffff,%d0",
+    "    and.l 12(%a6),%d0",
+    "    cmp.l #0x44800000,%d0",
+    "    bcc.w 91f",
+    // no rows: nothing to draw
+    "    cmp.l %d5,%d4",
+    "    bge.w 92f",
+    "    cmp.l %d1,%d3",
+    "    ble.w 92f",
+    // edges from the sorted corners: fp0 x0, fp1 y0; X12, d12 kept in scratch 32, 36
+    "    fmove.s (%a3),%fp0",
+    "    fmove.s 4(%a3),%fp1",
+    "    fmove.s (%a4),%fp2",
+    "    fmove.s 4(%a4),%fp3",
+    "    fmove.s (%a5),%fp4",
+    "    fmove.s 4(%a5),%fp5",
+    "    fmove.x %fp5,%fp6",
+    "    fsub.x %fp1,%fp6",
+    "    fmove.x %fp4,%fp7",
+    "    fsub.x %fp0,%fp7",
+    "    fsub.x %fp3,%fp5",
+    "    fsub.x %fp2,%fp4",
+    "    fsub.x %fp1,%fp3",
+    "    fsub.x %fp0,%fp2",
+    "    fmove.s %fp4,32(%a6)",
+    "    fmove.s %fp5,36(%a6)",
+    // fp6 d02, fp7 X02, fp3 d01, fp2 X01; long left when X02 d01 - X01 d02 < 0
+    "    fmove.x %fp7,%fp4",
+    "    fmul.x %fp3,%fp4",
+    "    fmove.x %fp2,%fp5",
+    "    fmul.x %fp6,%fp5",
+    "    fdiv.x %fp6,%fp7",
+    "    fsub.x %fp5,%fp4",
+    "    fdiv.x %fp3,%fp2",
+    "    fmove.s %fp4,%d7",
+    // fp7 s02, fp2 s01; rows start at y_start + 0.5
+    "    fmove.l %d4,%fp3",
+    "    fadd.s #0x3f000000,%fp3",
+    "    fsub.x %fp1,%fp3",
+    "    fmove.x %fp7,%fp4",
+    "    fmul.x %fp3,%fp4",
+    "    fmul.x %fp2,%fp3",
+    "    fmove.s 32(%a6),%fp6",
+    "    fdiv.s 36(%a6),%fp6",
+    "    fadd.x %fp0,%fp4",
+    "    fadd.x %fp0,%fp3",
+    "    fmul.s #0x47800000,%fp4",
+    "    fmul.s #0x47800000,%fp3",
+    "    fmul.s #0x47800000,%fp7",
+    "    fmul.s #0x47800000,%fp2",
+    "    fintrz.x %fp4,%fp4",
+    "    fintrz.x %fp3,%fp3",
+    "    fintrz.x %fp7,%fp7",
+    "    fintrz.x %fp2,%fp2",
+    "    fmove.l %fp4,40(%a6)",
+    "    fmove.l %fp3,48(%a6)",
+    "    fmove.l %fp7,44(%a6)",
+    "    fmove.l %fp2,52(%a6)",
+    // short edge 1->2 from the middle row: fp6 s12
+    "    fmove.l %d6,%fp5",
+    "    fadd.s #0x3f000000,%fp5",
+    "    fsub.s 4(%a4),%fp5",
+    "    fmul.x %fp6,%fp5",
+    "    fadd.s (%a4),%fp5",
+    "    fmul.s #0x47800000,%fp6",
+    "    fmul.s #0x47800000,%fp5",
+    "    fintrz.x %fp6,%fp6",
+    "    fintrz.x %fp5,%fp5",
+    "    fmove.l %fp6,60(%a6)",
+    "    fmove.l %fp5,56(%a6)",
+    // edges under half a row high take no step
+    "    move.l %d3,%d0",
+    "    sub.l %d1,%d0",
+    "    cmp.l #0x8000,%d0",
+    "    bge.s 1f",
+    "    clr.l 44(%a6)",
+    "1:  move.l %d2,%d0",
+    "    sub.l %d1,%d0",
+    "    cmp.l #0x8000,%d0",
+    "    bge.s 2f",
+    "    clr.l 52(%a6)",
+    "2:  move.l %d3,%d0",
+    "    sub.l %d2,%d0",
+    "    cmp.l #0x8000,%d0",
+    "    bge.s 3f",
+    "    clr.l 60(%a6)",
+    // texture steps: trunc(g 65536 +- 0.5); row start: au + gux (xa - ax) + guy (ys - ay)
+    "3:  move.l (%a6),%d0",
+    "    and.l #0x80000000,%d0",
+    "    or.l #0x3f000000,%d0",
+    "    move.l 4(%a6),%d1",
+    "    and.l #0x80000000,%d1",
+    "    or.l #0x3f000000,%d1",
+    "    move.l 8(%a6),%d2",
+    "    and.l #0x80000000,%d2",
+    "    or.l #0x3f000000,%d2",
+    "    move.l 12(%a6),%d3",
+    "    and.l #0x80000000,%d3",
+    "    or.l #0x3f000000,%d3",
+    "    fmove.s (%a6),%fp0",
+    "    fmove.s 4(%a6),%fp1",
+    "    fmove.s 8(%a6),%fp2",
+    "    fmove.s 12(%a6),%fp3",
+    "    fmul.s #0x47800000,%fp0",
+    "    fmul.s #0x47800000,%fp1",
+    "    fmul.s #0x47800000,%fp2",
+    "    fmul.s #0x47800000,%fp3",
+    "    fmove.s (%a3),%fp4",
+    "    fintrz.x %fp4,%fp4",
+    "    fmove.l %d4,%fp5",
+    "    fadd.s %d0,%fp0",
+    "    fadd.s %d1,%fp1",
+    "    fadd.s %d2,%fp2",
+    "    fadd.s %d3,%fp3",
+    "    fmove.l %fp4,88(%a6)",
+    "    fsub.s (%a0),%fp4",
+    "    fsub.s 4(%a0),%fp5",
+    "    fintrz.x %fp0,%fp0",
+    "    fintrz.x %fp1,%fp1",
+    "    fintrz.x %fp2,%fp2",
+    "    fintrz.x %fp3,%fp3",
+    "    fmove.l %fp0,64(%a6)",
+    "    fmove.l %fp1,68(%a6)",
+    "    fmove.l %fp2,72(%a6)",
+    "    fmove.l %fp3,76(%a6)",
+    "    fmove.s (%a6),%fp0",
+    "    fmul.x %fp4,%fp0",
+    "    fmove.s 4(%a6),%fp1",
+    "    fmul.x %fp5,%fp1",
+    "    fmove.s 8(%a6),%fp2",
+    "    fmul.x %fp4,%fp2",
+    "    fmove.s 12(%a6),%fp3",
+    "    fmul.x %fp5,%fp3",
+    "    fmove.s 8(%a0),%fp6",
+    "    fmul.s (%a1),%fp6",
+    "    fmove.s 12(%a0),%fp7",
+    "    fmul.s 4(%a1),%fp7",
+    "    fadd.x %fp1,%fp0",
+    "    fadd.x %fp3,%fp2",
+    "    fadd.x %fp6,%fp0",
+    "    fadd.x %fp7,%fp2",
+    "    fmul.s #0x47800000,%fp0",
+    "    fmul.s #0x47800000,%fp2",
+    "    fintrz.x %fp0,%fp0",
+    "    fintrz.x %fp2,%fp2",
+    "    fmove.l %fp0,80(%a6)",
+    "    fmove.l %fp2,84(%a6)",
+    // folds: dudx xa + u_origin, dvdx xa + v_origin; header
+    "    move.l 64(%a6),%d0",
+    "    move.l %d0,4(%a2)",
+    "    muls.l 88(%a6),%d0",
+    "    add.l 20(%a1),%d0",
+    "    move.l %d0,92(%a6)",
+    "    move.l 72(%a6),%d0",
+    "    move.l %d0,8(%a2)",
+    "    muls.l 88(%a6),%d0",
+    "    add.l 24(%a1),%d0",
+    "    move.l %d0,96(%a6)",
+    // the halves
+    "    lea 12(%a2),%a3",
+    "    sub.l %a4,%a4",
+    "    cmp.l %d4,%d6",
+    "    beq.s 1f",
+    "    move.l %d4,%d0",
+    "    move.l %d6,%d1",
+    "    move.l 48(%a6),%d2",
+    "    move.l 52(%a6),%d3",
+    "    bsr.s 50f",
+    "    lea 56(%a3),%a3",
+    "    addq.l #1,%a4",
+    "1:  cmp.l %d5,%d6",
+    "    beq.s 2f",
+    "    move.l %d6,%d0",
+    "    move.l %d5,%d1",
+    "    move.l 56(%a6),%d2",
+    "    move.l 60(%a6),%d3",
+    "    bsr.s 50f",
+    "    addq.l #1,%a4",
+    "2:  move.l %a4,(%a2)",
+    "    bra.s 99f",
+    "90: moveq #-2,%d0",
+    "    move.l %d0,(%a2)",
+    "    bra.s 99f",
+    "91: moveq #-1,%d0",
+    "    move.l %d0,(%a2)",
+    "    bra.s 99f",
+    "92: clr.l (%a2)",
+    "99: lea 104(%sp),%sp",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    fmovem.x (%sp)+,%fp2-%fp7",
+    "    rts",
+    // one half's MagRows at a3: d0 first row, d1 end row, d2 short edge x, d3 its step
+    "50: movem.l %d5-%d6,-(%sp)",
+    "    move.l 8(%a1),%d5",
+    "    move.l %d5,24(%a3)",
+    "    add.l %d5,%d5",
+    "    move.l %d5,16(%a3)",
+    "    muls.l %d5,%d1",
+    "    add.l 16(%a1),%d1",
+    "    move.l %d1,20(%a3)",
+    "    move.l %d0,%d6",
+    "    muls.l %d5,%d6",
+    "    add.l 16(%a1),%d6",
+    "    move.l %d6,52(%a3)",
+    "    sub.l %d4,%d0",
+    "    move.l 68(%a6),%d6",
+    "    move.l %d6,8(%a3)",
+    "    muls.l %d0,%d6",
+    "    add.l 80(%a6),%d6",
+    "    sub.l 92(%a6),%d6",
+    "    move.l %d6,36(%a3)",
+    "    move.l 76(%a6),%d6",
+    "    move.l %d6,12(%a3)",
+    "    muls.l %d0,%d6",
+    "    add.l 84(%a6),%d6",
+    "    sub.l 96(%a6),%d6",
+    "    move.l %d6,40(%a3)",
+    "    move.l 64(%a6),44(%a3)",
+    "    move.l 72(%a6),48(%a3)",
+    "    move.l 44(%a6),%d5",
+    "    muls.l %d5,%d0",
+    "    add.l 40(%a6),%d0",
+    "    tst.l %d7",
+    "    bmi.s 51f",
+    "    move.l %d3,(%a3)",
+    "    move.l %d2,28(%a3)",
+    "    move.l %d5,4(%a3)",
+    "    move.l %d0,32(%a3)",
+    "    movem.l (%sp)+,%d5-%d6",
+    "    rts",
+    "51: move.l %d5,(%a3)",
+    "    move.l %d0,28(%a3)",
+    "    move.l %d3,4(%a3)",
+    "    move.l %d2,32(%a3)",
+    "    movem.l (%sp)+,%d5-%d6",
+    "    rts",
+);
+
+/// Compare `tri_setup_kernel` with `tri_setup_ref` on random triangles: (triangles, statuses that
+/// differ, edges that differ, and for the landscape-like ones the largest texture error of each
+/// at the triangle's centre against an exact plane, in thousandths of a texel: reference, kernel).
+pub fn selftest_tri(n: usize) -> (usize, usize, usize, u32, u32) {
+    let mut seed = 0x2468_ace1u32;
+    let mut rnd = |lo: f32, hi: f32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        lo + (hi - lo) * ((seed >> 8) as f32 / (1u32 << 24) as f32)
+    };
+    let mut frame = vec![0u16; 640 * 480];
+    let k = TriCtx {
+        tex_w: 1024.0,
+        tex_h: 768.0,
+        w: 640,
+        h: 480,
+        base: frame.as_mut_ptr(),
+        u_origin: 0x0123_4567,
+        v_origin: -0x0076_5432,
+    };
+    let (mut status, mut edges, mut err_ref, mut err_kernel) = (0, 0, 0u32, 0u32);
+    // Edges agree when they start on the same rows and their x and step are within 1/1024 of a
+    // pixel (the formulas differ in rounding).
+    let edge_differs = |p: &MagRows, q: &MagRows| {
+        let near = |a: i32, b: i32| a.wrapping_sub(b).unsigned_abs() <= 64;
+        (p.row, p.row_end) != (q.row, q.row_end)
+            || !(near(p.xl, q.xl) && near(p.xr, q.xr) && near(p.dxl, q.dxl) && near(p.dxr, q.dxr))
+    };
+    for i in 0..n {
+        let (cx, cy, cu, cv) = (
+            rnd(-60.0, 700.0),
+            rnd(-60.0, 540.0),
+            rnd(0.0, 1.0),
+            rnd(0.0, 1.0),
+        );
+        // Mostly landscape-like: texture an affine map of the screen (up to 4 texels a pixel)
+        // plus a little noise. Every 50th one a sliver, every 97th one steep.
+        let size = if i % 50 == 0 { 0.01 } else { 40.0 };
+        let g = [
+            rnd(-4.0, 4.0),
+            rnd(-4.0, 4.0),
+            rnd(-4.0, 4.0),
+            rnd(-4.0, 4.0),
+        ];
+        let noise = if i % 97 == 0 { 2.0 } else { 0.0005 };
+        let mut c = [[0.0f32; 4]; 3];
+        for corner in &mut c {
+            let (dx, dy) = (rnd(-size, size), rnd(-40.0, 40.0));
+            *corner = [
+                cx + dx,
+                cy + dy,
+                cu + (g[0] * dx + g[1] * dy) / 1024.0 + rnd(-noise, noise),
+                cv + (g[2] * dx + g[3] * dy) / 768.0 + rnd(-noise, noise),
+            ];
+        }
+        let t = TriIn { c };
+        let (mut a, mut b) = (TriOut::default(), TriOut::default());
+        tri_setup_ref(&t, &k, &mut a);
+        tri_setup_kernel(&t, &k, &mut b);
+        if a.status != b.status {
+            status += 1;
+            continue;
+        }
+        // Texture differences only for the landscape-like ones: slivers have huge, ill-conditioned
+        // gradients in both versions (and cover next to no pixels).
+        if i % 50 == 0 || i % 97 == 0 {
+            for h in 0..a.status.max(0) as usize {
+                let (p, q) = (&a.h[h], &b.h[h]);
+                edges += usize::from(edge_differs(p, q));
+            }
+            continue;
+        }
+        // Texture position at the triangle's centre (first row of the first half there, the
+        // centroid's x) from each version, against the exact plane through the corners (f64).
+        if a.status > 0 {
+            let [p0, p1, p2] = c.map(|v| v.map(f64::from));
+            let (e1x, e1y, e2x, e2y) = (p1[0] - p0[0], p1[1] - p0[1], p2[0] - p0[0], p2[1] - p0[1]);
+            let det = e1x * e2y - e2x * e1y;
+            let plane = |i: usize, scale: f64| {
+                let (d1, d2) = ((p1[i] - p0[i]) * scale, (p2[i] - p0[i]) * scale);
+                let gx = (d1 * e2y - d2 * e1y) / det;
+                let gy = (d2 * e1x - d1 * e2x) / det;
+                (p0[i] * scale - gx * p0[0] - gy * p0[1], gx, gy)
+            };
+            let (pu, pv) = (plane(2, f64::from(k.tex_w)), plane(3, f64::from(k.tex_h)));
+            let xc = ((p0[0] + p1[0] + p2[0]) / 3.0).round();
+            let err = |o: &TriOut| {
+                let h = &o.h[0];
+                let row = (h.row as usize - k.base as usize) / 2 / k.w as usize;
+                let x = xc as i32;
+                let u = h.ur.wrapping_add(h.dudx.wrapping_mul(x));
+                let v = h.vr.wrapping_add(h.dvdx.wrapping_mul(x));
+                let exact = |(c0, gx, gy): (f64, f64, f64), origin: i32| {
+                    (c0 + gx * xc + gy * row as f64) * 65536.0 - f64::from(origin)
+                };
+                let du = (f64::from(u) - exact(pu, k.u_origin)).abs();
+                let dv = (f64::from(v) - exact(pv, k.v_origin)).abs();
+                (du.max(dv) / 65.536) as u32
+            };
+            err_ref = err_ref.max(err(&a));
+            err_kernel = err_kernel.max(err(&b));
+        }
+    }
+    (n, status, edges, err_ref, err_kernel)
+}
+
+/// Time `tri_setup_kernel` and `tri_setup_ref` on the self-test's landscape-like triangles:
+/// (microseconds per triangle for C, for Rust), each the best of `runs` passes.
+pub fn bench_tri(n: usize, runs: u32) -> (f64, f64) {
+    let mut seed = 0x1357_9bdfu32;
+    let mut rnd = |lo: f32, hi: f32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        lo + (hi - lo) * ((seed >> 8) as f32 / (1u32 << 24) as f32)
+    };
+    let mut frame = vec![0u16; 640 * 480];
+    let k = TriCtx {
+        tex_w: 1024.0,
+        tex_h: 1024.0,
+        w: 640,
+        h: 480,
+        base: frame.as_mut_ptr(),
+        u_origin: 0,
+        v_origin: 0,
+    };
+    // Small triangles like the close-up's (5 to 20 pixels a side).
+    let tris: Vec<TriIn> = (0..n)
+        .map(|_| {
+            let (cx, cy, cu, cv) = (
+                rnd(0.0, 640.0),
+                rnd(0.0, 480.0),
+                rnd(0.1, 0.9),
+                rnd(0.1, 0.9),
+            );
+            let mut c = [[0.0f32; 4]; 3];
+            for corner in &mut c {
+                let (dx, dy) = (rnd(-10.0, 10.0), rnd(-10.0, 10.0));
+                *corner = [cx + dx, cy + dy, cu + dx / 1024.0, cv + dy / 1024.0];
+            }
+            TriIn { c }
+        })
+        .collect();
+    let mut out = TriOut::default();
+    let mut time = |f: fn(&TriIn, &TriCtx, &mut TriOut)| {
+        let mut best = f64::MAX;
+        for _ in 0..runs {
+            let t = std::time::Instant::now();
+            for tri in &tris {
+                f(core::hint::black_box(tri), &k, &mut out);
+                core::hint::black_box(&out);
+            }
+            best = best.min(t.elapsed().as_secs_f64() * 1e6 / n as f64);
+        }
+        best
+    };
+    (time(tri_setup_kernel), time(tri_setup_ref))
+}
+
+use tri_setup_kernel as tri_setup;
+
+/// The state of `mag_rows`, shared with its assembly version: keep the field order.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct MagRows {
     dxl: i32,
     dxr: i32,
     dudy: i32,
