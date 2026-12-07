@@ -604,6 +604,20 @@ differ by more than 24 levels); near the camera a fan would flatten the ground u
 whose heights come from the sim, so keep the depth well past the units in view (18 looks right
 for m2view's camera).
 
+Toward 30 fps (2026-12-07), m2view on cr01 at --lod 18: 25.2 to 26.2 fps (27.7 at --lod 12).
+- FourCC ordered as one big-endian word (same order, no memcmp): sim step 5.3 to 4.9 ms a tick.
+- `generate_unit_billboards_into` takes the shadow list as an Option; m2view, which draws no
+  shadows yet, passes None and the monsters' shadows are not made (1.2 ms a frame). Objects'
+  shadows are still computed, as they decide the objects' own lighten mode.
+- Tried and dropped: passing the original's view region to cull off-screen monsters (building
+  the region cost more than it saved: billboards 4.1 to 4.9 ms).
+- Found: the drawn-world cache is rebuilt every frame on the V4, because at under 30 fps every
+  frame has a new tick: ~3 ms a tick (unit views 1.1, monster slots 1.6).
+- The landscape at lod 18 (m2frame, mid camera): ~10.5 ms of CPU work (cull, vertices, sort,
+  set-up, rows) and ~10 ms of Maggie fill (265k pixels at ~38 ns). One span in flight and short
+  spans (~15 pixels) leave the CPU only ~250 ns idle per span, so the two barely overlap: the
+  fill is a floor at 640x480.
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

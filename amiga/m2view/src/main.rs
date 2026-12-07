@@ -353,7 +353,7 @@ fn run(o: Opts) -> Result<(), String> {
     let (mut sim_time, mut draw_time, mut show_time) =
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let mut window = (Instant::now(), 0u32);
-    let (mut billboards, mut shadows) = (Vec::new(), Vec::new());
+    let mut billboards = Vec::new();
     let (mut pass_scratch, mut order) = (SpritePassScratch::default(), SpritePassOrder::default());
     let iface = InterfaceView::default();
     let mut sprite_time = Duration::ZERO;
@@ -433,7 +433,6 @@ fn run(o: Opts) -> Result<(), String> {
         let world = drawn_world(&game.sim, &animator, &sprites);
         lap(&mut t, &mut frame_parts[0]);
         billboards.clear();
-        shadows.clear();
         generate_unit_billboards_into(
             &game.mesh,
             &world,
@@ -447,7 +446,8 @@ fn run(o: Opts) -> Result<(), String> {
             None,
             0,
             &mut billboards,
-            &mut shadows,
+            // No shadows drawn yet: none made.
+            None,
         );
         lap(&mut t, &mut frame_parts[1]);
         finish_sprites_into(&mut billboards, &cam, &mut pass_scratch, &mut order);

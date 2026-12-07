@@ -260,7 +260,7 @@ pub fn generate_unit_billboards_into(
     mut shadow_cache: Option<&mut UnitShadowCache>,
     media_revision: u64,
     instances: &mut Vec<BillboardInstance>,
-    shadows: &mut Vec<ObjectShadow>,
+    mut shadows: Option<&mut Vec<ObjectShadow>>,
 ) {
     let projectile_frame = projectile_frame(view, camera, sprite_mgr);
     if let Some(cache) = shadow_cache.as_deref_mut() {
@@ -283,7 +283,14 @@ pub fn generate_unit_billboards_into(
     let map_media = sprite_mgr.scenery_objects.media.as_deref();
 
     let mut monster_slot = 0usize;
-    for o in &view.monsters {
+    // Without a list (a client that draws no shadows) the monsters' shadows are not made: this
+    // loop's only output is the list.
+    let monster_shadows = if shadows.is_some() {
+        &view.monsters[..]
+    } else {
+        &[]
+    };
+    for o in monster_shadows {
         let shadow = match shadow_cache.as_deref_mut() {
             Some(cache) if o.monster.is_some() => {
                 let s = cache.monster_shadow(monster_slot, mesh_tag, sprite_mgr, o);
@@ -292,8 +299,8 @@ pub fn generate_unit_billboards_into(
             }
             _ => object_shadow(mesh_tag, o, &projectile_frame),
         };
-        if let Some(s) = shadow {
-            shadows.push(s);
+        if let (Some(s), Some(list)) = (shadow, shadows.as_deref_mut()) {
+            list.push(s);
         }
     }
 
@@ -421,7 +428,9 @@ pub fn generate_unit_billboards_into(
         let is_lighten = obj_shadow
             .as_ref()
             .is_some_and(|s| s.overlay().mode == mandrake_view::landscape::OverlayMode::Lighten);
-        shadows.extend(obj_shadow);
+        if let Some(list) = shadows.as_deref_mut() {
+            list.extend(obj_shadow);
+        }
         if let Some(region) = region
             && !point_in_region(region, &world_frame, object.position)
             && (!sprite_mgr
