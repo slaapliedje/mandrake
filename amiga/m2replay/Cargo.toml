@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mandrake-sprites.workspace = true
 mandrake-common.workspace = true
 mandrake-rec.workspace = true
 mandrake-sim.workspace = true

@@ -1,5 +1,6 @@
-//! Replays a film on a V4 screen: the simulation at 30 ticks a second and the landscape drawn by
-//! m2soft's Maggie path, with the camera following the recording player's units. Elsewhere than
+//! Replays a film on a V4 screen: the simulation at 30 ticks a second, the landscape drawn by
+//! m2soft's Maggie path and the units by its sprite path (the sprite list the PC client draws,
+//! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
 //! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off]
@@ -17,7 +18,22 @@ use std::time::{Duration, Instant};
 use m2soft::Landscape;
 use m2soft::fast::{FastLandscape, Frame16, Scratch, draw_landscape_fast};
 use m2soft::maggie::{MaggieLandscape, MaggieSpans};
+use m2soft::sprites::{SpriteStore, draw_sprites};
+use mandrake_sprites::corpse::EngineDeathGroups;
+use mandrake_sprites::decode::SpriteAtlasBuilder;
+use mandrake_sprites::drawn_world::drawn_world;
+use mandrake_sprites::frame::finish_sprites_into;
+use mandrake_sprites::interface_state::InterfaceView;
+use mandrake_sprites::object_bounds::mons_postprocess_of;
+use mandrake_sprites::object_history::frame_fraction;
+use mandrake_sprites::sprite_manager::{SpriteManager, SpriteSet};
+use mandrake_sprites::unit_anim::{EngineIdleModel, UnitAnimator, unit_motions};
+use mandrake_sprites::unit_billboards::generate_unit_billboards_into;
+use mandrake_view::billboard::{SpritePassOrder, SpritePassScratch};
 use mandrake_view::camera::Camera;
+
+const _: () =
+    assert!(m2soft::sprites::TEAM_CACHE_FLAG == mandrake_sprites::decode::TEAM_CACHE_FLAG);
 
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 /// Ticks stepped at most per drawn frame: past that the film runs slower than real time.
@@ -167,6 +183,21 @@ impl Follow {
     }
 }
 
+/// A decoded sprite set's images in the frame's format, indexed by frame (a billboard's layer).
+fn sprite_store(builder: &SpriteAtlasBuilder) -> SpriteStore {
+    SpriteStore::new(
+        builder
+            .images
+            .iter()
+            .map(|i| (i.width(), i.height(), i.as_raw().as_slice())),
+        builder
+            .frame_refs
+            .iter()
+            .map(|f| f.image_index as u32)
+            .collect(),
+    )
+}
+
 fn run(o: Opts) -> Result<(), String> {
     let film = std::fs::read(&o.film).map_err(|e| format!("{}: {e}", o.film))?;
     let mut game = m2replay::load(Path::new(&o.data), &film)?;
@@ -190,6 +221,36 @@ fn run(o: Opts) -> Result<(), String> {
     let mag_land = MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
     let t_tiles = t1.elapsed().as_millis();
     let mag = MaggieSpans { land: &mag_land };
+    let t2 = Instant::now();
+    let (set, builder) = SpriteSet::build(
+        &game.small,
+        Some(&game.large),
+        &game.mesh,
+        &game.connectors,
+        None,
+        Some(&EngineDeathGroups::of(&game.sim.engine)),
+        mons_postprocess_of(&game.sim),
+        &game.scenery.team_colours,
+        false,
+        &[],
+    );
+    let store = sprite_store(&builder);
+    let mut sprites = SpriteManager {
+        set,
+        atlas: Box::new(builder.frame_table()),
+        team_cache_atlas: None,
+    };
+    sprites.set.scenery_objects = std::mem::take(&mut game.scenery);
+    drop(builder);
+    let mut team_store: Option<SpriteStore> = None;
+    let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
+    animator.seed_motions(unit_motions(&game.sim, None));
+    println!(
+        "sprites {} ms: {} images, {} KB",
+        t2.elapsed().as_millis(),
+        store.image_count(),
+        store.bytes() / 1024
+    );
     // Team 0 is the recording player's, as the client's LOCAL_PLAYER_TEAM.
     let team = o.team.unwrap_or(0);
     println!(
@@ -216,6 +277,11 @@ fn run(o: Opts) -> Result<(), String> {
     let (mut sim_time, mut draw_time, mut show_time) =
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let mut window = (Instant::now(), 0u32);
+    let (mut billboards, mut shadows) = (Vec::new(), Vec::new());
+    let (mut pass_scratch, mut order) = (SpritePassScratch::default(), SpritePassOrder::default());
+    let iface = InterfaceView::default();
+    let mut sprite_time = Duration::ZERO;
+    let mut sprite_count = 0u64;
     let mut ended = false;
     let mut played = Duration::ZERO;
     loop {
@@ -241,6 +307,8 @@ fn run(o: Opts) -> Result<(), String> {
                 break;
             }
             m2replay::step(&mut game.sim);
+            animator.observe(&game.sim);
+            animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
             played += TICK;
             stepped += 1;
         }
@@ -256,6 +324,35 @@ fn run(o: Opts) -> Result<(), String> {
         let vp = cam.view_proj_matrix(aspect);
         draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
         draw_time += td.elapsed();
+        let tsp = Instant::now();
+        if let Some(new_rows) = sprites.set.team_cache_update(&game.sim) {
+            team_store = Some(sprite_store(&new_rows));
+            sprites.team_cache_atlas = Some(Box::new(new_rows.frame_table()));
+        }
+        let ahead = (start.elapsed().saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
+        animator.set_fraction(frame_fraction(if ended { 1.0 } else { ahead }));
+        let world = drawn_world(&game.sim, &animator, &sprites);
+        billboards.clear();
+        shadows.clear();
+        generate_unit_billboards_into(
+            &game.mesh,
+            &world,
+            &cam,
+            &animator,
+            &sprites,
+            (w, h),
+            &iface,
+            None,
+            false,
+            None,
+            0,
+            &mut billboards,
+            &mut shadows,
+        );
+        finish_sprites_into(&mut billboards, &cam, &mut pass_scratch, &mut order);
+        let stats = draw_sprites(frame, &vp, &billboards, &order, &store, team_store.as_ref());
+        sprite_count += u64::from(stats.drawn);
+        sprite_time += tsp.elapsed();
         let tp = Instant::now();
         screen.present(frame);
         show_time += tp.elapsed();
@@ -281,11 +378,13 @@ fn run(o: Opts) -> Result<(), String> {
     let secs = start.elapsed().as_secs_f64();
     let per = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(frames.max(1));
     println!(
-        "{frames} frames in {secs:.1} s: {:.1} fps; per frame sim {:.1} ms, draw {:.1} ms, show {:.1} ms; \
-         {} ticks, {late_ticks} times behind",
+        "{frames} frames in {secs:.1} s: {:.1} fps; per frame sim {:.1} ms, draw {:.1} ms, \
+         sprites {:.1} ms ({:.0} drawn), show {:.1} ms; {} ticks, {late_ticks} times behind",
         f64::from(frames) / secs,
         per(sim_time),
         per(draw_time),
+        per(sprite_time),
+        sprite_count as f64 / f64::from(frames.max(1)),
         per(show_time),
         game.sim.current_tick
     );

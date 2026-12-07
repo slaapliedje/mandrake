@@ -14,6 +14,7 @@
 
 pub mod fast;
 pub mod maggie;
+pub mod sprites;
 
 use mandrake_tag::MeshTag;
 use mandrake_tag::mesh::MeshLod;

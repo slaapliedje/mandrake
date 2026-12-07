@@ -496,6 +496,23 @@ texels and sizes (little-endian words, so the PC and the V4 name it the same). P
 the cache are byte-identical to freshly encoded ones. V4 start-up on cr01: the tiles take 1.4 s
 from the cache instead of 8.9 s; what is left is 5.2 s game set-up and 4.5 s landscape texels.
 
+### Units on the V4 screen (2026-12-07)
+
+m2view now draws the units: `m2replay::load` also gives the two installs, the connectors and the
+scenery with its team colours (the replay's draw log is unchanged: 190,323 draws to tick 18,000
+identical); m2view builds `mandrake_sprites::SpriteSet` without a GPU, drives a `UnitAnimator`
+each tick (`observe`, `tick_units`) and each frame builds the client's sprite list
+(`drawn_world`, `generate_unit_billboards_into`, `finish_sprites_into`). `m2soft::sprites` draws
+it on the CPU: screen-aligned sprites placed as `billboard.wgsl` places them, nearest texel,
+transparent texels skipped, the depth-sorted range then the overlays. Not yet: tints and
+shading, translucency, media clipping, reflections, shadows, connectors, arrows.
+
+First V4 run (cr01, 640x480, 30 s): the same 14 units as the PC frame, but **13.5 fps** (from
+29.7). Per frame: sim 28.5 ms (2.2 ticks a frame, so about 13 ms a tick against 5.1 before: the
+animator's `observe` and `tick_units` cost ~8 ms a tick), landscape 28.6 ms, sprites 16.4 ms for
+14 sprites (so the list building, not the drawing). Start-up: the sprite set takes 18.5 s
+(7,571 images, 26 MB in RGB565). All three are the next things to profile.
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

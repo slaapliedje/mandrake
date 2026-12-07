@@ -9,7 +9,9 @@ use mandrake_rec::Recording;
 pub use mandrake_sim::Simulation;
 use mandrake_sim::engine_rng::GameParameters;
 use mandrake_sim::{MapSource, SetupRole};
-use mandrake_tag::{MeshTag, TagArchive, engine_tag_files};
+use mandrake_sprites::scenery::{SceneryObjects, scenery_objects};
+use mandrake_sprites::team_colours::{TeamColours, core_permutations, with_custom_core_draws};
+use mandrake_tag::{MeshConnectorList, MeshTag, TagArchive, engine_tag_files};
 
 /// A film's game, set up and ready to step, with the tag files it was set up from.
 pub struct Game {
@@ -17,6 +19,12 @@ pub struct Game {
     pub mesh_data: Vec<u8>,
     pub mesh: MeshTag,
     pub archives: Vec<TagArchive>,
+    /// The two installs with every plugin over them, which the client's sprites come from.
+    pub small: TagArchive,
+    pub large: TagArchive,
+    pub connectors: MeshConnectorList,
+    /// The scenery as the map load left it, with the team colours (scenery.rs `client_game_on`).
+    pub scenery: SceneryObjects,
     pub setup_ms: u128,
 }
 
@@ -83,8 +91,15 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
         params,
     };
     let role = SetupRole::Game { live: false };
-    sim.load_map(&map, role)
-        .map_err(|e| format!("map load: {e:?}"))?;
+    let (loaded, custom_core_draws) = with_custom_core_draws(|| sim.load_map(&map, role));
+    loaded.map_err(|e| format!("map load: {e:?}"))?;
+    let mut scenery = scenery_objects(&sim.engine.scenery, &sim.engine.flag_data);
+    scenery.team_colours = std::sync::Arc::new(TeamColours::of_load(
+        &sim.engine,
+        &mesh,
+        &custom_core_draws,
+        &|unit| core_permutations(&tags, unit),
+    ));
     let monsters = sim.engine.monsters.clone();
     sim.populate_map(&map, role, Some(&monsters));
 
@@ -103,11 +118,16 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
     let small = install("small install").ok_or("tags/small install missing")?;
     sim.load_combat_definitions(&[&large, &small]);
     let setup_ms = t0.elapsed().as_millis();
+    let connectors = MeshConnectorList::from_mesh_bytes(&mesh_data).unwrap_or_default();
     Ok(Game {
         sim,
         mesh_data,
         mesh,
         archives,
+        small,
+        large,
+        connectors,
+        scenery,
         setup_ms,
     })
 }

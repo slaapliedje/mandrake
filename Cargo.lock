@@ -1582,6 +1582,7 @@ dependencies = [
  "mandrake-common",
  "mandrake-rec",
  "mandrake-sim",
+ "mandrake-sprites",
  "mandrake-tag",
 ]
 
@@ -1600,6 +1601,7 @@ version = "0.1.0"
 dependencies = [
  "m2replay",
  "m2soft",
+ "mandrake-sprites",
  "mandrake-view",
 ]
 
