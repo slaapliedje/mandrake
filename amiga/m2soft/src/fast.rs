@@ -90,6 +90,8 @@ const PAD: i32 = 2;
 
 /// For timing the stages: 0 draws everything, 1 walks rows but draws no pixels, 2 also skips the
 /// row walk (set up and sort only).
+/// Spans filled (PC builds only: an atomic add is a system call on the 68k port).
+pub static SPANS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub static SKIP_STAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Screen coordinates (pixels) beyond which a triangle takes the float path.
 const GUARD: f32 = 4096.0;
@@ -184,11 +186,12 @@ impl FastLandscape {
             )
         });
         let (tw, th) = (land.tex_w as i32, land.tex_h as i32);
-        let pad_stride = tw + 2 * PAD;
+        // A power-of-two row length: the span loop finds a row with a shift and a mask.
+        let pad_stride = ((tw + 2 * PAD) as u32).next_power_of_two() as i32;
         let mut padded = Vec::with_capacity((pad_stride * (th + 2 * PAD)) as usize);
         for y in -PAD..th + PAD {
             let row = (y.clamp(0, th - 1) * tw) as usize;
-            for x in -PAD..tw + PAD {
+            for x in -PAD..pad_stride - PAD {
                 padded.push(texels[row + x.clamp(0, tw - 1) as usize]);
             }
         }
@@ -615,6 +618,8 @@ fn fill_fixed(
             let xe = ((xr + 0x7fff) >> 16).min(w);
             if xs < xe {
                 n += (xe - xs) as u64;
+                #[cfg(not(target_arch = "m68k"))]
+                SPANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // terrain.wgsl samples at the 2-pixel span's left edge: (x & !1, y).
                 let sx = xs & !1;
                 let u = u_row.wrapping_add(dudx.wrapping_mul(sx - xa));
@@ -653,13 +658,14 @@ fn average(a: u16, b: u16) -> u16 {
 }
 
 /// The pixels of one span, from the 2-pixel pair at its left (`skip_first`: that pair's left
-/// pixel is outside the triangle). Kept out of line so its handful of values stay in registers.
+/// pixel is outside the triangle).
 ///
 /// # Safety
 /// Every 16.16 position u + k du, v + k dv for the span's pairs, and one texel around it, must
-/// lie inside the padded texture that `tex` (its texel 0, 0) belongs to.
+/// lie inside the padded texture that `tex` (its texel 0, 0) belongs to, whose row length
+/// `stride` is a power of two.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(always)]
 unsafe fn span_padded(
     out: &mut [u16],
     skip_first: bool,
@@ -671,36 +677,167 @@ unsafe fn span_padded(
     du: i32,
     dv: i32,
 ) {
-    let texel = |u: i32, v: i32| -> u16 {
-        let i = ((v >> 16) * stride + (u >> 16)) as isize;
-        let q = (((v >> 12) & 12) | ((u >> 14) & 3)) as usize;
-        // SAFETY: the caller's contract.
-        unsafe { average(*tex.offset(i), *tex.offset(i + neighbour[q] as isize)) }
-    };
     let len = out.len();
     let p = out.as_mut_ptr();
     let mut k = 0usize;
     if skip_first {
-        // SAFETY: a skipped first pixel means the span holds at least two.
-        unsafe { *p.add(1) = texel(u, v) };
+        // SAFETY: the caller's contract; a skipped first pixel means the span holds two or more.
+        unsafe { *p.add(1) = texel_pair(tex, stride, neighbour, u, v) };
         u = u.wrapping_add(du);
         v = v.wrapping_add(dv);
         k = 2;
     }
-    while k + 1 < len {
-        let c = u32::from(texel(u, v));
-        // SAFETY: k + 1 < len, and k is even from a span start that is even in a row of even
-        // length in a u32-aligned buffer (Frame16), so the pair is one aligned u32.
-        unsafe { *p.add(k).cast::<u32>() = c << 16 | c };
-        k += 2;
+    let pairs = (len - k) / 2;
+    if pairs > 0 {
+        // SAFETY: the caller's contract; `pairs` pairs fit from k.
+        unsafe { span_pairs(p.add(k), pairs, tex, stride, neighbour, u, v, du, dv) };
+        u = u.wrapping_add(du.wrapping_mul(pairs as i32));
+        v = v.wrapping_add(dv.wrapping_mul(pairs as i32));
+        k += 2 * pairs;
+    }
+    if k < len {
+        // SAFETY: k < len, and the caller's contract.
+        unsafe { *p.add(k) = texel_pair(tex, stride, neighbour, u, v) };
+    }
+}
+
+/// One 2-pixel pair's colour: the texel at (u, v) averaged with its quarter-position neighbour.
+#[inline(always)]
+unsafe fn texel_pair(tex: *const u16, stride: i32, neighbour: &[i32; 16], u: i32, v: i32) -> u16 {
+    let i = ((v >> 16) * stride + (u >> 16)) as isize;
+    let q = (((v >> 12) & 12) | ((u >> 14) & 3)) as usize;
+    // SAFETY: the caller's contract (as for `span_padded`).
+    unsafe { average(*tex.offset(i), *tex.offset(i + neighbour[q] as isize)) }
+}
+
+/// `pairs` 2-pixel pairs from `out`.
+///
+/// # Safety
+/// As for `span_padded`, and `out` holds 2 `pairs` pixels.
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "m68k"))]
+unsafe fn span_pairs(
+    out: *mut u16,
+    pairs: usize,
+    tex: *const u16,
+    stride: i32,
+    neighbour: &[i32; 16],
+    mut u: i32,
+    mut v: i32,
+    du: i32,
+    dv: i32,
+) {
+    for k in 0..pairs {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let c = texel_pair(tex, stride, neighbour, u, v);
+            *out.add(2 * k) = c;
+            *out.add(2 * k + 1) = c;
+        }
         u = u.wrapping_add(du);
         v = v.wrapping_add(dv);
     }
-    if k < len {
-        // SAFETY: k < len.
-        unsafe { *p.add(k) = texel(u, v) };
+}
+
+/// The 68080 version of `span_pairs`, in assembly: no multiply (the row comes from a shift and a
+/// mask, the stride being a power of two), every value in a register, and the loads kept clear of
+/// the instructions that compute their addresses (an ALU result used as an address costs about
+/// three cycles extra on the 68080).
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "m68k")]
+unsafe fn span_pairs(
+    out: *mut u16,
+    pairs: usize,
+    tex: *const u16,
+    stride: i32,
+    neighbour: &[i32; 16],
+    u: i32,
+    v: i32,
+    du: i32,
+    dv: i32,
+) {
+    unsafe extern "C" {
+        fn m2soft_span565(
+            out: *mut u16,
+            end: *mut u16,
+            tex: *const u16,
+            neighbour: *const i32,
+            u: i32,
+            v: i32,
+            du: i32,
+            dv: i32,
+            shift: i32,
+            mask: i32,
+        );
+    }
+    let shift = 16 - stride.trailing_zeros() as i32;
+    // SAFETY: the caller's contract; the routine writes 2 `pairs` pixels from `out`.
+    unsafe {
+        m2soft_span565(
+            out,
+            out.add(2 * pairs),
+            tex,
+            neighbour.as_ptr(),
+            u,
+            v,
+            du,
+            dv,
+            shift,
+            !(stride - 1),
+        )
     }
 }
+
+// Arguments on the stack (GCC's m68k convention); d2-d7/a2-a5 saved: 40 bytes, so the first
+// argument is at 44(sp). Registers: d0 u, d1 v, d2 shift, d3 row mask, d4-d7 scratch; a0 out,
+// a1 texel 0,0, a2 neighbour offsets, a3 du, a4 dv, a5 end.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2soft_span565",
+    "m2soft_span565:",
+    "movem.l %d2-%d7/%a2-%a5,-(%sp)",
+    "move.l 44(%sp),%a0",
+    "move.l 48(%sp),%a5",
+    "move.l 52(%sp),%a1",
+    "move.l 56(%sp),%a2",
+    "move.l 60(%sp),%d0",
+    "move.l 64(%sp),%d1",
+    "move.l 68(%sp),%a3",
+    "move.l 72(%sp),%a4",
+    "move.l 76(%sp),%d2",
+    "move.l 80(%sp),%d3",
+    "1:",
+    "move.l %d1,%d4",
+    "move.l %d0,%d5",
+    "asr.l %d2,%d4",
+    "swap %d5",
+    "and.l %d3,%d4",
+    "ext.l %d5",
+    "add.l %d5,%d4",
+    "bfextu %d0{{#16:#2}},%d5",
+    "bfextu %d1{{#16:#2}},%d6",
+    "lsl.l #2,%d6",
+    "move.w (%a1,%d4.l*2),%d7",
+    "or.l %d6,%d5",
+    "add.l %a3,%d0",
+    "add.l %a4,%d1",
+    "add.l (%a2,%d5.l*4),%d4",
+    "move.w %d7,%d5",
+    "move.w (%a1,%d4.l*2),%d4",
+    "or.w %d4,%d5",
+    "eor.w %d4,%d7",
+    "lsr.w #1,%d7",
+    "and.w #0x7bef,%d7",
+    "sub.w %d7,%d5",
+    "move.w %d5,(%a0)+",
+    "move.w %d5,(%a0)+",
+    "cmpa.l %a5,%a0",
+    "bcs.s 1b",
+    "movem.l (%sp)+,%d2-%d7/%a2-%a5",
+    "rts",
+);
 
 /// `span_padded` for a span whose texture position leaves the padding: clamped lookups.
 #[cold]
@@ -731,6 +868,38 @@ fn span_clamped(
         u = u.wrapping_add(du);
         v = v.wrapping_add(dv);
     }
+}
+
+/// Times the span loop alone, for measuring it on the V4: `pairs` pairs into a scratch row, over
+/// a `w` x `h` padded texture, stepping (du, dv) a pair. Returns the time per pair in ns.
+pub fn bench_span(w: i32, h: i32, du: i32, dv: i32, pairs: usize, rounds: u32) -> f64 {
+    let stride = ((w + 2 * PAD) as u32).next_power_of_two() as i32;
+    let tex: Vec<u16> = (0..stride * (h + 2 * PAD)).map(|i| i as u16).collect();
+    let neighbour = [0i32; 16].map(|_| 1);
+    let mut out = vec![0u16; 2 * pairs];
+    // SAFETY: origin PAD rows and columns in.
+    let origin = unsafe { tex.as_ptr().offset((PAD * stride + PAD) as isize) };
+    let t = std::time::Instant::now();
+    for r in 0..rounds {
+        let (u, v) = ((r as i32 % 64) << 16, (r as i32 % 64) << 16);
+        // SAFETY: callers keep u + pairs du and v + pairs dv inside the texture.
+        unsafe {
+            span_pairs(
+                out.as_mut_ptr(),
+                pairs,
+                origin,
+                stride,
+                &neighbour,
+                u,
+                v,
+                du,
+                dv,
+            )
+        };
+    }
+    let ns = t.elapsed().as_nanos() as f64;
+    std::hint::black_box(&out);
+    ns / (pairs as f64 * f64::from(rounds))
 }
 
 /// A u32 that sorts ascending as `w` sorts descending (farthest first), for any finite w.

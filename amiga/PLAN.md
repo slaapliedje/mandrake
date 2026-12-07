@@ -227,3 +227,13 @@ What the V4 profiles found, and what was done:
 The pixel loop is now instruction-bound (~28 instructions and ~55 cycles a pair: a multiply by
 the stride, three ALU-to-address bubbles, a multiply to build the pair), not memory-bound:
 halving the texture changed nothing.
+
+Assembly span loop (`m2soft_span565`, `global_asm!`; the GCC backend passes it to GCC as is):
+the padded texture's row length is a power of two, so a row is a shift and a mask; all values
+in registers. `spanbench` on the V4: 242 ns a pair (24 cycles) with the texture position standing
+still, 303 ns stepping a quarter texel down the texture, 542 ns stepping two (the 4 KB row length
+puts every row in the same cache sets). Frames: 103 / 170 / 233 ms. Spans are short (17-32
+thousand a frame, 9-17 pixels on average), so per-span set-up (~200-300 cycles, then the call)
+costs about as much as the pixels; moving whole rows or triangles into assembly is what is left.
+V4 frames differ from the PC in ~90 pixels by a step: float rounding in set-up (the 68080 keeps
+extended precision in registers), with or without the assembly.

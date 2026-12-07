@@ -147,6 +147,7 @@ fn run() -> Result<(), String> {
         };
     }
     let ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(repeat);
+    stats.spans = m2soft::fast::SPANS.load(core::sync::atomic::Ordering::Relaxed) / repeat.max(1);
     println!("{stats:?}; {ms:.2} ms a frame");
     let ppm = if fast { frame16.ppm() } else { frame.ppm() };
     std::fs::write(&out, ppm).map_err(|e| format!("{out}: {e}"))

@@ -8,7 +8,9 @@
 //! - the original's painter's order, farthest triangle first (`DepthOrder::Painter`), or a depth
 //!   buffer as the GPU draws (`DepthOrder::ZBuffer`), to compare against the client exactly.
 //!
-//! This first version uses f32 and favours being right over being fast.
+//! This first version uses f32 and favours being right over being fast; `fast` is the V4 path.
+
+#![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 pub mod fast;
 
@@ -116,6 +118,8 @@ pub struct Stats {
     /// culling (sorted and set up).
     pub triangles_tested: u32,
     pub triangles_sorted: u32,
+    /// Fast path: spans (row pieces) filled.
+    pub spans: u32,
     pub pixels: u64,
 }
 
