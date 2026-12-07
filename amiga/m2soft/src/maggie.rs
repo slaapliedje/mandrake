@@ -17,7 +17,16 @@ use crate::Landscape;
 pub const TILE: i32 = 256;
 pub const BORDER: i32 = 8;
 pub const CONTENT: i32 = TILE - 2 * BORDER;
-pub(crate) const TILE_BYTES: usize = (TILE * TILE / 2) as usize; // DXT1: 8 bytes a 4x4 block
+/// Mip levels a tile carries: 256, 128, 64 and 32 texels (Maggie's chain ends at 32).
+pub const LEVELS: usize = 4;
+/// One level's bytes (DXT1: 8 bytes a 4x4 block).
+const fn level_bytes(level: usize) -> usize {
+    ((TILE as usize) >> level) * ((TILE as usize) >> level) / 2
+}
+/// A tile's bytes: its mip chain, largest level first, as maggie.library lays textures out
+/// (`GetTextureMipMapOffset`). The texture address is the first level's.
+pub(crate) const TILE_BYTES: usize =
+    level_bytes(0) + level_bytes(1) + level_bytes(2) + level_bytes(3);
 
 /// The landscape texture as Maggie tiles.
 pub struct MaggieLandscape {
@@ -36,14 +45,18 @@ pub struct MaggieLandscape {
     #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
     sink: *mut u32,
     by_triangle: Vec<MagTri>,
+    /// Each tile's levels, decoded for the software stand-in.
     #[cfg(not(target_arch = "m68k"))]
-    decoded: Vec<Vec<u16>>,
+    decoded: Vec<[Vec<u16>; LEVELS]>,
+    /// Whether Maggie samples the mip chain (`texSize | $10`). Off by default: on the V4 it
+    /// changed no frame time at any of the three test cameras, and it softens the far landscape.
+    pub mip: bool,
 }
 
 /// The cache file's key: FNV-1a over the texels (a word at a time) and the sizes, with the
 /// encoder's version, so a changed encoder or landscape never reads a stale file.
 fn cache_key(texels: &[u8], size: [i32; 4]) -> u64 {
-    const ENCODER_VERSION: u64 = 1;
+    const ENCODER_VERSION: u64 = 2;
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ENCODER_VERSION;
     let mut mix = |w: u64| h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
     for v in size {
@@ -127,9 +140,19 @@ impl MaggieLandscape {
                 for tx in 0..tiles_x {
                     let (ox, oy) = (tx * step - BORDER, ty * step - BORDER);
                     let at = base + ((ty * tiles_x + tx) as usize) * TILE_BYTES;
-                    encode_dxt1(&mut store[at..at + TILE_BYTES], |x, y| {
-                        texel(ox + x, oy + y)
-                    });
+                    let mut level: Vec<[u8; 3]> = (0..TILE * TILE)
+                        .map(|i| texel(ox + i % TILE, oy + i / TILE))
+                        .collect();
+                    let mut off = at;
+                    for l in 0..LEVELS {
+                        let size = TILE >> l;
+                        if l > 0 {
+                            level = box_half(&level, size * 2);
+                        }
+                        let out = &mut store[off..off + level_bytes(l)];
+                        encode_dxt1(out, size, |x, y| level[(y * size + x) as usize]);
+                        off += level_bytes(l);
+                    }
                 }
             }
             if let Some(p) = &cache {
@@ -139,7 +162,14 @@ impl MaggieLandscape {
         }
         #[cfg(not(target_arch = "m68k"))]
         let decoded = (0..n)
-            .map(|k| decode_dxt1(&store[base + k * TILE_BYTES..base + (k + 1) * TILE_BYTES]))
+            .map(|k| {
+                let mut off = base + k * TILE_BYTES;
+                core::array::from_fn(|l| {
+                    let d = decode_dxt1(&store[off..off + level_bytes(l)], TILE >> l);
+                    off += level_bytes(l);
+                    d
+                })
+            })
             .collect();
         let mut this = Self {
             store,
@@ -152,6 +182,7 @@ impl MaggieLandscape {
             by_triangle: Vec::new(),
             #[cfg(not(target_arch = "m68k"))]
             decoded,
+            mip: false,
         };
         this.by_triangle = tris.iter().map(|&t| this.triangle(t)).collect();
         this
@@ -195,11 +226,26 @@ impl MaggieLandscape {
     }
 }
 
-/// Encode a TILE x TILE RGB texture as DXT1, four-colour blocks (no transparency): for each 4x4
-/// block the corners of the colours' bounding box as end points, each texel the nearest of the
-/// four colours.
-fn encode_dxt1(out: &mut [u8], texel: impl Fn(i32, i32) -> [u8; 3]) {
-    let blocks = TILE / 4;
+/// Half a square RGB level's size (`size` its side): each texel the mean of four.
+fn box_half(src: &[[u8; 3]], size: i32) -> Vec<[u8; 3]> {
+    let half = size / 2;
+    (0..half * half)
+        .map(|i| {
+            let (x, y) = (2 * (i % half), 2 * (i / half));
+            let at = |dx: i32, dy: i32| src[((y + dy) * size + x + dx) as usize];
+            let q = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+            core::array::from_fn(|k| {
+                ((q.iter().map(|c| u16::from(c[k])).sum::<u16>() + 2) / 4) as u8
+            })
+        })
+        .collect()
+}
+
+/// Encode a `size` x `size` RGB texture as DXT1, four-colour blocks (no transparency): for each
+/// 4x4 block the corners of the colours' bounding box as end points, each texel the nearest of
+/// the four colours.
+fn encode_dxt1(out: &mut [u8], size: i32, texel: impl Fn(i32, i32) -> [u8; 3]) {
+    let blocks = size / 4;
     for by in 0..blocks {
         for bx in 0..blocks {
             let px: [[u8; 3]; 16] =
@@ -260,9 +306,9 @@ fn dxt1_palette(c0: u16, c1: u16) -> [[u8; 3]; 4] {
 }
 
 #[cfg(not(target_arch = "m68k"))]
-fn decode_dxt1(tile: &[u8]) -> Vec<u16> {
-    let blocks = (TILE / 4) as usize;
-    let mut out = vec![0u16; (TILE * TILE) as usize];
+fn decode_dxt1(tile: &[u8], size: i32) -> Vec<u16> {
+    let blocks = (size / 4) as usize;
+    let mut out = vec![0u16; (size * size) as usize];
     for (b, blk) in tile.as_chunks::<8>().0.iter().enumerate() {
         let c0 = u16::from_le_bytes([blk[0], blk[1]]);
         let c1 = u16::from_le_bytes([blk[2], blk[3]]);
@@ -271,7 +317,7 @@ fn decode_dxt1(tile: &[u8]) -> Vec<u16> {
         let (bx, by) = (b % blocks, b / blocks);
         for i in 0..16 {
             let p = pal[(bits >> (2 * i) & 3) as usize];
-            out[(by * 4 + i / 4) * TILE as usize + bx * 4 + i % 4] = to565(p);
+            out[(by * 4 + i / 4) * size as usize + bx * 4 + i % 4] = to565(p);
         }
     }
     out
@@ -324,7 +370,7 @@ impl MaggieSpans<'_> {
             use regs::*;
             w16(MODE, 0x0005);
             w16(MODULO, 2);
-            w16(TEX_SIZE, 8);
+            w16(TEX_SIZE, if self.land.mip { 0x18 } else { 8 });
             w32(U_DELTA_DELTA, 0);
             w32(V_DELTA_DELTA, 0);
             w16(LIGHT, 0xffff);
@@ -373,11 +419,20 @@ impl MaggieSpans<'_> {
         }
         #[cfg(not(target_arch = "m68k"))]
         {
-            let tex = &self.land.decoded[_t.tile as usize];
+            // Maggie picks the level from the larger texture step along the span.
+            let step = _dudx.unsigned_abs().max(_dvdx.unsigned_abs()) >> 16;
+            let level = if self.land.mip {
+                (u32::BITS - step.leading_zeros())
+                    .saturating_sub(1)
+                    .min(LEVELS as u32 - 1)
+            } else {
+                0
+            };
+            let tex = &self.land.decoded[_t.tile as usize][level as usize];
             let (mut u, mut v) = (u, v);
             for i in 0..len as usize {
                 // SAFETY: the caller's contract.
-                unsafe { *dest.add(i) = bilinear(tex, u, v) };
+                unsafe { *dest.add(i) = bilinear(tex, TILE >> level, u >> level, v >> level) };
                 u = u.wrapping_add(_dudx);
                 v = v.wrapping_add(_dvdx);
             }
@@ -399,11 +454,11 @@ impl MaggieSpans<'_> {
 
 /// The stand-in's bilinear sample: texel corners at whole coordinates, wrapping as Maggie does.
 #[cfg(not(target_arch = "m68k"))]
-fn bilinear(tex: &[u16], u: i32, v: i32) -> u16 {
-    let m = TILE - 1;
+fn bilinear(tex: &[u16], size: i32, u: i32, v: i32) -> u16 {
+    let m = size - 1;
     let (x, y) = ((u >> 16) & m, (v >> 16) & m);
     let (fx, fy) = ((u >> 8) & 0xff, (v >> 8) & 0xff);
-    let at = |x: i32, y: i32| from565(tex[((y & m) * TILE + (x & m)) as usize]);
+    let at = |x: i32, y: i32| from565(tex[((y & m) * size + (x & m)) as usize]);
     let (a, b, c, d) = (at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1));
     let px: [u8; 3] = core::array::from_fn(|k| {
         let top = i32::from(a[k]) * (256 - fx) + i32::from(b[k]) * fx;
@@ -419,10 +474,10 @@ mod tests {
 
     #[test]
     fn dxt1_round_trip_is_close() {
-        let mut out = vec![0u8; TILE_BYTES];
+        let mut out = vec![0u8; level_bytes(0)];
         let f = |x: i32, y: i32| [(x / 2) as u8, (y / 2) as u8, ((x + y) / 4) as u8];
-        encode_dxt1(&mut out, f);
-        let back = decode_dxt1(&out);
+        encode_dxt1(&mut out, TILE, f);
+        let back = decode_dxt1(&out, TILE);
         let mut worst = 0;
         for y in 0..TILE {
             for x in 0..TILE {
@@ -435,5 +490,23 @@ mod tests {
         }
         // Smooth gradients: a block's colours lie close to its line between the end points.
         assert!(worst <= 24, "worst channel error {worst}");
+    }
+
+    #[test]
+    fn a_tile_carries_its_mip_chain_as_maggie_library_lays_it_out() {
+        // GetTextureSize(DXT1, 8) in maggie_texture.c: 256, 128, 64 and 32 texel levels.
+        assert_eq!(TILE_BYTES, (256 * 256 + 128 * 128 + 64 * 64 + 32 * 32) / 2);
+        let flat = vec![[200u8, 100, 50]; 16];
+        assert_eq!(box_half(&flat, 4), vec![[200, 100, 50]; 4]);
+        let checker: Vec<[u8; 3]> = (0..16)
+            .map(|i| {
+                if (i % 4 + i / 4) % 2 == 0 {
+                    [0; 3]
+                } else {
+                    [255; 3]
+                }
+            })
+            .collect();
+        assert!(box_half(&checker, 4).iter().all(|c| *c == [128; 3]));
     }
 }

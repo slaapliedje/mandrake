@@ -551,6 +551,18 @@ Unit animation (2026-12-07): m2view now times the parts. Before: per tick step 5
 After: observe 2.37 ms, tick_units 1.02 ms; **20.5 fps** (from 15.2). PC client byte-identical
 (2,745 tests, headless replay identical); the replay's draw log unchanged.
 
+Landscape mip levels (2026-12-07): each tile now carries its 256/128/64/32 chain as
+maggie.library lays it out (`GetTextureMipMapOffset`: largest first, 43,520 bytes a tile), the
+smaller levels box-filtered from the RGB texels; `m2view --mip on|off`, `m2frame --mip`. On the V4
+it changed nothing (m2frame, 20 frames each: 44.3/43.8 ms wide, 25.0/25.4 mid, 88.8/88.9
+close-up; m2view the same to the frame), so Maggie's texture cache does not limit the landscape
+here. Default off. What the landscape costs is Maggie's fill (~31 ns a pixel, ~9.4 ms a full
+640x480 screen, the CPU waiting in `m2soft_mag_rows`) plus the CPU's set-up (~12 ms).
+
+Where cr01 stands (20.3 fps, ~49 ms a frame): landscape 24.6, ticks 12.8 (step 5.2, animator
+observe 2.3, tick_units 1.1 a tick), sprite list 9.3 (drawn_world 4.0, billboards 4.2, sort 1.7),
+Maggie sprites 1.1. The sprite list's profile is flat: nothing above 0.6%.
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

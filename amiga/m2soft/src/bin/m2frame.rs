@@ -17,6 +17,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut pos = Vec::new();
     let mut fast = false;
+    let mut mip = false;
     let mut maggie = false;
     let mut cache = None;
     let (mut camera, mut size, mut order, mut repeat) =
@@ -42,6 +43,7 @@ fn run() -> Result<(), String> {
             }
             "--cache" => cache = Some(args.next().ok_or("--cache needs a directory")?),
             "--zbuffer" => order = DepthOrder::ZBuffer,
+            "--mip" => mip = true,
             "--fast" => fast = true,
             "--maggie" => {
                 fast = true;
@@ -130,13 +132,15 @@ fn run() -> Result<(), String> {
         m2soft::fast::FastLandscape::new(&land, mesh.cell_width.into(), mesh.cell_height.into())
     });
     let mag_land = maggie.then(|| {
-        m2soft::maggie::MaggieLandscape::with_cache(
+        let mut m = m2soft::maggie::MaggieLandscape::with_cache(
             &land,
             mesh.cell_width.into(),
             mesh.cell_height.into(),
             fl.as_ref().map_or(&[][..], |f| f.tris()),
             cache.as_deref().map(Path::new),
-        )
+        );
+        m.mip = mip;
+        m
     });
     let mag = mag_land
         .as_ref()

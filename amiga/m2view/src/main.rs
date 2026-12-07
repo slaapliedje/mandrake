@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -49,6 +49,8 @@ struct Opts {
     cache: Option<String>,
     /// Sprites through Maggie (the default) or copied by the CPU.
     cpu_sprites: bool,
+    /// Landscape mip levels (Maggie's texSize | $10); off (the default) samples the full-size tiles.
+    mip: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -63,6 +65,7 @@ fn parse_args() -> Result<Opts, String> {
         team: None,
         cache: None,
         cpu_sprites: false,
+        mip: false,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -78,6 +81,13 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--shot" => o.shot = val("--shot")?,
             "--cache" => o.cache = Some(val("--cache")?),
+            "--mip" => {
+                o.mip = match val("--mip")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--mip on|off".into()),
+                }
+            }
             "--sprites" => {
                 o.cpu_sprites = match val("--sprites")?.as_str() {
                     "maggie" => false,
@@ -90,7 +100,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off]",
     )?;
     o.data = data;
     o.film = film;
@@ -264,7 +274,9 @@ fn run(o: Opts) -> Result<(), String> {
         let _ = std::fs::create_dir_all(d);
     }
     let t1 = Instant::now();
-    let mag_land = MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
+    let mut mag_land =
+        MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
+    mag_land.mip = o.mip;
     let t_tiles = t1.elapsed().as_millis();
     let mag = MaggieSpans { land: &mag_land };
     let t2 = Instant::now();
