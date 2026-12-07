@@ -110,6 +110,7 @@ pub struct FastLandscape {
     pad_neighbour: [i32; 16],
     /// The grid points' positions, packed (12 bytes each) for the vertex kernel.
     pos: Vec<[f32; 3]>,
+    tile_verts: Vec<u32>,
 }
 
 const PAD: i32 = 2;
@@ -126,6 +127,8 @@ const MAX_GRAD: f32 = 1024.0;
 
 struct Tile {
     tris: Range<u32>,
+    /// The tile's grid vertices, each once (in `FastLandscape::tile_verts`).
+    verts: Range<u32>,
     min: [f32; 3],
     max: [f32; 3],
 }
@@ -133,13 +136,11 @@ struct Tile {
 /// Per-frame scratch, kept between frames to avoid allocating.
 #[derive(Default)]
 pub struct Scratch {
-    /// Per grid vertex, valid when its `stamp` is this frame's. One record per vertex: one bounds
-    /// check and one place in memory per corner.
+    /// Per grid vertex, valid for the vertices of this frame's visible tiles. One record per
+    /// vertex: one bounds check and one place in memory per corner.
     vtx: Vec<Vtx>,
-    frame_no: u32,
-    /// Vertices of the current tile to transform this frame.
-    xf_list: Vec<u32>,
-    /// Sort key in the high half, triangle index in the low half.
+    /// The sort's three histograms (2048, 2048 and 1024 slots, each with one more in front).
+    counts: Vec<u32>,
     /// Triangles to draw: sort keys and triangle indices, sorted together (two u32 arrays: u64
     /// arithmetic in the sort was miscompiled for the 68k, see `radix_sort_pairs`).
     todo_key: Vec<u32>,
@@ -149,7 +150,7 @@ pub struct Scratch {
 }
 
 /// A grid vertex this frame: clip position, screen position, clip-code bits (`OUT_*`), the depth
-/// sort key (`far_first_key` of w) and the frame it was computed in.
+/// sort key (`far_first_key` of w).
 #[derive(Clone, Copy, Default)]
 #[repr(C)] // shared with m2soft_vertices: keep the layout
 struct Vtx {
@@ -157,7 +158,6 @@ struct Vtx {
     screen: [f32; 2],
     code: u32,
     key: u32,
-    stamp: u32,
 }
 
 /// Transform the grid vertices in `list` (each listed once): clip position, clip codes, screen
@@ -286,7 +286,7 @@ fn transform_vertices(
 // cycles a result but one an independent operation). Clip codes come from the stored
 // single-precision clip values (reloaded), as sign bits: `fmove.s fp,dN`, `add.l`, `addx.l`,
 // which gives exactly the Rust version's bits except the guard-band product (extended here).
-// a5 args, a4 list, d4 count, a0 matrix (column-major), a1 point, a2 constants, a3 Vtx (36 bytes:
+// a5 args, a4 list, d4 count, a0 matrix (column-major), a1 point, a2 constants, a3 Vtx (32 bytes:
 // clip 0, screen 16, code 24, key 28).
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
@@ -309,9 +309,7 @@ core::arch::global_asm!(
     "    move.l 8(%a5),%a1",
     "    add.l %d1,%a1",
     "    move.l %d0,%d1",
-    "    lsl.l #3,%d1",
-    "    add.l %d0,%d1",
-    "    lsl.l #2,%d1",
+    "    lsl.l #5,%d1",
     "    move.l 20(%a5),%a3",
     "    add.l %d1,%a3",
     // transform
@@ -471,6 +469,7 @@ impl FastLandscape {
             buckets[((r / TILE) * tiles_x + c / TILE) as usize].push(*t);
         }
         let mut tris = Vec::with_capacity(land.triangles.len());
+        let mut tile_verts = Vec::new();
         let mut tiles = Vec::with_capacity(buckets.len());
         for b in buckets {
             if b.is_empty() {
@@ -487,7 +486,13 @@ impl FastLandscape {
             }
             let start = tris.len() as u32;
             tris.extend_from_slice(&b);
+            let mut vs: Vec<u32> = b.iter().flatten().copied().collect();
+            vs.sort_unstable();
+            vs.dedup();
+            let vstart = tile_verts.len() as u32;
+            tile_verts.extend_from_slice(&vs);
             tiles.push(Tile {
+                verts: vstart..tile_verts.len() as u32,
                 tris: start..tris.len() as u32,
                 min,
                 max,
@@ -523,6 +528,7 @@ impl FastLandscape {
             pad_stride,
             pad_neighbour,
             pos: land.points.iter().map(|p| p.position).collect(),
+            tile_verts,
             tiles,
             tris,
             texels,
@@ -576,10 +582,7 @@ pub fn draw_landscape_fast(
     let n = land.points.len();
     if scratch.vtx.len() != n {
         scratch.vtx = vec![Vtx::default(); n];
-        scratch.frame_no = 0;
     }
-    scratch.frame_no = scratch.frame_no.wrapping_add(1).max(1);
-    let stamp_now = scratch.frame_no;
     scratch.todo_key.clear();
     scratch.todo_tri.clear();
     let mut stats = Stats {
@@ -595,20 +598,12 @@ pub fn draw_landscape_fast(
             continue;
         }
         stats.triangles_tested += tile.tris.len() as u32;
-        // The tile's vertices not yet transformed this frame, then all of them in one call.
-        scratch.xf_list.clear();
-        for ti in tile.tris.clone() {
-            for &v in &fast.tris[ti as usize] {
-                let vx = &mut scratch.vtx[v as usize];
-                if vx.stamp != stamp_now {
-                    vx.stamp = stamp_now;
-                    scratch.xf_list.push(v);
-                }
-            }
-        }
-        if !scratch.xf_list.is_empty() {
+        // The tile's vertices in one call (a vertex on a border of two visible tiles is
+        // transformed twice, to the same values).
+        let verts = &fast.tile_verts[tile.verts.start as usize..tile.verts.end as usize];
+        if !verts.is_empty() {
             let k = [gx, gy, hw, hh, 1e-6];
-            transform_vertices(&scratch.xf_list, &fast.pos, m, &k, &mut scratch.vtx);
+            transform_vertices(verts, &fast.pos, m, &k, &mut scratch.vtx);
         }
         for ti in tile.tris.clone() {
             let t = fast.tris[ti as usize];
@@ -634,11 +629,23 @@ pub fn draw_landscape_fast(
         &mut scratch.todo_tri,
         &mut scratch.tmp_key,
         &mut scratch.tmp_tri,
+        &mut scratch.counts,
     );
 
     stats.triangles_sorted = scratch.todo_tri.len() as u32;
     let skip = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed);
     let todo = core::mem::take(&mut scratch.todo_tri);
+    // The set-up kernel's frame and output, filled per triangle.
+    let mut ctx = TriCtx {
+        tex_w: fast.tex_w as f32,
+        tex_h: fast.tex_h as f32,
+        w: frame.width as i32,
+        h: frame.height as i32,
+        base: frame.pixels_mut().as_mut_ptr(),
+        u_origin: 0,
+        v_origin: 0,
+    };
+    let mut out = TriOut::default();
     for &ti in &todo {
         let ti = ti as usize;
         let t = fast.tris[ti];
@@ -660,6 +667,8 @@ pub fn draw_landscape_fast(
             }
             if let Some(m) = mag {
                 let mt = m.land.tri(ti);
+                ctx.u_origin = mt.u_origin;
+                ctx.v_origin = mt.v_origin;
                 let tin = TriIn {
                     c: [
                         [p[0], p[1], p[3], p[4]],
@@ -667,16 +676,6 @@ pub fn draw_landscape_fast(
                         [r[0], r[1], r[3], r[4]],
                     ],
                 };
-                let ctx = TriCtx {
-                    tex_w: fast.tex_w as f32,
-                    tex_h: fast.tex_h as f32,
-                    w: frame.width as i32,
-                    h: frame.height as i32,
-                    base: frame.pixels_mut().as_mut_ptr(),
-                    u_origin: mt.u_origin,
-                    v_origin: mt.v_origin,
-                };
-                let mut out = TriOut::default();
                 tri_setup(&tin, &ctx, &mut out);
                 match out.status {
                     -2 => continue,
@@ -2212,23 +2211,30 @@ fn radix_sort_pairs(
     vals: &mut Vec<u32>,
     tk: &mut Vec<u32>,
     tv: &mut Vec<u32>,
+    counts: &mut Vec<u32>,
 ) {
+    // Three passes of 11, 11 and 10 bits; the three histograms counted in one pass over the keys.
+    const DIGITS: [(u32, u32, usize); 3] = [(0, 0x7ff, 0), (11, 0x7ff, 2049), (22, 0x3ff, 4098)];
     let n = keys.len();
     assert_eq!(vals.len(), n);
     tk.clear();
     tk.resize(n, 0);
     tv.clear();
     tv.resize(n, 0);
-    for shift in [0u32, 8, 16, 24] {
-        let mut count = [0u32; 257];
-        for &k in keys.iter() {
-            count[((k >> shift) & 0xff) as usize + 1] += 1;
-        }
-        for i in 1..257 {
+    counts.clear();
+    counts.resize(2049 + 2049 + 1025, 0);
+    for &k in keys.iter() {
+        counts[(k & 0x7ff) as usize + 1] += 1;
+        counts[((k >> 11) & 0x7ff) as usize + 2050] += 1;
+        counts[(k >> 22) as usize + 4099] += 1;
+    }
+    for (shift, mask, base) in DIGITS {
+        let count = &mut counts[base..base + mask as usize + 2];
+        for i in 1..count.len() {
             count[i] += count[i - 1];
         }
         for (&k, &v) in keys.iter().zip(vals.iter()) {
-            let b = ((k >> shift) & 0xff) as usize;
+            let b = ((k >> shift) & mask) as usize;
             let at = count[b] as usize;
             tk[at] = k;
             tv[at] = v;
@@ -2247,14 +2253,22 @@ mod tests {
         let mut v: Vec<u64> = (0..5000u32)
             .map(|i| {
                 seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-                u64::from(seed % 700) << 32 | u64::from(i)
+                // Mostly few distinct keys (ties keep their order), some across all 32 bits.
+                let key = if i % 3 == 0 { seed } else { seed % 700 };
+                u64::from(key) << 32 | u64::from(i)
             })
             .collect();
         let mut want = v.clone();
         want.sort_unstable();
         let mut keys: Vec<u32> = v.iter().map(|&x| (x >> 32) as u32).collect();
         let mut vals: Vec<u32> = v.iter().map(|&x| x as u32).collect();
-        super::radix_sort_pairs(&mut keys, &mut vals, &mut Vec::new(), &mut Vec::new());
+        super::radix_sort_pairs(
+            &mut keys,
+            &mut vals,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         v = keys
             .iter()
             .zip(&vals)

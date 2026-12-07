@@ -435,3 +435,21 @@ Rust); V4 frames differ from the previous V4 frames in under 500 pixels by at mo
 | Wide frame | 36.8 ms | 32.6 ms |
 | Mid frame | 67.8 ms | 56.4 ms |
 | Close-up frame | 139.5 ms | 117.5 ms |
+
+### The loop around the kernels (2026-12-07)
+
+Three changes in draw_landscape_fast, picture unchanged (PC byte-identical, V4 close-up
+byte-identical to the previous V4 frame):
+
+- Each tile's vertex list is built when the map loads, instead of collecting and de-duplicating
+  the vertices of its triangles every frame (a frame stamp per vertex, now gone: `Vtx` is 32
+  bytes). Vertices on the border of two visible tiles are transformed twice, to the same values.
+- The depth sort: three passes of 11, 11 and 10 bits instead of four of 8, with all three
+  histograms counted in one pass over the keys (the same stable order).
+- The set-up kernel's frame and output records are set up once a frame, not per triangle.
+
+| V4, 640x480, Maggie | Before | After |
+|---|---|---|
+| Wide | 32.6 ms | 30.2 ms |
+| Mid | 56.4 ms | 51.0 ms |
+| Close-up with horizon | 117.5 ms | 102.3 ms |
