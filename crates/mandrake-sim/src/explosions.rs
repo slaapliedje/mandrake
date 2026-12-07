@@ -586,7 +586,7 @@ impl Simulation {
                 for (x, y, r) in marks {
                     w.cells.mark_scenery(x, y, r);
                 }
-                self.engine_terrain = Some(w.cells.clone());
+                self.engine_terrain = Some((*w.cells).clone());
             }
         }
         self.combat.flight.scenery.retain(|c| c.object != index);

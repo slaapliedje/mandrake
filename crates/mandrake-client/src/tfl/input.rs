@@ -515,7 +515,11 @@ pub(super) fn press_now(game: &mut GameView, action: ControlAction, shift: bool)
                 if let Some(hud) = game.hud.as_mut() {
                     hud.show_speed_popup(index, game.speed.polls());
                 }
+                game.sync_replay_theater_playback();
             }
+        }
+        ControlAction::ToggleReplayHud => {
+            game.toggle_replay_hud();
         }
         ControlAction::ToggleFpsDisplay => {
             if let Some(hud) = game.hud.as_mut() {
@@ -541,6 +545,7 @@ pub(super) fn press_actions(game: &mut GameView, presses: Vec<(ControlAction, bo
                 ControlAction::PauseGame => {
                     game.paused = !game.paused;
                     info!("Game {}", if game.paused { "PAUSED" } else { "RESUMED" });
+                    game.sync_replay_theater_playback();
                 }
                 ControlAction::OverheadMap => match game.live.as_mut() {
                     Some(live) => live.mouse.overhead_map = true,
@@ -735,6 +740,80 @@ impl TflApp {
         Some((game, logical, (lx, ly)))
     }
 
+    pub(super) fn replay_hud_moved(&mut self) -> bool {
+        let ui = self.current_ui();
+        let (Some(game), Some((x, y))) = (self.game.as_mut(), self.mouse) else {
+            return false;
+        };
+        if game.modal() || !game.replay_theater_visible() {
+            return false;
+        }
+        let (lx, ly) = ui.to_logical(x as f32, y as f32);
+        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        let (action, consumed) = {
+            let Some(theater) = game.replay_theater.as_mut() else {
+                return false;
+            };
+            let action = theater.state.on_pointer_move(lx as f32, ly as f32, vw, vh);
+            let consumed = theater.state.dragging_scrub
+                || theater.state.contains_point(lx as f32, ly as f32, vw, vh);
+            (action, consumed)
+        };
+        if let Some(action) = action {
+            game.handle_replay_hud_action(action);
+        }
+        consumed
+    }
+
+    pub(super) fn replay_hud_click(&mut self) -> bool {
+        let ui = self.current_ui();
+        let (Some(game), Some((x, y))) = (self.game.as_mut(), self.mouse) else {
+            return false;
+        };
+        if game.modal() || !game.replay_theater_visible() {
+            return false;
+        }
+        let (lx, ly) = ui.to_logical(x as f32, y as f32);
+        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        let (consumed, action) = {
+            let Some(theater) = game.replay_theater.as_mut() else {
+                return false;
+            };
+            theater.state.on_pointer_down(lx as f32, ly as f32, vw, vh)
+        };
+        if let Some(action) = action {
+            game.handle_replay_hud_action(action);
+        }
+        consumed
+    }
+
+    pub(super) fn replay_hud_release(&mut self) -> bool {
+        let Some(game) = self.game.as_mut() else {
+            return false;
+        };
+        if game.live.is_some() {
+            return false;
+        }
+        game.replay_theater
+            .as_mut()
+            .is_some_and(|theater| theater.state.on_pointer_up())
+    }
+
+    pub(super) fn replay_hud_contains_cursor(&self) -> bool {
+        let ui = self.current_ui();
+        let (Some(game), Some((x, y))) = (self.game.as_ref(), self.mouse) else {
+            return false;
+        };
+        if game.modal() || !game.replay_theater_visible() {
+            return false;
+        }
+        let (lx, ly) = ui.to_logical(x as f32, y as f32);
+        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        game.replay_theater
+            .as_ref()
+            .is_some_and(|t| t.state.contains_point(lx as f32, ly as f32, vw, vh))
+    }
+
     pub(super) fn bar_click(&mut self) -> bool {
         let Some((game, logical, (lx, ly))) = self.bar_mouse() else {
             return false;
@@ -774,6 +853,7 @@ impl TflApp {
                 game.paused = !game.paused;
                 info!("Game {}", if game.paused { "PAUSED" } else { "RESUMED" });
                 println!("TFL status bar: pause ({lx}, {ly})");
+                game.sync_replay_theater_playback();
             }
             Some(BarButton::Sketch) => {
                 let on = hud.toggle_sketch();

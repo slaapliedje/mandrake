@@ -32,7 +32,7 @@ fn load_debug_sound(
 const SOUND_ARCHIVE_NAMES: [&str; 2] =
     ["international small install", "international large install"];
 
-fn open_sound_archives(archive_path: &Path) -> Vec<TagArchive> {
+pub(crate) fn open_sound_archives(archive_path: &Path) -> Vec<TagArchive> {
     let vfs = mandrake_common::game_vfs();
     let Some(dir) = archive_path.parent() else {
         return Vec::new();
@@ -117,7 +117,7 @@ pub(crate) fn load_map_sound(app: &mut ClientApp, args: &Args, ambient_tag: Opti
         let reverb_mode = args.reverb_mode();
         map_sound.apply_sound_config(sound_3d, reverb_mode);
         if let Some(out) = app.audio.as_ref() {
-            map_sound.sync_reverb(&out.audio);
+            maybe_sync_initial_reverb(&mut map_sound, &out.audio, app.held_for_begin_play);
         }
         let reverb_label = match map_sound.resolved_reverb_preset() {
             Some(preset) => format!("preset {preset} ({reverb_mode:?})"),
@@ -203,11 +203,26 @@ fn sound_archives<'a>(
     std::iter::once(archive).chain(large).chain(extra).collect()
 }
 
+fn maybe_sync_initial_reverb(
+    map_sound: &mut map_sound::MapSound,
+    audio: &mandrake_audio::SharedAudio,
+    held_for_begin_play: bool,
+) {
+    if !held_for_begin_play {
+        map_sound.sync_reverb(audio);
+    }
+}
+
 fn voice_eligible(alive: bool, unit_team: u8, local_team: i16) -> bool {
     alive && i16::from(unit_team) == local_team
 }
 
 impl ClientApp {
+    pub(crate) fn sync_map_reverb(&mut self) {
+        if let (Some(map_sound), Some(out)) = (self.map_sound.as_mut(), self.audio.as_ref()) {
+            map_sound.sync_reverb(&out.audio);
+        }
+    }
     pub(crate) fn load_model_animation_sounds(&mut self) {
         let Some(gpu) = &self.gpu_state else {
             return;
@@ -325,7 +340,9 @@ impl ClientApp {
             self.minimap.as_ref().map(|m| m.vis.visible.as_slice()),
             listener.as_ref(),
         );
-        if let Some(hud) = self.hud.as_mut() {
+        if !self.is_replay_seeking()
+            && let Some(hud) = self.hud.as_mut()
+        {
             hud.print_sound_plays(&plays);
         }
         if let (Some(out), Some(map_sound), Some(listener)) =
@@ -415,6 +432,7 @@ impl ClientApp {
                 (self.mesh_tag.cell_width, self.mesh_tag.cell_height),
             );
         }
+        self.record_replay_kills(&events);
         let (Some(out), Some(map_sound)) = (&self.audio, self.map_sound.as_mut()) else {
             return;
         };
@@ -523,5 +541,59 @@ mod tests {
             flags & mandrake_audio::sound_manager::SOUND_PREFERENCE_3D,
             0
         );
+    }
+
+    #[test]
+    fn held_session_load_defers_reverb_until_promotion() {
+        use mandrake_audio::{REVERB_PRESETS, SharedAudio, sound_manager::SOUND_PREFERENCE_3D};
+
+        let audio = SharedAudio::new(44_100, 1.0);
+        let mesh = mandrake_tag::MeshTag {
+            mesh_id: FourCC::new(*b"test"),
+            landscape_tag: FourCC::new(*b"test"),
+            media_tag: FourCC::new(*b"test"),
+            submesh_w: 3,
+            submesh_h: 3,
+            cell_width: 96,
+            cell_height: 96,
+            total_cells: 0,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        };
+
+        let mut preloaded = map_sound::MapSound::load(&mesh, None, &[], 10.0, 1);
+        preloaded.mesh_reverb = Some(13);
+        preloaded.apply_sound_preferences(SOUND_PREFERENCE_3D);
+        preloaded.apply_sound_config(true, crate::args::ReverbMode::On);
+
+        maybe_sync_initial_reverb(&mut preloaded, &audio, true);
+        assert_eq!(audio.reverb_preset(), None);
+
+        preloaded.sync_reverb(&audio);
+        assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[13]));
+        drop(preloaded);
+        assert_eq!(audio.reverb_preset(), None);
+
+        let mut direct = map_sound::MapSound::load(&mesh, None, &[], 10.0, 2);
+        direct.mesh_reverb = Some(8);
+        direct.apply_sound_preferences(SOUND_PREFERENCE_3D);
+        direct.apply_sound_config(true, crate::args::ReverbMode::On);
+
+        maybe_sync_initial_reverb(&mut direct, &audio, false);
+        assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[8]));
     }
 }

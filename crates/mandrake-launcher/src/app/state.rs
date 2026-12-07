@@ -69,6 +69,7 @@ impl LauncherApp {
             }
             self.key_capture = None;
             self.launch_error = None;
+            self.plugins_tab.on_game_changed();
             let default_preset = self.resolved_default_preset(game);
             if default_preset != self.state.preset || self.shipped_modified {
                 self.select_preset(default_preset);
@@ -175,11 +176,13 @@ impl LauncherApp {
             .folders
             .effective_dir(self.state.game)
             .unwrap_or(placeholder_dir.as_path());
+        let plugin_args = self.plugins_tab.active_cli_args(self.state.game);
         let cmd = build_launch_command(&LaunchSpec {
             binary: &self.mandrake_bin,
             game: self.state.game,
             game_dir,
             conf_path: &conf_path,
+            plugin_args: &plugin_args,
             extra_args: &self.state.extra_args,
         })?;
         Ok(cmd.display_command())
@@ -188,6 +191,11 @@ impl LauncherApp {
     pub(super) fn can_play(&self) -> Result<(), String> {
         if self.running_rx.is_some() {
             return Err("Mandrake is already running".to_owned());
+        }
+        if self.state.game == Game::Tfl && self.tfl_sprite_cache.is_busy() {
+            return Err(
+                "Wait for the TFL sprite cache operation to finish or cancel it first.".to_owned(),
+            );
         }
         match self.folders.validation(self.state.game) {
             FolderValidation::Valid { .. } => {}
@@ -241,11 +249,13 @@ impl LauncherApp {
         let Some(game_dir) = self.folders.effective_dir(self.state.game) else {
             return;
         };
+        let plugin_args = self.plugins_tab.active_cli_args(self.state.game);
         let cmd = match build_launch_command(&LaunchSpec {
             binary: &self.mandrake_bin,
             game: self.state.game,
             game_dir,
             conf_path: &conf_path,
+            plugin_args: &plugin_args,
             extra_args: &self.state.extra_args,
         }) {
             Ok(cmd) => cmd,
@@ -308,6 +318,10 @@ impl LauncherApp {
         if game == Game::Myth2 {
             self.interface_plugins_cache = (None, Vec::new());
         }
+        if game == Game::Tfl {
+            self.tfl_sprite_cache.invalidate();
+        }
+        self.plugins_tab.invalidate_caches();
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             if let Err(e) = self.folders.clear_dir(&self.config_dir, game) {
@@ -353,12 +367,125 @@ impl LauncherApp {
         self.interface_plugins_cache.1.clone()
     }
 
+    pub(super) fn apply_plugins_notice(&mut self, notice: crate::plugins_tab::PluginsTabNotice) {
+        if let Some(status) = notice.status {
+            self.status_notice = Some(status);
+        }
+        if let Some(err) = notice.error {
+            self.error_notice = Some(err);
+        }
+        if notice.catalog_changed {
+            self.interface_plugins_cache = (None, Vec::new());
+            self.map_catalog.clear();
+        }
+    }
+
+    pub(super) fn valid_tfl_dir(&self) -> Option<PathBuf> {
+        if self.folders.validation(Game::Tfl).is_valid() {
+            self.folders.effective_dir(Game::Tfl).map(Path::to_path_buf)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn apply_tfl_cache_notice(&mut self, notice: Option<TflCacheNotice>) {
+        if let Some(notice) = notice {
+            if let Some(status) = notice.status {
+                self.status_notice = Some(status);
+                if notice.error.is_none() {
+                    self.error_notice = None;
+                }
+            }
+            if let Some(err) = notice.error {
+                self.error_notice = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn start_tfl_cache_build(&mut self, ctx: &egui::Context) {
+        if self.running_rx.is_some() {
+            self.error_notice =
+                Some("Close the running game before building the TFL sprite cache.".to_owned());
+            return;
+        }
+        let Some(tfl_dir) = self.valid_tfl_dir() else {
+            self.error_notice = Some(
+                "Configure a valid TFL data folder before building the sprite cache.".to_owned(),
+            );
+            return;
+        };
+        self.error_notice = None;
+        self.tfl_sprite_cache
+            .start_build(&self.mandrake_bin, &tfl_dir, Some(ctx));
+    }
+
+    pub(super) fn start_tfl_cache_rebuild(&mut self, ctx: &egui::Context) {
+        if self.running_rx.is_some() {
+            self.error_notice =
+                Some("Close the running game before rebuilding the TFL sprite cache.".to_owned());
+            return;
+        }
+        let Some(tfl_dir) = self.valid_tfl_dir() else {
+            self.error_notice = Some(
+                "Configure a valid TFL data folder before rebuilding the sprite cache.".to_owned(),
+            );
+            return;
+        };
+        self.error_notice = None;
+        self.tfl_sprite_cache
+            .start_rebuild(&self.mandrake_bin, &tfl_dir, Some(ctx));
+    }
+
+    pub(super) fn start_tfl_cache_clear(&mut self, ctx: &egui::Context) {
+        if self.running_rx.is_some() {
+            self.error_notice =
+                Some("Close the running game before clearing the TFL sprite cache.".to_owned());
+            return;
+        }
+        let Some(tfl_dir) = self.valid_tfl_dir() else {
+            return;
+        };
+        self.error_notice = None;
+        self.tfl_sprite_cache
+            .start_clear(&self.mandrake_bin, &tfl_dir, Some(ctx));
+    }
+
+    pub(super) fn cancel_tfl_cache_job(&mut self, ctx: &egui::Context) {
+        let tfl_dir = self.valid_tfl_dir();
+        let notice =
+            self.tfl_sprite_cache
+                .cancel(&self.mandrake_bin, tfl_dir.as_deref(), Some(ctx));
+        self.apply_tfl_cache_notice(notice);
+    }
+
+    pub(super) fn refresh_tfl_cache_status(&mut self, ctx: &egui::Context) {
+        let tfl_dir = self.valid_tfl_dir();
+        self.tfl_sprite_cache
+            .refresh_status(&self.mandrake_bin, tfl_dir.as_deref(), Some(ctx));
+    }
+
+    pub(super) fn open_tfl_cache_folder(&mut self, cache_dir: &Path) {
+        if let Err(e) = std::fs::create_dir_all(cache_dir) {
+            self.error_notice = Some(format!(
+                "Failed to create TFL sprite cache folder {}: {e}",
+                cache_dir.display()
+            ));
+            return;
+        }
+        if let Err(e) = open_in_os(cache_dir) {
+            self.error_notice = Some(format!("Failed to open TFL sprite cache folder: {e}"));
+        }
+    }
+
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.running_rx
             && let Ok(outcome) = rx.try_recv()
         {
             self.running_rx = None;
             let launch_ctx = self.active_launch.take();
+            if launch_ctx.as_ref().is_some_and(|lc| lc.game == Game::Tfl) {
+                self.tfl_sprite_cache.invalidate();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -454,6 +581,20 @@ impl LauncherApp {
             }
         }
 
+        let plugins_notice = self
+            .plugins_tab
+            .poll_background(ctx, self.state.game, &self.folders);
+        self.apply_plugins_notice(plugins_notice);
+        let tfl_dir = self.valid_tfl_dir();
+        self.tfl_sprite_cache.ensure_status_checked(
+            &self.mandrake_bin,
+            tfl_dir.as_deref(),
+            Some(ctx),
+        );
+        let cache_notice =
+            self.tfl_sprite_cache
+                .poll(&self.mandrake_bin, tfl_dir.as_deref(), Some(ctx));
+        self.apply_tfl_cache_notice(cache_notice);
         self.poll_report_modal_tasks(ctx);
     }
 

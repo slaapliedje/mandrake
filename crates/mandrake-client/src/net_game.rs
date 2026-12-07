@@ -4,7 +4,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostOptions};
+use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
 use mandrake_net::game_description::GameDescription;
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::{BarrierKind, code};
@@ -35,16 +35,23 @@ pub(crate) const CATCH_UP_TICKS: u32 = 30;
 const READY_AFTER: Duration = Duration::from_millis(250);
 const HOST_POSTGAME: Duration = Duration::from_secs(2);
 
-pub(crate) fn join_request(args: &Args) -> JoinRequest {
+pub(crate) fn join_request_for(args: &Args, kind: GameKind) -> JoinRequest {
     let mut settings = crate::settings::user_settings_path()
-        .and_then(|path| match crate::settings::load_net_settings(&path) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                warn!(
-                    "settings: {}: {e}; the [net] table is ignored",
-                    path.display()
-                );
-                None
+        .and_then(|path| {
+            let loaded = match kind {
+                GameKind::Myth2 => crate::settings::load_net_settings(&path),
+                GameKind::Tfl => crate::settings::load_tfl_net_settings(&path),
+                GameKind::Myth3 => crate::settings::load_m3_net_settings(&path),
+            };
+            match loaded {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    warn!(
+                        "settings: {}: {e}; the net table is ignored",
+                        path.display()
+                    );
+                    None
+                }
             }
         })
         .unwrap_or_else(crate::settings::net_defaults);
@@ -93,12 +100,77 @@ impl Connecting {
         Self { result, host_name }
     }
 
+    pub(crate) fn resolve_and_start_metaserver(
+        address: String,
+        request: JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+        now_ms: u64,
+    ) -> Self {
+        let (send, result) = mpsc::channel();
+        let host_name = download::host_of(&address).to_string();
+        std::thread::spawn(move || {
+            let joined = resolve(&address)
+                .map_err(std::io::Error::other)
+                .and_then(|host| {
+                    info!("net: connecting (metaserver) to {host}");
+                    Endpoint::join_metaserver(host, request, expected_foundation_checksum, now_ms)
+                });
+            let _ = send.send(joined);
+        });
+        Self { result, host_name }
+    }
+
     pub(crate) fn poll(&self) -> Option<std::io::Result<Endpoint>> {
         match self.result.try_recv() {
             Ok(r) => Some(r),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(std::io::Error::other(
                 "the connect's thread ended with no answer",
+            ))),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PendingProxyPeer {
+    result: mpsc::Receiver<std::io::Result<mandrake_net::transport::Connection>>,
+    pub(crate) target: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingProxyPeer {
+    pub(crate) fn start(
+        host: String,
+        port: u16,
+        waker: Option<mandrake_net::transport::Waker>,
+    ) -> Self {
+        let (send, result) = mpsc::channel();
+        let target = format!("{host}:{port}");
+        let connect_target = target.clone();
+        std::thread::spawn(move || {
+            let connected = resolve(&connect_target)
+                .map_err(std::io::Error::other)
+                .and_then(|addr| {
+                    info!("net: opening reverse-connect peer to {addr}");
+                    mandrake_net::transport::Connection::connect_outbound_host_peer(
+                        addr,
+                        mandrake_net::transport::CONNECT_TIMEOUT,
+                    )
+                });
+            let _ = send.send(connected);
+            if let Some(wake) = waker {
+                wake();
+            }
+        });
+        Self { result, target }
+    }
+
+    pub(crate) fn poll(&self) -> Option<std::io::Result<mandrake_net::transport::Connection>> {
+        match self.result.try_recv() {
+            Ok(r) => Some(r),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(std::io::Error::other(
+                "reverse-connect thread ended with no answer",
             ))),
         }
     }
@@ -269,6 +341,14 @@ impl NetPlay {
 
     pub(crate) fn host_mut(&mut self) -> Option<&mut mandrake_net::endpoint::Host> {
         self.core.endpoint.as_host_mut()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn accept_outbound_peer(
+        &mut self,
+        connection: mandrake_net::transport::Connection,
+    ) -> Option<u8> {
+        self.core.endpoint.accept_outbound_peer(connection)
     }
 
     pub(crate) fn as_owner(
@@ -902,12 +982,20 @@ pub(crate) struct Lobbied {
 }
 
 pub(crate) fn join_lobby(args: &Args, kind: GameKind) -> anyhow::Result<Lobbied> {
+    join_lobby_for_game(args, kind, None)
+}
+
+pub(crate) fn join_lobby_for_game(
+    args: &Args,
+    kind: GameKind,
+    m3_foundation_checksum: Option<u32>,
+) -> anyhow::Result<Lobbied> {
     let address = args
         .net_join
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no --net-join"))?;
     let host = resolve(address)?;
-    let request = join_request(args);
+    let request = join_request_for(args, kind);
     info!(
         "net: joining {host} as \"{}\"",
         String::from_utf8_lossy(&request.name)
@@ -1008,7 +1096,7 @@ pub(crate) fn join_lobby(args: &Args, kind: GameKind) -> anyhow::Result<Lobbied>
                 }
             }
         } else if let Some(description) = endpoint.joiner().description()
-            && let Err(why) = game_check(kind, description)
+            && let Err(why) = game_check(args, kind, description, m3_foundation_checksum)
         {
             endpoint.leave();
             anyhow::bail!("net: can't join: {why}");
@@ -1097,7 +1185,12 @@ pub(crate) fn join_lobby(args: &Args, kind: GameKind) -> anyhow::Result<Lobbied>
     anyhow::bail!("net: the host didn't start the game in {deadline:?}")
 }
 
-fn game_check(kind: GameKind, description: &GameDescription) -> Result<(), String> {
+fn game_check(
+    args: &Args,
+    kind: GameKind,
+    description: &GameDescription,
+    m3_foundation_checksum: Option<u32>,
+) -> Result<(), String> {
     let theirs = GameKind::of(description);
     if theirs != kind {
         return Err(
@@ -1105,9 +1198,46 @@ fn game_check(kind: GameKind, description: &GameDescription) -> Result<(), Strin
         );
     }
     if kind == GameKind::Tfl {
-        mandrake_net::tfl::check_data(description, crate::tfl_live::film::CHECKSUMS).map_err(
-            |m| String::from_utf8_lossy(&mandrake_session::net::tfl_data_text(m).0).into_owned(),
-        )?;
+        let tfl_dir = args
+            .tfl_data
+            .clone()
+            .unwrap_or_else(crate::tfl_map::default_tfl_dir);
+        let ours = crate::tfl_live::film::checksums(&tfl_dir, None);
+        let host_archive = mandrake_net::tfl::archive_checksum(description);
+        if host_archive != ours[0] {
+            return Err(String::from_utf8_lossy(
+                &mandrake_session::net::tfl_data_text(mandrake_net::tfl::DataMismatch::Archive {
+                    host: host_archive,
+                    ours: ours[0],
+                })
+                .0,
+            )
+            .into_owned());
+        }
+        if description.field_230 != ours[1]
+            && description.field_230 != mandrake_net::tfl::NO_PLUGIN
+            && mandrake_tag::tag_files::find_tfl_external_plugin_by_checksum(
+                &tfl_dir,
+                description.field_230,
+            )
+            .is_none()
+        {
+            return Err(String::from_utf8_lossy(
+                &mandrake_session::net::tfl_data_text(mandrake_net::tfl::DataMismatch::Plugin {
+                    host: description.field_230,
+                    ours: ours[1],
+                })
+                .0,
+            )
+            .into_owned());
+        }
+    }
+    if kind == GameKind::Myth3
+        && let Some(checksum) = m3_foundation_checksum
+    {
+        mandrake_net::m3::check_data(description, checksum).map_err(|m| {
+            String::from_utf8_lossy(&mandrake_session::net::m3_data_text(m).0).into_owned()
+        })?;
     }
     Ok(())
 }
@@ -1216,10 +1346,26 @@ pub(crate) fn host_lobby(
     description: GameDescription,
     prepare: impl FnOnce(&mut Endpoint) -> anyhow::Result<()>,
 ) -> anyhow::Result<Lobbied> {
+    let kind = GameKind::of(&description);
+    let mode = if kind == GameKind::Tfl && args.tfl_15_wire {
+        HostMode::tfl(mandrake_net::tfl::TflWireMode::Stock15)
+    } else {
+        HostMode::LAN
+    };
+    host_lobby_with_mode(args, description, mode, prepare)
+}
+
+pub(crate) fn host_lobby_with_mode(
+    args: &Args,
+    description: GameDescription,
+    mode: HostMode,
+    prepare: impl FnOnce(&mut Endpoint) -> anyhow::Result<()>,
+) -> anyhow::Result<Lobbied> {
     let port = args
         .net_host
         .ok_or_else(|| anyhow::anyhow!("no --net-host"))?;
-    let request = join_request(args);
+    let kind = mode.kind.unwrap_or_else(|| GameKind::of(&description));
+    let request = join_request_for(args, kind);
     info!(
         "net: hosting on port {port} as \"{}\": map {:?}, type {}, time limit {}, {} players",
         String::from_utf8_lossy(&request.name),
@@ -1238,7 +1384,7 @@ pub(crate) fn host_lobby(
         description,
     };
     let clock = Instant::now();
-    let mut endpoint = Endpoint::host(port, options, 0)
+    let mut endpoint = Endpoint::host_with_mode(port, options, mode, 0)
         .map_err(|e| anyhow::anyhow!("net: listening on port {port}: {e}"))?;
     endpoint.set_internal_messages(internal_strings(&args.archive));
     info!("net: listening on {:?}", endpoint.listen_addr());
@@ -1344,7 +1490,15 @@ fn missing_plugins(
 }
 
 pub(crate) fn string_list(game_dir: &std::path::Path, id: mandrake_common::FourCC) -> Vec<Vec<u8>> {
-    let tags = mandrake_tag::mesh_links::CampaignTags::open(game_dir);
+    string_list_with_metaserver(game_dir, id, None)
+}
+
+pub(crate) fn string_list_with_metaserver(
+    game_dir: &std::path::Path,
+    id: mandrake_common::FourCC,
+    metaserver: Option<&str>,
+) -> Vec<Vec<u8>> {
+    let tags = mandrake_tag::mesh_links::CampaignTags::open_with_options(game_dir, metaserver, &[]);
     tags.base_search()
         .get(mandrake_common::FourCC(*b"stli"), id)
         .map(|raw| crate::unit_info::string_list(&raw))

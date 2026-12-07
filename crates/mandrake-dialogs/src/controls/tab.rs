@@ -80,6 +80,19 @@ impl Tabs {
         }
     }
 
+    pub fn set_tab_enabled(&mut self, item: &mut ItemState, tab: usize, enabled: bool) {
+        if let Some(t) = self.tabs.get_mut(tab)
+            && t.enabled != enabled
+        {
+            t.enabled = enabled;
+            item.dirty = true;
+        }
+    }
+
+    pub fn is_tab_enabled(&self, tab: usize) -> bool {
+        self.tabs.get(tab).is_some_and(|t| t.enabled)
+    }
+
     pub const fn selected(&self) -> usize {
         self.selected
     }

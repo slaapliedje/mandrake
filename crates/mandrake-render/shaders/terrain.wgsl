@@ -172,7 +172,12 @@ fn lit_and_fogged_at(
                     let d = sqrt(d2);
                     let norm_d = 1.0 - d / radius;
                     let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
-                    lit_color += light.color.rgb * (light.color.w * atten) * color;
+                    let weight = light.color.w * atten;
+                    var shadow = 1.0;
+                    if (weight > 0.004) {
+                        shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
+                    }
+                    lit_color += light.color.rgb * (weight * shadow) * color;
                 }
             }
         }
@@ -190,7 +195,12 @@ fn lit_and_fogged_at(
                 let d = sqrt(d2);
                 let norm_d = 1.0 - d / radius;
                 let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
-                bounce += light.color.rgb * (light.color.w * atten);
+                let weight = light.color.w * atten;
+                var shadow = 1.0;
+                if (weight > 0.004) {
+                    shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
+                }
+                bounce += light.color.rgb * (weight * shadow);
             }
         }
         let luma = dot(color, vec3<f32>(0.299, 0.587, 0.114));

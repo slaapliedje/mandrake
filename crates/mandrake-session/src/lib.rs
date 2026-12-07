@@ -4,6 +4,7 @@ pub mod chat_commands;
 pub mod films;
 pub mod front_end;
 pub mod m3;
+pub mod metaserver;
 pub mod net;
 pub mod net_game;
 pub mod progress;
@@ -23,6 +24,11 @@ pub use catalog::Catalog;
 pub use films::{FilmFile, FilmFolder, FilmGame};
 pub use front_end::{FrameInput, FrameOutput, FrontEnd, SoundCue, UiEvent, UiKey};
 pub use mandrake_rec::saved_game::Snapshot;
+pub use metaserver::{
+    MetaserverAction, MetaserverConfig, MetaserverEvent, MetaserverPlugin, MetaserverRequest,
+    MetaserverRoom, MetaserverScreen, MetaserverSession, MetaserverSessionEvent,
+    MetaserverSettings,
+};
 pub use net::{NetEvent, NetRequest, NetScreen};
 pub use progress::Progress;
 pub use report::{

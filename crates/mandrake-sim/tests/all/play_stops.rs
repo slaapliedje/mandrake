@@ -231,7 +231,7 @@ fn atta_wayp_attacks_a_drawn_point() {
     w.cells.width = 4;
     w.cells.height = 4;
     w.cells.flags = vec![0; 16];
-    w.heights = vec![(0x40, 0); 16];
+    w.heights = vec![(0x40, 0); 16].into();
     let mut a = atta(vec![
         param(b"subj", 2, &[10000, 10001]),
         param(b"wayp", 13, &[5, 7, 700, 900]),

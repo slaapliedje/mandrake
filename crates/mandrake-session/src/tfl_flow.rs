@@ -153,6 +153,7 @@ impl Session {
         };
         let mut s = Self::new(catalog, progress);
         s.set_tfl(data);
+        s.set_tfl_external_plugins(game.external_plugins.clone());
         s.tfl = Some(Box::new(game));
         s.tfl_main_menu();
         s

@@ -295,7 +295,8 @@ mod tests {
             height: 64,
             flags: vec![0; 64 * 64],
             models: vec![-1; 64 * 64],
-        };
+        }
+        .into();
         for y in 0..64 {
             for x in 0..64 {
                 let near = (x - 32i32).abs().max((y - 32i32).abs()) <= taken;
@@ -411,7 +412,7 @@ mod tests {
     #[test]
     fn the_parasite_follows() {
         let mut w = world(-1, &[], &[]);
-        w.heights = vec![(0, 0); 64 * 64];
+        w.heights = vec![(0, 0); 64 * 64].into();
         w.formation_globals.gameplay_version = crate::gameplay::GAMEPLAY_1_8_5;
         let mut m = monster(0, 1, (1000, 2000));
         m.facing = 0x1234;

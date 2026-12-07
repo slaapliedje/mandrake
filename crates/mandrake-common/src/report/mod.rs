@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod helpers;
 pub mod redact;
 pub mod validate;
 
@@ -10,10 +11,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crypto::{
-    Base64DecodeError, ChallengeError, HexDecodeError, Sha256, base64_decode,
-    base64_decode_bounded, base64_encode, compute_signature, ct_eq, has_leading_zero_bits,
-    hex_decode, hex_encode, hmac_sha256, sha256, sha256_hex, sha256_prefix, sign_challenge,
-    solve_pow, verify_challenge_mac, verify_challenge_payload, verify_pow_solution,
+    Base64DecodeError, ChallengeError, HexDecodeError, MAX_CLIENT_POW_DIFFICULTY, PowSolveError,
+    Sha256, base64_decode, base64_decode_bounded, base64_encode, compute_signature, ct_eq,
+    default_pow_max_iterations, has_leading_zero_bits, hex_decode, hex_encode, hmac_sha256, sha256,
+    sha256_hex, sha256_prefix, sign_challenge, solve_pow, solve_pow_bounded, solve_pow_checked,
+    verify_challenge_mac, verify_challenge_payload, verify_pow_solution,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use helpers::unix_timestamp_secs;
+pub use helpers::{
+    BoundedTailBuffer, crash_dir, detect_os_version, last_session_path, logs_dir,
+    running_lock_path, sanitize_cli_args, truncate_utf8_head, truncate_utf8_tail,
 };
 pub use redact::{
     RedactionContext, redact, redact_cli_args, redact_config_toml, redact_submission, redact_text,
@@ -718,6 +726,35 @@ mod tests {
     }
 
     #[test]
+    fn signature_stability_across_volatile_values() {
+        let a = compute_signature(
+            ReportKind::Panic,
+            Some("myth2"),
+            Some(concat!(
+                "/",
+                "home",
+                "/player/myth2/crates/mandrake-sim/src/combat.rs:412:19"
+            )),
+            Some("index out of bounds: len 64 at ptr 0x7fff1234abcd tick 12450"),
+        );
+        let b = compute_signature(
+            ReportKind::Panic,
+            Some("MYTH2"),
+            Some(r"C:\Users\carol\src\repo\crates\mandrake-sim\src\combat.rs:412:19"),
+            Some("index out of bounds: len 128 at ptr 0xdeadbeef tick 99999"),
+        );
+        let c = compute_signature(
+            ReportKind::Panic,
+            Some("myth2"),
+            Some("crates/mandrake-sim/src/movement.rs:10:5"),
+            Some("index out of bounds: len 64 at ptr 0x7fff1234abcd tick 12450"),
+        );
+        assert_eq!(a.len(), 16);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
     fn schema_example_deserializes_and_rejects_unknown_fields() {
         let mut sub = sample_submission();
         let film_b64 = base64_encode(&synthetic_myth2_film());
@@ -756,7 +793,7 @@ mod tests {
         ));
 
         let mut sub = sample_submission();
-        sub.user.as_mut().unwrap().contact = Some("alice\nbob".to_owned());
+        sub.user.as_mut().unwrap().contact = Some("player\ncarol".to_owned());
         assert!(matches!(
             validate_submission(&sub),
             Err(ValidationError::InvalidField {
@@ -812,6 +849,172 @@ mod tests {
         assert_eq!(sanitize_log_field(raw, 160), "ERRhelloworld — café");
         assert_eq!(sanitize_log_field("café_world", 4), "café");
         assert_eq!(sanitize_log_field("\x1b]0;window title\x07ok", 20), "ok");
+    }
+
+    #[test]
+    fn redaction_covers_linux_macos_windows_ips_args_and_config() {
+        let player_home = concat!("/", "home", "/player");
+        let player_conf = concat!("/", "home", "/player/.config/mandrake.toml");
+        let ctx = RedactionContext::default()
+            .with_home_dir(player_home)
+            .with_home_dir(r"C:\Users\PlayerWin")
+            .with_app_data_dir(r"C:\Users\PlayerWin\AppData\Roaming")
+            .with_username("player")
+            .with_username("PlayerWin");
+
+        assert_eq!(
+            redact_text(&format!("loaded {player_conf}"), &ctx),
+            "loaded <HOME>/.config/mandrake.toml"
+        );
+        assert_eq!(
+            redact_text("opened /Users/carol/Library/Myth2/tags", &ctx),
+            "opened /Users/<USER>/Library/Myth2/tags"
+        );
+        assert_eq!(
+            redact_text(
+                r"err in c:\users\PlayerWin\AppData\Roaming\mandrake\log",
+                &ctx
+            ),
+            r"err in <HOME>\mandrake\log"
+        );
+        assert_eq!(
+            redact_text(r"err in d:\Users\CarolSmith\Documents\Myth II", &ctx),
+            r"err in d:\Users\<USER>\Documents\Myth II"
+        );
+        assert_eq!(
+            redact_text("cache /var/tmp/player/shader.bin while player plays", &ctx),
+            "cache /var/tmp/<USER>/shader.bin while player plays"
+        );
+
+        let net_log = "peer 203.0.113.42:3453 and 192.168.1.9. local 127.0.0.1:3453 \
+                       and localhost and myth.beaz.dev v6 2001:db8::1: reset [fe80::1]:3453 [::1]:3453 ::1 dead::beef";
+        let redacted_net = redact_text(net_log, &ctx);
+        assert!(redacted_net.contains("peer <IP>:3453"));
+        assert!(redacted_net.contains("and <IP>."));
+        assert!(redacted_net.contains("127.0.0.1:3453"));
+        assert!(redacted_net.contains("localhost"));
+        assert!(redacted_net.contains("myth.beaz.dev"));
+        assert!(redacted_net.contains("v6 <IP>: reset"));
+        assert!(redacted_net.contains("[<IP>]:3453"));
+        assert!(redacted_net.contains("[::1]:3453"));
+        assert!(redacted_net.contains(" ::1 "));
+        assert!(redacted_net.contains("dead::beef"));
+
+        let args = vec![
+            "--game".to_owned(),
+            "myth2".to_owned(),
+            "--net-join".to_owned(),
+            "203.0.113.5:3453".to_owned(),
+            "--net-host=myhome.dyndns.org:3453".to_owned(),
+            "--net-join=myth.beaz.dev:3453".to_owned(),
+            "--net-password".to_owned(),
+            "SuperSecretPw".to_owned(),
+            "--net-password=InlinePw".to_owned(),
+            "--net-name".to_owned(),
+            "SecretCommander".to_owned(),
+            "--net-name=InlineCommander".to_owned(),
+            "--metaserver-host".to_owned(),
+            "private.meta.example:6321".to_owned(),
+            "--metaserver-host=198.51.100.9:6321".to_owned(),
+            "--metaserver-host=myth.beaz.dev:6321".to_owned(),
+            "--conf".to_owned(),
+            player_conf.to_owned(),
+        ];
+        assert_eq!(
+            redact_cli_args(&args, &ctx),
+            vec![
+                "--game",
+                "myth2",
+                "--net-join",
+                "<IP>",
+                "--net-host=<IP>",
+                "--net-join=myth.beaz.dev:3453",
+                "--net-password",
+                "<REDACTED>",
+                "--net-password=<REDACTED>",
+                "--net-name",
+                "<PLAYER>",
+                "--net-name=<PLAYER>",
+                "--metaserver-host",
+                "<IP>",
+                "--metaserver-host=<IP>",
+                "--metaserver-host=myth.beaz.dev:6321",
+                "--conf",
+                "<HOME>/.config/mandrake.toml",
+            ]
+        );
+
+        let cfg = "\
+[graphics]\n\
+water = \"enhanced\"\n\
+\n\
+[net]\n\
+name = \"SecretHero\" # hi\n\
+team = \"SecretSquad\"\n\
+address = \"198.51.100.7:3453\"\n\
+port = 3453\n\
+\n\
+[net.tfl]\n\
+name = 'TflSecret'\n\
+team = 'TflSquad'\n\
+address = \"myhome.dyndns.org:3453\"\n\
+\n\
+[net.m3]\n\
+name = \"M3Secret\"\n\
+team = \"M3Squad\"\n\
+address = \"localhost:3453\"\n\
+\n\
+[net.metaserver]\n\
+plugin = \"Bagrada\"\n\
+login = \"secret_login\"\n\
+password = \"deadbeef01234567\"\n\
+save_password = true\n\
+host_override = \"meta.private.example:6321\"\n\
+";
+        let redacted_cfg = redact_config_toml(cfg, &ctx);
+        for leaked in [
+            "SecretHero",
+            "SecretSquad",
+            "198.51.100.7",
+            "TflSecret",
+            "TflSquad",
+            "myhome.dyndns.org",
+            "M3Secret",
+            "M3Squad",
+            "secret_login",
+            "deadbeef01234567",
+            "meta.private.example",
+        ] {
+            assert!(
+                !redacted_cfg.contains(leaked),
+                "leaked {leaked} in:\n{redacted_cfg}"
+            );
+        }
+        assert!(redacted_cfg.contains("name = \"<PLAYER>\" # hi"));
+        assert!(redacted_cfg.contains("team = \"<TEAM>\""));
+        assert!(redacted_cfg.contains("address = \"<IP>\""));
+        assert!(redacted_cfg.contains("address = \"localhost:3453\""));
+        assert!(redacted_cfg.contains("login = \"<LOGIN>\""));
+        assert!(redacted_cfg.contains("password = \"<REDACTED>\""));
+        assert!(redacted_cfg.contains("host_override = \"<IP>\""));
+        assert!(redacted_cfg.contains("plugin = \"Bagrada\""));
+        assert!(redacted_cfg.contains("water = \"enhanced\""));
+
+        let dotted_cfg = "\
+net.name = \"DottedHero\"\n\
+net.tfl.team = \"DottedTeam\"\n\
+net.m3.address = \"203.0.113.8:3453\"\n\
+net.metaserver.login = \"dotted_user\"\n\
+net.metaserver.password = \"aabbccddeeff\"\n\
+net.metaserver.host_override = \"myth.beaz.dev:6321\"\n\
+";
+        let redacted_dotted = redact_config_toml(dotted_cfg, &ctx);
+        assert!(redacted_dotted.contains("net.name = \"<PLAYER>\""));
+        assert!(redacted_dotted.contains("net.tfl.team = \"<TEAM>\""));
+        assert!(redacted_dotted.contains("net.m3.address = \"<IP>\""));
+        assert!(redacted_dotted.contains("net.metaserver.login = \"<LOGIN>\""));
+        assert!(redacted_dotted.contains("net.metaserver.password = \"<REDACTED>\""));
+        assert!(redacted_dotted.contains("net.metaserver.host_override = \"myth.beaz.dev:6321\""));
     }
 
     #[test]
@@ -1001,6 +1204,158 @@ mod tests {
         let nonce = "feedfacecafebeef0011223344556677";
         let sol = solve_pow(nonce, DEFAULT_POW_DIFFICULTY);
         assert!(verify_pow_solution(nonce, sol, DEFAULT_POW_DIFFICULTY));
+    }
+
+    #[test]
+    fn redaction_edge_cases_and_submission_idempotency() {
+        let player_home_slash = concat!("/", "home", "/player/");
+        let player_conf = concat!("/", "home", "/player/.config/mandrake.toml");
+        let ctx = RedactionContext::default()
+            .with_home_dir(player_home_slash)
+            .with_home_dir(r"C:\Users\PlayerWin\")
+            .with_username("bo")
+            .with_username("player");
+
+        assert!(ctx.usernames.iter().all(|u| u != "bo"));
+        assert_eq!(
+            redact_text(concat!("file:///", "home", "/carol/myth2/tags"), &ctx),
+            concat!("file:///", "home", "/<USER>/myth2/tags")
+        );
+        assert_eq!(
+            redact_text("peer [fe80::1%eth0]:3453 mapped ::ffff:192.0.2.1", &ctx),
+            "peer [<IP>]:3453 mapped <IP>"
+        );
+        assert_eq!(
+            redact_text(
+                "--net-join 10.20.30.40:3453 --net-host localhost:3453 --net-password topsecret --net-name \"Hidden User\" --metaserver-host=198.51.100.4:6321 --metaserver-host myth.beaz.dev:6321",
+                &ctx
+            ),
+            "--net-join <IP> --net-host localhost:3453 --net-password <REDACTED> --net-name \"<PLAYER>\" --metaserver-host=<IP> --metaserver-host myth.beaz.dev:6321"
+        );
+
+        let win_toml = "data_dir = \"C:\\\\Users\\\\Carol\\\\Myth II\"\r\n[ui]\r\nname = \"keep_me\"\r\n[net]\r\nname = \"hide_me\"\r\nteam = \"hide_team\"\r\n[net.metaserver]\r\nlogin = \"hide_login\"\r\npassword = \"00112233\"\r\nhost_override = \"\"\r\n";
+        let red_toml = redact_config_toml(win_toml, &ctx);
+        assert!(red_toml.contains("C:\\\\Users\\\\<USER>\\\\Myth II"));
+        assert!(red_toml.contains("[ui]\r\nname = \"keep_me\"\r\n"));
+        assert!(red_toml.contains("[net]\r\nname = \"<PLAYER>\"\r\n"));
+        assert!(red_toml.contains("team = \"<TEAM>\"\r\n"));
+        assert!(red_toml.contains("login = \"<LOGIN>\"\r\n"));
+        assert!(red_toml.contains("password = \"<REDACTED>\"\r\n"));
+        assert!(red_toml.contains("host_override = \"\"\r\n"));
+        assert!(!red_toml.contains("hide_me"));
+        assert!(!red_toml.contains("hide_team"));
+        assert!(!red_toml.contains("hide_login"));
+        assert!(!red_toml.contains("00112233"));
+
+        let mut sub = sample_submission();
+        sub.session.cli_args = vec![
+            "--net-join".to_owned(),
+            "198.51.100.12:3453".to_owned(),
+            "--net-password".to_owned(),
+            "my-secret".to_owned(),
+            "--net-name=MyHandle".to_owned(),
+            "--conf".to_owned(),
+            player_conf.to_owned(),
+        ];
+        sub.failure.as_mut().unwrap().backtrace =
+            Some("at /Users/dan/src/main.rs:10 peer 203.0.113.9".to_owned());
+        sub.log_tail = Some(r"loaded C:\Users\PlayerWin\Myth II".to_owned());
+        sub.config_toml = Some(
+            "[net]\nname = \"Secret\"\nteam = \"SecretTeam\"\n[net.metaserver]\nlogin = \"acct\"\npassword = \"aabbcc\"\n"
+                .to_owned(),
+        );
+
+        redact_submission(&mut sub, &ctx);
+        let once = sub.clone();
+        redact_submission(&mut sub, &ctx);
+        assert_eq!(sub, once);
+        assert_eq!(sub.session.cli_args[1], "<IP>");
+        assert_eq!(sub.session.cli_args[3], "<REDACTED>");
+        assert_eq!(sub.session.cli_args[4], "--net-name=<PLAYER>");
+        assert_eq!(sub.session.cli_args[6], "<HOME>/.config/mandrake.toml");
+        assert_eq!(
+            sub.failure.as_ref().unwrap().backtrace.as_deref(),
+            Some("at /Users/<USER>/src/main.rs:10 peer <IP>")
+        );
+        assert_eq!(sub.log_tail.as_deref(), Some(r"loaded <HOME>\Myth II"));
+        assert_eq!(
+            sub.config_toml.as_deref(),
+            Some(
+                "[net]\nname = \"<PLAYER>\"\nteam = \"<TEAM>\"\n[net.metaserver]\nlogin = \"<LOGIN>\"\npassword = \"<REDACTED>\"\n"
+            )
+        );
+    }
+
+    #[test]
+    fn pow_client_enforces_difficulty_cap_iteration_limit_and_cancellation() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            solve_pow_checked(nonce, MAX_CLIENT_POW_DIFFICULTY + 1),
+            Err(PowSolveError::DifficultyTooHigh {
+                difficulty: MAX_CLIENT_POW_DIFFICULTY + 1,
+                max: MAX_CLIENT_POW_DIFFICULTY,
+            })
+        );
+        assert_eq!(
+            solve_pow_checked(nonce, 40),
+            Err(PowSolveError::DifficultyTooHigh {
+                difficulty: 40,
+                max: MAX_CLIENT_POW_DIFFICULTY,
+            })
+        );
+
+        let too_hard = PowChallenge {
+            nonce: nonce.to_owned(),
+            issued_at: 1_764_935_885,
+            difficulty: MAX_CLIENT_POW_DIFFICULTY + 1,
+            mac: "00".repeat(32),
+        };
+        assert_eq!(
+            too_hard.solve_checked(),
+            Err(PowSolveError::DifficultyTooHigh {
+                difficulty: MAX_CLIENT_POW_DIFFICULTY + 1,
+                max: MAX_CLIENT_POW_DIFFICULTY,
+            })
+        );
+
+        assert_eq!(
+            solve_pow_bounded(nonce, 20, MAX_CLIENT_POW_DIFFICULTY, 4, || false),
+            Err(PowSolveError::IterationLimitExceeded { max_iterations: 4 })
+        );
+        assert_eq!(
+            solve_pow_bounded(nonce, 20, MAX_CLIENT_POW_DIFFICULTY, 10_000, || true),
+            Err(PowSolveError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn shared_report_helpers_cover_ring_snapshots_utf8_truncation_and_macos_plist() {
+        let mut ring = BoundedTailBuffer::new(32);
+        for i in 0..12 {
+            ring.push_slice(format!("entry-{i:02}\n").as_bytes());
+        }
+        let bytes = ring.snapshot_bytes();
+        assert_eq!(bytes.len(), 32);
+        let text = ring.snapshot_utf8();
+        assert!(text.len() <= 32);
+        assert!(text.contains("entry-11"));
+        assert!(!text.contains("entry-00"));
+        assert_eq!(ring.snapshot_bytes(), bytes);
+
+        assert_eq!(truncate_utf8_head("café_world", 4), "caf");
+        assert_eq!(truncate_utf8_head("café_world", 5), "café");
+        assert_eq!(truncate_utf8_tail("world_café", 4), "afé");
+
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProductName</key><string>macOS</string>
+  <key>ProductVersion</key><string>15.3.1</string>
+</dict></plist>"#;
+        assert_eq!(
+            helpers::parse_macos_product_version(plist).as_deref(),
+            Some("macOS 15.3.1")
+        );
+        assert_eq!(helpers::parse_macos_product_version("<dict/>"), None);
     }
 
     #[test]

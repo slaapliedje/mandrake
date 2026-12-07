@@ -23,6 +23,7 @@ pub mod model_hit;
 pub mod object;
 pub(crate) mod parse;
 pub mod pix0r1;
+pub mod plugin_catalog;
 pub mod projectile;
 pub mod scenery;
 pub mod sequence_anim;
@@ -70,6 +71,11 @@ pub use model::{
 pub use model_anim::{ModelAnimationFrame, ModelAnimationPlayback, ModelAnimationTag};
 pub use object::ObjectDefinition;
 pub use pix0r1::Pix0r1Image;
+pub use plugin_catalog::{
+    M3PluginCatalog, M3PluginCatalogEntry, Myth2PluginInfo, Myth2PluginKind, PluginSource,
+    TFL_STOCK_GOR_FILES, TflEnhancementEntry, TflEnhancementSource, TflGorEntry, TflPluginCatalog,
+    classify_myth2_archive, scan_m3_plugins, scan_myth2_plugins, scan_tfl_plugins,
+};
 pub use projectile::{
     DamageDefinition, ProjectileDefinition, ProjectileGroupDefinition, ProjectileGroupPart,
 };
@@ -82,8 +88,10 @@ pub use sound::{
 };
 pub use stli::StringListTag;
 pub use tag_files::{
-    EngineTagFiles, TagLookup, engine_interface_tag_files, engine_interface_tag_files_with_plugin,
-    engine_tag_files, interface_plugins, open_tfl_tags, tfl_tag_files,
+    EngineTagFiles, TagLookup, dialog_tag_files, dialog_tag_files_with_metaserver,
+    engine_interface_tag_files, engine_interface_tag_files_with_options,
+    engine_interface_tag_files_with_plugin, engine_tag_files, engine_tag_files_with_metaserver,
+    interface_plugins, metaserver_plugins, open_tfl_tags, tfl_tag_files,
 };
 pub use tfl::Game;
 pub use unit::{

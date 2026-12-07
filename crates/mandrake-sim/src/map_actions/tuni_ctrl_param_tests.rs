@@ -43,8 +43,9 @@ fn world_with_cells(
         height,
         flags,
         models: vec![-1; n],
-    };
-    w.heights = heights;
+    }
+    .into();
+    w.heights = heights.into();
     w
 }
 
@@ -429,7 +430,7 @@ fn ctrl_smht_sets_height_clamped_to_ground_and_respects_gameplay_version() {
     assert_eq!(w.monsters[0].object.z, 200);
     assert_eq!(w.monsters[0].flying_height, 0);
 
-    w.heights = vec![(-300, -300); 4];
+    w.heights = vec![(-300, -300); 4].into();
     let (r, unchanged) = run_action(
         action(
             3,

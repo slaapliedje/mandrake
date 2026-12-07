@@ -11,6 +11,7 @@ pub mod loading;
 pub mod lobby;
 pub mod lobby_failed;
 pub mod main_menu;
+pub mod metaserver;
 pub mod net_join;
 pub mod net_player;
 pub mod net_postgame;
@@ -25,7 +26,9 @@ pub mod save_game;
 pub mod saved_games;
 pub mod unit_trading;
 
-use mandrake_session::{FrameInput, FrameOutput, NetScreen, Overlay, Screen};
+use mandrake_session::{
+    FrameInput, FrameOutput, MetaserverAction, MetaserverSettings, NetScreen, Overlay, Screen, Text,
+};
 
 use crate::core::{DialogStack, Hit};
 use crate::resources::Resources;
@@ -42,6 +45,18 @@ pub struct ScreenFrame<'a> {
 
 pub trait OpenScreen {
     fn frame(&mut self, screen: &Screen<'_>, frame: &mut ScreenFrame<'_>);
+
+    fn sync_metaserver_settings(
+        &mut self,
+        _settings: Option<&MetaserverSettings>,
+        _stack: &mut DialogStack,
+        _res: &mut Resources,
+    ) {
+    }
+
+    fn drain_metaserver_actions(&mut self, _out: &mut Vec<MetaserverAction>) {}
+
+    fn drain_clicked_urls(&mut self, _out: &mut Vec<Text>) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

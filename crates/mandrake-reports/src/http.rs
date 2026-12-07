@@ -133,6 +133,13 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+const SINGLE_VALUE_SECURITY_HEADERS: &[&str] = &[
+    "origin",
+    "content-type",
+    "content-encoding",
+    "cf-connecting-ip",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError(&'static str);
 
@@ -183,7 +190,13 @@ pub fn parse_request(head: &[u8]) -> Result<HttpRequest, ParseError> {
         if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
             return Err(ParseError("invalid header value"));
         }
-        headers.push((name.to_ascii_lowercase(), val.trim().to_owned()));
+        let lower = name.to_ascii_lowercase();
+        if SINGLE_VALUE_SECURITY_HEADERS.contains(&lower.as_str())
+            && headers.iter().any(|(existing, _)| existing == &lower)
+        {
+            return Err(ParseError("duplicate security-sensitive header"));
+        }
+        headers.push((lower, val.trim().to_owned()));
     }
 
     Ok(HttpRequest {
@@ -311,6 +324,20 @@ pub fn write_response(stream: &mut TcpStream, resp: &HttpResponse, timeout: Dura
     }
 }
 
+pub fn write_response_nonblocking(stream: &mut TcpStream, bytes: &[u8]) {
+    let _ = stream.set_nonblocking(true);
+    let mut written = 0;
+    while written < bytes.len() {
+        match stream.write(&bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +365,18 @@ mod tests {
         let raw = b"POST /api/v1/reports HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n";
         let req = parse_request(raw).unwrap();
         assert!(!req.is_json_content_type());
+    }
+
+    #[test]
+    fn rejects_duplicate_security_sensitive_headers() {
+        for raw in [
+            &b"POST /api/v1/reports HTTP/1.1\r\nOrigin: https://app.example\r\nOrigin: https://evil.example\r\n\r\n"[..],
+            &b"POST /api/v1/reports HTTP/1.1\r\nOrigin: https://app.example\r\norigin: https://app.example\r\n\r\n"[..],
+            &b"POST /api/v1/reports HTTP/1.1\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n\r\n"[..],
+            &b"POST /api/v1/reports HTTP/1.1\r\nContent-Encoding: gzip\r\nContent-Encoding: identity\r\n\r\n"[..],
+            &b"POST /api/v1/reports HTTP/1.1\r\nCF-Connecting-IP: 198.51.100.1\r\nCF-Connecting-IP: 198.51.100.2\r\n\r\n"[..],
+        ] {
+            assert!(parse_request(raw).is_err());
+        }
     }
 }

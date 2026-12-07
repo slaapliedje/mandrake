@@ -113,6 +113,7 @@ pub enum CollectionTable0 {
 #[derive(Debug, Clone, Default)]
 pub struct ProjectileCatalog {
     pub projectiles: crate::entities::TagIdMap<ProjectileDefinition>,
+    pub projectile_order: Vec<FourCC>,
     pub flights: crate::entities::TagIdMap<std::sync::Arc<FlightDefinition>>,
     pub groups: crate::entities::TagIdMap<ProjectileGroupDefinition>,
     pub objects: crate::entities::TagIdMap<ObjectDefinition>,
@@ -125,6 +126,13 @@ pub struct ProjectileCatalog {
 }
 
 impl ProjectileCatalog {
+    pub fn insert_projectile(&mut self, id: FourCC, def: ProjectileDefinition) {
+        if !self.projectiles.contains_key(&id) {
+            self.projectile_order.push(id);
+        }
+        self.projectiles.insert(id, def);
+    }
+
     pub fn table0_core(&self, collection: FourCC) -> Option<FourCC> {
         match self.collection_table0.get(&collection) {
             Some(CollectionTable0::Core(core)) => Some(*core),
@@ -197,7 +205,7 @@ impl ProjectileCatalog {
         else {
             return;
         };
-        self.projectiles.insert(id, p.clone());
+        self.insert_projectile(id, p.clone());
         if let Some(l) = lightning_tag(&p)
             && !self.lightnings.contains_key(&l)
             && let Some(def) = tags

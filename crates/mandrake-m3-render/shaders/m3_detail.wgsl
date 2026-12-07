@@ -89,7 +89,16 @@ fn fs_m3_detail(in: VertexOutput) -> @location(0) vec4<f32> {
                     let dist = sqrt(dist_sq);
                     let lc = m3_local_lights.lights[i].color;
                     let atten = 1.0 - (dist / lp.w);
-                    light += lc.rgb * (lc.w * atten);
+                    let weight = lc.w * atten;
+                    var shadow = 1.0;
+                    if (weight > 0.004) {
+                        shadow = point_light_shadow_visibility(
+                            in.world_pos,
+                            i,
+                            vec3<f32>(0.0, 0.05, 0.0),
+                        );
+                    }
+                    light += lc.rgb * (weight * shadow);
                 }
             }
         }
@@ -104,7 +113,16 @@ fn fs_m3_detail(in: VertexOutput) -> @location(0) vec4<f32> {
                     let dist = sqrt(dist_sq);
                     let lc = scene.lights[i].color;
                     let atten = 1.0 - (dist / lp.w);
-                    light += lc.rgb * (lc.w * atten);
+                    let weight = lc.w * atten;
+                    var shadow = 1.0;
+                    if (weight > 0.004) {
+                        shadow = point_light_shadow_visibility(
+                            in.world_pos,
+                            i,
+                            vec3<f32>(0.0, 0.05, 0.0),
+                        );
+                    }
+                    light += lc.rgb * (weight * shadow);
                 }
             }
         }

@@ -3,17 +3,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, game_options};
+use mandrake_net::game_description::{GameDescription, MAX_PLAYERS, Plugin};
+use mandrake_net::m3::M3_HOST_OBSERVER;
 use mandrake_rec::m3::M3RecordingHeader;
 use mandrake_rec::saved_game::Snapshot;
 use mandrake_tag::TagArchive;
 use mandrake_tag::dialog::parse_stli_lines_raw;
+use mandrake_tag::header::SBMonoHeader;
 use mandrake_tag::m3::M3MeshHeader;
 use tracing::info;
 
 use crate::action::LevelStart;
-use crate::catalog::Level;
+use crate::catalog::{Campaign, Level, ListEntry, MaxTeams};
 use crate::films::{FilmFile, FilmFolder, FilmGame, FilmPlugin, csstrcmp};
+use crate::net::{NetMap, NetMapset};
 use crate::progress::Progress;
 use crate::rules::{self, PostgameChoice};
 use crate::saves::{SaveFile, SaveFolder};
@@ -26,6 +30,11 @@ pub const M3_FIRST_LEVEL: FourCC = FourCC(*b"01yu");
 pub const M3_SECRET_LEVEL: FourCC = FourCC(*b"01ys");
 pub const M3_CUTSCENE_LEVEL: FourCC = FourCC(*b"07cm");
 pub const M3_LAST_LEVEL: FourCC = FourCC(*b"25tr");
+pub const M3_DEFAULT_MP_MESH: FourCC = FourCC(*b"20ca");
+pub const M3_DEFAULT_MP_MAP_NAME: &[u8] = b"For Carnage Apply Within";
+pub const M3_BASE_MAPSET_NAME: &[u8] = b"Myth III: The Wolf Age";
+pub const M3_GAME_TYPE_COUNT: usize = 14;
+pub const M3_SOLO_GAME_TYPE: i16 = 13;
 pub const M3_CAMPAIGN_END_ART: FourCC = FourCC(*b"epil");
 pub const M3_CAMPAIGN_END_TEXT: FourCC = FourCC(*b"epil");
 pub const M3_CAMPAIGN_END_CUTSCENE: FourCC = FourCC(*b"cx15");
@@ -35,9 +44,48 @@ pub const M3_LAST_RECORDING_FILE: &[u8] = b"Last Recording";
 
 pub const LEVEL_NET_TYPES: u32 = 0xffff;
 pub const LEVEL_SOLO: u32 = 0x1_0000;
+pub const LEVEL_TRADING: u32 = 0x2_0000;
+pub const LEVEL_VETERANS: u32 = 0x4_0000;
 pub const LEVEL_LISTED: u32 = 0x10_0000;
 pub const LEVEL_HIDDEN: u32 = 0x80_0000;
 pub(crate) const NO_PLUGIN: i32 = -1;
+
+const DEFAULT_GAME_TYPE_NAMES: [&[u8]; M3_GAME_TYPE_COUNT] = [
+    b"Body Count",
+    b"Steal the Bacon",
+    b"Last Man on the Hill",
+    b"Scavenger Hunt",
+    b"Flag Rally",
+    b"Capture the Flag",
+    b"Balls on Parade",
+    b"Territories",
+    b"Captures",
+    b"King of the Hill",
+    b"Stampede!",
+    b"Assassin",
+    b"Hunting",
+    b"None",
+];
+
+const DEFAULT_DIFFICULTY_NAMES: [&[u8]; 5] =
+    [b"Timid", b"Simple", b"Normal", b"Heroic", b"Legendary"];
+
+const TICKS_PER_SECOND: i32 = 30;
+const TICKS_PER_MINUTE: i32 = 60 * TICKS_PER_SECOND;
+
+const INGO_UNTIMED: usize = 6;
+const INGO_UNIT_TRADING: usize = 20;
+const INGO_VETERANS: usize = 21;
+const INGO_TEAMS: usize = 22;
+const INGO_NO_ALLIANCES: usize = 23;
+const INGO_HOST_OBSERVER: usize = 24;
+const INGO_NO_OVERHEAD_MAP: usize = 25;
+const INGO_DEATHMATCH: usize = 26;
+const INGO_TIME_LIMIT: usize = 28;
+const INGO_PLANNING_MINUTES: usize = 29;
+const INGO_PLANNING_SECONDS: usize = 30;
+const INGO_DIFFICULTY: usize = 31;
+const INGO_STARTING_LOCATIONS: usize = 32;
 
 const PREFS_HEADER: usize = 0x40;
 const PREFS_GROUP_AT: usize = 0x24;
@@ -481,6 +529,370 @@ pub fn solo_levels(
         });
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3MpLevel {
+    pub id: FourCC,
+    pub name: Vec<u8>,
+    pub subtitle: Vec<u8>,
+    pub flags: u32,
+    pub game_types_mask: u16,
+    pub starting_locations: i32,
+    pub max_players: i16,
+    pub preview: Option<FourCC>,
+    pub order: i16,
+}
+
+impl M3MpLevel {
+    pub fn supports_game_type(&self, game_type: i16) -> bool {
+        if !(0..M3_GAME_TYPE_COUNT as i16).contains(&game_type) {
+            return false;
+        }
+        if game_type == M3_SOLO_GAME_TYPE {
+            return self.flags & LEVEL_SOLO != 0;
+        }
+        (u32::from(self.game_types_mask) & (1u32 << (game_type as u32))) != 0
+    }
+}
+
+pub fn m3_mp_levels(archive: &TagArchive) -> Vec<M3MpLevel> {
+    let mesh_group = FourCC(*b"mesh");
+    let mut meshes: Vec<_> = archive
+        .list_tags()
+        .iter()
+        .filter(|e| e.tag_type == mesh_group)
+        .collect();
+    meshes.sort_by_key(|a| level_sort_key(a.tag_id, &a.name));
+
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for entry in meshes {
+        if seen.contains(&entry.tag_id) {
+            continue;
+        }
+        seen.push(entry.tag_id);
+        if entry.tag_id == M3_CUTSCENE_LEVEL {
+            continue;
+        }
+        let Some(header) = archive
+            .read_tag_prefix(entry, M3MeshHeader::HEADER_SIZE)
+            .ok()
+            .and_then(|d| M3LevelHeader::from_mesh(&d))
+        else {
+            continue;
+        };
+        if header.flags & LEVEL_NET_TYPES == 0 || header.flags & LEVEL_HIDDEN != 0 {
+            continue;
+        }
+        let order = out.len() as i16;
+        out.push(M3MpLevel {
+            id: entry.tag_id,
+            name: level_name(archive, entry.tag_id, &header),
+            subtitle: level_subtitle(archive, &header),
+            flags: header.flags,
+            game_types_mask: (header.flags & LEVEL_NET_TYPES) as u16,
+            starting_locations: header.starting_locations,
+            max_players: MAX_PLAYERS as i16,
+            preview: header.level_picture_256.or(header.pregame_art),
+            order,
+        });
+    }
+    out
+}
+
+pub fn m3_foundation_checksum(archive_checksums: impl IntoIterator<Item = u32>) -> u32 {
+    archive_checksums.into_iter().fold(0u32, |acc, c| acc ^ c)
+}
+
+pub fn m3_dir_foundation_checksum(game_dir: &Path) -> u32 {
+    let vfs = mandrake_common::game_vfs();
+    let paths = mandrake_tag::m3::m3_tag_files(game_dir);
+    let checksums = paths.iter().filter_map(|path| {
+        let mut reader = vfs.open_reader(&path.to_string_lossy()).ok()?;
+        let header = SBMonoHeader::read(&mut reader).ok()?;
+        Some(u32::from_be_bytes(header.checksum))
+    });
+    m3_foundation_checksum(checksums)
+}
+
+pub fn m3_installed_net_plugins(game_dir: &Path) -> Vec<Plugin> {
+    mandrake_tag::m3::m3_installed_plugins(game_dir)
+        .into_iter()
+        .map(|p| Plugin {
+            checksum: u32::from_be_bytes(p.header.checksum),
+            name: p.file_name.into_bytes(),
+            url: Vec::new(),
+        })
+        .collect()
+}
+
+pub fn m3_net_mapset_with_teams(
+    archive: &TagArchive,
+    name: &[u8],
+    checksum: i32,
+    plugins: Vec<String>,
+) -> (Campaign, Vec<MaxTeams>) {
+    let levels = m3_mp_levels(archive);
+    let mut entries = Vec::with_capacity(levels.len());
+    let mut max_teams = Vec::with_capacity(levels.len());
+    for level in levels {
+        entries.push(ListEntry {
+            mesh: level.id,
+            name: Text(level.name),
+            flags: (level.flags & (LEVEL_NET_TYPES | LEVEL_TRADING | LEVEL_VETERANS))
+                | rules::ENTRY_LISTED,
+            order: level.order,
+            extra_flags: 0,
+            plugin_checksum: checksum,
+        });
+        if let Ok(most) = i16::try_from(level.starting_locations) {
+            max_teams.push(((checksum, level.id), most));
+        }
+    }
+    (
+        Campaign {
+            name: Text(name.to_vec()),
+            checksum,
+            plugins,
+            entries,
+        },
+        max_teams,
+    )
+}
+
+pub fn m3_net_mapset(archive: &TagArchive, name: &[u8]) -> Campaign {
+    m3_net_mapset_with_teams(archive, name, NO_PLUGIN, Vec::new()).0
+}
+
+pub fn m3_plugin_net_mapsets(game_dir: &Path) -> (Vec<Campaign>, Vec<MaxTeams>) {
+    let vfs = mandrake_common::game_vfs();
+    let mut campaigns = Vec::new();
+    let mut max_teams = Vec::new();
+    for plugin in mandrake_tag::m3::m3_installed_plugins(game_dir) {
+        let Ok(archive) = TagArchive::open(vfs, &plugin.path.to_string_lossy()) else {
+            continue;
+        };
+        let display = {
+            let hdr_name = plugin.header.name_as_str();
+            if hdr_name.is_empty() {
+                plugin.stem.clone()
+            } else {
+                hdr_name.into_owned()
+            }
+        };
+        let checksum = i32::from_be_bytes(plugin.header.checksum);
+        let (campaign, teams) = m3_net_mapset_with_teams(
+            &archive,
+            display.as_bytes(),
+            checksum,
+            vec![plugin.file_name],
+        );
+        if !campaign.entries.is_empty() {
+            campaigns.push(campaign);
+            max_teams.extend(teams);
+        }
+    }
+    (campaigns, max_teams)
+}
+
+pub fn coop_mapset(archive: &TagArchive, prefs: &M3Prefs) -> NetMapset {
+    let maps = solo_levels(archive, prefs, true, false)
+        .into_iter()
+        .enumerate()
+        .map(|(i, level)| {
+            let max_teams = level_header(archive, level.id)
+                .and_then(|h| i16::try_from(h.starting_locations).ok())
+                .unwrap_or(0);
+            NetMap {
+                mesh: level.id,
+                name: Text(level.name),
+                flags: LEVEL_SOLO | rules::ENTRY_LISTED,
+                order: i as i16,
+                max_teams,
+            }
+        })
+        .collect();
+    NetMapset {
+        name: Text(M3_BASE_MAPSET_NAME.to_vec()),
+        plugin_names: Vec::new(),
+        plugins: Vec::new(),
+        maps,
+    }
+}
+
+pub fn describe_net_game(archive: &TagArchive, game: &mut FilmGame) {
+    game.plugins_missing = false;
+    game.plugins_present = true;
+    game.map_name = None;
+    game.map_subtitle = None;
+    game.version_of_id = i16::MAX;
+    let Some(header) = level_header(archive, game.mesh) else {
+        return;
+    };
+    game.map_name = Some(Text(level_name(archive, game.mesh, &header)));
+    let subtitle = level_subtitle(archive, &header);
+    game.map_subtitle = (!subtitle.is_empty()).then_some(Text(subtitle));
+    game.art = header.level_picture_256.or(header.pregame_art);
+    game.art_plugins = Vec::new();
+    game.starting_locations = header.starting_locations;
+}
+
+pub fn m3_game_type_names(archive: &TagArchive) -> Vec<Text> {
+    let lines = m3_string_lines(archive, FourCC(*b"innn"));
+    (0..M3_GAME_TYPE_COUNT)
+        .map(|i| {
+            let bytes = lines
+                .get(i)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_GAME_TYPE_NAMES[i].to_vec());
+            Text(bytes)
+        })
+        .collect()
+}
+
+pub fn m3_game_type_name(archive: &TagArchive, game_type: i16) -> Text {
+    let idx = usize::try_from(game_type).unwrap_or(M3_GAME_TYPE_COUNT - 1);
+    let fallback = DEFAULT_GAME_TYPE_NAMES
+        .get(idx)
+        .copied()
+        .unwrap_or(DEFAULT_GAME_TYPE_NAMES[M3_GAME_TYPE_COUNT - 1]);
+    let bytes = m3_string(archive, FourCC(*b"innn"), idx)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_vec());
+    Text(bytes)
+}
+
+pub fn m3_option_strings(archive: &TagArchive) -> Vec<Text> {
+    m3_string_lines(archive, FourCC(*b"ingo"))
+        .into_iter()
+        .map(Text)
+        .collect()
+}
+
+fn replace_format_token(template: &[u8], token: &[u8], value: &[u8]) -> Vec<u8> {
+    if let Some(pos) = template.windows(token.len()).position(|w| w == token) {
+        let mut out = Vec::with_capacity(template.len() + value.len());
+        out.extend_from_slice(&template[..pos]);
+        out.extend_from_slice(value);
+        out.extend_from_slice(&template[pos + token.len()..]);
+        out
+    } else {
+        template.to_vec()
+    }
+}
+
+fn ingo_line(ingo: &[Vec<u8>], index: usize, fallback: &[u8]) -> Vec<u8> {
+    ingo.get(index)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| fallback.to_vec())
+}
+
+pub fn m3_format_game_options(
+    archive: &TagArchive,
+    description: &GameDescription,
+    starting_locations: i32,
+) -> Vec<Text> {
+    let ingo = m3_string_lines(archive, FourCC(*b"ingo"));
+    let p = &description.parameters;
+    let opts = p.options;
+    let mut lines = Vec::new();
+
+    if opts & game_options::UNIT_TRADING != 0 {
+        lines.push(Text(ingo_line(
+            &ingo,
+            INGO_UNIT_TRADING,
+            b"Unit Trading Enabled",
+        )));
+    }
+    if opts & game_options::VETERANS != 0 {
+        lines.push(Text(ingo_line(&ingo, INGO_VETERANS, b"Veterans Allowed")));
+    }
+    if opts & game_options::TEAMS != 0 {
+        lines.push(Text(ingo_line(&ingo, INGO_TEAMS, b"Teams Allowed")));
+    }
+    if opts & game_options::COOPERATIVE == 0 && opts & game_options::ALLIANCES == 0 {
+        lines.push(Text(ingo_line(&ingo, INGO_NO_ALLIANCES, b"No Alliances")));
+    }
+    if opts & M3_HOST_OBSERVER != 0 {
+        lines.push(Text(ingo_line(
+            &ingo,
+            INGO_HOST_OBSERVER,
+            b"Server is Neutral Observer",
+        )));
+    }
+    if opts & game_options::SHOW_ENEMY == 0 {
+        lines.push(Text(ingo_line(
+            &ingo,
+            INGO_NO_OVERHEAD_MAP,
+            b"No Overhead Map",
+        )));
+    }
+    if opts & game_options::DEATHMATCH != 0 {
+        lines.push(Text(ingo_line(&ingo, INGO_DEATHMATCH, b"Deathmatch")));
+    }
+
+    if p.time_limit > 0 {
+        let minutes = (p.time_limit / TICKS_PER_MINUTE).max(1);
+        let tpl = ingo_line(&ingo, INGO_TIME_LIMIT, b"%d Minute Time Limit");
+        lines.push(Text(replace_format_token(
+            &tpl,
+            b"%d",
+            minutes.to_string().as_bytes(),
+        )));
+    } else {
+        lines.push(Text(ingo_line(&ingo, INGO_UNTIMED, b"Untimed")));
+    }
+
+    if p.planning_time > 0 {
+        if p.planning_time >= TICKS_PER_MINUTE && p.planning_time % TICKS_PER_MINUTE == 0 {
+            let minutes = p.planning_time / TICKS_PER_MINUTE;
+            let tpl = ingo_line(&ingo, INGO_PLANNING_MINUTES, b"%d Minute Planning Time");
+            lines.push(Text(replace_format_token(
+                &tpl,
+                b"%d",
+                minutes.to_string().as_bytes(),
+            )));
+        } else {
+            let seconds = (p.planning_time / TICKS_PER_SECOND).max(1);
+            let tpl = ingo_line(&ingo, INGO_PLANNING_SECONDS, b"%d Second Planning Time");
+            lines.push(Text(replace_format_token(
+                &tpl,
+                b"%d",
+                seconds.to_string().as_bytes(),
+            )));
+        }
+    }
+
+    if let Ok(diff_idx) = usize::try_from(p.difficulty) {
+        let diff_names = m3_string_lines(archive, FourCC(*b"indl"));
+        let diff_name = diff_names
+            .get(diff_idx)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| DEFAULT_DIFFICULTY_NAMES.get(diff_idx).map(|s| s.to_vec()));
+        if let Some(diff_name) = diff_name {
+            let tpl = ingo_line(&ingo, INGO_DIFFICULTY, b"%s Difficulty Level");
+            lines.push(Text(replace_format_token(&tpl, b"%s", &diff_name)));
+        }
+    }
+
+    if starting_locations > 0 {
+        let tpl = ingo_line(
+            &ingo,
+            INGO_STARTING_LOCATIONS,
+            b"There are %d starting locations on this map.  If more than this number of players join the game, some will randomly be combined to form teams.",
+        );
+        lines.push(Text(replace_format_token(
+            &tpl,
+            b"%d",
+            starting_locations.to_string().as_bytes(),
+        )));
+    }
+
+    lines
 }
 
 pub fn epilogue_level(archive: &TagArchive, level: FourCC, end_code: i16) -> Option<Level> {
@@ -1041,6 +1453,68 @@ impl M3Game {
             .as_deref()
             .is_some_and(|ours| crate::films::is_direct_child(ours, path))
     }
+
+    pub fn mp_levels(&self) -> Vec<M3MpLevel> {
+        m3_mp_levels(&self.archive)
+    }
+
+    pub fn default_mp_level(&self) -> Option<M3MpLevel> {
+        let levels = self.mp_levels();
+        levels
+            .iter()
+            .find(|l| l.id == M3_DEFAULT_MP_MESH)
+            .cloned()
+            .or_else(|| levels.into_iter().next())
+    }
+
+    pub fn mp_level(&self, mesh: FourCC) -> Option<M3MpLevel> {
+        self.mp_levels().into_iter().find(|l| l.id == mesh)
+    }
+
+    pub fn foundation_checksum(&self) -> u32 {
+        m3_dir_foundation_checksum(&self.game_dir)
+    }
+
+    pub fn installed_net_plugins(&self) -> Vec<Plugin> {
+        m3_installed_net_plugins(&self.game_dir)
+    }
+
+    pub fn net_mapsets(&self) -> (Vec<Campaign>, Vec<MaxTeams>) {
+        let (base, mut max_teams) =
+            m3_net_mapset_with_teams(&self.archive, M3_BASE_MAPSET_NAME, NO_PLUGIN, Vec::new());
+        let (plugins, plugin_teams) = m3_plugin_net_mapsets(&self.game_dir);
+        let mut campaigns = Vec::with_capacity(1 + plugins.len());
+        campaigns.push(base);
+        campaigns.extend(plugins);
+        max_teams.extend(plugin_teams);
+        (campaigns, max_teams)
+    }
+
+    pub fn coop_mapset(&self) -> NetMapset {
+        coop_mapset(&self.archive, &self.prefs)
+    }
+
+    pub fn game_type_names(&self) -> Vec<Text> {
+        m3_game_type_names(&self.archive)
+    }
+
+    pub fn game_type_name(&self, game_type: i16) -> Text {
+        m3_game_type_name(&self.archive, game_type)
+    }
+
+    pub fn option_strings(&self) -> Vec<Text> {
+        m3_option_strings(&self.archive)
+    }
+
+    pub fn format_game_options(&self, description: &GameDescription) -> Vec<Text> {
+        let starts = level_header(&self.archive, FourCC(description.parameters.mesh))
+            .map_or(0, |h| h.starting_locations);
+        m3_format_game_options(&self.archive, description, starts)
+    }
+
+    pub fn describe_net_game(&self, game: &mut FilmGame) {
+        describe_net_game(&self.archive, game);
+    }
 }
 
 #[cfg(test)]
@@ -1516,5 +1990,182 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m3_mp_levels_and_foundation_checksum_and_option_formatting() {
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+        use mandrake_tag::tag_files::TYPE_PLUGIN;
+
+        const TYPE_BASE: i16 = 3;
+
+        let make_tag =
+            |tag_type: [u8; 4], tag_id: [u8; 4], name: &str, data: Vec<u8>| MonolithTag {
+                header: SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: encode_c_string(name),
+                    tag_type: FourCC(tag_type),
+                    tag_id: FourCC(tag_id),
+                    tag_data_offset: 0,
+                    tag_data_size: 0,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: SBTagHeader::SIGNATURE,
+                },
+                data,
+            };
+        let make_mesh = |id: [u8; 4], name: &str, flags: u32, starts: i32, stli: [u8; 4]| {
+            let mut data = vec![0xffu8; M3MeshHeader::HEADER_SIZE];
+            data[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+            data[0x54..0x58].copy_from_slice(&starts.to_be_bytes());
+            data[0x8c..0x90].copy_from_slice(&stli);
+            data[0x210..0x214].copy_from_slice(b"LM03");
+            data[0x224..0x228].fill(0);
+            make_tag(*b"mesh", id, name, data)
+        };
+
+        let make_mono = |r#type: i16, name: &str, checksum: u32, tags: Vec<MonolithTag>| {
+            let hdr = SBMonoHeader {
+                r#type,
+                version: 1,
+                name: encode_c_string(name),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 0,
+                checksum: checksum.to_be_bytes(),
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_DNG2,
+            };
+            write_monolith(&hdr, &[], &tags).unwrap()
+        };
+
+        let root = std::env::temp_dir().join(format!("mandrake_m3_mp_cat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tags")).unwrap();
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+
+        let base_bytes = make_mono(
+            TYPE_BASE,
+            "small",
+            0x1122_3344,
+            vec![
+                make_tag(*b"stli", *b"ca_s", "ca_s", b"Carnage Map\rSubtitle\0".to_vec()),
+                make_tag(*b"stli", *b"ju_s", "ju_s", b"Jungle Map\0".to_vec()),
+                make_tag(
+                    *b"stli",
+                    *b"innn",
+                    "innn",
+                    b"Body Count\rSteal the Bacon\rLast Man on the Hill\rScavenger Hunt\rFlag Rally\rCapture the Flag\rBalls on Parade\rTerritories\rCaptures\rKing of the Hill\rStampede!\rAssassin\rHunting\rNone\r\0"
+                        .to_vec(),
+                ),
+                make_tag(*b"stli", *b"indl", "indl", b"Timid\rSimple\rNormal\rHeroic\rLegendary\r\0".to_vec()),
+                make_mesh(*b"01yu", "01 Solo", LEVEL_SOLO | LEVEL_LISTED, 1, *b"____"),
+                make_mesh(*b"20ca", "200 carnage", 0x0016_0897, 5, *b"ca_s"),
+                make_mesh(*b"45ju", "45 jungle", 0x0016_09ff, 4, *b"ju_s"),
+                make_mesh(*b"99hd", "99 hidden", LEVEL_HIDDEN | 0x0001, 2, *b"____"),
+            ],
+        );
+        let large_bytes = make_mono(TYPE_BASE, "large", 0x5566_7788, vec![]);
+        let plugin_bytes = make_mono(
+            TYPE_PLUGIN,
+            "Custom Pack",
+            0xabcd_ef01,
+            vec![make_mesh(
+                *b"pl01",
+                "80 Plugin Arena",
+                0x0012_0003,
+                4,
+                *b"____",
+            )],
+        );
+        std::fs::write(root.join("tags/small.tag"), &base_bytes).unwrap();
+        std::fs::write(root.join("tags/large.tag"), &large_bytes).unwrap();
+        std::fs::write(root.join("plugins/custom_pack.tag"), &plugin_bytes).unwrap();
+
+        assert_eq!(
+            m3_foundation_checksum([0x1122_3344, 0x5566_7788]),
+            0x1122_3344 ^ 0x5566_7788
+        );
+        assert_eq!(m3_dir_foundation_checksum(&root), 0x1122_3344 ^ 0x5566_7788);
+
+        let game = M3Game::new(&root, None, None).expect("open synthetic M3");
+        let mp = game.mp_levels();
+        assert_eq!(mp.len(), 2);
+        assert_eq!(mp[0].id, FourCC(*b"20ca"));
+        assert_eq!(mp[0].name, b"Carnage Map");
+        assert_eq!(mp[0].starting_locations, 5);
+        assert_eq!(mp[0].game_types_mask, 0x0897);
+        assert!(mp[0].supports_game_type(0));
+        assert!(!mp[0].supports_game_type(3));
+        assert_eq!(mp[1].id, FourCC(*b"45ju"));
+        assert_eq!(mp[1].starting_locations, 4);
+
+        let (mapsets, max_teams) = game.net_mapsets();
+        assert_eq!(mapsets.len(), 2);
+        assert_eq!(mapsets[0].entries.len(), 2);
+        assert_eq!(mapsets[1].name, Text(b"Custom Pack".to_vec()));
+        assert_eq!(mapsets[1].plugins, vec!["custom_pack.tag".to_owned()]);
+        assert_eq!(mapsets[1].entries.len(), 1);
+        assert_eq!(mapsets[1].entries[0].mesh, FourCC(*b"pl01"));
+        assert!(max_teams.contains(&((NO_PLUGIN, FourCC(*b"20ca")), 5)));
+        assert!(max_teams.contains(&((0xabcd_ef01u32 as i32, FourCC(*b"pl01")), 4)));
+
+        let installed = game.installed_net_plugins();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].name, b"custom_pack.tag");
+        assert_eq!(installed[0].checksum, 0xabcd_ef01);
+
+        let types = game.game_type_names();
+        assert_eq!(types.len(), M3_GAME_TYPE_COUNT);
+        assert_eq!(types[0], Text(b"Body Count".to_vec()));
+        assert_eq!(types[13], Text(b"None".to_vec()));
+        assert_eq!(game.game_type_name(5), Text(b"Capture the Flag".to_vec()));
+
+        let mut desc = crate::net::m3_host_description(
+            &Text(b"Match".to_vec()),
+            &Text::default(),
+            game.foundation_checksum(),
+            Some((FourCC(*b"20ca"), b"Carnage Map")),
+            mandrake_net::game_description::PluginList::default(),
+        );
+        desc.parameters.options |=
+            M3_HOST_OBSERVER | game_options::TEAMS | game_options::DEATHMATCH;
+        desc.parameters.planning_time = 900;
+        let formatted: Vec<String> = game
+            .format_game_options(&desc)
+            .into_iter()
+            .map(|t| String::from_utf8_lossy(&t.0).into_owned())
+            .collect();
+        assert!(formatted.iter().any(|l| l.contains("Unit Trading")));
+        assert!(formatted.iter().any(|l| l.contains("Veterans Allowed")));
+        assert!(formatted.iter().any(|l| l.contains("Teams Allowed")));
+        assert!(
+            formatted
+                .iter()
+                .any(|l| l.contains("Server is Neutral Observer"))
+        );
+        assert!(formatted.iter().any(|l| l.contains("Deathmatch")));
+        assert!(formatted.iter().any(|l| l.contains("10 Minute Time Limit")));
+        assert!(
+            formatted
+                .iter()
+                .any(|l| l.contains("30 Second Planning Time"))
+        );
+        assert!(
+            formatted
+                .iter()
+                .any(|l| l.contains("Normal Difficulty Level"))
+        );
+        assert!(formatted.iter().any(|l| l.contains("5 starting locations")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

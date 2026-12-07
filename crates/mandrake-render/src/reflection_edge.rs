@@ -53,19 +53,7 @@ impl ReflectionEdge {
         });
         let size = (config.width.max(1), config.height.max(1));
         let (view, bind_group) = Self::target(device, &layout, &sampler, size.0, size.1);
-        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Reflection Edge Scene Layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+        let scene_layout = crate::point_shadow::scene_uniform_bind_group_layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Reflection Edge Pipeline Layout"),
             bind_group_layouts: &[Some(&scene_layout)],

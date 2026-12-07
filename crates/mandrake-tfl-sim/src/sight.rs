@@ -51,10 +51,10 @@ pub struct SightMaps {
     pub height: i32,
     pub centre: (i16, i16),
     pub sums: (i32, i32, i16),
-    pub building: Vec<u32>,
-    pub visible: Vec<u32>,
-    pub explored: Vec<u32>,
-    masks: Vec<SightMask>,
+    pub building: crate::SharedVec<u32>,
+    pub visible: crate::SharedVec<u32>,
+    pub explored: crate::SharedVec<u32>,
+    masks: std::sync::Arc<Vec<SightMask>>,
 }
 
 impl SightMaps {
@@ -65,13 +65,15 @@ impl SightMaps {
             height,
             centre: (0, 0),
             sums: (0, 0, 0),
-            building: vec![0; words],
-            visible: vec![0; words],
-            explored: vec![0; words],
-            masks: SIGHT_RADII
-                .iter()
-                .map(|&(i, o)| SightMask::new(i, o))
-                .collect(),
+            building: vec![0; words].into(),
+            visible: vec![0; words].into(),
+            explored: vec![0; words].into(),
+            masks: std::sync::Arc::new(
+                SIGHT_RADII
+                    .iter()
+                    .map(|&(i, o)| SightMask::new(i, o))
+                    .collect(),
+            ),
         }
     }
 
@@ -112,7 +114,7 @@ impl SightMaps {
             if n != 0 {
                 self.centre = ((sx / i32::from(n)) as i16, (sy / i32::from(n)) as i16);
             }
-            for (e, b) in self.explored.iter_mut().zip(&self.building) {
+            for (e, b) in self.explored.iter_mut().zip(self.building.iter()) {
                 *e |= *b;
             }
             std::mem::swap(&mut self.visible, &mut self.building);

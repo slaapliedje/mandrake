@@ -1,16 +1,106 @@
 use crate::app::view_settings::ViewSettings;
 use crate::args::Args;
+use crate::audio_out::{AudioLink, CallbackStats};
 use crate::headless_render::{Offscreen, headless_device};
 use crate::object_history::FRACTION_ONE;
 use crate::tfl_game::TflReplay;
-use crate::tfl_hud::{TflHud, TflHudSetup};
+use crate::tfl_hud::{TflHud, TflHudSetup, TflHudView};
 use crate::tfl_map::TflMap;
+use crate::tfl_sound::{TflLevelSound, TflSoundRules};
+use crate::video_capture::{AUDIO_SAMPLES_PER_TICK, CAPTURE_AUDIO_RATE, WavWriter};
 use mandrake_render::{BillboardRenderer, RenderPipelineConfig};
 use mandrake_view::camera::Camera;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::info;
 
 use super::scene::*;
+
+struct TflOfflineAudio {
+    audio: mandrake_audio::SharedAudio,
+    sound: TflLevelSound,
+    listener: mandrake_audio::SoundListener,
+    wav: WavWriter,
+    tick_buf: Vec<f32>,
+    output_path: PathBuf,
+}
+
+impl TflOfflineAudio {
+    fn new(
+        audio_path: &Path,
+        map: &TflMap,
+        replay: Option<&TflReplay>,
+        camera: &Camera,
+        args: &Args,
+        sound_rules: TflSoundRules,
+    ) -> anyhow::Result<Self> {
+        let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        let link = AudioLink {
+            audio: audio.clone(),
+            stats: Arc::new(CallbackStats::default()),
+        };
+        let sources = replay
+            .and_then(TflReplay::sim)
+            .map(|s| s.sound_sources().to_vec())
+            .unwrap_or_default();
+        let mut sound = TflLevelSound::open_with_config(
+            map,
+            &sources,
+            Some(link),
+            mandrake_audio::sound_manager::DEFAULT_SOUND_PREFERENCE_FLAGS,
+            sound_rules,
+            args.sound_3d_enabled(),
+            args.reverb_mode(),
+        );
+        sound.set_observer(replay.is_some_and(TflReplay::observer));
+        let observer = mandrake_view::camera::ObserverController::from_camera(camera);
+        let cells = (
+            map.tfl_mesh.cell_width as i32,
+            map.tfl_mesh.cell_height as i32,
+        );
+        let hud_view = TflHudView::of_observer(observer.origin, observer.yaw, cells);
+        let height = (observer.origin[1] * crate::tfl_objects::WORLD_PER_RENDER_UNIT) as i32;
+        let listener = sound.listener(
+            [hud_view.observer.0, hud_view.observer.1, height],
+            hud_view.facing,
+        );
+        let wav = WavWriter::create(audio_path, CAPTURE_AUDIO_RATE)?;
+        Ok(Self {
+            audio,
+            sound,
+            listener,
+            wav,
+            tick_buf: vec![0.0; AUDIO_SAMPLES_PER_TICK],
+            output_path: audio_path.to_path_buf(),
+        })
+    }
+
+    fn step(
+        &mut self,
+        mut replay: Option<&mut TflReplay>,
+        local: &[mandrake_sim::combat::SequenceSound],
+        map: &TflMap,
+        record: bool,
+    ) -> anyhow::Result<()> {
+        let events = replay
+            .as_mut()
+            .map(|r| r.take_sound_events())
+            .unwrap_or_default();
+        let sim = replay.as_deref().and_then(TflReplay::sim);
+        self.sound
+            .tick_with_local(&events, local, sim, &map.archive, &self.listener, 1);
+        self.audio.fill_stereo(&mut self.tick_buf);
+        if record {
+            self.wav.write_f32_samples(&self.tick_buf)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> anyhow::Result<(u64, PathBuf)> {
+        let frames = self.wav.finish()?;
+        Ok((frames, self.output_path))
+    }
+}
 
 pub(super) fn run_tfl_headless(
     args: &Args,
@@ -184,13 +274,49 @@ pub(super) fn capture_tfl_video(
     crate::sprite_interp::install(view.sprite_interpolation);
 
     let mut replay = TflReplay::new(game_dir, map);
-    if let Some(r) = replay.as_mut()
+    let camera = crate::screenshot::frame_camera(&start_camera(map, args));
+    let mut offline_audio = match spec.audio_output.as_deref() {
+        Some(audio_path) => Some(TflOfflineAudio::new(
+            audio_path,
+            map,
+            replay.as_ref(),
+            &camera,
+            args,
+            view.sound_rules,
+        )?),
+        None => None,
+    };
+
+    if let Some(audio) = offline_audio.as_mut() {
+        let preroll_start = spec.audio_preroll_start();
+        if spec.range.start > 0 {
+            if preroll_start > 0 {
+                if let Some(r) = replay.as_mut() {
+                    r.run(preroll_start);
+                    let _ = r.take_sound_events();
+                }
+            } else {
+                audio.step(replay.as_mut(), &[], map, false)?;
+            }
+            for _ in (preroll_start + 1)..spec.range.start {
+                if let Some(r) = replay.as_mut() {
+                    r.run(1);
+                }
+                audio.step(replay.as_mut(), &[], map, false)?;
+            }
+            if let Some(r) = replay.as_mut() {
+                r.run(1);
+            }
+            audio.step(replay.as_mut(), &[], map, true)?;
+        } else {
+            audio.step(replay.as_mut(), &[], map, true)?;
+        }
+    } else if let Some(r) = replay.as_mut()
         && spec.range.start > 0
     {
         r.run(spec.range.start);
     }
 
-    let camera = crate::screenshot::frame_camera(&start_camera(map, args));
     let (width, height) = (args.width, args.height);
 
     let mut hud = mandrake_tag::tag_files::open_tfl_tags(game_dir)
@@ -276,6 +402,10 @@ pub(super) fn capture_tfl_video(
             if sim_tick > spec.range.start {
                 if let Some(r) = replay.as_mut() {
                     r.run(1);
+                }
+                if let Some(audio) = offline_audio.as_mut() {
+                    let local = scene.take_local_sounds();
+                    audio.step(replay.as_mut(), &local, map, true)?;
                 }
                 if let Some(h) = hud.as_mut() {
                     let iface_view = replay
@@ -366,6 +496,16 @@ pub(super) fn capture_tfl_video(
         }
 
         let frames = ffmpeg.finish()?;
+        if let Some(audio) = offline_audio {
+            let (audio_frames, audio_path) = audio.finish()?;
+            println!(
+                "TFL audio capture: {} frames ({:.2} s @ {} Hz stereo) -> {}",
+                audio_frames,
+                audio_frames as f64 / f64::from(CAPTURE_AUDIO_RATE),
+                CAPTURE_AUDIO_RATE,
+                audio_path.display()
+            );
+        }
         println!(
             "TFL video capture: {} frames ({}x{} @ {} fps, ticks {}..={}) in {:.2} s -> {}",
             frames,

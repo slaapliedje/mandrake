@@ -137,6 +137,7 @@ impl OpenScreen for MainScreen {
                     all_levels: frame.input.shift_held,
                     include_secret: frame.input.shift_held && frame.input.ctrl_held,
                 }),
+                MULTIPLAY if data.multiplayer => Some(Action::Multiplayer),
                 LOAD_GAME => Some(Action::OpenSavedGames),
                 FILMS => Some(Action::OpenFilms),
                 EXIT => Some(Action::Quit),

@@ -12,6 +12,7 @@ mandrake-common.workspace = true
 mandrake-tag.workspace = true
 mandrake-rec.workspace = true
 mandrake-sim.workspace = true
+mandrake-tfl-sim.workspace = true
 
 # The game itself, for the browser only: natively mandrake-client is its own binary.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

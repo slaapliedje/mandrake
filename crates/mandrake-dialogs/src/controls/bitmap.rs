@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use mandrake_tag::Rect;
 use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip};
-use mandrake_view::interface_bitmap::{InterfaceArt, draw_bitmap_from_sequence, placement};
+use mandrake_view::interface_bitmap::{
+    InterfaceArt, draw_bitmap_from_sequence, draw_bitmap_from_sequence_shaded, placement,
+};
 
 use super::list::fill_rect;
 use super::{ControlProc, DrawContext, ItemState, item_flags};
@@ -28,6 +30,8 @@ pub struct BitmapItem {
     crossfade_from: Option<u64>,
     caption: Option<Caption>,
     caption_below_art: bool,
+    replacement_colors: Option<[[u16; 4]; 2]>,
+    rgba: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl BitmapItem {
@@ -42,6 +46,8 @@ impl BitmapItem {
             crossfade_from: None,
             caption: None,
             caption_below_art: false,
+            replacement_colors: None,
+            rgba: None,
         }
     }
 
@@ -53,6 +59,7 @@ impl BitmapItem {
         frame: i32,
     ) {
         self.fill = None;
+        self.rgba = None;
         self.art = art;
         self.sequence = sequence;
         self.frame = frame;
@@ -63,7 +70,17 @@ impl BitmapItem {
 
     pub fn set_color(&mut self, item: &mut ItemState, color: Option<RgbColor>) {
         self.art = None;
+        self.rgba = None;
         self.fill = color;
+        self.crossfade_from = None;
+        item.flags &= !item_flags::WANTS_IDLE;
+        item.dirty = true;
+    }
+
+    pub fn set_rgba(&mut self, item: &mut ItemState, width: u32, height: u32, rgba: Vec<u8>) {
+        self.art = None;
+        self.fill = None;
+        self.rgba = Some((width, height, rgba));
         self.crossfade_from = None;
         item.flags &= !item_flags::WANTS_IDLE;
         item.dirty = true;
@@ -102,6 +119,13 @@ impl BitmapItem {
         self.caption_below_art = below;
     }
 
+    pub fn set_replacement_colors(&mut self, item: &mut ItemState, colors: Option<[[u16; 4]; 2]>) {
+        if self.replacement_colors != colors {
+            self.replacement_colors = colors;
+            item.dirty = true;
+        }
+    }
+
     const fn placement(&self) -> u32 {
         self.flags & !CROSSFADE
     }
@@ -128,6 +152,51 @@ impl ControlProc for BitmapItem {
 
     fn draw(&self, item: &ItemState, ctx: &DrawContext<'_>, bitmap: &mut Bitmap32) {
         let rect = item.rect;
+        if let Some((w, h, pixels)) = &self.rgba {
+            let sw = *w as usize;
+            let sh = *h as usize;
+            let dw = rect.width().max(0) as usize;
+            let dh = rect.height().max(0) as usize;
+            if sw > 0 && sh > 0 && dw > 0 && dh > 0 && pixels.len() >= sw * sh * 4 {
+                for dy in 0..dh {
+                    let y = rect.top + dy as i32;
+                    if !(0..bitmap.height).contains(&y) {
+                        continue;
+                    }
+                    let sy = (dy * sh / dh).min(sh - 1);
+                    for dx in 0..dw {
+                        let x = rect.left + dx as i32;
+                        if !(0..bitmap.width).contains(&x) {
+                            continue;
+                        }
+                        let sx = (dx * sw / dw).min(sw - 1);
+                        let off = (sy * sw + sx) * 4;
+                        let sa = u32::from(pixels[off + 3]);
+                        if sa == 0 {
+                            continue;
+                        }
+                        let sr = u32::from(pixels[off]);
+                        let sg = u32::from(pixels[off + 1]);
+                        let sb = u32::from(pixels[off + 2]);
+                        let out = if sa == 255 {
+                            0xff00_0000 | (sr << 16) | (sg << 8) | sb
+                        } else {
+                            let dst = bitmap.get(x, y);
+                            let inv = 255 - sa;
+                            let dr = (dst >> 16) & 0xff;
+                            let dg = (dst >> 8) & 0xff;
+                            let db = dst & 0xff;
+                            let r = (sr * sa + dr * inv + 127) / 255;
+                            let g = (sg * sa + dg * inv + 127) / 255;
+                            let b = (sb * sa + db * inv + 127) / 255;
+                            0xff00_0000 | (r << 16) | (g << 8) | b
+                        };
+                        bitmap.set(x, y, out);
+                    }
+                }
+            }
+            return;
+        }
         match &self.art {
             None => {
                 if let Some(color) = self.fill {
@@ -157,17 +226,33 @@ impl ControlProc for BitmapItem {
                     }
                 }
                 if !skip {
-                    draw_bitmap_from_sequence(
-                        bitmap,
-                        art,
-                        self.sequence,
-                        -1,
-                        self.frame,
-                        rect,
-                        self.placement(),
-                        0,
-                        transparency,
-                    );
+                    if let Some(colors) = &self.replacement_colors {
+                        let palette = art.coll.palette_of_colors(colors);
+                        draw_bitmap_from_sequence_shaded(
+                            bitmap,
+                            art,
+                            &palette,
+                            self.sequence,
+                            -1,
+                            self.frame,
+                            rect,
+                            self.placement(),
+                            0,
+                            transparency,
+                        );
+                    } else {
+                        draw_bitmap_from_sequence(
+                            bitmap,
+                            art,
+                            self.sequence,
+                            -1,
+                            self.frame,
+                            rect,
+                            self.placement(),
+                            0,
+                            transparency,
+                        );
+                    }
                 }
             }
         }

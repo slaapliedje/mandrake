@@ -138,25 +138,39 @@ pub(crate) struct LoadedMap {
     pub(crate) ambient_tag: Option<FourCC>,
 }
 
-pub(crate) fn open_archive_role(
+pub(crate) fn open_archive_role_with_metaserver(
     path: &Path,
     archive_path: &Path,
     plugins: &[&str],
+    metaserver: Option<&str>,
 ) -> anyhow::Result<(TagArchive, Vec<String>)> {
     let vfs = mandrake_common::game_vfs();
     let base = TagArchive::open(vfs, &path.to_string_lossy())
         .map_err(|e| anyhow::anyhow!("Failed to open tag archive '{:?}': {}", path, e))?;
-    let (files, missing) = scenery::open_override_tag_files(archive_path, plugins);
+    let (files, missing) =
+        scenery::open_override_tag_files_with_metaserver(archive_path, plugins, metaserver);
     Ok((base.with_overrides(files), missing))
 }
 
+#[cfg(test)]
 pub(crate) fn load_mesh_and_texture(
     archive_path: &Path,
     textures_archive_path: Option<&Path>,
     query: &MeshQuery,
     plugins: &[&str],
 ) -> anyhow::Result<LoadedMap> {
-    let (archive, missing_plugins) = open_archive_role(archive_path, archive_path, plugins)?;
+    load_mesh_and_texture_with_metaserver(archive_path, textures_archive_path, query, plugins, None)
+}
+
+pub(crate) fn load_mesh_and_texture_with_metaserver(
+    archive_path: &Path,
+    textures_archive_path: Option<&Path>,
+    query: &MeshQuery,
+    plugins: &[&str],
+    metaserver: Option<&str>,
+) -> anyhow::Result<LoadedMap> {
+    let (archive, missing_plugins) =
+        open_archive_role_with_metaserver(archive_path, archive_path, plugins, metaserver)?;
     if !missing_plugins.is_empty() {
         warn!(
             "The game names plugins that are not installed: {}",
@@ -171,7 +185,7 @@ pub(crate) fn load_mesh_and_texture(
             .filter(|p| crate::game_files::exists(p))
     });
     let large_archive = candidate_path.as_deref().and_then(|p| {
-        open_archive_role(p, archive_path, plugins)
+        open_archive_role_with_metaserver(p, archive_path, plugins, metaserver)
             .ok()
             .map(|(a, _)| a)
     });
@@ -297,6 +311,83 @@ fn auto_pack_tier(pack_name: &str, active_plugins: &[&str], active_prefixes: &[S
     }
 }
 
+fn scan_enhancement_packs_in_dir(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut packs: Vec<(PathBuf, String)> = crate::game_files::list_dir(dir)
+        .into_iter()
+        .filter(|p| crate::game_files::is_file(p))
+        .filter_map(|p| {
+            let h =
+                mandrake_tag::header::SBMonoHeader::read(&mut crate::game_files::open(&p).ok()?)
+                    .ok()?;
+            let name = mandrake_tag::tag_files::plugin_name(&p)?;
+            (h.r#type == TYPE_ENHANCEMENT).then_some((p, name))
+        })
+        .collect();
+    packs.sort();
+    packs
+}
+
+pub(crate) fn enhancement_packs_in_dirs(
+    plugin_dirs: &[PathBuf],
+    names: &[String],
+    active_plugins: &[&str],
+    auto_discover: bool,
+) -> Vec<(String, PathBuf)> {
+    if !auto_discover && names.is_empty() {
+        return Vec::new();
+    }
+    let mut unique_dirs: Vec<&Path> = Vec::new();
+    for dir in plugin_dirs {
+        if !unique_dirs.contains(&dir.as_path()) {
+            unique_dirs.push(dir.as_path());
+        }
+    }
+    let scanned_per_dir: Vec<Vec<(PathBuf, String)>> = unique_dirs
+        .iter()
+        .map(|dir| scan_enhancement_packs_in_dir(dir))
+        .collect();
+
+    let mut explicit: Vec<(String, PathBuf)> = Vec::new();
+    for n in names {
+        let trimmed = n.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let found = scanned_per_dir.iter().find_map(|packs| {
+            packs
+                .iter()
+                .find(|(_, name)| name.eq_ignore_ascii_case(trimmed))
+        });
+        if let Some((p, found_name)) = found
+            && !explicit.iter().any(|(existing_name, existing_path)| {
+                existing_path == p || existing_name.trim().eq_ignore_ascii_case(found_name)
+            })
+        {
+            explicit.push((n.clone(), p.clone()));
+        }
+    }
+    if !explicit.is_empty() || !auto_discover {
+        return explicit;
+    }
+
+    let active_prefixes: Vec<String> = active_plugins
+        .iter()
+        .filter_map(|p| active_plugin_prefix(p))
+        .collect();
+    let mut discovered: Vec<(String, PathBuf)> = Vec::new();
+    for mut packs in scanned_per_dir {
+        packs.sort_by_key(|(_, name)| auto_pack_tier(name, active_plugins, &active_prefixes));
+        for (p, name) in packs {
+            if !discovered.iter().any(|(existing_name, existing_path)| {
+                existing_path == &p || existing_name.eq_ignore_ascii_case(&name)
+            }) {
+                discovered.push((name, p));
+            }
+        }
+    }
+    discovered
+}
+
 pub(crate) fn enhancement_packs(
     archive_path: &Path,
     names: &[String],
@@ -311,9 +402,6 @@ pub(crate) fn enhancement_packs_for_plugins(
     active_plugins: &[&str],
     auto_discover: bool,
 ) -> Vec<(String, PathBuf)> {
-    if !auto_discover && names.is_empty() {
-        return Vec::new();
-    }
     let Some(dir) = archive_path
         .parent()
         .and_then(Path::parent)
@@ -321,38 +409,7 @@ pub(crate) fn enhancement_packs_for_plugins(
     else {
         return Vec::new();
     };
-    let mut packs: Vec<(PathBuf, String)> = crate::game_files::list_dir(&dir)
-        .into_iter()
-        .filter(|p| crate::game_files::is_file(p))
-        .filter_map(|p| {
-            let h =
-                mandrake_tag::header::SBMonoHeader::read(&mut crate::game_files::open(&p).ok()?)
-                    .ok()?;
-            let name = mandrake_tag::tag_files::plugin_name(&p)?;
-            (h.r#type == TYPE_ENHANCEMENT).then_some((p, name))
-        })
-        .collect();
-    packs.sort();
-    let mut explicit: Vec<(String, PathBuf)> = Vec::new();
-    for n in names {
-        let trimmed = n.trim();
-        if let Some((p, _)) = packs
-            .iter()
-            .find(|(_, name)| name.eq_ignore_ascii_case(trimmed))
-            && !explicit.iter().any(|(_, existing)| existing == p)
-        {
-            explicit.push((n.clone(), p.clone()));
-        }
-    }
-    if !explicit.is_empty() || !auto_discover {
-        return explicit;
-    }
-    let active_prefixes: Vec<String> = active_plugins
-        .iter()
-        .filter_map(|p| active_plugin_prefix(p))
-        .collect();
-    packs.sort_by_key(|(_, name)| auto_pack_tier(name, active_plugins, &active_prefixes));
-    packs.into_iter().map(|(p, name)| (name, p)).collect()
+    enhancement_packs_in_dirs(&[dir], names, active_plugins, auto_discover)
 }
 
 pub(crate) fn explicit_addon_names(
@@ -375,9 +432,13 @@ pub(crate) fn explicit_addon_names(
 pub(crate) fn find_addon_tag(
     archive_path: &Path,
     explicit_names: &[String],
+    choice: &mandrake_conf::AddonChoice,
     group: FourCC,
     id: FourCC,
 ) -> Option<(String, Vec<u8>)> {
+    if matches!(choice, mandrake_conf::AddonChoice::Stock) {
+        return None;
+    }
     let game_dir = archive_path.parent().and_then(Path::parent)?;
     let addons = mandrake_tag::tag_files::addon_tag_files(game_dir);
     let vfs = mandrake_common::game_vfs();
@@ -388,6 +449,18 @@ pub(crate) fn find_addon_tag(
         let name = mandrake_tag::tag_files::plugin_name(path).unwrap_or_default();
         Some((name, data))
     };
+
+    if let mandrake_conf::AddonChoice::Named(wanted) = choice {
+        let trimmed = wanted.trim();
+        let Some(path) = addons.iter().rev().find(|p| {
+            mandrake_tag::tag_files::plugin_name(p)
+                .is_some_and(|name| name.eq_ignore_ascii_case(trimmed))
+        }) else {
+            warn!("Add-on {wanted:?} was not found in plugins/");
+            return None;
+        };
+        return read_from(path);
+    }
 
     let mut checked = Vec::new();
     for wanted in explicit_names {
@@ -943,7 +1016,13 @@ mod tests {
         let obpc = FourCC::new(*b"obpc");
 
         assert_eq!(
-            find_addon_tag(&archive, &[], form, info_id),
+            find_addon_tag(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                form,
+                info_id
+            ),
             Some((
                 "Asmo's Competitive Formations".to_owned(),
                 asmo_form.to_vec()
@@ -953,6 +1032,7 @@ mod tests {
             find_addon_tag(
                 &archive,
                 &["Magma - HD Megapack 1of2".to_owned()],
+                &mandrake_conf::AddonChoice::Auto,
                 form,
                 info_id
             ),
@@ -963,8 +1043,30 @@ mod tests {
             "unrelated explicit graphics pack falls back to auto-discovered formation add-on"
         );
         assert_eq!(
-            find_addon_tag(&archive, &[], obpc, obpc),
+            find_addon_tag(&archive, &[], &mandrake_conf::AddonChoice::Auto, obpc, obpc),
             Some(("Modern Camera Addon".to_owned(), obpc_bytes.to_vec()))
+        );
+        assert_eq!(
+            find_addon_tag(
+                &archive,
+                &["Asmo's Competitive Formations".to_owned()],
+                &mandrake_conf::AddonChoice::Stock,
+                form,
+                info_id
+            ),
+            None,
+            "stock choice suppresses installed formation add-ons"
+        );
+        assert_eq!(
+            find_addon_tag(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                obpc,
+                obpc
+            ),
+            None,
+            "stock choice suppresses installed camera add-ons"
         );
 
         write_type6_tag_plugin(
@@ -977,7 +1079,13 @@ mod tests {
         );
 
         assert_eq!(
-            find_addon_tag(&archive, &[], form, info_id),
+            find_addon_tag(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                form,
+                info_id
+            ),
             Some((
                 "Jon God's Casual Formations".to_owned(),
                 jongod_form.to_vec()
@@ -988,6 +1096,7 @@ mod tests {
             find_addon_tag(
                 &archive,
                 &["Asmo's Competitive Formations".to_owned()],
+                &mandrake_conf::AddonChoice::Auto,
                 form,
                 info_id,
             ),
@@ -996,6 +1105,31 @@ mod tests {
                 asmo_form.to_vec()
             )),
             "explicit selection overrides tie-break order"
+        );
+        assert_eq!(
+            find_addon_tag(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Named("asmo's competitive formations".to_owned()),
+                form,
+                info_id,
+            ),
+            Some((
+                "Asmo's Competitive Formations".to_owned(),
+                asmo_form.to_vec()
+            )),
+            "named choice selects specific add-on case-insensitively"
+        );
+        assert_eq!(
+            find_addon_tag(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Named("Missing Addon".to_owned()),
+                form,
+                info_id,
+            ),
+            None,
+            "missing named add-on does not fall back to another add-on"
         );
 
         let _ = std::fs::remove_dir_all(&root);

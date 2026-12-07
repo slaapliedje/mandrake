@@ -497,6 +497,8 @@ pub struct M3Data {
     pub scenery_defs: HashMap<FourCC, M3SceneryTag>,
     pub scenery_impact_prgr: HashMap<FourCC, FourCC>,
     pub scenery_projectile: HashMap<FourCC, FourCC>,
+    pub scenery_netgame_flag: HashMap<FourCC, (i16, i16)>,
+    pub alliances: [u16; 16],
     pub unit_defs: HashMap<FourCC, M3UnitTag>,
     pub monster_defs: HashMap<FourCC, MonsterDef>,
     pub object_defs: HashMap<FourCC, ObjectDef>,
@@ -511,6 +513,8 @@ pub struct M3Data {
     pub txst_stack_counts: HashMap<FourCC, usize>,
     pub sound_subtitles: HashMap<FourCC, String>,
     pub sound_durations: HashMap<FourCC, i32>,
+    pub(crate) flag_10_units: HashSet<FourCC>,
+    mesh_cells_snapshot: std::sync::Mutex<Option<std::sync::Arc<Vec<mandrake_tag::Myth2Cell>>>>,
 }
 
 fn be_i16(b: &[u8], o: usize) -> Option<i16> {
@@ -675,7 +679,11 @@ pub fn default_solo_players() -> Vec<M3PlayerInfo> {
             slot: 0,
             team: 0,
             field_02: 0,
+            flags: 0,
+            captain: -1,
+            net_id: 0,
             name: "Light".to_owned(),
+            team_name: String::new(),
             primary_color: [0xffff, 0xffff, 0xffff],
             secondary_color: [0xffff, 0xffff, 0xffff],
         },
@@ -683,7 +691,11 @@ pub fn default_solo_players() -> Vec<M3PlayerInfo> {
             slot: 1,
             team: 1,
             field_02: 1,
+            flags: 0,
+            captain: -1,
+            net_id: 0,
             name: "Dark".to_owned(),
+            team_name: String::new(),
             primary_color: [0x4000, 0x4000, 0x4000],
             secondary_color: [0x4000, 0x4000, 0x4000],
         },
@@ -691,7 +703,11 @@ pub fn default_solo_players() -> Vec<M3PlayerInfo> {
             slot: 2,
             team: 2,
             field_02: 1,
+            flags: 0,
+            captain: -1,
+            net_id: 0,
             name: "Neutral".to_owned(),
+            team_name: String::new(),
             primary_color: [0x4000, 0x0000, 0x0000],
             secondary_color: [0x4000, 0x0000, 0x0000],
         },
@@ -699,6 +715,45 @@ pub fn default_solo_players() -> Vec<M3PlayerInfo> {
 }
 
 impl M3Data {
+    pub(crate) fn snapshot_mesh_cells(&self) -> std::sync::Arc<Vec<mandrake_tag::Myth2Cell>> {
+        let mut guard = self
+            .mesh_cells_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref arc) = *guard {
+            return std::sync::Arc::clone(arc);
+        }
+        let arc = std::sync::Arc::new(self.mesh.mesh.cells.clone());
+        *guard = Some(std::sync::Arc::clone(&arc));
+        arc
+    }
+
+    pub(crate) fn mesh_cells_mut(&mut self) -> &mut [mandrake_tag::Myth2Cell] {
+        *self
+            .mesh_cells_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        &mut self.mesh.mesh.cells
+    }
+
+    pub(crate) fn restore_mesh_cells(
+        &mut self,
+        cells: &std::sync::Arc<Vec<mandrake_tag::Myth2Cell>>,
+    ) {
+        let mut guard = self
+            .mesh_cells_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, cells))
+        {
+            return;
+        }
+        self.mesh.mesh.cells = (**cells).clone();
+        *guard = Some(std::sync::Arc::clone(cells));
+    }
+
     pub fn load(game_dir: &Path, film_bytes: &[u8]) -> Result<Self, Stop> {
         let film = M3Recording::from_bytes(film_bytes)
             .map_err(|e| Stop::new(0, format!("data: recording parse: {e}")))?;
@@ -711,6 +766,40 @@ impl M3Data {
         let film = M3Recording::from_bytes(film_bytes)
             .map_err(|e| Stop::new(0, format!("data: recording parse: {e}")))?;
         Self::load_from_archive(archive, film)
+    }
+
+    pub fn load_network(archive: &TagArchive, mut header: M3RecordingHeader) -> Result<Self, Stop> {
+        header.mode = 1;
+        let film = M3Recording {
+            header,
+            tick_commands: Vec::new(),
+        };
+        Self::load_from_archive(archive, film)
+    }
+
+    pub fn teams_are_allied(&self, a: i16, b: i16) -> bool {
+        if a == b {
+            return true;
+        }
+        if let (Ok(ai), Ok(bi)) = (usize::try_from(a), usize::try_from(b))
+            && ai < 16
+            && bi < 16
+        {
+            return (self.alliances[ai] & (1u16 << bi)) != 0;
+        }
+        false
+    }
+
+    pub fn break_all_alliances(&mut self) -> bool {
+        let any = self
+            .alliances
+            .iter()
+            .enumerate()
+            .any(|(i, &mask)| (mask & !(1u16 << i)) != 0);
+        if any {
+            self.alliances = [0; 16];
+        }
+        any
     }
 
     pub fn load_solo(
@@ -852,6 +941,14 @@ impl M3Data {
             })
             .map_or([None; 16], |m| m.projectile_groups);
 
+        let flag_10_units: HashSet<FourCC> = mesh
+            .mesh
+            .palettes
+            .iter()
+            .filter(|p| p.marker_type == 3 && (p.flags & 0x10) != 0)
+            .map(|p| p.tag_id)
+            .collect();
+
         let mut data = Self {
             film,
             mesh,
@@ -867,6 +964,8 @@ impl M3Data {
             scenery_defs: HashMap::new(),
             scenery_impact_prgr: HashMap::new(),
             scenery_projectile: HashMap::new(),
+            scenery_netgame_flag: HashMap::new(),
+            alliances: [0; 16],
             unit_defs: HashMap::new(),
             monster_defs: HashMap::new(),
             object_defs: HashMap::new(),
@@ -881,6 +980,8 @@ impl M3Data {
             txst_stack_counts: HashMap::new(),
             sound_subtitles: HashMap::new(),
             sound_durations: HashMap::new(),
+            flag_10_units,
+            mesh_cells_snapshot: std::sync::Mutex::new(None),
         };
 
         let mut visiting = HashSet::new();
@@ -1349,6 +1450,12 @@ impl M3Data {
             }
             if let Some(pg_id) = scen.destroyed_projectile_group {
                 self.load_prgr(archive, pg_id, visiting);
+            }
+            if (scen.flags & 0x8) != 0 {
+                let flag_type = be_i16(&sb, 0x10).unwrap_or(-1);
+                let flag_number = be_i16(&sb, 0x12).unwrap_or(-1);
+                self.scenery_netgame_flag
+                    .insert(id, (flag_type, flag_number));
             }
             self.scenery_defs.insert(id, scen);
         }

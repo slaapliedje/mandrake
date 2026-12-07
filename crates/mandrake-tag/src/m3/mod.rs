@@ -1,5 +1,6 @@
 pub mod defs;
 pub mod env;
+pub mod gameplay;
 pub mod grsp;
 pub mod jpeg;
 pub mod lighting;
@@ -16,6 +17,14 @@ pub use defs::{
     M3MonsterVisuals, M3ProjectileTag, M3SceneryTag, M3UnitTag,
 };
 pub use env::{M3AmsoTag, M3MediTag, M3MediTexLayer, M3TempTag, M3TextTag, M3WindTag};
+pub use gameplay::{
+    M3_DAMAGE_TYPE_DREAM, M3_DAMAGE_TYPE_EXPLOSION, M3_DAMAGE_TYPE_FIRE, M3_DAMAGE_TYPE_HEALING,
+    M3_DAMAGE_TYPE_HEALING_M3, M3_DAMAGE_TYPE_HOLDING, M3_DAMAGE_TYPE_LIGHTNING,
+    M3_DAMAGE_TYPE_MAGIC, M3_DAMAGE_TYPE_NONE, M3_DAMAGE_TYPE_STONING, M3_DAMAGE_TYPE_TAIN,
+    M3_DAMAGE_TYPES, M3EditableDamage, M3EditableLpgrTag, M3EditableMonsterAttack,
+    M3EditableMonsterTag, M3EditableProjectileGroupPart, M3EditableProjectileGroupTag,
+    M3EditableProjectileTag, M3EditableSceneryTag, M3EditableUnitTag,
+};
 pub use grsp::{GrspSlot, GrspTag};
 pub use jpeg::{
     DecodedJpeg, M3JpegTag, MAX_JPEG_DIMENSION, decode_jfif_luma, decode_jfif_rgb,
@@ -36,7 +45,8 @@ pub use skmd::{SkmdBone, SkmdGroupDesc, SkmdPart, SkmdTag};
 pub use spri::{SpriAnimation, SpriLayer, SpriTag};
 pub use txst::{
     M3_TERRAIN_TILE_INNER, M3_TERRAIN_TILE_SIZE, TxstFormat, TxstStack, TxstTag, TxstTexture,
-    collapse_terrain_detail, slice_colormap_to_txst,
+    collapse_terrain_detail, slice_colormap_to_txst, terrain_txst_tile_dims,
+    update_terrain_txst_tiles,
 };
 pub use writer::{
     build_m3_entry_tags_from_tags, build_m3_plugin, collect_m3_dependencies, m3_crc32,

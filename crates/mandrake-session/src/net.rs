@@ -6,11 +6,13 @@ use mandrake_net::game_description::{GAMEPLAY_VERSION_PLUGINS, gameplay_version_
 pub use mandrake_net::game_kind::GameKind;
 pub use mandrake_net::lan::BROADCAST as LAN_BROADCAST;
 pub use mandrake_net::lobby::ChatTo;
+pub use mandrake_net::m3::{DataMismatch as M3DataMismatch, M3_HOST_OBSERVER};
 use mandrake_net::player_data::{BUILD_NUMBER, GAMEPLAY_VERSION, copy_over, fixed, until_nul};
 pub use mandrake_net::player_data::{JoinRequest, PlayerData};
-pub use mandrake_net::tfl::DataChecksums;
+pub use mandrake_net::tfl::{DataChecksums, TflWireMode};
 pub use mandrake_net::wire::DEFAULT_PORT;
 use mandrake_rec::writer::NewGameData;
+pub use mandrake_tag::tag_files::TflExternalPlugin;
 
 use crate::films::{FilmGame, FilmPlugin};
 use crate::report::PostgameReport;
@@ -182,6 +184,7 @@ pub enum NetRequest {
     ForceEnd(i16),
     TradeUnits(Vec<i16>),
     NetSave(Option<std::path::PathBuf>),
+    SwitchTflPlugin(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -251,6 +254,7 @@ pub struct NetGameStart {
     pub host: bool,
     pub kind: GameKind,
     pub tfl: Option<mandrake_rec::tfl::TflNewGame>,
+    pub m3: Option<Box<mandrake_rec::m3::M3RecordingHeader>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -618,6 +622,14 @@ pub struct GameOptions {
     pub picker: Option<Box<crate::screen::SavedGames>>,
 }
 
+pub const TFL_NO_PLUGIN_LABEL: &[u8] = b"|iNone";
+
+impl GameOptions {
+    pub fn tfl_plugins(&self) -> &[Plugin] {
+        self.mapsets.first().map_or(&[], |m| m.plugins.as_slice())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetSavedGame {
     pub name: Text,
@@ -735,8 +747,12 @@ pub fn net_mapsets(
 pub fn choose_map(description: &mut GameDescription, mapset: &NetMapset, map: &NetMap) {
     description.parameters.mesh = map.mesh.0;
     description.map_name = map.name.0.clone();
-    description.plugins =
-        PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), &mapset.plugins);
+    description.plugins = match GameKind::of(description) {
+        GameKind::Myth2 => {
+            PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), &mapset.plugins)
+        }
+        GameKind::Tfl | GameKind::Myth3 => PluginList(mapset.plugins.clone()),
+    };
     description.parameters.plugin_count = description.plugins.0.len() as u16;
 }
 
@@ -826,6 +842,16 @@ pub fn tfl_data_text(mismatch: mandrake_net::tfl::DataMismatch) -> Text {
     )
 }
 
+pub fn m3_data_text(mismatch: mandrake_net::m3::DataMismatch) -> Text {
+    Text(
+        format!(
+            "The host's Myth III data differs from ours (checksum {:08x}, ours {:08x}).\r",
+            mismatch.host, mismatch.ours
+        )
+        .into_bytes(),
+    )
+}
+
 pub fn invalid_game_text(description: &GameDescription, installed: &[Plugin]) -> Text {
     if !description_valid(description) {
         let v = description.parameters.version;
@@ -872,11 +898,17 @@ pub fn film_game(description: &GameDescription) -> FilmGame {
             (p.options | game_options::ALLIANCES | game_options::SHOW_ENEMY)
                 & !(game_options::HOST_OBSERVER | game_options::DEATHMATCH)
         }
-        GameKind::Myth2 => p.options,
+        GameKind::Myth2 | GameKind::Myth3 => p.options,
     };
     let game_type = match GameKind::of(description) {
-        GameKind::Tfl if p.options & game_options::COOPERATIVE != 0 => MYTH2_SOLO_GAME_TYPE,
+        GameKind::Tfl | GameKind::Myth3 if p.options & game_options::COOPERATIVE != 0 => {
+            MYTH2_SOLO_GAME_TYPE
+        }
         _ => p.game_type,
+    };
+    let version_of_id = match GameKind::of(description) {
+        GameKind::Myth2 => crate::films::gameplay_version_from_version_id(version_id, build_number),
+        GameKind::Tfl | GameKind::Myth3 => i16::MAX,
     };
     FilmGame {
         mode: p.mode,
@@ -901,7 +933,7 @@ pub fn film_game(description: &GameDescription) -> FilmGame {
             })
             .collect(),
         gameplay_version: crate::films::compute_gameplay_version(p.options, version_id, -1),
-        version_of_id: crate::films::gameplay_version_from_version_id(version_id, build_number),
+        version_of_id,
         ..FilmGame::default()
     }
 }
@@ -936,6 +968,42 @@ pub fn tfl_host_description(
         checksums,
         &game_name.0,
         b"For Carnage Apply Within",
+        !password.0.is_empty(),
+    )
+}
+
+const M3_DEFAULT_OPTIONS: u32 = game_options::LIMITED_VISIBILITY
+    | game_options::UNIT_TRADING
+    | game_options::VETERANS
+    | game_options::SHOW_ENEMY;
+
+pub fn m3_host_description(
+    game_name: &Text,
+    password: &Text,
+    foundation_checksum: u32,
+    default_mesh: Option<(mandrake_common::FourCC, &[u8])>,
+    plugins: PluginList,
+) -> GameDescription {
+    let (mesh, map_name) = default_mesh.unwrap_or((
+        crate::m3::M3_DEFAULT_MP_MESH,
+        crate::m3::M3_DEFAULT_MP_MAP_NAME,
+    ));
+    let mut parameters =
+        GameParameters::read(&[0; mandrake_net::game_description::PARAMETERS_SIZE]);
+    parameters.mode = NET_MODE;
+    parameters.game_type = 0;
+    parameters.options = M3_DEFAULT_OPTIONS;
+    parameters.time_limit = DEFAULT_TIME_LIMIT;
+    parameters.mesh = mesh.0;
+    parameters.difficulty = DEFAULT_DIFFICULTY;
+    parameters.max_players = mandrake_net::game_description::MAX_PLAYERS as i16;
+    parameters.field_16 = -1;
+    mandrake_net::m3::description(
+        &parameters,
+        foundation_checksum,
+        plugins,
+        &game_name.0,
+        map_name,
         !password.0.is_empty(),
     )
 }
@@ -1169,5 +1237,111 @@ mod tfl_lobby_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod m3_lobby_tests {
+    use super::*;
+
+    #[test]
+    fn m3_host_description_and_choose_map_omit_myth2_pseudo_plugin() {
+        let mut d = m3_host_description(
+            &Text(b"Wolf Age".to_vec()),
+            &Text(b"pw".to_vec()),
+            0x8dd8_5b9c,
+            Some((
+                mandrake_common::FourCC(*b"20ca"),
+                b"For Carnage Apply Within",
+            )),
+            PluginList::default(),
+        );
+        assert_eq!(GameKind::of(&d), GameKind::Myth3);
+        assert_eq!(d.parameters.mode, 1);
+        assert_eq!(d.parameters.game_type, 0);
+        assert_eq!(d.parameters.mesh, *b"20ca");
+        assert_eq!(d.foundation_checksum, 0x8dd8_5b9c);
+        assert_eq!(d.flags & FLAG_PASSWORD, FLAG_PASSWORD);
+        assert!(d.plugins.0.is_empty());
+
+        let plugin = Plugin {
+            checksum: 0x1234_5678,
+            name: b"custom.tag".to_vec(),
+            url: Vec::new(),
+        };
+        let mapset = NetMapset {
+            name: Text(b"Custom".to_vec()),
+            plugin_names: vec!["custom.tag".to_owned()],
+            plugins: vec![plugin.clone()],
+            maps: Vec::new(),
+        };
+        let map = NetMap {
+            mesh: mandrake_common::FourCC(*b"45ju"),
+            name: Text(b"Seasons of Slaughter".to_vec()),
+            flags: 0x0016_09ff,
+            order: 0,
+            max_teams: 5,
+        };
+        choose_map(&mut d, &mapset, &map);
+        assert_eq!(d.parameters.mesh, *b"45ju");
+        assert_eq!(d.map_name, b"Seasons of Slaughter");
+        assert_eq!(d.plugins.0, vec![plugin]);
+        assert_eq!(d.parameters.plugin_count, 1);
+    }
+
+    #[test]
+    fn m3_data_text_and_other_game_text_format_reasons() {
+        assert_eq!(
+            other_game_text(GameKind::Myth3),
+            Text(b"This is a Myth III game: start the client with --game myth3.\r".to_vec())
+        );
+        assert_eq!(
+            m3_data_text(M3DataMismatch {
+                host: 0x8dd8_5b9c,
+                ours: 0x0000_0007,
+            }),
+            Text(
+                b"The host's Myth III data differs from ours (checksum 8dd85b9c, ours 00000007).\r"
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn m3_lobby_requires_other_players_ready_and_film_game_maps_coop() {
+        let player = |id: i32, ready: u32| {
+            let mut p = PlayerData::new(b"P", b"T", [0; 8]);
+            p.net_id = id;
+            p.ready = ready;
+            p
+        };
+        let mut d = m3_host_description(
+            &Text(b"M3".to_vec()),
+            &Text::default(),
+            0x1234,
+            None,
+            PluginList::default(),
+        );
+        let mut lobby = Lobby {
+            host: true,
+            owner: false,
+            local_id: HOST_ID,
+            players: vec![player(HOST_ID, 0), player(1, 0)],
+            description: d.clone(),
+            chat: BackLog::default(),
+            locked: false,
+            can_start: false,
+            host_controls: false,
+            details: None,
+        };
+        assert!(!may_start(&lobby));
+        lobby.players[1].ready = 1;
+        assert!(may_start(&lobby));
+
+        let g = film_game(&d);
+        assert_eq!(g.version_of_id, i16::MAX);
+        assert_eq!(g.game_type, 0);
+        d.parameters.options |= game_options::COOPERATIVE;
+        assert_eq!(film_game(&d).game_type, MYTH2_SOLO_GAME_TYPE);
     }
 }

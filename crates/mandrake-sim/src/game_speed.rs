@@ -94,6 +94,19 @@ impl GameSpeed {
         GAME_SPEEDS[self.index as usize]
     }
 
+    pub fn index(&self) -> i16 {
+        self.index
+    }
+
+    pub fn set_film_index(&mut self, index: i16) {
+        if self.mode != GameMode::Film {
+            return;
+        }
+        let clamped = index.clamp(0, MAX_INDEX);
+        self.index = clamped;
+        self.requested = clamped;
+    }
+
     pub fn polls(&self) -> i32 {
         self.polls
     }
@@ -635,5 +648,26 @@ mod tests {
         assert_eq!(low.speed(), GAME_SPEEDS[0]);
         let high = GameSpeed::new(GameMode::Network, false, 99);
         assert_eq!(high.speed(), GAME_SPEEDS[MAX_INDEX as usize]);
+    }
+
+    #[test]
+    fn film_index_setter_clamps_and_ignores_non_film_modes() {
+        let mut film = GameSpeed::new(GameMode::Film, true, NORMAL_INDEX);
+        assert_eq!(film.index(), NORMAL_INDEX);
+        film.set_film_index(9);
+        assert_eq!(film.index(), 9);
+        assert_eq!(film.speed(), GAME_SPEEDS[9]);
+        film.set_film_index(-4);
+        assert_eq!(film.index(), 0);
+        film.set_film_index(99);
+        assert_eq!(film.index(), MAX_INDEX);
+
+        let mut solo = GameSpeed::new(GameMode::Solo, false, NORMAL_INDEX);
+        solo.set_film_index(8);
+        assert_eq!(solo.index(), NORMAL_INDEX);
+
+        let mut net = GameSpeed::new(GameMode::Network, false, NORMAL_INDEX);
+        net.set_film_index(8);
+        assert_eq!(net.index(), NORMAL_INDEX);
     }
 }

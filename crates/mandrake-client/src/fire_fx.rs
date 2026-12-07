@@ -143,8 +143,61 @@ impl Default for FireLightEnvironment {
     }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+pub(crate) fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub(crate) fn hash_f32(seed: u32) -> f32 {
+    let mut x = seed.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    (x & 0x00ff_ffff) as f32 / 16_777_216.0
+}
+
+pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(crate) fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub(crate) fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub(crate) fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+pub(crate) fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        lerp_f32(a[0], b[0], t),
+        lerp_f32(a[1], b[1], t),
+        lerp_f32(a[2], b[2], t),
+    ]
+}
+
+pub(crate) fn len3(v: [f32; 3]) -> f32 {
+    dot3(v, v).sqrt()
+}
+
+pub(crate) fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len_sq = dot3(v, v);
+    if len_sq > 1e-6 {
+        let inv = len_sq.sqrt().recip();
+        scale3(v, inv)
+    } else {
+        fallback
+    }
 }
 
 pub(crate) fn baked_map_darkness(shading: &LandscapeShading) -> f32 {
@@ -222,10 +275,8 @@ impl FlameCluster {
     fn add_or_push(clusters: &mut Vec<Self>, pos: [f32; 3], opacity: f32, merge_radius: f32) {
         let r2 = merge_radius * merge_radius;
         for c in clusters.iter_mut() {
-            let dx = c.pos[0] - pos[0];
-            let dy = c.pos[1] - pos[1];
-            let dz = c.pos[2] - pos[2];
-            if dx * dx + dy * dy + dz * dz <= r2 {
+            let d = sub3(c.pos, pos);
+            if dot3(d, d) <= r2 {
                 let new_w = c.weight + 1.0;
                 c.pos[0] = (c.pos[0] * c.weight + pos[0]) / new_w;
                 c.pos[1] = (c.pos[1] * c.weight + pos[1]) / new_w;
@@ -248,7 +299,7 @@ fn spatial_hash(x: f32, z: f32, salt: f32) -> f32 {
     v - v.floor()
 }
 
-fn flicker_factor(time: f32, phase: f32, amplitude: f32) -> f32 {
+pub(crate) fn flicker_factor(time: f32, phase: f32, amplitude: f32) -> f32 {
     let wave = 0.52 * (time * 7.8 + phase).sin()
         + 0.31 * (time * 17.3 + phase * 2.3).sin()
         + 0.17 * (time * 31.1 + phase * 4.1).sin();
@@ -712,9 +763,9 @@ pub(crate) fn collect_fire_effects(
 
     let darkness = light_env.darkness.clamp(0.0, 1.0);
     let intensity_scale = light_env.intensity_scale.max(0.0);
-    let flame_int_scale = lerp(0.27, 1.75, darkness) * intensity_scale;
-    let torch_radius = lerp(3.2, 10.5, darkness);
-    let torch_intensity = lerp(0.34, 2.20, darkness) * intensity_scale;
+    let flame_int_scale = lerp_f32(0.27, 1.75, darkness) * intensity_scale;
+    let torch_radius = lerp_f32(3.2, 10.5, darkness);
+    let torch_intensity = lerp_f32(0.34, 2.20, darkness) * intensity_scale;
 
     let mut scored_lights: Vec<(f32, PointLight)> =
         Vec::with_capacity(state.blasts.len() + flame_clusters.len() + static_lights.len());
@@ -728,11 +779,11 @@ pub(crate) fn collect_fire_effects(
         let flash_decay = (1.0 - t).powf(1.20);
         let day_radius = (blast.radius_cells * 2.2).clamp(5.0, 7.5);
         let night_radius = (blast.radius_cells * 3.8).clamp(8.5, 14.5);
-        let radius = lerp(day_radius, night_radius, darkness);
+        let radius = lerp_f32(day_radius, night_radius, darkness);
         let day_intensity = (1.19 + (blast.radius_cells - 2.0).max(0.0) * 0.24).clamp(1.19, 1.85);
         let night_intensity = (4.50 + (blast.radius_cells - 2.0).max(0.0) * 0.80).clamp(4.50, 6.80);
         let base_intensity =
-            lerp(day_intensity, night_intensity, darkness) * intensity_scale * flash_decay;
+            lerp_f32(day_intensity, night_intensity, darkness) * intensity_scale * flash_decay;
         let phase =
             spatial_hash(blast.pos[0], blast.pos[2], blast.birth_tick) * core::f32::consts::TAU;
         let flick = flicker_factor(time_seconds, phase, 0.10);
@@ -755,7 +806,7 @@ pub(crate) fn collect_fire_effects(
         let weight_excess = (c.weight.sqrt() - 1.0).max(0.0);
         let day_radius = (2.8 + weight_excess * 0.65).min(4.4);
         let night_radius = (5.2 + weight_excess * 1.40).min(8.5);
-        let radius = lerp(day_radius, night_radius, darkness);
+        let radius = lerp_f32(day_radius, night_radius, darkness);
         let base_intensity =
             (1.18 + weight_excess * 0.36).min(2.25) * mean_opacity * flame_int_scale;
         let flick = flicker_factor(time_seconds, phase, 0.20);

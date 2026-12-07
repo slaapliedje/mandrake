@@ -809,6 +809,7 @@ impl ClientApp {
             ControlAction::Quicksave => {}
             ControlAction::ToggleControlBar => self.toggle_control_bar(),
             ControlAction::ToggleScores => self.scores.toggle(),
+            ControlAction::ToggleReplayHud => self.toggle_replay_hud(),
             ControlAction::GameSpeedDown => self.adjust_game_speed(false, shift),
             ControlAction::GameSpeedUp => self.adjust_game_speed(true, shift),
             ControlAction::PauseGame if self.session_map => {
@@ -1679,6 +1680,33 @@ impl ClientApp {
                         let (cx, cy) = self
                             .ui
                             .to_logical(self.current_cursor_pos.0, self.current_cursor_pos.1);
+                        if self.replay_theater_visible() {
+                            let (vw, vh) = (self.ui.logical.0 as i32, self.ui.logical.1 as i32);
+                            if pressed {
+                                let (consumed, action) =
+                                    self.replay_theater.as_mut().map_or((false, None), |t| {
+                                        t.state.on_pointer_down(cx as f32, cy as f32, vw, vh)
+                                    });
+                                if let Some(action) = action {
+                                    self.handle_replay_hud_action(action);
+                                }
+                                if consumed {
+                                    return;
+                                }
+                            } else {
+                                let was_dragging = self
+                                    .replay_theater
+                                    .as_mut()
+                                    .is_some_and(|t| t.state.on_pointer_up());
+                                let over_hud = !self.mouse_left_down
+                                    && self.replay_theater.as_ref().is_some_and(|t| {
+                                        t.state.contains_point(cx as f32, cy as f32, vw, vh)
+                                    });
+                                if was_dragging || over_hud {
+                                    return;
+                                }
+                            }
+                        }
                         if let Some(hud) = self.hud.as_mut() {
                             if pressed && !self.mouse_left_down && hud.press(cx, cy) {
                                 return;
@@ -1706,6 +1734,19 @@ impl ClientApp {
                             .ui
                             .to_logical(self.current_cursor_pos.0, self.current_cursor_pos.1);
                         if pressed
+                            && self.replay_theater_visible()
+                            && self.replay_theater.as_ref().is_some_and(|t| {
+                                t.state.contains_point(
+                                    cx as f32,
+                                    cy as f32,
+                                    self.ui.logical.0 as i32,
+                                    self.ui.logical.1 as i32,
+                                )
+                            })
+                        {
+                            return;
+                        }
+                        if pressed
                             && self.held_keys.is_down(MythKey::SHIFT)
                             && !self.held_keys.is_down(MythKey::OPTION)
                             && self.minimap_reset_zoom(cx, cy)
@@ -1730,11 +1771,29 @@ impl ClientApp {
             WindowEvent::CursorEntered { .. } => self.cursor_in_window = true,
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_in_window = false;
+                if let Some(theater) = self.replay_theater.as_mut() {
+                    theater.state.hovered_tick = None;
+                    theater.state.cursor_pos = None;
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_in_window = true;
                 self.current_cursor_pos = (position.x as f32, position.y as f32);
                 let (ix, iy) = self.ui.to_logical(position.x as f32, position.y as f32);
+                if self.replay_theater_visible() {
+                    let (vw, vh) = (self.ui.logical.0 as i32, self.ui.logical.1 as i32);
+                    let (action, dragging) =
+                        self.replay_theater.as_mut().map_or((None, false), |t| {
+                            let a = t.state.on_pointer_move(ix as f32, iy as f32, vw, vh);
+                            (a, t.state.dragging_scrub)
+                        });
+                    if let Some(action) = action {
+                        self.handle_replay_hud_action(action);
+                    }
+                    if dragging {
+                        return;
+                    }
+                }
                 if let Some(hud) = self.hud.as_mut() {
                     hud.moved(ix, iy);
                 }
@@ -1804,6 +1863,10 @@ impl ClientApp {
         if let Some(minimap) = self.minimap.as_mut() {
             minimap.dragging = false;
             minimap.map.release();
+        }
+        if let Some(theater) = self.replay_theater.as_mut() {
+            theater.state.dragging_scrub = false;
+            theater.state.hovered_tick = None;
         }
     }
 

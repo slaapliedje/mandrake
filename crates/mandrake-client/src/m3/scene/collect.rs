@@ -28,6 +28,7 @@ pub(super) struct CollectVisibleModelsCtx<'a, 'r> {
     pub(super) shadow_frustum: &'a Frustum,
     pub(super) sim_tick: u32,
     pub(super) frame_id: u64,
+    pub(super) local_team: i16,
     pub(super) rewound: bool,
     pub(super) static_cache_hit: bool,
     pub(super) ragdolls: Option<&'r mut M3RagdollManager>,
@@ -1057,12 +1058,13 @@ impl M3GpuScene {
         let sim_tick = ctx.sim_tick;
         let frame_id = ctx.frame_id;
         let mut ragdolls = ctx.ragdolls.as_deref_mut();
+        let local_team = ctx.local_team;
         let visible_dynamic: &mut Vec<VisibleModelEntry> = ctx.visible_dynamic;
         let shadow_dynamic: &mut Vec<VisibleModelEntry> = ctx.shadow_dynamic;
         let dynamic_lpgrs: &mut Vec<DynamicBoneEffect> = ctx.dynamic_lpgrs;
 
         for m in &snap.monsters {
-            if !m.active || monster_is_hidden_submerged_enemy(m) {
+            if !m.active || monster_is_hidden_submerged_enemy(m, local_team) {
                 continue;
             }
             let Some(skmd_id) = m.skmd_tag else {

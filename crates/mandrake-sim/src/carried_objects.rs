@@ -565,8 +565,9 @@ impl EngineWorld {
         mv.speed = speed;
         let c = self.combat_mut(m);
         c.mana = c.mana.min(mana_max);
-        if restore_unit {
-            if let Some(prev) = self.morphed_units.remove(&m) {
+        let restored_prev = if restore_unit {
+            let prev = self.morphed_units.remove(&m);
+            if let Some(ref prev) = prev {
                 let o = &mut self.monsters[m].object;
                 o.core = prev.original_core;
                 o.collection = target_collection.unwrap_or(prev.original_collection);
@@ -576,14 +577,27 @@ impl EngineWorld {
             }
             self.monsters[m].flags_8 &= !0x1000_0000;
             self.combat_mut(m).byte_8d |= 0x20;
-        }
+            prev
+        } else {
+            None
+        };
         if let Some((unit_tag, info)) = new_unit {
-            let prev = crate::engine_rng::MorphedUnitState {
-                unit: unit_tag,
-                original_core: self.monsters[m].object.core,
-                original_collection: self.monsters[m].object.collection,
-                original_permutation: self.monsters[m].object.permutation,
-            };
+            let prev =
+                if let Some(existing) = restored_prev.or_else(|| self.morphed_units.remove(&m)) {
+                    crate::engine_rng::MorphedUnitState {
+                        unit: unit_tag,
+                        original_core: existing.original_core,
+                        original_collection: existing.original_collection,
+                        original_permutation: existing.original_permutation,
+                    }
+                } else {
+                    crate::engine_rng::MorphedUnitState {
+                        unit: unit_tag,
+                        original_core: self.monsters[m].object.core,
+                        original_collection: self.monsters[m].object.collection,
+                        original_permutation: self.monsters[m].object.permutation,
+                    }
+                };
             let o = &mut self.monsters[m].object;
             o.core = Some(info.core);
             o.collection = target_collection.unwrap_or(info.collection);
@@ -1174,6 +1188,7 @@ impl EngineWorld {
             .position(|d| d.object.index == object_index)
         {
             let d = self.dormant_objects.remove(pos);
+            self.register_projectile_definition(d.definition);
             self.projectiles.push(crate::engine_rng::EngineProjectile {
                 marker: usize::MAX,
                 identifier: d.object.identifier,
@@ -1208,6 +1223,7 @@ impl EngineWorld {
                 elevation: 0,
                 cell_link: s.cell_link,
             };
+            self.register_projectile_definition(definition);
             self.projectiles.push(p);
             self.monster_index.mark_solid_dirty();
         }
@@ -1774,31 +1790,58 @@ impl EngineWorld {
         Ok(())
     }
 
-    fn projectile_definition_table(&self) -> Vec<FourCC> {
-        let mut tags: Vec<FourCC> = self
+    fn untracked_catalog_projectiles(&self) -> Vec<FourCC> {
+        if self.catalog.projectiles.len() <= self.catalog.projectile_order.len() {
+            return Vec::new();
+        }
+        let mut extra: Vec<FourCC> = self
             .catalog
             .projectiles
             .keys()
             .copied()
-            .chain(self.projectiles.iter().map(|p| p.definition))
+            .filter(|t| {
+                !self.catalog.projectile_order.contains(t)
+                    && !self.extra_projectile_definitions.contains(t)
+            })
             .collect();
-        tags.sort_unstable_by_key(|t| t.0);
-        tags.dedup();
-        tags
+        extra.sort_unstable_by_key(|t| t.0);
+        extra
     }
 
     pub fn projectile_definition_index(&self, tag: FourCC) -> i16 {
-        let tags = self.projectile_definition_table();
-        tags.binary_search_by_key(&tag.0, |t| t.0)
+        if let Some(i) = self.catalog.projectile_order.iter().position(|&t| t == tag) {
+            return i16::try_from(i).unwrap_or(-1);
+        }
+        let base_len = self.catalog.projectile_order.len();
+        if let Some(j) = self
+            .extra_projectile_definitions
+            .iter()
+            .position(|&t| t == tag)
+        {
+            return i16::try_from(base_len + j).unwrap_or(-1);
+        }
+        let extra = self.untracked_catalog_projectiles();
+        extra
+            .binary_search_by_key(&tag.0, |t| t.0)
             .ok()
-            .and_then(|i| i16::try_from(i).ok())
+            .and_then(|k| {
+                i16::try_from(base_len + self.extra_projectile_definitions.len() + k).ok()
+            })
             .unwrap_or(-1)
     }
 
     pub fn projectile_definition_by_index(&self, index: i16) -> Option<FourCC> {
         let i = usize::try_from(index).ok()?;
-        let tags = self.projectile_definition_table();
-        tags.get(i).copied()
+        let base_len = self.catalog.projectile_order.len();
+        if i < base_len {
+            return Some(self.catalog.projectile_order[i]);
+        }
+        let extra_len = self.extra_projectile_definitions.len();
+        if i < base_len + extra_len {
+            return Some(self.extra_projectile_definitions[i - base_len]);
+        }
+        let extra = self.untracked_catalog_projectiles();
+        extra.get(i - base_len - extra_len).copied()
     }
 
     pub(crate) fn switch_inventory_slot(
@@ -2031,7 +2074,7 @@ mod tests {
         let flight =
             crate::projectiles::FlightDefinition::new(&def, Default::default(), Default::default());
         w.catalog.objects.entry(obje_tag).or_insert(obje);
-        w.catalog.projectiles.insert(proj, def);
+        w.catalog.insert_projectile(proj, def);
         w.catalog.flights.insert(proj, std::sync::Arc::new(flight));
     }
 
@@ -2347,5 +2390,168 @@ mod tests {
         assert_eq!(w.combat(0).special, -1);
         assert_eq!(w.monsters[0].definition, 0);
         assert!(w.projectiles.is_empty());
+    }
+
+    #[test]
+    fn projectile_definition_indices_follow_load_order_and_ignore_live_spawn_despawn() {
+        let mut w = setup_inventory_world();
+        let p_z = FourCC(*b"prjz");
+        let p_a = FourCC(*b"prja");
+        let p_m = FourCC(*b"prjm");
+        let p_live = FourCC(*b"live");
+        let p_dyn = FourCC(*b"dyn0");
+
+        register_projectile(&mut w, p_z, None);
+        register_projectile(&mut w, p_a, None);
+        register_projectile(&mut w, p_m, None);
+
+        assert_eq!(w.projectile_definition_index(p_z), 0);
+        assert_eq!(w.projectile_definition_index(p_a), 1);
+        assert_eq!(w.projectile_definition_index(p_m), 2);
+        assert_eq!(w.projectile_definition_by_index(0), Some(p_z));
+        assert_eq!(w.projectile_definition_by_index(1), Some(p_a));
+        assert_eq!(w.projectile_definition_by_index(2), Some(p_m));
+
+        add_held_object(&mut w, 120, p_live, 1);
+        assert_eq!(w.projectile_definition_index(p_z), 0);
+        assert_eq!(w.projectile_definition_index(p_a), 1);
+        assert_eq!(w.projectile_definition_index(p_m), 2);
+        assert_eq!(w.projectile_definition_index(p_live), -1);
+
+        w.projectiles.clear();
+        assert_eq!(w.projectile_definition_index(p_z), 0);
+        assert_eq!(w.projectile_definition_index(p_a), 1);
+        assert_eq!(w.projectile_definition_index(p_m), 2);
+
+        let dyn_idx = w.register_projectile_definition(p_dyn);
+        assert_eq!(dyn_idx, 3);
+        assert_eq!(w.projectile_definition_by_index(3), Some(p_dyn));
+        assert_eq!(w.projectile_definition_index(p_z), 0);
+        assert_eq!(w.projectile_definition_index(p_a), 1);
+        assert_eq!(w.projectile_definition_index(p_m), 2);
+    }
+
+    #[test]
+    fn chained_unit_override_morph_preserves_original_collection_core_and_permutation() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+
+        let orig_coll = FourCC(*b"orig");
+        let orig_core = FourCC(*b"cor0");
+        let coll_a = FourCC(*b"cola");
+        let core_a = FourCC(*b"cora");
+        let unit_a = FourCC(*b"unia");
+        let coll_b = FourCC(*b"colb");
+        let core_b = FourCC(*b"corb");
+        let unit_b = FourCC(*b"unib");
+
+        let seqs = w.collections[&w.monsters[0].object.collection].clone();
+        w.collections.insert(orig_coll, seqs.clone());
+        w.collections.insert(coll_a, seqs.clone());
+        w.collections.insert(coll_b, seqs);
+
+        w.monsters[0].object.collection = orig_coll;
+        w.monsters[0].object.core = Some(orig_core);
+        w.monsters[0].object.permutation = 3;
+
+        let base_def = w.monster_definitions[0].clone();
+        let mut def_a = base_def.clone();
+        def_a.tag = FourCC(*b"mnsa");
+        def_a.ai.raw[4..8].copy_from_slice(&coll_a.0);
+        let mut def_b = base_def.clone();
+        def_b.tag = FourCC(*b"mnsb");
+        def_b.ai.raw[4..8].copy_from_slice(&coll_b.0);
+        w.monster_definitions.push(def_a);
+        w.monster_definitions.push(def_b);
+
+        w.artifact_units.insert(
+            unit_a,
+            crate::engine_rng::ArtifactUnitInfo {
+                mons: FourCC(*b"mnsa"),
+                core: core_a,
+                collection: coll_a,
+            },
+        );
+        w.artifact_units.insert(
+            unit_b,
+            crate::engine_rng::ArtifactUnitInfo {
+                mons: FourCC(*b"mnsb"),
+                core: core_b,
+                collection: coll_b,
+            },
+        );
+        w.unit_rows.insert(
+            (u32::from_be_bytes(unit_a.0), 0),
+            crate::engine_rng::UnitRow {
+                owner: 0,
+                custom_core: false,
+            },
+        );
+        w.unit_rows.insert(
+            (u32::from_be_bytes(unit_b.0), 0),
+            crate::engine_rng::UnitRow {
+                owner: 0,
+                custom_core: false,
+            },
+        );
+
+        let mut arti_a = make_arti(0x0008_0084, 1, [None; 4], 0);
+        arti_a[0x98..0x9c].copy_from_slice(&unit_a.0);
+        let mut arti_b = make_arti(0x0008_0084, 1, [None; 4], 0);
+        arti_b[0x98..0x9c].copy_from_slice(&unit_b.0);
+        w.catalog.artifacts.push((FourCC(*b"arta"), arti_a));
+        w.catalog.artifacts.push((FourCC(*b"artb"), arti_b));
+
+        let (mut rng, mut sites) = (BungieRng::new(11), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        w.combat_mut(0).special = 0;
+        w.change_monster_definition(0, 1, &mut r).unwrap();
+        assert_eq!(w.monsters[0].object.collection, coll_a);
+        assert_eq!(w.monsters[0].object.core, Some(core_a));
+        assert_eq!(w.monsters[0].object.permutation, 0);
+
+        w.combat_mut(0).special = 1;
+        w.change_monster_definition(0, 2, &mut r).unwrap();
+        assert_eq!(w.monsters[0].object.collection, coll_b);
+        assert_eq!(w.monsters[0].object.core, Some(core_b));
+        assert_eq!(w.monsters[0].object.permutation, 0);
+        let saved = w.morphed_units.get(&0).expect("morphed state");
+        assert_eq!(saved.original_collection, orig_coll);
+        assert_eq!(saved.original_core, Some(orig_core));
+        assert_eq!(saved.original_permutation, 3);
+
+        w.combat_mut(0).special = -1;
+        w.change_monster_definition(0, 0, &mut r).unwrap();
+        assert_eq!(w.monsters[0].object.collection, orig_coll);
+        assert_eq!(w.monsters[0].object.core, Some(orig_core));
+        assert_eq!(w.monsters[0].object.permutation, 3);
+        assert!(!w.morphed_units.contains_key(&0));
+    }
+
+    #[test]
+    fn clone_for_checkpoint_skips_immutable_tables_and_shares_cells_cow() {
+        let mut w = setup_inventory_world();
+        register_projectile(&mut w, FourCC(*b"prja"), None);
+        w.key_points.insert(FourCC(*b"col0"), vec![vec![[1, 2, 3]]]);
+
+        let cp = w.clone_for_checkpoint();
+        assert!(cp.catalog.projectiles.is_empty());
+        assert!(cp.collections.is_empty());
+        assert!(cp.key_points.is_empty());
+        assert!(w.cells.ptr_eq(&cp.cells));
+        assert!(w.heights.ptr_eq(&cp.heights));
+
+        w.cells.flags[0] ^= 0x100;
+        assert!(!w.cells.ptr_eq(&cp.cells));
+        assert_ne!(w.cells.flags[0], cp.cells.flags[0]);
+        assert!(w.heights.ptr_eq(&cp.heights));
+
+        w.heights[0].0 = w.heights[0].0.wrapping_add(17);
+        assert!(!w.heights.ptr_eq(&cp.heights));
+        assert_ne!(w.heights[0].0, cp.heights[0].0);
     }
 }

@@ -782,7 +782,16 @@ fn damage_monster_ctx(
             if team_has_monster_palette(data, attacker_team, monsters[victim_idx].monster_tag) {
                 monsters[victim_idx].team = attacker_team;
                 let is_ambient = mons_def.is_some_and(MonsterDef::is_ambient);
-                monsters[victim_idx].controllable = attacker_team == 0
+                let new_owner = attacker_idx
+                    .and_then(|ai| monsters.get(ai))
+                    .map_or(if attacker_team == 0 { 0 } else { -1 }, |a| a.owner_player);
+                monsters[victim_idx].owner_player = new_owner;
+                let can_control = if data.film.header.mode == 1 {
+                    new_owner >= 0
+                } else {
+                    attacker_team == 0
+                };
+                monsters[victim_idx].controllable = can_control
                     && (monsters[victim_idx].flags & crate::monsters::MONS_FLAG_UNCONTROLLABLE)
                         == 0
                     && !is_ambient;

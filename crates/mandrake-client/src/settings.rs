@@ -276,18 +276,7 @@ pub fn parse_tfl_net_settings(
     text: &str,
     base: mandrake_session::net::NetSettings,
 ) -> Result<mandrake_session::net::NetSettings, String> {
-    let base = parse_net_settings(text, base)?;
-    let doc = parsed(text)?;
-    let Some(table) = doc
-        .as_table()
-        .get(NET_TABLE)
-        .and_then(|t| t.as_table_like())
-        .and_then(|t| t.get(TFL_TABLE))
-        .and_then(|t| t.as_table_like())
-    else {
-        return Ok(base);
-    };
-    net_table_over(table, base)
+    parse_sub_net_settings(text, TFL_TABLE, base)
 }
 
 pub fn load_tfl_net_settings(path: &Path) -> Result<mandrake_session::net::NetSettings, String> {
@@ -304,7 +293,48 @@ pub fn save_tfl_net_settings(
     crate::conf::set_values(path, &[NET_TABLE, TFL_TABLE], &net_values(net))
 }
 
+pub fn parse_m3_net_settings(
+    text: &str,
+    base: mandrake_session::net::NetSettings,
+) -> Result<mandrake_session::net::NetSettings, String> {
+    parse_sub_net_settings(text, M3_TABLE, base)
+}
+
+pub fn load_m3_net_settings(path: &Path) -> Result<mandrake_session::net::NetSettings, String> {
+    load_with(path, |text| {
+        parse_m3_net_settings(text, net_defaults()).map(Some)
+    })
+    .map(|net| net.unwrap_or_else(net_defaults))
+}
+
+pub fn save_m3_net_settings(
+    path: &Path,
+    net: &mandrake_session::net::NetSettings,
+) -> Result<(), String> {
+    crate::conf::set_values(path, &[NET_TABLE, M3_TABLE], &net_values(net))
+}
+
+fn parse_sub_net_settings(
+    text: &str,
+    subtable: &str,
+    base: mandrake_session::net::NetSettings,
+) -> Result<mandrake_session::net::NetSettings, String> {
+    let base = parse_net_settings(text, base)?;
+    let doc = parsed(text)?;
+    let Some(table) = doc
+        .as_table()
+        .get(NET_TABLE)
+        .and_then(|t| t.as_table_like())
+        .and_then(|t| t.get(subtable))
+        .and_then(|t| t.as_table_like())
+    else {
+        return Ok(base);
+    };
+    net_table_over(table, base)
+}
+
 const TFL_TABLE: &str = "tfl";
+const M3_TABLE: &str = "m3";
 
 fn net_table_over(
     table: &dyn toml_edit::TableLike,
@@ -392,6 +422,145 @@ pub fn save_net_settings(
     net: &mandrake_session::net::NetSettings,
 ) -> Result<(), String> {
     crate::conf::set_values(path, &[NET_TABLE], &net_values(net))
+}
+
+const METASERVER_TABLE: &str = "metaserver";
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err("net.metaserver.password must have an even number of hex digits".to_owned());
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        let (Some(hi), Some(lo)) = (hex_val(pair[0]), hex_val(pair[1])) else {
+            return Err("net.metaserver.password contains non-hex characters".to_owned());
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+pub fn parse_metaserver_settings(
+    text: &str,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    let mut out = mandrake_session::MetaserverSettings::default();
+    let doc = parsed(text)?;
+    let Some(table) = doc
+        .as_table()
+        .get(NET_TABLE)
+        .and_then(|t| t.as_table_like())
+        .and_then(|t| t.get(METASERVER_TABLE))
+        .and_then(|t| t.as_table_like())
+    else {
+        return Ok(out);
+    };
+    if let Some(plugin) = table.get("plugin") {
+        let s = plugin
+            .as_str()
+            .ok_or("net.metaserver.plugin must be a string")?;
+        out.plugin = s.to_owned();
+    }
+    if let Some(login) = table.get("login") {
+        let s = login
+            .as_str()
+            .ok_or("net.metaserver.login must be a string")?;
+        out.login = mandrake_session::Text(from_latin1(s));
+    }
+    if let Some(save_password) = table.get("save_password") {
+        out.save_password = save_password
+            .as_bool()
+            .ok_or("net.metaserver.save_password must be true or false")?;
+    }
+    if let Some(password) = table.get("password") {
+        let s = password
+            .as_str()
+            .ok_or("net.metaserver.password must be a hex string")?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && out.save_password {
+            out.encoded_password = decode_hex(trimmed)?;
+        }
+    }
+    if let Some(update_appearance) = table.get("update_appearance") {
+        out.update_appearance = update_appearance
+            .as_bool()
+            .ok_or("net.metaserver.update_appearance must be true or false")?;
+    }
+    if let Some(last_room) = table.get("last_room") {
+        let room = last_room
+            .as_integer()
+            .and_then(|v| i16::try_from(v).ok())
+            .ok_or("net.metaserver.last_room must be a 16-bit room id")?;
+        out.last_room = (room >= 0).then_some(room);
+    }
+    if let Some(host_override) = table.get("host_override") {
+        let s = host_override
+            .as_str()
+            .ok_or("net.metaserver.host_override must be a string")?;
+        let trimmed = s.trim();
+        out.host_override = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    Ok(out)
+}
+
+pub fn with_metaserver_settings(
+    text: &str,
+    ms: &mandrake_session::MetaserverSettings,
+) -> Result<String, String> {
+    let password = if ms.save_password && !ms.encoded_password.is_empty() {
+        encode_hex(&ms.encoded_password)
+    } else {
+        String::new()
+    };
+    let last_room = i64::from(ms.last_room.unwrap_or(-1));
+    let host_override = ms
+        .host_override
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let values: Vec<(&str, crate::conf::Value)> = vec![
+        ("plugin", ms.plugin.clone().into()),
+        ("login", latin1(&ms.login.0).into()),
+        ("password", password.into()),
+        ("save_password", ms.save_password.into()),
+        ("update_appearance", ms.update_appearance.into()),
+        ("last_room", last_room.into()),
+        ("host_override", host_override.into()),
+    ];
+    crate::conf::with_values(text, &[NET_TABLE, METASERVER_TABLE], &values)
+}
+
+pub fn load_metaserver_settings(
+    path: &Path,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    load_with(path, |text| parse_metaserver_settings(text).map(Some)).map(Option::unwrap_or_default)
+}
+
+pub fn save_metaserver_settings(
+    path: &Path,
+    ms: &mandrake_session::MetaserverSettings,
+) -> Result<(), String> {
+    crate::conf::patch_file(path, |text| with_metaserver_settings(text, ms))
 }
 
 pub fn user_progress_path() -> Option<PathBuf> {
@@ -544,6 +713,40 @@ mod tests {
         );
         assert!(parse_net_settings("[net]\ncolors = [1, 2]\n", back.clone()).is_err());
         assert_eq!(parse_net_settings("", back.clone()), Ok(back));
+    }
+
+    #[test]
+    fn the_m3_net_table_falls_back_to_net_and_round_trips() {
+        let dir =
+            std::env::temp_dir().join(format!("mandrake-m3-net-settings-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("mandrake.toml");
+        let _ = std::fs::remove_file(&path);
+
+        let base = mandrake_session::net::NetSettings {
+            name: mandrake_session::Text(b"Myth2Player".to_vec()),
+            team: mandrake_session::Text(b"BaseTeam".to_vec()),
+            icon: 2,
+            colors: [1, 2, 3, 0, 4, 5, 6, 0],
+            port: 3453,
+            address: mandrake_session::Text(b"127.0.0.1:3453".to_vec()),
+        };
+        save_net_settings(&path, &base).unwrap();
+        assert_eq!(load_m3_net_settings(&path).unwrap(), base);
+
+        let m3 = mandrake_session::net::NetSettings {
+            name: mandrake_session::Text(b"WolfPlayer".to_vec()),
+            team: mandrake_session::Text(b"WolfTeam".to_vec()),
+            icon: 5,
+            colors: [10, 20, 30, 0, 40, 50, 60, 0],
+            port: 3460,
+            address: mandrake_session::Text(b"10.0.0.9:3460".to_vec()),
+        };
+        save_m3_net_settings(&path, &m3).unwrap();
+        assert_eq!(load_m3_net_settings(&path).unwrap(), m3);
+        assert_eq!(load_net_settings(&path).unwrap(), base);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

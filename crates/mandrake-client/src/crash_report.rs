@@ -6,17 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use mandrake_common::report::{
-    ArchiveDigest, BuildInfo, EnvironmentInfo, FailureInfo, MAX_ARCHIVE_NAME_BYTES,
-    MAX_BACKTRACE_BYTES, MAX_CLI_ARG_BYTES, MAX_CONFIG_TOML_BYTES, MAX_FAILURE_MESSAGE_BYTES,
+    ArchiveDigest, BoundedTailBuffer, BuildInfo, EnvironmentInfo, FailureInfo,
+    MAX_ARCHIVE_NAME_BYTES, MAX_BACKTRACE_BYTES, MAX_CONFIG_TOML_BYTES, MAX_FAILURE_MESSAGE_BYTES,
     MAX_LIST_ENTRIES, MAX_LOCATION_BYTES, MAX_LOG_TAIL_BYTES, MAX_SHORT_FIELD_BYTES,
     RedactionContext, RenderFlags, ReportKind, ReportSubmission, ReportSurface, SCHEMA_VERSION,
-    SessionTelemetry, compute_signature, redact_cli_args, redact_config_toml, redact_text,
+    SessionTelemetry, compute_signature, detect_os_version, redact_config_toml, redact_text,
+    sanitize_cli_args, truncate_utf8_head, truncate_utf8_tail,
 };
+pub use mandrake_common::report::{crash_dir, last_session_path, logs_dir, running_lock_path};
 
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_common::report::{
     MAX_HASH_PREFIX_LEN, MAX_SCREENSHOT_BYTES, PendingCrashReport, Sha256, hex_encode,
-    write_pending_report, write_session_telemetry,
+    unix_timestamp_secs, write_pending_report, write_session_telemetry,
 };
 
 pub const MANUAL_BUNDLE_SAVED_NOTICE: &str = "Bug bundle saved — open Mandrake Launcher to submit.";
@@ -40,94 +42,11 @@ static LIVE_CAMERA: [AtomicU32; 6] = [
     AtomicU32::new(0),
 ];
 #[cfg(not(target_arch = "wasm32"))]
+static IS_HEADLESS: AtomicBool = AtomicBool::new(false);
+#[cfg(not(target_arch = "wasm32"))]
 static LAST_PENDING_TS: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_arch = "wasm32"))]
 static ARCHIVE_SCAN_GEN: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Debug)]
-struct LogRing {
-    buf: Vec<u8>,
-    cap: usize,
-    head: usize,
-    filled: bool,
-}
-
-impl LogRing {
-    fn new(cap: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            cap,
-            head: 0,
-            filled: false,
-        }
-    }
-
-    fn push_slice(&mut self, data: &[u8]) {
-        if self.cap == 0 || data.is_empty() {
-            return;
-        }
-        if self.buf.capacity() < self.cap {
-            self.buf.reserve_exact(self.cap - self.buf.len());
-        }
-        if data.len() >= self.cap {
-            let tail = &data[data.len() - self.cap..];
-            self.buf.clear();
-            self.buf.extend_from_slice(tail);
-            self.head = 0;
-            self.filled = true;
-            return;
-        }
-        if !self.filled {
-            let avail = self.cap - self.buf.len();
-            if data.len() <= avail {
-                self.buf.extend_from_slice(data);
-                if self.buf.len() == self.cap {
-                    self.filled = true;
-                    self.head = 0;
-                }
-            } else {
-                self.buf.extend_from_slice(&data[..avail]);
-                self.filled = true;
-                let rem = &data[avail..];
-                self.buf[..rem.len()].copy_from_slice(rem);
-                self.head = rem.len();
-            }
-            return;
-        }
-        let first = (self.cap - self.head).min(data.len());
-        self.buf[self.head..self.head + first].copy_from_slice(&data[..first]);
-        let rest = data.len() - first;
-        if rest > 0 {
-            self.buf[..rest].copy_from_slice(&data[first..]);
-            self.head = rest;
-        } else {
-            self.head = (self.head + first) % self.cap;
-        }
-    }
-
-    fn snapshot_bytes(&self) -> Vec<u8> {
-        if !self.filled || self.head == 0 {
-            return self.buf.clone();
-        }
-        let mut out = Vec::with_capacity(self.buf.len());
-        out.extend_from_slice(&self.buf[self.head..]);
-        out.extend_from_slice(&self.buf[..self.head]);
-        out
-    }
-
-    fn snapshot_utf8(&self) -> String {
-        let bytes = self.snapshot_bytes();
-        let text = String::from_utf8_lossy(&bytes);
-        if self.filled
-            && let Some(pos) = text.find('\n')
-            && pos < 512
-            && pos + 1 < text.len()
-        {
-            return text[pos + 1..].to_owned();
-        }
-        text.into_owned()
-    }
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct RollingLogFile {
@@ -207,7 +126,7 @@ impl RollingLogFile {
 }
 
 struct RollingLogSink {
-    ring: LogRing,
+    ring: BoundedTailBuffer,
     #[cfg(not(target_arch = "wasm32"))]
     file: Option<RollingLogFile>,
 }
@@ -215,7 +134,7 @@ struct RollingLogSink {
 impl RollingLogSink {
     fn new() -> Self {
         Self {
-            ring: LogRing::new(MAX_LOG_TAIL_BYTES),
+            ring: BoundedTailBuffer::new(MAX_LOG_TAIL_BYTES),
             #[cfg(not(target_arch = "wasm32"))]
             file: None,
         }
@@ -316,13 +235,13 @@ pub fn init_tee_log_writer() -> TeeLogMakeWriter {
 
 #[derive(Clone, Debug)]
 pub(crate) struct WebLogRing {
-    ring: LogRing,
+    ring: BoundedTailBuffer,
 }
 
 impl WebLogRing {
     pub(crate) fn new(cap: usize) -> Self {
         Self {
-            ring: LogRing::new(cap),
+            ring: BoundedTailBuffer::new(cap),
         }
     }
 
@@ -339,7 +258,7 @@ impl WebLogRing {
     pub(crate) fn snapshot_redacted(&self, ctx: &RedactionContext) -> String {
         let raw = self.ring.snapshot_utf8();
         let redacted = redact_text(&raw, ctx);
-        truncate_utf8_tail(&redacted, self.ring.cap)
+        truncate_utf8_tail(&redacted, self.ring.max_len())
     }
 }
 
@@ -369,32 +288,40 @@ pub fn log_tail_snapshot() -> String {
     sink.snapshot_redacted(&ctx)
 }
 
-pub fn logs_dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("logs")
-}
-
-pub fn crash_dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("crash")
-}
-
-pub fn last_session_path(config_dir: &Path) -> PathBuf {
-    crash_dir(config_dir).join("last-session.json")
-}
-
-pub fn running_lock_path(config_dir: &Path) -> PathBuf {
-    crash_dir(config_dir).join("running.lock")
-}
-
 struct LiveState {
     build: BuildInfo,
     environment: EnvironmentInfo,
     session: SessionTelemetry,
-    #[cfg(not(target_arch = "wasm32"))]
-    headless: bool,
     config_file: Option<PathBuf>,
     last_recording_path: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     session_started_at: std::time::SystemTime,
+}
+
+fn apply_atomic_telemetry(session: &mut SessionTelemetry) {
+    let tick = LIVE_TICK.load(Ordering::Relaxed);
+    if tick != NO_TICK {
+        session.tick = Some(tick);
+    }
+    if HAS_CAMERA.load(Ordering::Relaxed) {
+        let cam = [
+            f32::from_bits(LIVE_CAMERA[0].load(Ordering::Relaxed)),
+            f32::from_bits(LIVE_CAMERA[1].load(Ordering::Relaxed)),
+            f32::from_bits(LIVE_CAMERA[2].load(Ordering::Relaxed)),
+            f32::from_bits(LIVE_CAMERA[3].load(Ordering::Relaxed)),
+            f32::from_bits(LIVE_CAMERA[4].load(Ordering::Relaxed)),
+            f32::from_bits(LIVE_CAMERA[5].load(Ordering::Relaxed)),
+        ];
+        if cam.iter().all(|v| v.is_finite()) {
+            session.camera = Some(cam);
+        }
+    }
+}
+
+fn fallback_atomic_session() -> SessionTelemetry {
+    let mut session = SessionTelemetry::default();
+    apply_atomic_telemetry(&mut session);
+    session
 }
 
 impl LiveState {
@@ -406,8 +333,6 @@ impl LiveState {
                 ..Default::default()
             },
             session: SessionTelemetry::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            headless: false,
             config_file: None,
             last_recording_path: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -417,23 +342,7 @@ impl LiveState {
 
     fn snapshot_session(&self, ctx: &RedactionContext) -> SessionTelemetry {
         let mut session = self.session.clone();
-        let tick = LIVE_TICK.load(Ordering::Relaxed);
-        if tick != NO_TICK {
-            session.tick = Some(tick);
-        }
-        if HAS_CAMERA.load(Ordering::Relaxed) {
-            let cam = [
-                f32::from_bits(LIVE_CAMERA[0].load(Ordering::Relaxed)),
-                f32::from_bits(LIVE_CAMERA[1].load(Ordering::Relaxed)),
-                f32::from_bits(LIVE_CAMERA[2].load(Ordering::Relaxed)),
-                f32::from_bits(LIVE_CAMERA[3].load(Ordering::Relaxed)),
-                f32::from_bits(LIVE_CAMERA[4].load(Ordering::Relaxed)),
-                f32::from_bits(LIVE_CAMERA[5].load(Ordering::Relaxed)),
-            ];
-            if cam.iter().all(|v| v.is_finite()) {
-                session.camera = Some(cam);
-            }
-        }
+        apply_atomic_telemetry(&mut session);
         sanitize_session(&mut session, ctx);
         session
     }
@@ -608,12 +517,11 @@ pub fn init_session_from_args(args: &crate::args::Args) {
     let ctx = RedactionContext::from_env();
     let cli_args = sanitize_cli_args(&raw_cli, &ctx);
 
+    #[cfg(not(target_arch = "wasm32"))]
+    IS_HEADLESS.store(args.is_headless(), Ordering::Relaxed);
+
     {
         let mut state = live_state().lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            state.headless = args.is_headless();
-        }
         state.config_file = conf_path;
         state.session.game = Some(game_name.to_owned());
         state.session.mode = Some(mode.to_owned());
@@ -646,6 +554,7 @@ pub fn init_session_from_args(args: &crate::args::Args) {
             .plugin
             .iter()
             .chain(args.enhancement_packs.iter())
+            .chain(args.enhancement_pack.iter())
             .cloned()
             .collect();
         schedule_archive_digest_scan(tags_dir, plugins_dir, plugin_names);
@@ -797,10 +706,19 @@ pub fn build_web_report_submission(
             state.snapshot_session(&ctx),
             state.config_file.clone(),
         ),
-        Err(_) => (
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let state = poisoned.into_inner();
+            (
+                state.build.clone(),
+                state.snapshot_environment(&ctx),
+                state.snapshot_session(&ctx),
+                state.config_file.clone(),
+            )
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (
             current_build_info(),
             EnvironmentInfo::default(),
-            SessionTelemetry::default(),
+            fallback_atomic_session(),
             None,
         ),
     };
@@ -1221,25 +1139,51 @@ pub fn write_failure_report_in(
     screenshot_path: Option<PathBuf>,
 ) -> io::Result<PathBuf> {
     let ctx = RedactionContext::from_env();
-    let (build, environment, session, config_file, candidate_film, started_at) = {
-        let state = live_state().lock().unwrap_or_else(|e| e.into_inner());
-        (
-            state.build.clone(),
-            state.snapshot_environment(&ctx),
-            state.snapshot_session(&ctx),
-            state.config_file.clone(),
-            state.last_recording_path.clone(),
-            state.session_started_at,
-        )
-    };
+    // Use try_lock so a panic or hang while holding LIVE_STATE or LOG_SINK never deadlocks.
+    let (build, environment, session, config_file, candidate_film, started_at) =
+        match live_state().try_lock() {
+            Ok(state) => (
+                state.build.clone(),
+                state.snapshot_environment(&ctx),
+                state.snapshot_session(&ctx),
+                state.config_file.clone(),
+                state.last_recording_path.clone(),
+                state.session_started_at,
+            ),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let state = poisoned.into_inner();
+                (
+                    state.build.clone(),
+                    state.snapshot_environment(&ctx),
+                    state.snapshot_session(&ctx),
+                    state.config_file.clone(),
+                    state.last_recording_path.clone(),
+                    state.session_started_at,
+                )
+            }
+            Err(std::sync::TryLockError::WouldBlock) => (
+                current_build_info(),
+                EnvironmentInfo::default(),
+                fallback_atomic_session(),
+                None,
+                None,
+                std::time::SystemTime::now(),
+            ),
+        };
 
     let _ = write_session_telemetry(&last_session_path(config_dir), &session);
 
     let failure = redact_failure_info(failure, &ctx);
-    let log_tail = {
-        let sink = log_sink().lock().unwrap_or_else(|e| e.into_inner());
-        let text = sink.snapshot_redacted(&ctx);
-        (!text.is_empty()).then_some(text)
+    let log_tail = match log_sink().try_lock() {
+        Ok(sink) => {
+            let text = sink.snapshot_redacted(&ctx);
+            (!text.is_empty()).then_some(text)
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let text = poisoned.into_inner().snapshot_redacted(&ctx);
+            (!text.is_empty()).then_some(text)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
     };
     let config_toml = config_file
         .as_deref()
@@ -1252,12 +1196,6 @@ pub fn write_failure_report_in(
         .filter(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned());
 
-    let signature = compute_signature(
-        kind,
-        session.game.as_deref(),
-        failure.location.as_deref(),
-        failure.message.as_deref(),
-    );
     let report = PendingCrashReport {
         schema_version: SCHEMA_VERSION,
         created_at: unix_timestamp_secs(),
@@ -1278,21 +1216,12 @@ pub fn write_failure_report_in(
     write_pending_report(&pending_path, &report).map_err(io::Error::other)?;
     prune_old_crash_files(&dir, "pending-", ".json", MAX_PENDING_REPORTS);
 
-    tracing::debug!(
-        "crash_report: wrote {} (kind={}, sig={})",
-        pending_path.display(),
-        kind,
-        signature
-    );
     Ok(pending_path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn handoff_to_launcher_or_fallback(pending_path: &Path, kind: ReportKind) {
-    let headless = live_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .headless;
+    let headless = IS_HEADLESS.load(Ordering::Relaxed);
     let launched_by_launcher = env_flag_truthy(ENV_LAUNCHED_BY_LAUNCHER);
     let no_crash_launcher = env_flag_truthy(ENV_NO_CRASH_LAUNCHER);
 
@@ -1386,23 +1315,389 @@ fn read_redacted_config_toml(path: &Path, ctx: &RedactionContext) -> Option<Stri
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const ARCHIVE_DIGEST_CACHE_VERSION: u64 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const ARCHIVE_DIGEST_CACHE_MAX_ENTRIES: usize = 512;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn archive_digest_cache_path(config_dir: &Path) -> PathBuf {
+    crash_dir(config_dir).join("archive-digests.json")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+struct ArchiveDigestCache {
+    entries: std::collections::BTreeMap<(String, u64, u64), String>,
+    dirty: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ArchiveDigestCache {
+    fn load(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        parse_digest_cache_json(&text).unwrap_or_default()
+    }
+
+    fn get(&self, name: &str, size_bytes: u64, mtime_secs: u64) -> Option<&str> {
+        self.entries
+            .get(&(name.to_owned(), size_bytes, mtime_secs))
+            .map(String::as_str)
+    }
+
+    fn insert(&mut self, name: String, size_bytes: u64, mtime_secs: u64, sha256_prefix: String) {
+        let key = (name, size_bytes, mtime_secs);
+        if self.entries.get(&key).map(String::as_str) == Some(sha256_prefix.as_str()) {
+            return;
+        }
+        while self.entries.len() >= ARCHIVE_DIGEST_CACHE_MAX_ENTRIES {
+            let Some(first_key) = self.entries.keys().next().cloned() else {
+                break;
+            };
+            self.entries.remove(&first_key);
+        }
+        self.entries.insert(key, sha256_prefix);
+        self.dirty = true;
+    }
+
+    fn save_if_dirty(&mut self, path: &Path) -> io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = serialize_digest_cache_json(&self.entries);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive-digests.json");
+        let tmp = path.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(payload.as_bytes())?;
+            let _ = f.sync_all();
+        }
+        #[cfg(windows)]
+        let rename_res = std::fs::rename(&tmp, path).or_else(|err| {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path).map_err(|_| err)
+        });
+        #[cfg(not(windows))]
+        let rename_res = std::fs::rename(&tmp, path);
+        if let Err(err) = rename_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn serialize_digest_cache_json(
+    entries: &std::collections::BTreeMap<(String, u64, u64), String>,
+) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(64 + entries.len() * 96);
+    let _ = write!(
+        out,
+        "{{\"version\":{ARCHIVE_DIGEST_CACHE_VERSION},\"entries\":["
+    );
+    for (idx, ((name, size_bytes, mtime_secs), sha256_prefix)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        write_json_string(&mut out, name);
+        let _ = write!(
+            out,
+            ",\"size_bytes\":{size_bytes},\"mtime_secs\":{mtime_secs},\"sha256_prefix\":"
+        );
+        write_json_string(&mut out, sha256_prefix);
+        out.push('}');
+    }
+    out.push_str("]}\n");
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> JsonCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, expected: u8) -> Option<()> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&expected) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_u64(&mut self) -> Option<u64> {
+        self.skip_ws();
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<u64>()
+            .ok()
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.eat(b'"')?;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex =
+                            std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                        self.pos += 4;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            } else {
+                let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        match self.peek()? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.eat(b'{')?;
+                if self.peek() == Some(b'}') {
+                    self.eat(b'}')?;
+                    return Some(());
+                }
+                loop {
+                    self.parse_string()?;
+                    self.eat(b':')?;
+                    self.skip_value()?;
+                    if self.peek() == Some(b',') {
+                        self.eat(b',')?;
+                    } else {
+                        break;
+                    }
+                }
+                self.eat(b'}')
+            }
+            b'[' => {
+                self.eat(b'[')?;
+                if self.peek() == Some(b']') {
+                    self.eat(b']')?;
+                    return Some(());
+                }
+                loop {
+                    self.skip_value()?;
+                    if self.peek() == Some(b',') {
+                        self.eat(b',')?;
+                    } else {
+                        break;
+                    }
+                }
+                self.eat(b']')
+            }
+            _ => {
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if matches!(b, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                Some(())
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_digest_cache_json(text: &str) -> Option<ArchiveDigestCache> {
+    let mut cur = JsonCursor::new(text);
+    cur.eat(b'{')?;
+    let mut version = None;
+    let mut entries = std::collections::BTreeMap::new();
+    if cur.peek() != Some(b'}') {
+        loop {
+            let key = cur.parse_string()?;
+            cur.eat(b':')?;
+            match key.as_str() {
+                "version" => version = Some(cur.parse_u64()?),
+                "entries" => {
+                    cur.eat(b'[')?;
+                    if cur.peek() != Some(b']') {
+                        loop {
+                            cur.eat(b'{')?;
+                            let mut name = None;
+                            let mut size_bytes = None;
+                            let mut mtime_secs = None;
+                            let mut sha256_prefix = None;
+                            if cur.peek() != Some(b'}') {
+                                loop {
+                                    let field = cur.parse_string()?;
+                                    cur.eat(b':')?;
+                                    match field.as_str() {
+                                        "name" => name = Some(cur.parse_string()?),
+                                        "size_bytes" => size_bytes = Some(cur.parse_u64()?),
+                                        "mtime_secs" => mtime_secs = Some(cur.parse_u64()?),
+                                        "sha256_prefix" => {
+                                            sha256_prefix = Some(cur.parse_string()?)
+                                        }
+                                        _ => cur.skip_value()?,
+                                    }
+                                    if cur.peek() == Some(b',') {
+                                        cur.eat(b',')?;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            cur.eat(b'}')?;
+                            if let (Some(n), Some(sz), Some(mt), Some(h)) =
+                                (name, size_bytes, mtime_secs, sha256_prefix)
+                                && entries.len() < ARCHIVE_DIGEST_CACHE_MAX_ENTRIES
+                            {
+                                entries.insert((n, sz, mt), h);
+                            }
+                            if cur.peek() == Some(b',') {
+                                cur.eat(b',')?;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    cur.eat(b']')?;
+                }
+                _ => cur.skip_value()?,
+            }
+            if cur.peek() == Some(b',') {
+                cur.eat(b',')?;
+            } else {
+                break;
+            }
+        }
+    }
+    cur.eat(b'}')?;
+    if version != Some(ARCHIVE_DIGEST_CACHE_VERSION) {
+        return None;
+    }
+    Some(ArchiveDigestCache {
+        entries,
+        dirty: false,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn schedule_archive_digest_scan(
     tags_dir: Option<PathBuf>,
     plugins_dir: Option<PathBuf>,
     plugin_names: Vec<String>,
 ) {
     let scan_gen = ARCHIVE_SCAN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let cache_path = crate::user_dirs::config_dir().map(|d| archive_digest_cache_path(&d));
     let _ = std::thread::Builder::new()
         .name("m2-archive-digest".to_owned())
         .spawn(move || {
+            let mut cache = cache_path
+                .as_deref()
+                .map(ArchiveDigestCache::load)
+                .unwrap_or_default();
             let archives = tags_dir
                 .as_deref()
-                .map(scan_archive_dir)
+                .map(|dir| scan_archive_dir(dir, &mut cache))
                 .unwrap_or_default();
             let plugins = plugins_dir
                 .as_deref()
-                .map(|dir| scan_plugin_names(dir, &plugin_names))
+                .map(|dir| scan_plugin_names(dir, &plugin_names, &mut cache))
                 .unwrap_or_default();
+            if let Some(path) = cache_path.as_deref() {
+                let _ = cache.save_if_dirty(path);
+            }
             if ARCHIVE_SCAN_GEN.load(Ordering::SeqCst) != scan_gen {
                 return;
             }
@@ -1418,7 +1713,7 @@ fn schedule_archive_digest_scan(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn scan_archive_dir(dir: &Path) -> Vec<ArchiveDigest> {
+fn scan_archive_dir(dir: &Path, cache: &mut ArchiveDigestCache) -> Vec<ArchiveDigest> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1431,17 +1726,23 @@ fn scan_archive_dir(dir: &Path) -> Vec<ArchiveDigest> {
     files
         .into_iter()
         .take(MAX_LIST_ENTRIES)
-        .filter_map(|p| digest_archive_file(&p))
+        .filter_map(|p| digest_archive_file_with_cache(&p, cache, hash_archive_file_prefix))
         .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn scan_plugin_names(plugins_dir: &Path, names: &[String]) -> Vec<ArchiveDigest> {
+fn scan_plugin_names(
+    plugins_dir: &Path,
+    names: &[String],
+    cache: &mut ArchiveDigestCache,
+) -> Vec<ArchiveDigest> {
     let mut out = Vec::new();
     for name in names.iter().take(MAX_LIST_ENTRIES) {
         let direct = plugins_dir.join(name);
         let with_tag = plugins_dir.join(format!("{name}.tag"));
-        if let Some(d) = digest_archive_file(&direct).or_else(|| digest_archive_file(&with_tag)) {
+        if let Some(d) = digest_archive_file_with_cache(&direct, cache, hash_archive_file_prefix)
+            .or_else(|| digest_archive_file_with_cache(&with_tag, cache, hash_archive_file_prefix))
+        {
             out.push(d);
         } else {
             out.push(ArchiveDigest {
@@ -1455,14 +1756,9 @@ fn scan_plugin_names(plugins_dir: &Path, names: &[String]) -> Vec<ArchiveDigest>
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn digest_archive_file(path: &Path) -> Option<ArchiveDigest> {
+fn hash_archive_file_prefix(path: &Path) -> Option<String> {
     use std::io::Read;
 
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let name = path.file_name()?.to_string_lossy().into_owned();
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -1476,10 +1772,59 @@ pub fn digest_archive_file(path: &Path) -> Option<ArchiveDigest> {
     }
     let digest = hasher.finalize();
     let hex = hex_encode(&digest);
+    Some(hex[..MAX_HASH_PREFIX_LEN.min(hex.len())].to_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn digest_archive_file_with_cache<F>(
+    path: &Path,
+    cache: &mut ArchiveDigestCache,
+    hash_fn: F,
+) -> Option<ArchiveDigest>
+where
+    F: FnOnce(&Path) -> Option<String>,
+{
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let size_bytes = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let sha256_prefix = if let Some(mtime) = mtime_secs
+        && let Some(cached) = cache.get(&name, size_bytes, mtime)
+    {
+        cached.to_owned()
+    } else {
+        let computed = hash_fn(path)?;
+        if let Some(mtime) = mtime_secs {
+            cache.insert(name.clone(), size_bytes, mtime, computed.clone());
+        }
+        computed
+    };
+    Some(ArchiveDigest {
+        name: truncate_utf8_head(&name, MAX_ARCHIVE_NAME_BYTES),
+        size_bytes,
+        sha256_prefix,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn digest_archive_file(path: &Path) -> Option<ArchiveDigest> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let sha256_prefix = hash_archive_file_prefix(path)?;
     Some(ArchiveDigest {
         name: truncate_utf8_head(&name, MAX_ARCHIVE_NAME_BYTES),
         size_bytes: meta.len(),
-        sha256_prefix: hex[..MAX_HASH_PREFIX_LEN.min(hex.len())].to_owned(),
+        sha256_prefix,
     })
 }
 
@@ -1493,52 +1838,6 @@ fn detect_graphics_preset_from_file(path: &Path) -> Option<String> {
         mandrake_conf::PreferencesPreset::Custom => "custom",
     };
     Some(label.to_owned())
-}
-
-fn detect_os_version() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
-            for line in text.lines() {
-                if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
-                    let clean = val.trim().trim_matches('"').trim();
-                    if !clean.is_empty() {
-                        return Some(truncate_utf8_head(clean, MAX_SHORT_FIELD_BYTES));
-                    }
-                }
-            }
-        }
-        if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-            let trimmed = rel.trim();
-            if !trimmed.is_empty() {
-                return Some(truncate_utf8_head(
-                    &format!("Linux {trimmed}"),
-                    MAX_SHORT_FIELD_BYTES,
-                ));
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let text =
-            std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
-        let key = "<key>ProductVersion</key>";
-        let after = text.split_once(key)?.1;
-        let start = after.find("<string>")? + "<string>".len();
-        let end = after[start..].find("</string>")?;
-        let ver = after[start..start + end].trim();
-        (!ver.is_empty())
-            .then(|| truncate_utf8_head(&format!("macOS {ver}"), MAX_SHORT_FIELD_BYTES))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Some("Windows".to_owned())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
 }
 
 pub(crate) fn panic_payload_message(info: &std::panic::PanicHookInfo<'_>) -> String {
@@ -1562,14 +1861,6 @@ fn redact_failure_info(mut failure: FailureInfo, ctx: &RedactionContext) -> Fail
         *bt = truncate_utf8_head(&redact_text(bt, ctx), MAX_BACKTRACE_BYTES);
     }
     failure
-}
-
-fn sanitize_cli_args(args: &[String], ctx: &RedactionContext) -> Vec<String> {
-    redact_cli_args(args, ctx)
-        .into_iter()
-        .take(MAX_LIST_ENTRIES)
-        .map(|arg| truncate_utf8_head(&arg, MAX_CLI_ARG_BYTES))
-        .collect()
 }
 
 fn sanitize_session(session: &mut SessionTelemetry, ctx: &RedactionContext) {
@@ -1598,35 +1889,6 @@ fn sanitize_session(session: &mut SessionTelemetry, ctx: &RedactionContext) {
     session.cli_args = sanitize_cli_args(&session.cli_args, ctx);
     session.tag_archives.truncate(MAX_LIST_ENTRIES);
     session.active_plugins.truncate(MAX_LIST_ENTRIES);
-}
-
-fn truncate_utf8_head(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn unix_timestamp_secs() -> u64 {
-    crate::clock::SystemTime::now()
-        .duration_since(crate::clock::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1667,6 +1929,60 @@ mod tests {
     }
 
     #[test]
+    fn rolling_log_rotates_and_enforces_disk_and_ring_caps() {
+        let dir = unique_temp_dir("rolling-log");
+        let logs = logs_dir(&dir);
+
+        let mut sink1 = RollingLogSink::new();
+        sink1.open_in(&logs, 1024).unwrap();
+        sink1.push(b"session-1 line A\n");
+        drop(sink1);
+
+        assert_eq!(
+            std::fs::read_to_string(logs.join("latest.log")).unwrap(),
+            "session-1 line A\n"
+        );
+        assert!(!logs.join("previous.log").exists());
+
+        let mut sink2 = RollingLogSink::new();
+        sink2.open_in(&logs, 1024).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(logs.join("previous.log")).unwrap(),
+            "session-1 line A\n"
+        );
+
+        let player_home = concat!("/", "home", "/player");
+        for i in 0..120 {
+            let line = format!("session-2 log entry {i:04} from {player_home}/secret\n");
+            sink2.push(line.as_bytes());
+        }
+
+        let on_disk = std::fs::read(logs.join("latest.log")).unwrap();
+        assert!(on_disk.len() <= 1024, "disk log grew to {}", on_disk.len());
+        let disk_text = String::from_utf8_lossy(&on_disk);
+        assert!(disk_text.contains("session-2 log entry 0119"));
+
+        let ctx = RedactionContext::default()
+            .with_home_dir(player_home)
+            .with_username("player");
+        let tail = sink2.snapshot_redacted(&ctx);
+        assert!(tail.len() <= MAX_LOG_TAIL_BYTES);
+        assert!(tail.contains("session-2 log entry 0119"));
+        assert!(!tail.contains("player"));
+
+        let mut huge_ring = BoundedTailBuffer::new(64);
+        for i in 0..20 {
+            huge_ring.push_slice(format!("line-{i:02}\n").as_bytes());
+        }
+        let ring_text = huge_ring.snapshot_utf8();
+        assert!(ring_text.len() <= 64);
+        assert!(ring_text.contains("line-19"));
+        assert!(!ring_text.contains("line-00"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn running_sentinel_created_on_acquire_and_removed_on_clean_drop() {
         let dir = unique_temp_dir("sentinel");
         assert!(!has_stale_running_sentinel(&dir));
@@ -1680,6 +1996,149 @@ mod tests {
 
         assert!(!has_stale_running_sentinel(&dir));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_telemetry_atomic_round_trip_and_redaction() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_temp_dir("telemetry");
+        record_raw_cli_args(&[
+            "--game".to_owned(),
+            "myth2".to_owned(),
+            "--net-join".to_owned(),
+            "203.0.113.42:3453".to_owned(),
+            "--net-password".to_owned(),
+            "LobbyPass99".to_owned(),
+            "--net-name".to_owned(),
+            "HiddenAlias".to_owned(),
+            "--conf".to_owned(),
+            concat!("/", "home", "/player/.config/mandrake/mandrake.toml").to_owned(),
+        ]);
+        enter_map(
+            "myth2",
+            "solo",
+            "Willow Creek",
+            "02wi",
+            Some(2),
+            Some(1.0),
+            false,
+            &[],
+        );
+        update_tick_atomic(Some(4321));
+        update_camera_atomic([10.0, 20.0, 3.0, 15.0, 0.5, 0.4]);
+
+        let written = flush_session_telemetry_in(&dir).unwrap();
+        let loaded = read_session_telemetry(&written).unwrap();
+        assert_eq!(loaded.game.as_deref(), Some("myth2"));
+        assert_eq!(loaded.mode.as_deref(), Some("solo"));
+        assert_eq!(loaded.map_name.as_deref(), Some("Willow Creek"));
+        assert_eq!(loaded.mesh_tag.as_deref(), Some("02wi"));
+        assert_eq!(loaded.difficulty.as_deref(), Some("normal"));
+        assert_eq!(loaded.tick, Some(4321));
+        assert_eq!(loaded.camera, Some([10.0, 20.0, 3.0, 15.0, 0.5, 0.4]));
+        assert!(loaded.cli_args.iter().any(|a| a == "<IP>"));
+        assert!(loaded.cli_args.iter().any(|a| a == "<REDACTED>"));
+        assert!(loaded.cli_args.iter().any(|a| a == "<PLAYER>"));
+        assert!(!loaded.cli_args.iter().any(|a| a.contains("203.0.113.42")));
+        assert!(!loaded.cli_args.iter().any(|a| a.contains("LobbyPass99")));
+        assert!(!loaded.cli_args.iter().any(|a| a.contains("HiddenAlias")));
+        assert!(!loaded.cli_args.iter().any(|a| a.contains("player")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_reports_redact_validate_and_prune_to_five() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_temp_dir("pending-prune");
+        let fake_conf = dir.join("mandrake.toml");
+        let player_home = concat!("/", "home", "/player");
+        std::fs::write(
+            &fake_conf,
+            format!(
+                "[net]\nname = \"SecretPlayer\"\nteam = \"SecretTeam\"\naddress = \"198.51.100.7:3453\"\n\
+                 [net.metaserver]\nlogin = \"meta_account\"\npassword = \"deadbeef0123\"\nhost_override = \"meta.private.example:6321\"\n\
+                 [game]\nmyth2_data = \"{player_home}/Myth2\"\n"
+            ),
+        )
+        .unwrap();
+        let prev_conf = {
+            let mut state = live_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.config_file.replace(fake_conf)
+        };
+
+        let mut written_paths = Vec::new();
+        for i in 0..7 {
+            let p = write_failure_report_in(
+                &dir,
+                if i % 2 == 0 {
+                    ReportKind::Panic
+                } else {
+                    ReportKind::FatalError
+                },
+                FailureInfo {
+                    message: Some(format!(
+                        "boom #{i} at {player_home}/path connecting 198.51.100.9"
+                    )),
+                    location: Some(format!("{player_home}/src/main.rs:42:7")),
+                    exit_code: Some(101),
+                    signal: None,
+                    backtrace: Some(format!("0: {player_home}/bin/mandrake")),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            written_paths.push(p);
+        }
+
+        let remaining: Vec<PathBuf> = std::fs::read_dir(crash_dir(&dir))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("pending-") && n.ends_with(".json"))
+            })
+            .collect();
+        assert_eq!(remaining.len(), MAX_PENDING_REPORTS);
+        assert!(!written_paths[0].exists());
+        assert!(!written_paths[1].exists());
+        assert!(written_paths[6].exists());
+
+        let latest = read_pending_report(&written_paths[6]).unwrap();
+        assert_eq!(latest.schema_version, SCHEMA_VERSION);
+        let failure = latest.failure.as_ref().unwrap();
+        let msg = failure.message.as_deref().unwrap();
+        assert!(!msg.contains("player"));
+        assert!(!msg.contains("198.51.100.9"));
+        assert!(msg.contains("<IP>"));
+        let conf_text = latest.config_toml.as_deref().unwrap();
+        for leaked in [
+            "SecretPlayer",
+            "SecretTeam",
+            "198.51.100.7",
+            "meta_account",
+            "deadbeef0123",
+            "meta.private.example",
+            "player",
+        ] {
+            assert!(!conf_text.contains(leaked), "leaked {leaked}");
+        }
+        assert!(conf_text.contains("<PLAYER>"));
+        assert!(conf_text.contains("<TEAM>"));
+        assert!(conf_text.contains("<LOGIN>"));
+        assert!(conf_text.contains("<REDACTED>"));
+
+        let sub = latest.into_submission(None, None, None);
+        assert!(validate_submission(&sub).is_ok());
+
+        {
+            let mut state = live_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.config_file = prev_conf;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1828,6 +2287,271 @@ mod tests {
         assert_eq!(in_menu.mesh_tag, None);
         assert_eq!(in_menu.tick, None);
         assert_eq!(in_menu.camera, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_log_ring_bounds_at_64k_and_redacts_pii() {
+        let player_home = concat!("/", "home", "/player");
+        let mut ring = WebLogRing::new(WEB_LOG_RING_BYTES);
+        for i in 0..1600 {
+            ring.push_line(&format!(
+                "INFO tick={i:04} user={player_home}/myth2 peer=198.51.100.42 local=127.0.0.1"
+            ));
+        }
+
+        let ctx = RedactionContext::default()
+            .with_home_dir(player_home)
+            .with_username("player");
+        let snap = ring.snapshot_redacted(&ctx);
+        assert!(snap.len() <= WEB_LOG_RING_BYTES);
+        assert!(snap.contains("tick=1599"));
+        assert!(!snap.contains("tick=0000"));
+        assert!(!snap.contains("player"));
+        assert!(!snap.contains("198.51.100.42"));
+        assert!(snap.contains("<IP>"));
+        assert!(snap.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn web_report_submission_redacts_and_passes_validation() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_temp_dir("web-payload");
+        let conf_path = dir.join("mandrake.toml");
+        std::fs::write(
+            &conf_path,
+            "[net]\nname = \"SecretPlayer\"\nteam = \"SecretSquad\"\n\
+             [net.metaserver]\nlogin = \"meta_user\"\npassword = \"cafebabe1234\"\n\
+             [graphics]\nwater = \"enhanced\"\n",
+        )
+        .unwrap();
+        {
+            let mut state = live_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.config_file = Some(conf_path);
+        }
+
+        set_web_build_commit("abcdef123");
+        set_gpu_info(
+            "WebGPU Adapter",
+            "BrowserWebGpu",
+            "dawn",
+            "",
+            [1280, 720],
+            2.0,
+        );
+        set_audio_info(Some("webaudio".to_owned()), Some(48_000));
+        enter_map(
+            "myth2",
+            "solo",
+            "Willow Creek",
+            "02wi",
+            Some(2),
+            Some(1.0),
+            false,
+            &[],
+        );
+        update_tick_atomic(Some(4242));
+        record_raw_cli_args(&[
+            "--archive".to_owned(),
+            "/game/tags/small install".to_owned(),
+            "--net-join".to_owned(),
+            "203.0.113.99:3453".to_owned(),
+        ]);
+
+        let carol_home = concat!("/", "home", "/carol");
+        let sub = build_web_report_submission(
+            ReportKind::Panic,
+            Some(FailureInfo {
+                message: Some(format!("boom from {carol_home}/data at 203.0.113.5")),
+                location: Some(format!(
+                    "{carol_home}/repo/crates/mandrake-sim/src/lib.rs:99:1"
+                )),
+                exit_code: Some(101),
+                signal: None,
+                backtrace: None,
+            }),
+            Some("INFO connected 198.51.100.7\nWARN /Users/carol/tmp".to_owned()),
+        );
+
+        assert_eq!(sub.schema_version, SCHEMA_VERSION);
+        assert_eq!(sub.build.surface, ReportSurface::Web);
+        assert_eq!(sub.build.commit, "abcdef123");
+        assert_eq!(sub.kind, ReportKind::Panic);
+        assert_eq!(sub.session.game.as_deref(), Some("myth2"));
+        assert_eq!(sub.session.map_name.as_deref(), Some("Willow Creek"));
+        assert_eq!(sub.session.tick, Some(4242));
+        assert_eq!(sub.session.cli_args[3], "<IP>");
+
+        let failure = sub.failure.as_ref().unwrap();
+        assert!(!failure.message.as_deref().unwrap().contains("203.0.113.5"));
+        assert!(!failure.message.as_deref().unwrap().contains(carol_home));
+        assert!(!failure.location.as_deref().unwrap().contains(carol_home));
+
+        let log_tail = sub.log_tail.as_deref().unwrap();
+        assert!(!log_tail.contains("198.51.100.7"));
+        assert!(!log_tail.contains("carol"));
+
+        let config = sub.config_toml.as_deref().unwrap();
+        assert!(config.contains("<PLAYER>"));
+        assert!(config.contains("<TEAM>"));
+        assert!(config.contains("<LOGIN>"));
+        assert!(config.contains("<REDACTED>"));
+        assert!(!config.contains("SecretPlayer"));
+        assert!(!config.contains("SecretSquad"));
+        assert!(!config.contains("meta_user"));
+        assert!(!config.contains("cafebabe1234"));
+
+        validate_submission(&sub).unwrap();
+
+        let bundle = mandrake_common::report::LocalReportBundle {
+            created_at: 1,
+            report: sub.clone(),
+        };
+        let json = bundle.to_json_pretty().unwrap();
+        let parsed = mandrake_common::report::LocalReportBundle::from_json_str(&json).unwrap();
+        assert_eq!(parsed.report, sub);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_report_does_not_deadlock_when_state_or_log_sink_is_locked() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_temp_dir("no-deadlock");
+        update_tick_atomic(Some(777));
+
+        let state_lock = live_state().lock().unwrap_or_else(|e| e.into_inner());
+        let log_lock = log_sink().lock().unwrap_or_else(|e| e.into_inner());
+
+        let path = write_failure_report_in(
+            &dir,
+            ReportKind::Panic,
+            FailureInfo {
+                message: Some("panic while holding locks 203.0.113.10".to_owned()),
+                location: Some("crates/mandrake-client/src/crash_report.rs:1:1".to_owned()),
+                exit_code: Some(101),
+                signal: None,
+                backtrace: None,
+            },
+            None,
+            None,
+        )
+        .expect("write_failure_report_in must not deadlock when locks are held");
+        handoff_to_launcher_or_fallback(&path, ReportKind::Panic);
+
+        drop(log_lock);
+        drop(state_lock);
+
+        let pending = read_pending_report(&path).unwrap();
+        assert_eq!(pending.kind, ReportKind::Panic);
+        assert_eq!(pending.session.tick, Some(777));
+        assert!(pending.log_tail.is_none());
+        let msg = pending
+            .failure
+            .as_ref()
+            .and_then(|f| f.message.as_deref())
+            .unwrap();
+        assert!(msg.contains("<IP>"));
+        assert!(!msg.contains("203.0.113.10"));
+        assert!(validate_submission(&pending.into_submission(None, None, None)).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_digest_cache_avoids_rehashing_and_invalidates_on_size_or_mtime_change() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = unique_temp_dir("digest-cache");
+        let cache_path = archive_digest_cache_path(&dir);
+        let tags_dir = dir.join("tags");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        let archive = tags_dir.join("small install");
+        std::fs::write(&archive, b"original-archive-bytes").unwrap();
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_modified(t1)
+            .unwrap();
+
+        let hash_calls = AtomicUsize::new(0);
+        let counting_hash = |p: &Path| {
+            hash_calls.fetch_add(1, Ordering::SeqCst);
+            hash_archive_file_prefix(p)
+        };
+
+        let mut cache = ArchiveDigestCache::load(&cache_path);
+        let d1 = digest_archive_file_with_cache(&archive, &mut cache, counting_hash).unwrap();
+        assert_eq!(hash_calls.load(Ordering::SeqCst), 1);
+        assert!(cache.dirty);
+        cache.save_if_dirty(&cache_path).unwrap();
+        assert!(!cache.dirty);
+        assert!(cache_path.is_file());
+
+        let mut reloaded = ArchiveDigestCache::load(&cache_path);
+        let d2 = digest_archive_file_with_cache(&archive, &mut reloaded, counting_hash).unwrap();
+        assert_eq!(d2, d1);
+        assert_eq!(
+            hash_calls.load(Ordering::SeqCst),
+            1,
+            "unchanged archive must hit cache without re-hashing"
+        );
+        assert!(!reloaded.dirty);
+
+        std::fs::write(&archive, b"different-content-same").unwrap();
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        let d3 = digest_archive_file_with_cache(&archive, &mut reloaded, counting_hash).unwrap();
+        assert_eq!(
+            hash_calls.load(Ordering::SeqCst),
+            2,
+            "mtime change must invalidate cache entry"
+        );
+        assert_ne!(d3.sha256_prefix, d1.sha256_prefix);
+        assert_eq!(d3.size_bytes, d1.size_bytes);
+
+        std::fs::write(&archive, b"resized-archive-bytes-123456").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        let d4 = digest_archive_file_with_cache(&archive, &mut reloaded, counting_hash).unwrap();
+        assert_eq!(
+            hash_calls.load(Ordering::SeqCst),
+            3,
+            "size change must invalidate cache entry"
+        );
+        assert_ne!(d4.sha256_prefix, d3.sha256_prefix);
+        assert_ne!(d4.size_bytes, d3.size_bytes);
+        reloaded.entries.insert(
+            ("small \"install\" \\path".to_owned(), 42, 123),
+            "deadbeef".to_owned(),
+        );
+        reloaded.dirty = true;
+        reloaded.save_if_dirty(&cache_path).unwrap();
+        let escaped = ArchiveDigestCache::load(&cache_path);
+        assert_eq!(
+            escaped
+                .entries
+                .get(&("small \"install\" \\path".to_owned(), 42, 123))
+                .map(String::as_str),
+            Some("deadbeef")
+        );
+
+        std::fs::write(&cache_path, "{corrupt json").unwrap();
+        let corrupt = ArchiveDigestCache::load(&cache_path);
+        assert!(corrupt.entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

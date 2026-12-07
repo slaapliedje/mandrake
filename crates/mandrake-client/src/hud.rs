@@ -437,13 +437,14 @@ pub struct HudTags {
 }
 
 impl HudTags {
-    pub fn load_with_interface(
+    pub fn load_with_options(
         game_dir: &Path,
         plugins: &[&str],
         interface: Option<&str>,
+        metaserver: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let tags = TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_plugin(
-            game_dir, plugins, interface,
+        let tags = TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_options(
+            game_dir, plugins, interface, metaserver,
         ));
         let get = |g: &[u8; 4], id: FourCC| {
             tags.get(FourCC(*g), id)
@@ -1235,6 +1236,13 @@ impl Hud {
     pub fn update_speed_popup(&mut self, now: i32) {
         self.speed_popup_fade = self.speed_popup.as_ref().and_then(|p| p.transparency(now));
         if self.speed_popup_fade.is_none() && self.speed_popup.take().is_some() {
+            self.speed_popup_revision += 1;
+        }
+    }
+
+    pub fn clear_speed_popup(&mut self) {
+        if self.speed_popup.take().is_some() {
+            self.speed_popup_fade = None;
             self.speed_popup_revision += 1;
         }
     }

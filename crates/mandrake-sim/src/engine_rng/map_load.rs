@@ -243,7 +243,7 @@ fn load_stages_with(
     let mut sites = SiteCounts::default();
     let mut world = EngineWorld {
         mesh_cells: (i32::from(mesh.cell_width), i32::from(mesh.cell_height)),
-        cells: MeshCells::from_mesh(&mesh),
+        cells: MeshCells::from_mesh(&mesh).into(),
         heights: mesh
             .cells
             .iter()
@@ -2101,6 +2101,7 @@ impl MarkerContext<'_> {
         object.kind = 4;
         object.flags |= 0x110;
         object.velocity = [q.object.vx, q.object.vy, q.object.vz];
+        world.register_projectile_definition(p.tag_id);
         world.projectiles.push(EngineProjectile {
             marker,
             identifier: object.identifier,

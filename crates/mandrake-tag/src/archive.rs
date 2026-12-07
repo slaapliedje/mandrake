@@ -457,6 +457,10 @@ impl TagArchive {
         self.tags.len()
     }
 
+    pub fn source_len(&self) -> u64 {
+        self.source_len
+    }
+
     /// Find the first tag matching `tag_type` and `name`.
     /// Checks exact name first, falling back to case-insensitive match.
     pub fn find_tag(&self, tag_type: FourCC, name: &str) -> Option<&TagEntry> {

@@ -181,7 +181,9 @@ impl Server {
             return None;
         }
         let quiet = match self.kind {
-            GameKind::Myth2 => ms32(now_ms).wrapping_sub(self.last_sent) >= HEARTBEAT_MS,
+            GameKind::Myth2 | GameKind::Myth3 => {
+                ms32(now_ms).wrapping_sub(self.last_sent) >= HEARTBEAT_MS
+            }
             GameKind::Tfl => self.tick(now_ms).wrapping_sub(self.last_tick) > TFL_HEARTBEAT_TICKS,
         };
         if !quiet {

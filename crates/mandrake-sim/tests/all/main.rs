@@ -19,5 +19,6 @@ mod play_stops;
 mod save_restore;
 mod sim_hardening;
 mod spatial_groups;
+mod tsg_mod_sweep;
 mod tuni_devi;
 mod tuni_subjects;

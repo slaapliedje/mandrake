@@ -18,9 +18,10 @@ use mandrake_common::FourCC;
 use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
 use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
 use mandrake_tag::m3::{
-    GlliTag, GrspTag, LoliTag, M3AmsoTag, M3EditableMesh, M3MediTag, M3MeshTag, M3TempTag,
-    M3TextTag, M3WindTag, TxstTag, m3_entry_tag_display_name, make_m3_entry_tag,
-    open_m3_tags_with_plugins, save_loose_m3_tag,
+    GlliTag, GrspTag, LoliTag, M3AmsoTag, M3EditableLpgrTag, M3EditableMesh, M3EditableMonsterTag,
+    M3EditableProjectileGroupTag, M3EditableProjectileTag, M3EditableSceneryTag, M3EditableUnitTag,
+    M3MediTag, M3MeshTag, M3TempTag, M3TextTag, M3WindTag, TxstTag, m3_entry_tag_display_name,
+    make_m3_entry_tag, open_m3_tags_with_plugins, save_loose_m3_tag,
 };
 use mandrake_tag::stli::StringListTag;
 use mandrake_tag::tag_files::{TYPE_PATCH, TYPE_PLUGIN};
@@ -394,6 +395,30 @@ fn project_creates_every_mvp_tag_type_with_valid_roundtrip_payload() {
             }
             b"temp" => {
                 let _ = M3TempTag::from_bytes(&tag.data);
+            }
+            b"unit" => {
+                M3EditableUnitTag::from_bytes(&tag.data).expect("parse unit");
+                assert_eq!(tag.header.version, 2);
+            }
+            b"mons" => {
+                M3EditableMonsterTag::from_bytes(&tag.data).expect("parse mons");
+                assert_eq!(tag.header.version, 1);
+            }
+            b"proj" => {
+                M3EditableProjectileTag::from_bytes(&tag.data).expect("parse proj");
+                assert_eq!(tag.header.version, 2);
+            }
+            b"prgr" => {
+                M3EditableProjectileGroupTag::from_bytes(&tag.data).expect("parse prgr");
+                assert_eq!(tag.header.version, 1);
+            }
+            b"lpgr" => {
+                M3EditableLpgrTag::from_bytes(&tag.data).expect("parse lpgr");
+                assert_eq!(tag.header.version, 1);
+            }
+            b"scen" => {
+                M3EditableSceneryTag::from_bytes(&tag.data).expect("parse scen");
+                assert_eq!(tag.header.version, 2);
             }
             other => panic!("unexpected MVP group {other:?}"),
         }

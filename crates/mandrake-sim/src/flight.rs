@@ -263,24 +263,6 @@ impl ObjectHistory {
             view: o.view,
         }
     }
-
-    #[allow(dead_code)]
-    fn of_view(v: &ProjectileView) -> Self {
-        Self {
-            position: v.world,
-            velocity: v.velocity,
-            facing: v.facing,
-            elevation: v.elevation,
-            scale: v.scale,
-            collection: v.collection,
-            sequence: v.sequence,
-            permutation: v.permutation,
-            shading_slot: v.shading_slot,
-            core: v.core,
-            frame: v.frame,
-            view: v.view,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

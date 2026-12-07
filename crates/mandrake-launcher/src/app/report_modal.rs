@@ -11,11 +11,12 @@ use super::LauncherApp;
 use crate::bug_report::{
     PreparedFilm, PreparedScreenshot, RECENT_SCREENSHOT_MAX_AGE, SubmissionDraft, UploadSuccess,
     build_local_bundle, build_manual_report, build_report_submission, discover_last_recording,
-    discover_recent_screenshot, enforce_byte_limit, format_byte_size, format_preview_json,
-    prepare_film_attachment, prepare_screenshot_attachment, read_session_log_tail,
-    redact_and_cap_config, report_game_display_name, report_kind_title, save_offline_bundle,
-    strip_newlines_in_place, unix_timestamp_secs, upload_report, user_screenshot_dirs,
+    discover_recent_screenshot, enforce_byte_limit, format_preview_json, prepare_film_attachment,
+    prepare_screenshot_attachment, read_session_log_tail, redact_and_cap_config,
+    report_game_display_name, report_kind_title, save_offline_bundle, strip_newlines_in_place,
+    unix_timestamp_secs, upload_report, user_screenshot_dirs,
 };
+use crate::format_bytes;
 use crate::os_integration::{pick_open_image_file, pick_save_file};
 use crate::theme::LauncherPalette;
 
@@ -31,6 +32,15 @@ enum UploadState {
 enum InspectTab {
     Json,
     Log,
+}
+
+struct PreparedInitialAttachments {
+    film: Option<PreparedFilm>,
+    film_warning: Option<String>,
+    screenshot: Option<PreparedScreenshot>,
+    screenshot_warning: Option<String>,
+    include_screenshot: bool,
+    screenshot_is_recent_auto: bool,
 }
 
 pub(super) struct ReportModalState {
@@ -61,9 +71,10 @@ pub(super) struct ReportModalState {
     copied_id: bool,
     save_status: Option<Result<PathBuf, String>>,
 
+    preparing_attachments_rx: Option<Receiver<PreparedInitialAttachments>>,
     upload_rx: Option<Receiver<Result<UploadSuccess, String>>>,
-    image_picker_rx: Option<Receiver<Option<PathBuf>>>,
-    save_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    image_picker_rx: Option<Receiver<Option<Result<PreparedScreenshot, String>>>>,
+    save_picker_rx: Option<Receiver<Option<Result<PathBuf, String>>>>,
 }
 
 impl ReportModalState {
@@ -74,54 +85,77 @@ impl ReportModalState {
         folders: &crate::folders::GlobalGameFolders,
         fallback_game: mandrake_tag::tfl::Game,
         config_report_url: Option<&str>,
+        repaint_ctx: Option<egui::Context>,
     ) -> Self {
         let log_config_bytes = pending.log_tail.as_ref().map_or(0, String::len)
             + pending.config_toml.as_ref().map_or(0, String::len);
         let include_log_and_config = log_config_bytes > 0;
 
-        let mut film = None;
-        let mut film_warning = None;
-        if let Some((film_path, game_slug)) =
-            discover_last_recording(&pending, config_dir, folders, fallback_game, None)
-        {
-            match prepare_film_attachment(&film_path, &game_slug) {
-                Ok(prepared) => film = Some(prepared),
-                Err(msg) => film_warning = Some(msg),
-            }
-        }
-        let include_film = film.is_some();
-
-        let mut screenshot = None;
-        let mut screenshot_warning = None;
-        let mut include_screenshot = false;
-        let mut screenshot_is_recent_auto = false;
-
-        if let Some(shot_path) = pending
-            .screenshot_path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-        {
-            match prepare_screenshot_attachment(&shot_path) {
-                Ok(prepared) => {
-                    screenshot = Some(prepared);
-                    include_screenshot = true;
-                }
-                Err(msg) => screenshot_warning = Some(msg),
-            }
-        } else if !cfg!(test) {
-            let dirs = user_screenshot_dirs();
-            if let Some(recent_shot) = discover_recent_screenshot(&dirs, RECENT_SCREENSHOT_MAX_AGE)
-                && let Ok(prepared) = prepare_screenshot_attachment(&recent_shot)
-            {
-                screenshot = Some(prepared);
-                include_screenshot = false;
-                screenshot_is_recent_auto = true;
-            }
-        }
-
         let endpoint = resolve_report_endpoint_with_config(config_report_url);
+
+        let (tx, rx) = mpsc::channel();
+        let bg_pending = pending.clone();
+        let bg_config_dir = config_dir.to_path_buf();
+        let bg_folders = folders.clone();
+        std::thread::spawn(move || {
+            let mut film = None;
+            let mut film_warning = None;
+            if let Some((film_path, game_slug)) = discover_last_recording(
+                &bg_pending,
+                &bg_config_dir,
+                &bg_folders,
+                fallback_game,
+                None,
+            ) {
+                match prepare_film_attachment(&film_path, &game_slug) {
+                    Ok(prepared) => film = Some(prepared),
+                    Err(msg) => film_warning = Some(msg),
+                }
+            }
+
+            let mut screenshot = None;
+            let mut screenshot_warning = None;
+            let mut include_screenshot = false;
+            let mut screenshot_is_recent_auto = false;
+
+            if let Some(shot_path) = bg_pending
+                .screenshot_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+            {
+                match prepare_screenshot_attachment(&shot_path) {
+                    Ok(prepared) => {
+                        screenshot = Some(prepared);
+                        include_screenshot = true;
+                    }
+                    Err(msg) => screenshot_warning = Some(msg),
+                }
+            } else if !cfg!(test) {
+                let dirs = user_screenshot_dirs();
+                if let Some(recent_shot) =
+                    discover_recent_screenshot(&dirs, RECENT_SCREENSHOT_MAX_AGE)
+                    && let Ok(prepared) = prepare_screenshot_attachment(&recent_shot)
+                {
+                    screenshot = Some(prepared);
+                    include_screenshot = false;
+                    screenshot_is_recent_auto = true;
+                }
+            }
+
+            let _ = tx.send(PreparedInitialAttachments {
+                film,
+                film_warning,
+                screenshot,
+                screenshot_warning,
+                include_screenshot,
+                screenshot_is_recent_auto,
+            });
+            if let Some(c) = repaint_ctx {
+                c.request_repaint();
+            }
+        });
 
         Self {
             pending,
@@ -130,13 +164,13 @@ impl ReportModalState {
             contact: String::new(),
             include_log_and_config,
             log_config_bytes,
-            film,
-            film_warning,
-            include_film,
-            screenshot,
-            screenshot_warning,
-            include_screenshot,
-            screenshot_is_recent_auto,
+            film: None,
+            film_warning: None,
+            include_film: false,
+            screenshot: None,
+            screenshot_warning: None,
+            include_screenshot: false,
+            screenshot_is_recent_auto: false,
             inspect_expanded: false,
             inspect_tab: InspectTab::Json,
             preview_dirty: true,
@@ -145,6 +179,7 @@ impl ReportModalState {
             upload_state: UploadState::Idle,
             copied_id: false,
             save_status: None,
+            preparing_attachments_rx: Some(rx),
             upload_rx: None,
             image_picker_rx: None,
             save_picker_rx: None,
@@ -211,7 +246,7 @@ impl LauncherApp {
                 {
                     pending.config_toml = Some(redact_and_cap_config(&raw, &ctx));
                 }
-                self.open_report_modal(pending, Some(path.to_path_buf()));
+                self.open_report_modal(pending, Some(path.to_path_buf()), None);
             }
             Err(e) => {
                 self.error_notice = Some(format!(
@@ -226,6 +261,7 @@ impl LauncherApp {
         &mut self,
         pending: PendingCrashReport,
         source_pending_path: Option<PathBuf>,
+        repaint_ctx: Option<egui::Context>,
     ) {
         self.key_capture = None;
         self.modal = None;
@@ -236,10 +272,11 @@ impl LauncherApp {
             &self.folders,
             self.state.game,
             self.state.report_url.as_deref(),
+            repaint_ctx,
         ));
     }
 
-    pub(super) fn open_manual_bug_report(&mut self) {
+    pub(super) fn open_manual_bug_report(&mut self, repaint_ctx: Option<egui::Context>) {
         let ctx = RedactionContext::from_env();
         let active_toml = self.store.read_raw_toml(&self.state.preset).ok();
         let preset_label = self.state.preset.display_name();
@@ -251,7 +288,7 @@ impl LauncherApp {
             &self.folders,
             &ctx,
         );
-        self.open_report_modal(pending, source_path);
+        self.open_report_modal(pending, source_path, repaint_ctx);
     }
 
     pub(super) fn trigger_banner_save_bundle(
@@ -333,6 +370,30 @@ impl LauncherApp {
             return;
         };
 
+        if let Some(rx) = &modal.preparing_attachments_rx {
+            match rx.try_recv() {
+                Ok(prepared) => {
+                    modal.preparing_attachments_rx = None;
+                    modal.include_film = prepared.film.is_some();
+                    modal.film = prepared.film;
+                    modal.film_warning = prepared.film_warning;
+                    if modal.screenshot.is_none() && modal.image_picker_rx.is_none() {
+                        modal.screenshot = prepared.screenshot;
+                        modal.screenshot_warning = prepared.screenshot_warning;
+                        modal.include_screenshot = prepared.include_screenshot;
+                        modal.screenshot_is_recent_auto = prepared.screenshot_is_recent_auto;
+                    }
+                    modal.preview_dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    modal.preparing_attachments_rx = None;
+                }
+            }
+        }
+
         if let Some(rx) = &modal.upload_rx {
             if let Ok(result) = rx.try_recv() {
                 modal.upload_rx = None;
@@ -353,48 +414,48 @@ impl LauncherApp {
             }
         }
 
-        if let Some(rx) = &modal.image_picker_rx
-            && let Ok(picked) = rx.try_recv()
-        {
-            modal.image_picker_rx = None;
-            if let Some(path) = picked {
-                match prepare_screenshot_attachment(&path) {
-                    Ok(prepared) => {
-                        modal.screenshot = Some(prepared);
-                        modal.screenshot_warning = None;
-                        modal.include_screenshot = true;
-                        modal.screenshot_is_recent_auto = false;
-                        modal.preview_dirty = true;
+        if let Some(rx) = &modal.image_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    modal.image_picker_rx = None;
+                    if let Some(res) = picked {
+                        match res {
+                            Ok(prepared) => {
+                                modal.screenshot = Some(prepared);
+                                modal.screenshot_warning = None;
+                                modal.include_screenshot = true;
+                                modal.screenshot_is_recent_auto = false;
+                                modal.preview_dirty = true;
+                            }
+                            Err(err) => {
+                                modal.screenshot_warning = Some(err);
+                            }
+                        }
                     }
-                    Err(err) => {
-                        modal.screenshot_warning = Some(err);
-                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    modal.image_picker_rx = None;
                 }
             }
         }
 
-        if let Some(rx) = &modal.save_picker_rx
-            && let Ok(picked) = rx.try_recv()
-        {
-            modal.save_picker_rx = None;
-            if let Some(dest) = picked {
-                let ctx_red = RedactionContext::from_env();
-                let draft = SubmissionDraft {
-                    pending: &modal.pending,
-                    description: &modal.description,
-                    contact: &modal.contact,
-                    include_log_and_config: modal.include_log_and_config,
-                    film: modal
-                        .include_film
-                        .then(|| modal.film.as_ref().map(|f| &f.attachment))
-                        .flatten(),
-                    screenshot: modal
-                        .include_screenshot
-                        .then(|| modal.screenshot.as_ref().map(|s| &s.attachment))
-                        .flatten(),
-                };
-                let bundle = build_local_bundle(&draft, &ctx_red);
-                modal.save_status = Some(save_offline_bundle(&dest, &bundle).map(|()| dest));
+        if let Some(rx) = &modal.save_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    modal.save_picker_rx = None;
+                    if let Some(res) = picked {
+                        modal.save_status = Some(res);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    modal.save_picker_rx = None;
+                }
             }
         }
     }
@@ -486,9 +547,16 @@ impl LauncherApp {
                 ui.add_space(4.0);
 
                 ui.horizontal(|ui| {
-                    let save_enabled = modal.save_picker_rx.is_none();
+                    let preparing = modal.preparing_attachments_rx.is_some()
+                        || modal.image_picker_rx.is_some();
+                    let save_enabled = modal.save_picker_rx.is_none() && !preparing;
+                    let save_label = if modal.save_picker_rx.is_some() {
+                        "Saving Bundle..."
+                    } else {
+                        "Save Offline Bundle..."
+                    };
                     if ui
-                        .add_enabled(save_enabled, egui::Button::new("Save Offline Bundle..."))
+                        .add_enabled(save_enabled, egui::Button::new(save_label))
                         .on_hover_text("Save the exact redacted report bundle as a local .json file")
                         .clicked()
                     {
@@ -496,8 +564,10 @@ impl LauncherApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send_enabled =
-                            modal.endpoint.is_some() && !is_uploading && !is_succeeded;
+                        let send_enabled = modal.endpoint.is_some()
+                            && !is_uploading
+                            && !is_succeeded
+                            && !preparing;
                         let (fill, text_color) = if send_enabled {
                             (palette.play_enabled_bg, palette.play_enabled_text)
                         } else {
@@ -521,6 +591,8 @@ impl LauncherApp {
                                 "This report has already been submitted."
                             } else if is_uploading {
                                 "Upload in progress."
+                            } else if preparing {
+                                "Preparing attachments..."
                             } else {
                                 "Online upload is disabled in debug builds unless MANDRAKE_REPORT_URL is set. Use Save Offline Bundle instead."
                             };
@@ -551,7 +623,8 @@ impl LauncherApp {
             let repaint_ctx = ctx.clone();
             std::thread::spawn(move || {
                 let picked =
-                    pick_open_image_file("Choose Screenshot to Attach", start_dir.as_deref());
+                    pick_open_image_file("Choose Screenshot to Attach", start_dir.as_deref())
+                        .map(|path| prepare_screenshot_attachment(&path));
                 let _ = tx.send(picked);
                 repaint_ctx.request_repaint();
             });
@@ -560,6 +633,18 @@ impl LauncherApp {
         if trigger_save_bundle && modal.save_picker_rx.is_none() {
             let default_name = modal.default_bundle_filename();
             let start_dir = self.config_dir.clone();
+            let pending = modal.pending.clone();
+            let description = modal.description.clone();
+            let contact = modal.contact.clone();
+            let include_log_and_config = modal.include_log_and_config;
+            let film_attachment = modal
+                .include_film
+                .then(|| modal.film.as_ref().map(|f| f.attachment.clone()))
+                .flatten();
+            let screenshot_attachment = modal
+                .include_screenshot
+                .then(|| modal.screenshot.as_ref().map(|s| s.attachment.clone()))
+                .flatten();
             let (tx, rx) = mpsc::channel();
             modal.save_picker_rx = Some(rx);
             let repaint_ctx = ctx.clone();
@@ -571,7 +656,20 @@ impl LauncherApp {
                     "Diagnostic Bundle",
                     "json",
                 );
-                let _ = tx.send(picked);
+                let result = picked.map(|dest| {
+                    let ctx_red = RedactionContext::from_env();
+                    let draft = SubmissionDraft {
+                        pending: &pending,
+                        description: &description,
+                        contact: &contact,
+                        include_log_and_config,
+                        film: film_attachment.as_ref(),
+                        screenshot: screenshot_attachment.as_ref(),
+                    };
+                    let bundle = build_local_bundle(&draft, &ctx_red);
+                    save_offline_bundle(&dest, &bundle).map(|()| dest)
+                });
+                let _ = tx.send(result);
                 repaint_ctx.request_repaint();
             });
         }
@@ -779,7 +877,7 @@ fn render_attachments_card(
             let log_label = if has_log_or_cfg {
                 format!(
                     "Redacted session log & config ({})",
-                    format_byte_size(modal.log_config_bytes)
+                    format_bytes(modal.log_config_bytes as u64)
                 )
             } else {
                 "Redacted session log & config (none available)".to_owned()
@@ -794,11 +892,22 @@ fn render_attachments_card(
                 modal.preview_dirty = true;
             }
 
+            if modal.preparing_attachments_rx.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Scanning recordings and screenshots...")
+                            .small()
+                            .color(palette.secondary_text),
+                    );
+                });
+            }
+
             if let Some(film) = &modal.film {
                 let label = format!(
                     "Last film recording — {} ({})",
                     film.source_label,
-                    format_byte_size(film.wire_bytes)
+                    format_bytes(film.wire_bytes as u64)
                 );
                 let resp = ui.add_enabled(
                     editable,
@@ -809,7 +918,7 @@ fn render_attachments_card(
                 }
                 resp.on_hover_text(format!(
                     "Raw film size: {} (uploaded as {})",
-                    format_byte_size(film.raw_bytes),
+                    format_bytes(film.raw_bytes as u64),
                     film.attachment.encoding
                 ));
             } else if let Some(warn) = &modal.film_warning {
@@ -818,7 +927,14 @@ fn render_attachments_card(
 
             ui.horizontal(|ui| {
                 let mut clear_shot = false;
-                if let Some(shot) = &modal.screenshot {
+                if modal.image_picker_rx.is_some() {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Preparing screenshot...")
+                            .small()
+                            .color(palette.secondary_text),
+                    );
+                } else if let Some(shot) = &modal.screenshot {
                     let recent_tag = if modal.screenshot_is_recent_auto {
                         ", recent"
                     } else {
@@ -829,7 +945,7 @@ fn render_attachments_card(
                         shot.source_label,
                         shot.attachment.width,
                         shot.attachment.height,
-                        format_byte_size(shot.wire_bytes),
+                        format_bytes(shot.wire_bytes as u64),
                         recent_tag
                     );
                     if ui
@@ -1096,10 +1212,9 @@ fn render_status_banners(
 }
 
 fn short_commit(commit: &str) -> &str {
-    if commit.len() > 9 {
-        &commit[..9]
-    } else {
-        commit
+    match commit.char_indices().nth(9) {
+        Some((idx, _)) => &commit[..idx],
+        None => commit,
     }
 }
 
@@ -1153,4 +1268,22 @@ fn format_failure_summary(pending: &PendingCrashReport) -> Option<String> {
         parts.push(format!("(exit code {code})"));
     }
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_commit;
+
+    #[test]
+    fn short_commit_truncates_ascii_and_multibyte_utf8_safely() {
+        assert_eq!(short_commit("dev"), "dev");
+        assert_eq!(short_commit("abcdef123"), "abcdef123");
+        assert_eq!(short_commit("abcdef1234567890"), "abcdef123");
+        assert_eq!(short_commit("12345678éxyz"), "12345678é");
+        assert_eq!(
+            short_commit("日本語コミットハッシュ長い"),
+            "日本語コミットハッ"
+        );
+        assert_eq!(short_commit("🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀"), "🦀🦀🦀🦀🦀🦀🦀🦀🦀");
+    }
 }

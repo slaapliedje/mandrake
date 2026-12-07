@@ -213,15 +213,25 @@ impl TflSave {
     }
 }
 
-pub(crate) fn read_save(path: &Path, zone: &LocalZone) -> Option<SaveFile> {
-    let bytes = std::fs::read(path).ok()?;
-    let save = TflSave::from_bytes(&bytes)?;
+pub(crate) fn read_save_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    crate::config_store::read_bytes(path).or_else(|_| {
+        mandrake_common::game_vfs()
+            .read_file(&path.to_string_lossy())
+            .map_err(|e| match e {
+                mandrake_common::M2Error::Io(io_err) => io_err,
+                other => std::io::Error::other(other.to_string()),
+            })
+    })
+}
+
+fn read_save_from_bytes(
+    path: &Path,
+    bytes: &[u8],
+    modified: i64,
+    zone: &LocalZone,
+) -> Option<SaveFile> {
+    let save = TflSave::from_bytes(bytes)?;
     let game = save.game()?;
-    let modified = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64);
     let name = path.file_name()?.to_string_lossy().as_bytes().to_vec();
     let mut subgroup = [b' '; 4];
     for (s, c) in subgroup.iter_mut().zip(&name) {
@@ -249,13 +259,18 @@ pub(crate) fn read_save(path: &Path, zone: &LocalZone) -> Option<SaveFile> {
     })
 }
 
+pub(crate) fn read_save(path: &Path, zone: &LocalZone) -> Option<SaveFile> {
+    let bytes = read_save_bytes(path).ok()?;
+    let modified = crate::config_store::modified_secs(path).unwrap_or(0);
+    read_save_from_bytes(path, &bytes, modified, zone)
+}
+
 pub(crate) fn list_saves(dir: Option<&Path>, new_name: Text) -> SaveFolder {
     let zone = LocalZone::system();
     let mut saves: Vec<SaveFile> = dir
-        .and_then(|d| std::fs::read_dir(d).ok())
+        .and_then(|d| crate::config_store::list_dir(d).ok())
         .into_iter()
         .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_none_or(|e| e != "tmp"))
         .filter_map(|p| read_save(&p, &zone))
         .collect();
@@ -271,11 +286,21 @@ pub(crate) fn write_save(dir: &Path, name: &[u8], save: &TflSave) -> std::io::Re
     let file = mandrake_rec::writer::save_names(name)
         .map(|(_, file, _)| file)
         .ok_or_else(|| std::io::Error::other("not a save's name"))?;
-    std::fs::create_dir_all(dir)?;
     let path = dir.join(String::from_utf8_lossy(&file).as_ref());
-    let tmp = dir.join(format!("{}.tmp", String::from_utf8_lossy(&file)));
-    std::fs::write(&tmp, save.to_bytes())?;
-    std::fs::rename(&tmp, &path)?;
+    crate::config_store::write_bytes_replacing(&path, ".tmp", &save.to_bytes())?;
     read_save(&path, &LocalZone::system())
         .ok_or_else(|| std::io::Error::other("the save doesn't read back"))
+}
+
+pub(crate) fn delete_save(dir: &Path, file_name: &[u8]) -> std::io::Result<PathBuf> {
+    let name = String::from_utf8_lossy(file_name);
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a save's name: {name:?}"),
+        ));
+    }
+    let path = dir.join(name.as_ref());
+    crate::config_store::remove_file(&path)?;
+    Ok(path)
 }

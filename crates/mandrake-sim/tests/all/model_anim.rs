@@ -95,7 +95,8 @@ fn placed(def: Arc<AnimationDefinition>) -> (EngineWorld, ModelAnimations) {
         height: 16,
         flags: vec![0x0066; 256],
         models: vec![-1; 256],
-    };
+    }
+    .into();
     let position = (4 << 9, 4 << 9, 0);
     let frame = def.frames[0].model.as_ref().unwrap();
     new_model_cells_for_version(

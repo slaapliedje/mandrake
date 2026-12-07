@@ -40,6 +40,7 @@ fn game_word(kind: GameKind) -> u16 {
     match kind {
         GameKind::Myth2 => 0,
         GameKind::Tfl => 1,
+        GameKind::Myth3 => 2,
     }
 }
 
@@ -106,6 +107,7 @@ impl Ours {
                 kind: match word()? {
                     0 => GameKind::Myth2,
                     1 => GameKind::Tfl,
+                    2 => GameKind::Myth3,
                     _ => return Err(bad("not a game we know")),
                 },
             },
@@ -139,6 +141,9 @@ mod tests {
             },
             Ours::Game {
                 kind: GameKind::Tfl,
+            },
+            Ours::Game {
+                kind: GameKind::Myth3,
             },
         ] {
             let m = Message::new(TO_HOST, 1, Body::Ours(o.clone()));

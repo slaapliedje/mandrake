@@ -181,17 +181,27 @@ impl CommandQueue {
 
     pub fn push(&mut self, p: CommandPacket) -> bool {
         let len = record_size(&p);
-        if self.read <= self.write && self.size < len + self.write {
-            self.wrap = self.write;
-            self.write = 0;
-        }
-        let free = if self.write < self.read {
-            -self.write
+        let (next_write, next_wrap, fits) = if self.read <= self.write {
+            let fits_in_tail = if self.read == 0 {
+                self.write.checked_add(len).is_some_and(|w| w < self.size)
+            } else {
+                self.write.checked_add(len).is_some_and(|w| w <= self.size)
+            };
+            if fits_in_tail {
+                (self.write + len, self.wrap, true)
+            } else if self.read > 0 && len < self.read {
+                (len, self.write, true)
+            } else {
+                (self.write, self.wrap, false)
+            }
+        } else if self.write.checked_add(len).is_some_and(|w| w < self.read) {
+            (self.write + len, self.wrap, true)
         } else {
-            self.size - self.write
+            (self.write, self.wrap, false)
         };
-        if len < free + self.read {
-            self.write += len;
+        if fits {
+            self.wrap = next_wrap;
+            self.write = next_write;
             self.records.push_back(p);
             true
         } else {
@@ -410,8 +420,56 @@ fn sample_of(sim: &TflSim) -> (u32, u32) {
 
 impl TflSim {
     pub fn network_game(game_dir: &Path, film: &[u8]) -> Result<Self, Stop> {
-        let mut sim = Self::set_up_as(game_dir, film, 1).map_err(|b| b.1)?;
+        Self::network_game_with_plugin(game_dir, None, film)
+    }
+
+    pub fn network_game_with_plugin(
+        game_dir: &Path,
+        plugin_path: Option<&Path>,
+        film: &[u8],
+    ) -> Result<Self, Stop> {
+        let mut sim =
+            Self::set_up_as_with_plugin(game_dir, plugin_path, film, 1).map_err(|b| b.1)?;
         sim.data.film.tick_commands.clear();
         Ok(sim)
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn packet(tick: u32, payload_len: usize) -> CommandPacket {
+        CommandPacket::parse(tick, 0, 0, &vec![0u8; payload_len])
+    }
+
+    #[test]
+    fn command_queue_rejects_wrap_when_read_is_zero_without_stalling_pop() {
+        let mut q = CommandQueue::new(32);
+        assert!(q.push(packet(1, 4)));
+        assert!(q.push(packet(2, 4)));
+        assert!(!q.push(packet(3, 4)));
+        assert_eq!(q.len(), 2);
+
+        let p1 = q.pop(10).expect("first packet must not stall");
+        let p2 = q.pop(10).expect("second packet must not stall");
+        assert_eq!(p1.tick, 1);
+        assert_eq!(p2.tick, 2);
+        assert!(q.pop(10).is_none());
+    }
+
+    #[test]
+    fn command_queue_wraps_cleanly_when_read_has_advanced() {
+        let mut q = CommandQueue::new(32);
+        assert!(q.push(packet(1, 4)));
+        assert!(q.push(packet(2, 4)));
+        assert_eq!(q.pop(10).unwrap().tick, 1);
+
+        assert!(q.push(packet(3, 3)));
+        assert!(!q.push(packet(4, 4)));
+
+        assert_eq!(q.pop(10).unwrap().tick, 2);
+        assert_eq!(q.pop(10).unwrap().tick, 3);
+        assert!(q.pop(10).is_none());
     }
 }

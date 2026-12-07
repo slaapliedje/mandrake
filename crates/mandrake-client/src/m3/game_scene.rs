@@ -40,11 +40,12 @@ use super::effects::{M3GroundMarkerKind, M3GroundMarkers, m3_marker_kind_for_slo
 use super::hud_sync::{
     END_CELEBRATION_TICKS, M3CasualtyTracker, M3EndGame, M3EntryFade, M3HudUnitsSyncCache,
     M3NotificationStrings, M3UnitNameEntry, compose_entry_fade, compute_script_fade,
-    initial_m3_hud_state, load_m3_unit_names, selected_summary_from_snapshot,
+    initial_m3_hud_state_for_team, load_m3_unit_names, selected_summary_from_snapshot,
     subtitle_tracker_from_snapshot, team_vitality_pct_from_snapshot,
 };
 use super::map::{
     M3Map, init_m3_sim_with_veterans, observer_limits, place_camera_at, start_camera,
+    start_camera_for,
 };
 use super::picking::{
     M3MouseState, M3PickBoundsCache, facing_angle_between, monster_is_hidden_submerged_enemy,
@@ -220,11 +221,25 @@ impl M3FrameBudget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum M3SceneJumpReset {
+    ForwardVfx,
+    RewindAll,
+}
+
 pub(super) struct M3WindowApp {
     pub(super) args: Args,
     pub(super) map: M3Map,
     pub(super) sim: Option<M3Sim>,
+    pub(super) net: Option<Box<super::net::M3NetWindow>>,
+    pub(super) net_polls: mandrake_session::net_game::PollClock,
+    pub(super) net_started_clock: bool,
+    pub(super) chat_input: Option<(bool, String)>,
     pub(super) is_replay: bool,
+    pub(super) replay_theater:
+        Option<crate::replay_hud::ReplayTheater<mandrake_m3_sim::M3SimCheckpoint>>,
+    pub(super) replay_tracker: super::replay_theater::M3ReplayTracker,
+    pub(super) pending_scene_jump_reset: Option<M3SceneJumpReset>,
     pub(super) recording: Option<M3LiveRecorder>,
     pub(super) managed_by_menus: bool,
     pub(super) pending_menu_overlay: Option<M3OverlayRequest>,
@@ -290,6 +305,7 @@ pub(super) struct M3WindowApp {
     pub(super) notification_strings: M3NotificationStrings,
     pub(super) selection_prompts: M3SelectionPrompts,
     pub(super) casualty_tracker: M3CasualtyTracker,
+    pub(super) last_unit_trading_applied: bool,
     pub(super) unit_names: HashMap<FourCC, M3UnitNameEntry>,
     pub(super) pick_bounds: M3PickBoundsCache,
     pub(super) hud_state: M3HudState,
@@ -389,20 +405,35 @@ impl M3WindowApp {
         } else {
             None
         };
+        let replay_theater = if is_replay {
+            sim.as_ref()
+                .map(super::replay_theater::new_m3_replay_theater)
+        } else {
+            None
+        };
         let sim_tick = sim.as_ref().map_or(0, |s| s.tick);
         let latest_snapshot = sim.as_ref().map(M3Sim::snapshot);
         let subtitle_tracker = latest_snapshot
             .as_ref()
             .map(|s| subtitle_tracker_from_snapshot(&map.archive, s))
             .unwrap_or_default();
+        let local_team = sim.as_ref().map_or(0, M3Sim::local_player_team);
+        let is_mp = sim.as_ref().is_some_and(M3Sim::is_network_game);
+        let alliances = sim.as_ref().map_or([0; 16], |s| s.data.alliances);
         let mut casualty_tracker = M3CasualtyTracker::default();
         if let Some(snap) = latest_snapshot.as_ref() {
-            casualty_tracker.observe_snapshot(snap, 0);
+            casualty_tracker.observe_snapshot(snap, local_team);
         }
         let unit_names = load_m3_unit_names(&map.archive);
         let notification_strings = M3NotificationStrings::from_archive(&map.archive);
         let selection_prompts = M3SelectionPrompts::from_archive(&map.archive);
-        let mut hud_state = initial_m3_hud_state(&map, latest_snapshot.as_ref());
+        let mut hud_state = initial_m3_hud_state_for_team(
+            &map,
+            latest_snapshot.as_ref(),
+            local_team,
+            is_mp,
+            alliances,
+        );
         hud_state.status_bar_visible = is_replay;
         let audio = M3AudioPlayer::new_with_config(
             audio_link.as_ref().map(|l| l.audio.clone()),
@@ -425,7 +456,14 @@ impl M3WindowApp {
             args,
             map,
             sim,
+            net: None,
+            net_polls: mandrake_session::net_game::PollClock::new(Duration::ZERO),
+            net_started_clock: false,
+            chat_input: None,
             is_replay,
+            replay_theater,
+            replay_tracker: super::replay_theater::M3ReplayTracker::default(),
+            pending_scene_jump_reset: None,
             recording,
             managed_by_menus: false,
             pending_menu_overlay: None,
@@ -491,6 +529,7 @@ impl M3WindowApp {
             notification_strings,
             selection_prompts,
             casualty_tracker,
+            last_unit_trading_applied: false,
             unit_names,
             pick_bounds: M3PickBoundsCache::default(),
             hud_state,
@@ -519,6 +558,7 @@ impl M3WindowApp {
         if !cli_camera_override {
             app.sync_camera_hint();
         }
+        app.reseed_m3_alive_monsters();
         let difficulty = app.sim.as_ref().map(|s| s.difficulty);
         crate::crash_report::enter_map(
             "myth3",
@@ -531,6 +571,217 @@ impl M3WindowApp {
             &[],
         );
         app
+    }
+
+    pub(super) fn new_network(
+        args: Args,
+        map: M3Map,
+        sim: M3Sim,
+        net: Box<super::net::M3NetWindow>,
+        controls: Controls,
+        audio_link: Option<AudioLink>,
+        ui_filter: Option<UiFilter>,
+    ) -> Self {
+        let cli_camera_override = args.observer.is_some()
+            || args.target_x.is_some()
+            || args.target_z.is_some()
+            || args.zoom.is_some()
+            || args.yaw.is_some()
+            || args.pitch.is_some();
+        let local_team = sim.local_player_team();
+        let mut camera = start_camera_for(&map, &args, 1, local_team.max(0));
+        let mut observer = ObserverController::from_camera(&camera);
+        if !cli_camera_override {
+            observer.origin[1] = myth_observer::START_HEIGHT;
+        }
+        observer.constants = crate::start_camera::load_observer_physics_constants(&map.archive);
+        observer.min_zoom = myth_observer::MIN_ZOOM_STANDARD;
+        let mut camera_control = CameraControl::new_for_map(0, false);
+        camera_control.limits = Some(observer_limits(&map.mesh));
+        place_camera_at(&map.mesh.mesh, &observer, &mut camera);
+        let camera_before = camera.current_state();
+        let render_camera = camera.clone();
+        let size = (args.width, args.height);
+        let ui = UiScale::new(args.ui_scale.unwrap_or_default(), size.0, size.1);
+
+        let ragdolls = args.m3_ragdolls_enabled().then(M3RagdollManager::new);
+        let frame_budget = args.frame_budget.map(M3FrameBudget::new);
+        let sim_tick = sim.tick;
+        let latest_snapshot = Some(sim.snapshot());
+        let subtitle_tracker = latest_snapshot
+            .as_ref()
+            .map(|s| subtitle_tracker_from_snapshot(&map.archive, s))
+            .unwrap_or_default();
+        let mut casualty_tracker = M3CasualtyTracker::default();
+        if let Some(snap) = latest_snapshot.as_ref() {
+            casualty_tracker.observe_snapshot(snap, local_team);
+        }
+        let unit_names = load_m3_unit_names(&map.archive);
+        let notification_strings = M3NotificationStrings::from_archive(&map.archive);
+        let selection_prompts = M3SelectionPrompts::from_archive(&map.archive);
+        let mut hud_state = initial_m3_hud_state_for_team(
+            &map,
+            latest_snapshot.as_ref(),
+            local_team,
+            sim.is_network_game(),
+            sim.data.alliances,
+        );
+        hud_state.status_bar_visible = false;
+        if let Some(player) = usize::try_from(net.play.header.local_player)
+            .ok()
+            .and_then(|i| net.play.header.players.get(i))
+        {
+            if !player.team_name.is_empty() {
+                hud_state.team_name = player.team_name.clone();
+            } else if !player.name.is_empty() {
+                hud_state.team_name = player.name.clone();
+            }
+        }
+        let audio = M3AudioPlayer::new_with_config(
+            audio_link.as_ref().map(|l| l.audio.clone()),
+            &map.archive,
+            &map.mesh,
+            &map.game_dir,
+            args.sound_3d_enabled(),
+            args.reverb_mode(),
+        );
+        let mut selection_machine = SelectionMachine::default();
+        selection_machine.left_drag_bands = controls.options.left_click_doesnt_gesture;
+        selection_machine.right_click =
+            crate::app::input::right_click_mode(controls.options.right_click);
+        let has_custom_cursor = CursorBitmap::m3_default_from_archive(&map.archive).is_some();
+        let mut caps_lock_key = crate::interface_state::CapsLockKey::default();
+        if args.caps_lock {
+            caps_lock_key.press();
+        }
+        let net_polls = mandrake_session::net_game::PollClock::new(net.play.elapsed());
+        let difficulty = sim.difficulty;
+        let mut app = Self {
+            args,
+            map,
+            sim: Some(sim),
+            net: Some(net),
+            net_polls,
+            net_started_clock: false,
+            chat_input: None,
+            is_replay: false,
+            replay_theater: None,
+            replay_tracker: super::replay_theater::M3ReplayTracker::default(),
+            pending_scene_jump_reset: None,
+            recording: None,
+            managed_by_menus: false,
+            pending_menu_overlay: None,
+            prev_snapshot: None,
+            latest_snapshot,
+            snapshot_rev: 1,
+            render_alpha: 1.0,
+            pending_blood_marks: Vec::new(),
+            pending_ground_stains: Vec::new(),
+            audio,
+            audio_link,
+            volume_adjust: crate::audio_out::VolumeAdjuster::default(),
+            controls,
+            keys: HeldKeys::default(),
+            caps_lock_key,
+            wheel: WheelState::default(),
+            wheel_notches: crate::app::input::WheelNotches::default(),
+            mouse: None,
+            mouse_input: M3MouseState::default(),
+            middle_drag_last: None,
+            right_orbit_drag: None,
+            pending_waypoints: Vec::new(),
+            hud_left_down: false,
+            pending_clear_selection: false,
+            selection_machine,
+            size,
+            ui,
+            ui_filter,
+            camera,
+            camera_before,
+            render_camera,
+            observer,
+            camera_control,
+            scripted_camera_pan: None,
+            saved_camera_pose: None,
+            last_applied_camera_seq: None,
+            last_applied_camera_hint_tick: None,
+            ground_markers: M3GroundMarkers::default(),
+            ground_markers_scratch: Vec::new(),
+            target_object_highlight: None,
+            marker_tick: 0,
+            last_voice_tick: None,
+            last_tick: Instant::now(),
+            machine_clock: Instant::now(),
+            fps: crate::hud::FpsDisplay::default(),
+            sim_tick,
+            speed_index: DEFAULT_SPEED_INDEX,
+            speed_accum: 0,
+            selected_unit_ids: Vec::new(),
+            selected_set_scratch: std::collections::HashSet::new(),
+            selectable_ids_scratch: std::collections::HashSet::new(),
+            hovered_monster_id: None,
+            control_groups: std::array::from_fn(|_| Vec::new()),
+            unit_set_recording: false,
+            active_formation: 0,
+            last_formation_press: None,
+            entry_fade: None,
+            end_game: None,
+            subtitle_tracker,
+            display_chat: crate::hud::DisplayChat::default(),
+            dialogue_history_pinned: false,
+            popup_tracker: M3PopupTracker::default(),
+            notification_strings,
+            selection_prompts,
+            casualty_tracker,
+            last_unit_trading_applied: false,
+            unit_names,
+            pick_bounds: M3PickBoundsCache::default(),
+            hud_state,
+            hud_units_cache: M3HudUnitsSyncCache::default(),
+            window: None,
+            has_custom_cursor,
+            os_cursor_hidden: false,
+            suppress_hud_cursor: false,
+            scene: None,
+            ragdolls,
+            last_ragdoll_frame: Instant::now(),
+            frame_budget,
+            depth: None,
+            scene_scale: None,
+            exit: false,
+            #[cfg(test)]
+            dispatched_commands: Vec::new(),
+            #[cfg(test)]
+            emitted_voice_events: Vec::new(),
+            #[cfg(test)]
+            emitted_narrator_sounds: Vec::new(),
+        };
+        if let Some(sim) = app.sim.as_mut() {
+            sim.set_overhead_map_visible(app.hud_state.overhead_map_visible);
+        }
+        if !cli_camera_override {
+            app.sync_camera_hint();
+        }
+        app.reseed_m3_alive_monsters();
+        crate::crash_report::enter_map(
+            "myth3",
+            "network",
+            &app.map.mesh_name,
+            app.map.mesh.mesh.mesh_id.as_str(),
+            Some(difficulty),
+            Some(f32::from(GAME_SPEEDS[app.speed_index]) / 256.0),
+            false,
+            &[],
+        );
+        app
+    }
+
+    pub(super) fn local_team_index(&self) -> i16 {
+        self.sim.as_ref().map_or(0, M3Sim::local_player_team)
+    }
+
+    pub(super) fn is_network_game(&self) -> bool {
+        self.net.is_some()
     }
 
     pub(super) fn sync_fps_text(&mut self) {
@@ -946,13 +1197,17 @@ impl M3WindowApp {
         if self.selected_unit_ids.is_empty() {
             return;
         }
+        let local_team = self.local_team_index();
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
         let looking = self.selection_machine.looking();
         self.selectable_ids_scratch.clear();
         for m in &snap.monsters {
-            if m.active && !monster_is_hidden_submerged_enemy(m) && (looking || m.controllable) {
+            if m.active
+                && !monster_is_hidden_submerged_enemy(m, local_team)
+                && (looking || (m.controllable && local_team >= 0 && m.team_index == local_team))
+            {
                 self.selectable_ids_scratch.insert(m.monster_id);
             }
         }
@@ -978,10 +1233,20 @@ impl M3WindowApp {
         }
         self.sync_console_prompt();
         if let Some(snap) = self.latest_snapshot.as_ref() {
+            let local_team = self.local_team_index();
+            let is_mp = self.sim.as_ref().is_some_and(M3Sim::is_network_game);
+            let alliances = self.sim.as_ref().map_or([0; 16], |s| s.data.alliances);
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
-            self.hud_state.team_vitality_pct = team_vitality_pct_from_snapshot(snap, 0);
-            self.hud_state.selected_summary =
-                selected_summary_from_snapshot(snap, &self.selected_unit_ids, &self.unit_names);
+            self.hud_state.local_team = local_team;
+            self.hud_state.is_multiplayer = is_mp;
+            self.hud_state.alliances = alliances;
+            self.hud_state.team_vitality_pct = team_vitality_pct_from_snapshot(snap, local_team);
+            self.hud_state.selected_summary = selected_summary_from_snapshot(
+                snap,
+                &self.selected_unit_ids,
+                &self.unit_names,
+                local_team,
+            );
             self.hud_state.carried_artifact_text = self.selected_carried_artifact_text();
             if let Some((text, alpha)) = self.subtitle_tracker.current(snap.tick) {
                 self.hud_state.subtitle = Some(text.to_owned());
@@ -1084,6 +1349,12 @@ impl M3WindowApp {
         }
         #[cfg(test)]
         self.dispatched_commands.push(cmd.clone());
+        if let Some(net) = self.net.as_mut() {
+            if let Some(sim) = self.sim.as_ref() {
+                net.play.queue_player_command(&cmd, sim);
+            }
+            return true;
+        }
         if let Some(sim) = self.sim.as_mut() {
             if let Some(rec) = self.recording.as_mut() {
                 rec.record_player_command(sim.tick, &cmd, sim);
@@ -1107,6 +1378,8 @@ impl M3WindowApp {
         let mut outcome_to_trigger: Option<(M3GameOutcome, u32)> = None;
         let mut sound_events = Vec::new();
         let mut casualty_voice: Option<usize> = None;
+        let mut step_deaths: Vec<mandrake_m3_sim::M3DeathVisualEvent> = Vec::new();
+        let mut stepped_sim = false;
         if let Some(sim) = self.sim.as_mut() {
             if self.is_replay && sim.tick >= sim.data.film.header.end_tick {
                 let outcome = sim.map_actions.game_outcome.unwrap_or(M3GameOutcome {
@@ -1138,22 +1411,22 @@ impl M3WindowApp {
                         }
                         self.pending_blood_marks.extend(sim.drain_blood_marks());
                         self.pending_ground_stains.extend(sim.drain_ground_stains());
+                        let deaths = sim.drain_death_events();
+                        let explosions = sim.drain_explosion_events();
                         if let Some(rm) = self.ragdolls.as_mut() {
-                            let deaths = sim.drain_death_events();
                             if !deaths.is_empty() {
                                 rm.push_death_events(&deaths);
                             }
-                            let explosions = sim.drain_explosion_events();
                             if !explosions.is_empty() {
                                 rm.push_explosion_events(&explosions);
                             }
-                        } else {
-                            let _ = sim.drain_death_events();
-                            let _ = sim.drain_explosion_events();
                         }
+                        step_deaths = deaths;
+                        stepped_sim = true;
                         let snap = sim.snapshot();
                         self.sim_tick = snap.tick;
-                        self.casualty_tracker.observe_snapshot(&snap, 0);
+                        self.casualty_tracker
+                            .observe_snapshot(&snap, sim.local_player_team());
                         casualty_voice = self.casualty_tracker.poll_voice(snap.tick);
                         if !self.is_replay
                             && self.end_game.is_none()
@@ -1191,6 +1464,10 @@ impl M3WindowApp {
             casualty_voice = self.casualty_tracker.poll_voice(self.sim_tick);
         }
 
+        if stepped_sim {
+            self.record_m3_kills(&step_deaths);
+            self.maybe_capture_m3_checkpoint();
+        }
         if !sound_events.is_empty() {
             self.audio
                 .play_events(&self.map.archive, &sound_events, &listener);
@@ -1311,7 +1588,7 @@ impl M3WindowApp {
             return;
         }
 
-        if !self.hud_state.paused {
+        if !self.hud_state.paused && self.net.is_none() && !self.is_replay_seeking() {
             let speed = i32::from(GAME_SPEEDS[self.speed_index]);
             self.speed_accum += speed;
             while self.speed_accum >= 0x100
@@ -1323,11 +1600,143 @@ impl M3WindowApp {
         }
     }
 
+    pub(super) fn poll_network_frame(&mut self) {
+        let Some(mut net) = self.net.take() else {
+            return;
+        };
+        let elapsed = net.play.elapsed();
+        if net.play.started && !self.net_started_clock {
+            self.net_started_clock = true;
+            self.net_polls = mandrake_session::net_game::PollClock::new(elapsed);
+        }
+        let polls = if net.takes_polls() {
+            self.net_polls.polls(elapsed)
+        } else {
+            0
+        };
+        let listener = self.sound_listener();
+        let local_team = self.local_team_index();
+        let mut sound_events = Vec::new();
+        let mut casualty_voice: Option<usize> = None;
+        let mut outcome_to_trigger: Option<M3GameOutcome> = None;
+
+        let net_frame = if let Some(sim) = self.sim.as_mut() {
+            let frame = net.frame(sim, polls);
+            if frame.stepped > 0 {
+                sound_events = sim.drain_sound_events();
+                for ev in sim.drain_narration_events() {
+                    if let Some(sub) = ev.subtitle.or_else(|| {
+                        mandrake_m3_sim::data::resolve_sound_subtitle(
+                            &self.map.archive,
+                            ev.sound_tag,
+                        )
+                    }) {
+                        self.subtitle_tracker.push(ev.tick, sub);
+                    }
+                }
+                self.pending_blood_marks.extend(sim.drain_blood_marks());
+                self.pending_ground_stains.extend(sim.drain_ground_stains());
+                if let Some(rm) = self.ragdolls.as_mut() {
+                    let deaths = sim.drain_death_events();
+                    if !deaths.is_empty() {
+                        rm.push_death_events(&deaths);
+                    }
+                    let explosions = sim.drain_explosion_events();
+                    if !explosions.is_empty() {
+                        rm.push_explosion_events(&explosions);
+                    }
+                } else {
+                    let _ = sim.drain_death_events();
+                    let _ = sim.drain_explosion_events();
+                }
+                let snap = sim.snapshot();
+                self.sim_tick = snap.tick;
+                let trade_applied = sim
+                    .local_unit_trading_state()
+                    .is_some_and(|st| st.unit_trading_applied);
+                if trade_applied && !self.last_unit_trading_applied {
+                    self.last_unit_trading_applied = true;
+                    self.casualty_tracker
+                        .sync_baseline_snapshot(&snap, local_team);
+                } else {
+                    self.casualty_tracker.observe_snapshot(&snap, local_team);
+                }
+                casualty_voice = self.casualty_tracker.poll_voice(snap.tick);
+                self.prev_snapshot = self.latest_snapshot.take();
+                self.latest_snapshot = Some(snap);
+                self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
+            }
+            if sim.game_over() && self.end_game.is_none() {
+                outcome_to_trigger = Some(sim.local_game_outcome().unwrap_or(M3GameOutcome {
+                    kind: M3GameOutcomeKind::Defeat,
+                    end_tick: sim.tick,
+                    failed_objective: false,
+                }));
+            }
+            frame
+        } else {
+            super::net::M3WindowNetFrame::default()
+        };
+
+        for (chat, shown) in net_frame.chats {
+            if shown {
+                let sender = net.player_name(chat.player);
+                let line = if chat.team_only {
+                    format!("[Team] {sender}: {}", chat.message)
+                } else {
+                    format!("{sender}: {}", chat.message)
+                };
+                self.subtitle_tracker.push(self.sim_tick, line);
+            }
+        }
+        for (_, name) in net_frame.dropped {
+            let line = net.left_line(&name);
+            self.subtitle_tracker.push(self.sim_tick, line.clone());
+            self.show_popup(line, None, M3_POPUP_ACTION_HOLD_TICKS);
+        }
+        for oos in net_frame.out_of_sync {
+            let line = oos.line_text();
+            self.subtitle_tracker.push(self.sim_tick, line.clone());
+            self.show_popup("Out of Sync", Some(line), M3_POPUP_ACTION_HOLD_TICKS);
+        }
+        if net_frame.host_lost {
+            let line = net.host_lost_line();
+            self.subtitle_tracker.push(self.sim_tick, line.clone());
+            self.show_popup(line, None, M3_POPUP_ACTION_HOLD_TICKS);
+            self.exit = true;
+        }
+        if !self.managed_by_menus && net.may_leave() {
+            self.exit = true;
+        }
+        self.net = Some(net);
+
+        if !sound_events.is_empty() {
+            self.audio
+                .play_events(&self.map.archive, &sound_events, &listener);
+        }
+        if let Some(sound_idx) = casualty_voice {
+            self.emit_narrator_sound(sound_idx, &listener);
+        }
+        if let Some(outcome) = outcome_to_trigger {
+            self.trigger_end_game_with_delay(outcome, 0);
+        }
+        if net_frame.stepped > 0 {
+            self.sync_camera_hint();
+            self.sync_hud_from_snapshot();
+        }
+    }
+
     pub(super) fn tick_to(&mut self, now: Instant) {
         self.last_tick = catch_up_from(self.last_tick, now);
         while now.saturating_duration_since(self.last_tick) >= OBSERVER_TICK {
             self.last_tick += OBSERVER_TICK;
             self.step_observer();
+        }
+        if self.net.is_some() {
+            self.poll_network_frame();
+        }
+        if self.is_replay_seeking() {
+            self.step_replay_seek_budgeted();
         }
         let alpha = camera_alpha(now.saturating_duration_since(self.last_tick));
         self.render_alpha =
@@ -1384,11 +1793,16 @@ impl M3WindowApp {
             if mode == SELECTION_MODE_SPECIAL || mode == SELECTION_MODE_ATTACK_GROUND {
                 return M3CursorKind::Attack;
             }
-            if !self.selected_unit_ids.is_empty()
+            let local_team = self.local_team_index();
+            if local_team >= 0
+                && !self.selected_unit_ids.is_empty()
                 && let Some(hovered_id) = self.hovered_monster_id
                 && let Some(snap) = self.latest_snapshot.as_ref()
                 && snap.monsters.iter().any(|m| {
-                    m.active && m.monster_id == hovered_id && m.team_index != 0 && !m.is_ambient
+                    m.active
+                        && m.monster_id == hovered_id
+                        && !self.hud_state.is_allied_with_local(m.team_index)
+                        && !m.is_ambient
                 })
             {
                 return M3CursorKind::Attack;
@@ -1435,6 +1849,10 @@ impl GameScene for M3WindowApp {
         if let Some(rm) = self.ragdolls.as_mut() {
             rm.clear();
         }
+        if let Some(net) = self.net.take() {
+            net.leave();
+            return;
+        }
         if !self.is_replay
             && let Some(rec) = self.recording.as_mut()
         {
@@ -1462,10 +1880,17 @@ impl GameScene for M3WindowApp {
 
 impl FrameScene for M3WindowApp {
     fn title(&self) -> String {
-        format!(
-            "Myth III — {} ({})",
-            self.map.mesh_name, self.map.mesh.mesh.mesh_id
-        )
+        if self.net.is_some() {
+            format!(
+                "Myth III — {} ({}) (network game)",
+                self.map.mesh_name, self.map.mesh.mesh.mesh_id
+            )
+        } else {
+            format!(
+                "Myth III — {} ({})",
+                self.map.mesh_name, self.map.mesh.mesh.mesh_id
+            )
+        }
     }
 
     fn window_event(&mut self, event: &WindowEvent, size: (u32, u32)) {
@@ -1483,6 +1908,7 @@ impl FrameScene for M3WindowApp {
                     self.middle_mouse_drag(x, y);
                 } else if self.right_orbit_drag.is_some() {
                     self.right_mouse_drag(x, y);
+                } else if self.replay_hud_on_move(x, y, size) {
                 } else {
                     let ui = self.ui_for_size(size);
                     if let Some(scene) = self.scene.as_mut() {
@@ -1503,6 +1929,9 @@ impl FrameScene for M3WindowApp {
                     let ui = self.ui_for_size(size);
                     let pressed = *state == ElementState::Pressed;
                     if pressed {
+                        if self.replay_hud_on_left_down(x, y, size) {
+                            return;
+                        }
                         let hud_action = if let Some(scene) = self.scene.as_mut() {
                             scene.hud.on_mouse_down(x, y, ui, &self.hud_state)
                         } else {
@@ -1514,6 +1943,7 @@ impl FrameScene for M3WindowApp {
                         } else {
                             self.mouse_input.press(true);
                         }
+                    } else if self.replay_hud_on_left_up() {
                     } else if self.hud_left_down {
                         self.hud_left_down = false;
                         if let Some(scene) = self.scene.as_mut() {
@@ -1524,6 +1954,7 @@ impl FrameScene for M3WindowApp {
                         self.mouse_input.release(true);
                     }
                 } else if *state == ElementState::Released {
+                    let _ = self.replay_hud_on_left_up();
                     self.hud_left_down = false;
                     self.mouse_input.release(true);
                 }
@@ -1533,7 +1964,15 @@ impl FrameScene for M3WindowApp {
                 button: MouseButton::Right,
                 ..
             } => match state {
-                ElementState::Pressed => self.handle_right_mouse_press(),
+                ElementState::Pressed => {
+                    if self
+                        .mouse
+                        .is_some_and(|(x, y)| self.replay_hud_contains(x, y, size))
+                    {
+                        return;
+                    }
+                    self.handle_right_mouse_press();
+                }
                 ElementState::Released => self.handle_right_mouse_release(),
             },
             WindowEvent::MouseInput {
@@ -1569,6 +2008,7 @@ impl FrameScene for M3WindowApp {
                 self.observer.stop();
                 self.mouse_input.clear_buttons();
                 self.hud_left_down = false;
+                let _ = self.replay_hud_on_left_up();
                 self.pending_clear_selection = false;
                 self.hud_state.selection_box = None;
                 self.hud_state.formation_line = None;
@@ -1582,6 +2022,10 @@ impl FrameScene for M3WindowApp {
                     PhysicalKey::Code(code) => Some(code),
                     PhysicalKey::Unidentified(_) => None,
                 };
+                if self.chat_input.is_some() {
+                    self.handle_chat_key(code, event.state, event.text.as_deref());
+                    return;
+                }
                 let mapped = crate::app::input::myth_key_for_event(
                     event,
                     self.controls.options.system_keyboard_layout,
@@ -1639,6 +2083,7 @@ impl FrameScene for M3WindowApp {
         self.sync_fps_text();
 
         self.sync_hud_cursor();
+        self.sync_replay_theater_for_render();
         let target_object_ring = self.active_target_object_ring();
         let show_all_status_bars = self.show_all_status_bars();
         let scene_scale = mandrake_render::SceneScaleTarget::ensure(
@@ -1685,6 +2130,9 @@ impl FrameScene for M3WindowApp {
                 &map.archive,
                 self.args.fire_enhanced_enabled(),
             );
+            built.set_point_light_shadows_enabled(
+                self.args.lighting != Some(crate::args::Lighting::Off),
+            );
             if let Some(sim) = self.sim.as_ref() {
                 built.prewarm_sim_assets(map, sim, frame.device, frame.queue);
             }
@@ -1699,7 +2147,13 @@ impl FrameScene for M3WindowApp {
                 "Myth III window: {} ('{}', {}): {} scenery, {} units, {} grsp, {} local lights (Esc to quit)",
                 map.mesh.mesh.mesh_id,
                 map.mesh_name,
-                if self.is_replay { "replay" } else { "live solo" },
+                if self.is_replay {
+                    "replay"
+                } else if self.net.is_some() {
+                    "network"
+                } else {
+                    "live solo"
+                },
                 built.scen_count,
                 active_units,
                 built.grsp_count(),
@@ -1708,6 +2162,11 @@ impl FrameScene for M3WindowApp {
             built
         });
 
+        match self.pending_scene_jump_reset.take() {
+            Some(M3SceneJumpReset::RewindAll) => scene.reset_for_rewind(frame.queue, &self.map),
+            Some(M3SceneJumpReset::ForwardVfx) => scene.reset_transient_vfx(),
+            None => {}
+        }
         if !self.pending_blood_marks.is_empty() || !self.pending_ground_stains.is_empty() {
             scene.paint_stains(
                 frame.queue,
@@ -1739,7 +2198,21 @@ impl FrameScene for M3WindowApp {
         self.hud_state.fade = compose_entry_fade(saved_fade, entry_alpha);
         scene.set_target_object_highlight(target_object_ring);
         scene.set_show_all_status_bars(show_all_status_bars);
-        scene.render_scaled(
+        let replay_hud = self
+            .is_replay
+            .then(|| {
+                self.net
+                    .is_none()
+                    .then(|| {
+                        self.replay_theater
+                            .as_ref()
+                            .filter(|t| t.state.visible)
+                            .map(|t| (&t.state, &t.stats, &t.kill_feed))
+                    })
+                    .flatten()
+            })
+            .flatten();
+        scene.render_scaled_with_replay_hud(
             frame.device,
             frame.queue,
             frame.encoder,
@@ -1758,6 +2231,7 @@ impl FrameScene for M3WindowApp {
             &self.ground_markers_scratch,
             self.sim_tick,
             self.ragdolls.as_mut(),
+            replay_hud,
         );
         self.hud_state.fade = saved_fade;
         if let Some(entry_fade) = &mut self.entry_fade {
@@ -1867,10 +2341,16 @@ impl FrameScene for M3WindowApp {
 
 impl M3WindowApp {
     pub(super) fn postgame_report(&self) -> mandrake_session::PostgameReport {
-        let won = self
-            .end_game
-            .as_ref()
-            .is_some_and(|eg| eg.outcome.kind == M3GameOutcomeKind::Victory);
+        let won = if self.net.is_some() {
+            self.sim
+                .as_ref()
+                .and_then(M3Sim::local_game_outcome)
+                .is_some_and(|o| o.kind == M3GameOutcomeKind::Victory)
+        } else {
+            self.end_game
+                .as_ref()
+                .is_some_and(|eg| eg.outcome.kind == M3GameOutcomeKind::Victory)
+        };
         let end_code = if won { 1 } else { 2 };
         let epilogue = self.sim.as_ref().map(|sim| {
             crate::m3_menu::epilogue_page_from_carnage(
@@ -1895,6 +2375,15 @@ impl M3WindowApp {
     pub(super) fn map_end_veterans(&self) -> Vec<M3MonsterInitializer> {
         if self.is_replay {
             return Vec::new();
+        }
+        if let Some(net) = self.net.as_ref() {
+            if !net.play.survivors().is_empty() {
+                return net.play.survivors().to_vec();
+            }
+            return self
+                .sim
+                .as_ref()
+                .map_or_else(Vec::new, M3Sim::build_veterans);
         }
         let won = self
             .end_game
@@ -2016,6 +2505,9 @@ impl M3WindowApp {
                 queue,
                 &self.map.archive,
                 self.args.fire_enhanced_enabled(),
+            );
+            built.set_point_light_shadows_enabled(
+                self.args.lighting != Some(crate::args::Lighting::Off),
             );
             built
         });

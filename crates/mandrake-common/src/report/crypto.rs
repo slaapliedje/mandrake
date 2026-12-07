@@ -488,22 +488,77 @@ pub fn verify_pow_solution(nonce: &str, solution: u64, difficulty: u8) -> bool {
     has_leading_zero_bits(&hasher.finalize(), difficulty)
 }
 
-pub fn solve_pow(nonce: &str, difficulty: u8) -> u64 {
+pub const MAX_CLIENT_POW_DIFFICULTY: u8 = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PowSolveError {
+    #[error("proof-of-work difficulty {difficulty} exceeds client limit {max}")]
+    DifficultyTooHigh { difficulty: u8, max: u8 },
+    #[error("proof-of-work search exceeded {max_iterations} iterations")]
+    IterationLimitExceeded { max_iterations: u64 },
+    #[error("proof-of-work search was cancelled")]
+    Cancelled,
+}
+
+pub const fn default_pow_max_iterations(difficulty: u8) -> u64 {
     if difficulty == 0 {
-        return 0;
+        1
+    } else if difficulty >= 60 {
+        u64::MAX
+    } else {
+        let base = (1u64 << difficulty).saturating_mul(16);
+        if base < 65_536 { 65_536 } else { base }
+    }
+}
+
+pub fn solve_pow_bounded<F>(
+    nonce: &str,
+    difficulty: u8,
+    max_difficulty: u8,
+    max_iterations: u64,
+    mut is_cancelled: F,
+) -> Result<u64, PowSolveError>
+where
+    F: FnMut() -> bool,
+{
+    if difficulty > max_difficulty {
+        return Err(PowSolveError::DifficultyTooHigh {
+            difficulty,
+            max: max_difficulty,
+        });
+    }
+    if difficulty == 0 {
+        return Ok(0);
     }
     let mut base = Sha256::new();
     base.update(nonce.as_bytes());
     base.update(b":");
     let mut num = [0u8; 20];
-    for solution in 0u64.. {
+    for solution in 0..max_iterations {
+        if solution & 0x3ff == 0 && is_cancelled() {
+            return Err(PowSolveError::Cancelled);
+        }
         let mut hasher = base.clone();
         hasher.update(format_u64_stack(solution, &mut num));
         if has_leading_zero_bits(&hasher.finalize(), difficulty) {
-            return solution;
+            return Ok(solution);
         }
     }
-    unreachable!()
+    Err(PowSolveError::IterationLimitExceeded { max_iterations })
+}
+
+pub fn solve_pow_checked(nonce: &str, difficulty: u8) -> Result<u64, PowSolveError> {
+    solve_pow_bounded(
+        nonce,
+        difficulty,
+        MAX_CLIENT_POW_DIFFICULTY,
+        default_pow_max_iterations(difficulty.min(MAX_CLIENT_POW_DIFFICULTY)),
+        || false,
+    )
+}
+
+pub fn solve_pow(nonce: &str, difficulty: u8) -> u64 {
+    solve_pow_checked(nonce, difficulty).expect("pow challenge difficulty within client bounds")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -551,13 +606,41 @@ pub fn verify_challenge_payload(
 
 impl PowChallenge {
     pub fn solve(&self) -> ChallengePayload {
-        ChallengePayload {
+        self.solve_checked()
+            .expect("pow challenge difficulty within client bounds")
+    }
+
+    pub fn solve_checked(&self) -> Result<ChallengePayload, PowSolveError> {
+        self.solve_bounded(
+            MAX_CLIENT_POW_DIFFICULTY,
+            default_pow_max_iterations(self.difficulty.min(MAX_CLIENT_POW_DIFFICULTY)),
+            || false,
+        )
+    }
+
+    pub fn solve_bounded<F>(
+        &self,
+        max_difficulty: u8,
+        max_iterations: u64,
+        is_cancelled: F,
+    ) -> Result<ChallengePayload, PowSolveError>
+    where
+        F: FnMut() -> bool,
+    {
+        let solution = solve_pow_bounded(
+            &self.nonce,
+            self.difficulty,
+            max_difficulty,
+            max_iterations,
+            is_cancelled,
+        )?;
+        Ok(ChallengePayload {
             nonce: self.nonce.clone(),
             issued_at: self.issued_at,
             difficulty: self.difficulty,
             mac: self.mac.clone(),
-            solution: solve_pow(&self.nonce, self.difficulty),
-        }
+            solution,
+        })
     }
 }
 

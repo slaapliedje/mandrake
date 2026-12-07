@@ -1,14 +1,15 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mandrake_common::report::{
-    CHALLENGE_TTL_SECS, MAX_FILM_BYTES, MAX_SCREENSHOT_BYTES, PowChallenge, ReportSubmission,
-    base64_decode_bounded, hex_encode, sign_challenge, validate_film_bytes, validate_submission,
-    verify_challenge_payload,
+    CHALLENGE_TTL_SECS, ChallengePayload, MAX_FILM_BYTES, MAX_MAC_HEX_BYTES, MAX_NONCE_HEX_BYTES,
+    MAX_SCREENSHOT_BYTES, PowChallenge, ReportAttachments, ReportSubmission, base64_decode_bounded,
+    hex_encode, sign_challenge, validate_film_bytes, validate_screenshot_magic,
+    validate_submission, verify_challenge_payload,
 };
 use serde::Serialize;
 
@@ -16,7 +17,7 @@ use crate::config::ReportsConfig;
 use crate::decompress::{DecompressError, MAX_GZIP_RATIO, decompress_gzip_bounded};
 use crate::http::{
     ContentLengthError, HttpRequest, HttpResponse, ReadBodyError, ReadHeadError, parse_request,
-    read_body_within, read_head_within, write_response,
+    read_body_within, read_head_within, write_response, write_response_nonblocking,
 };
 use crate::limits::{ConnectionSemaphore, RateLimiter, SpentNonces, extract_client_ip};
 use crate::storage::{
@@ -29,7 +30,12 @@ use crate::sys::{
 const PATH_HEALTHZ: &str = "/api/v1/reports/healthz";
 const PATH_CHALLENGE: &str = "/api/v1/reports/challenge";
 const PATH_REPORTS: &str = "/api/v1/reports";
-const BUSY_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_SCREENSHOT_DIM: u32 = 16_384;
+const GZIP_MAGIC: &[u8; 2] = b"\x1f\x8b";
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub struct ServerHooks {
     pub disk_probe: Arc<dyn DiskSpaceProbe>,
@@ -188,6 +194,9 @@ pub fn run_blocking(config: ReportsConfig) -> io::Result<()> {
 }
 
 fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
+    let busy_bytes = HttpResponse::json(503, "Service Unavailable", br#"{"error":"server busy"}"#)
+        .with_header("Retry-After", "5")
+        .to_bytes();
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     for incoming in listener.incoming() {
         if state.shutdown.load(Ordering::Acquire) {
@@ -210,10 +219,7 @@ fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
         workers.retain(|h| !h.is_finished());
 
         let Some(guard) = state.semaphore.try_acquire() else {
-            let resp =
-                HttpResponse::json(503, "Service Unavailable", br#"{"error":"server busy"}"#)
-                    .with_header("Retry-After", "5");
-            write_response(&mut stream, &resp, BUSY_WRITE_TIMEOUT);
+            write_response_nonblocking(&mut stream, &busy_bytes);
             continue;
         };
 
@@ -443,8 +449,8 @@ fn handle_post_report(
         state.config.trust_cf_header,
     );
     {
-        let mut rl = state.rate_limiter.lock().unwrap();
-        if let Err(retry_after) = rl.check_and_record(client_ip, now_unix) {
+        let mut rl = lock_recover(&state.rate_limiter);
+        if let Err(retry_after) = rl.check_and_record_ip(client_ip, now_unix) {
             return finish(
                 HttpResponse::json(
                     429,
@@ -508,7 +514,7 @@ fn handle_post_report(
         raw_body
     };
 
-    let submission: ReportSubmission = match serde_json::from_slice(&json_bytes) {
+    let mut submission: ReportSubmission = match serde_json::from_slice(&json_bytes) {
         Ok(s) => s,
         Err(_) => {
             return finish(HttpResponse::json(
@@ -519,6 +525,60 @@ fn handle_post_report(
         }
     };
 
+    if state.config.pow_difficulty > 0 {
+        let Some(challenge) = &submission.challenge else {
+            return finish(HttpResponse::json(
+                403,
+                "Forbidden",
+                br#"{"error":"challenge required"}"#,
+            ));
+        };
+        if !has_valid_challenge_shape(challenge)
+            || verify_challenge_payload(
+                &state.ephemeral_secret,
+                challenge,
+                now_unix,
+                CHALLENGE_TTL_SECS,
+                state.config.pow_difficulty,
+            )
+            .is_err()
+        {
+            return finish(HttpResponse::json(
+                403,
+                "Forbidden",
+                br#"{"error":"invalid challenge"}"#,
+            ));
+        }
+        let expires_at = challenge.issued_at.saturating_add(CHALLENGE_TTL_SECS);
+        let fresh = lock_recover(&state.spent_nonces).check_and_mark(
+            &challenge.nonce,
+            now_unix,
+            expires_at,
+        );
+        if !fresh {
+            return finish(HttpResponse::json(
+                403,
+                "Forbidden",
+                br#"{"error":"challenge already used"}"#,
+            ));
+        }
+    }
+
+    {
+        let mut rl = lock_recover(&state.rate_limiter);
+        if let Err(retry_after) = rl.check_and_record_global(now_unix) {
+            return finish(
+                HttpResponse::json(
+                    429,
+                    "Too Many Requests",
+                    br#"{"error":"rate limit exceeded"}"#,
+                )
+                .with_header("Retry-After", retry_after.to_string()),
+            );
+        }
+    }
+
+    let raw_attachments = submission.attachments.take();
     if validate_submission(&submission).is_err() {
         return finish(HttpResponse::json(
             422,
@@ -527,7 +587,7 @@ fn handle_post_report(
         ));
     }
 
-    let attachments = match decode_attachments(&submission) {
+    let attachments = match validate_and_decode_attachments(raw_attachments.as_ref()) {
         Ok(a) => a,
         Err(AttachmentError::TooLarge) => {
             return finish(HttpResponse::json(
@@ -545,46 +605,8 @@ fn handle_post_report(
         }
     };
 
-    if state.config.pow_difficulty > 0 {
-        let Some(challenge) = &submission.challenge else {
-            return finish(HttpResponse::json(
-                403,
-                "Forbidden",
-                br#"{"error":"challenge required"}"#,
-            ));
-        };
-        if verify_challenge_payload(
-            &state.ephemeral_secret,
-            challenge,
-            now_unix,
-            CHALLENGE_TTL_SECS,
-            state.config.pow_difficulty,
-        )
-        .is_err()
-        {
-            return finish(HttpResponse::json(
-                403,
-                "Forbidden",
-                br#"{"error":"invalid challenge"}"#,
-            ));
-        }
-        let expires_at = challenge.issued_at.saturating_add(CHALLENGE_TTL_SECS);
-        let fresh = state.spent_nonces.lock().unwrap().check_and_mark(
-            &challenge.nonce,
-            now_unix,
-            expires_at,
-        );
-        if !fresh {
-            return finish(HttpResponse::json(
-                403,
-                "Forbidden",
-                br#"{"error":"challenge already used"}"#,
-            ));
-        }
-    }
-
     let outcome = {
-        let mut storage = state.storage.lock().unwrap();
+        let mut storage = lock_recover(&state.storage);
         storage.persist(&submission, &attachments, now_unix)
     };
 
@@ -626,13 +648,28 @@ fn handle_post_report(
     }
 }
 
+fn has_valid_challenge_shape(ch: &ChallengePayload) -> bool {
+    is_valid_hex_token(&ch.nonce, MAX_NONCE_HEX_BYTES)
+        && is_valid_hex_token(&ch.mac, MAX_MAC_HEX_BYTES)
+}
+
+fn is_valid_hex_token(s: &str, max_bytes: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_bytes
+        && s.len().is_multiple_of(2)
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum AttachmentError {
     TooLarge,
     Invalid,
 }
 
-fn decode_attachments(sub: &ReportSubmission) -> Result<DecodedAttachments, AttachmentError> {
-    let Some(att) = &sub.attachments else {
+fn validate_and_decode_attachments(
+    attachments: Option<&ReportAttachments>,
+) -> Result<DecodedAttachments, AttachmentError> {
+    let Some(att) = attachments else {
         return Ok(DecodedAttachments {
             film: None,
             screenshot: None,
@@ -640,12 +677,22 @@ fn decode_attachments(sub: &ReportSubmission) -> Result<DecodedAttachments, Atta
     };
 
     let film = if let Some(f) = &att.film {
+        if !matches!(f.game.as_str(), "myth2" | "tfl" | "myth3") {
+            return Err(AttachmentError::Invalid);
+        }
         let raw = match f.encoding.as_str() {
-            "base64" => base64_decode_bounded(&f.data, MAX_FILM_BYTES)
-                .map_err(|_| AttachmentError::Invalid)?,
+            "base64" => {
+                let decoded = base64_decode_bounded(&f.data, MAX_FILM_BYTES)
+                    .map_err(|_| AttachmentError::Invalid)?;
+                validate_film_bytes(&f.game, &decoded).map_err(|_| AttachmentError::Invalid)?;
+                decoded
+            }
             "gzip+base64" => {
                 let gz = base64_decode_bounded(&f.data, MAX_FILM_BYTES)
                     .map_err(|_| AttachmentError::Invalid)?;
+                if gz.len() < 18 || !gz.starts_with(GZIP_MAGIC) {
+                    return Err(AttachmentError::Invalid);
+                }
                 let inflated = decompress_gzip_bounded(&gz, MAX_FILM_BYTES, MAX_GZIP_RATIO)
                     .map_err(|e| match e {
                         DecompressError::TooLarge | DecompressError::RatioExceeded => {
@@ -667,8 +714,17 @@ fn decode_attachments(sub: &ReportSubmission) -> Result<DecodedAttachments, Atta
     };
 
     let screenshot = if let Some(s) = &att.screenshot {
+        if s.encoding != "base64"
+            || s.width == 0
+            || s.height == 0
+            || s.width > MAX_SCREENSHOT_DIM
+            || s.height > MAX_SCREENSHOT_DIM
+        {
+            return Err(AttachmentError::Invalid);
+        }
         let bytes = base64_decode_bounded(&s.data, MAX_SCREENSHOT_BYTES)
             .map_err(|_| AttachmentError::Invalid)?;
+        validate_screenshot_magic(&s.format, &bytes).map_err(|_| AttachmentError::Invalid)?;
         Some(DecodedScreenshot {
             format: s.format.clone(),
             width: s.width,
@@ -680,4 +736,236 @@ fn decode_attachments(sub: &ReportSubmission) -> Result<DecodedAttachments, Atta
     };
 
     Ok(DecodedAttachments { film, screenshot })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{Read as _, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
+
+    use mandrake_common::report::{
+        BuildInfo, EnvironmentInfo, FilmAttachment, ReportKind, ReportSurface, SCHEMA_VERSION,
+        ScreenshotAttachment, SessionTelemetry, base64_encode, compute_signature,
+    };
+
+    use super::*;
+
+    struct FixedDiskProbe(u64);
+
+    impl DiskSpaceProbe for FixedDiskProbe {
+        fn free_bytes(&self, _path: &Path) -> io::Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    struct FixedClock(u64);
+
+    impl Clock for FixedClock {
+        fn now_unix(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct NullLogSink;
+
+    impl LogSink for NullLogSink {
+        fn log_line(&self, _line: &str) {}
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mandrake-reports-server-{}-{id}-{tag}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn minimal_submission() -> ReportSubmission {
+        ReportSubmission {
+            schema_version: SCHEMA_VERSION,
+            challenge: None,
+            kind: ReportKind::Panic,
+            signature: compute_signature(
+                ReportKind::Panic,
+                Some("myth2"),
+                Some("src/test.rs:1:1"),
+                Some("poison recovery test"),
+            ),
+            build: BuildInfo {
+                version: "0.1.0".to_owned(),
+                commit: "abcdef123".to_owned(),
+                profile: "release".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                surface: ReportSurface::DesktopStandalone,
+            },
+            environment: EnvironmentInfo::default(),
+            session: SessionTelemetry {
+                game: Some("myth2".to_owned()),
+                ..SessionTelemetry::default()
+            },
+            failure: None,
+            user: None,
+            log_tail: None,
+            config_toml: None,
+            attachments: None,
+        }
+    }
+
+    #[test]
+    fn poisoned_mutexes_recover_cleanly_and_serve_requests() {
+        let dir = TempDir::new("poison");
+        let cfg = ReportsConfig {
+            listen: "127.0.0.1:0".to_owned(),
+            data_dir: dir.0.clone(),
+            pow_difficulty: 8,
+            min_free_bytes: 1,
+            ..ReportsConfig::default()
+        };
+        let server = ReportsServer::spawn_with_hooks(
+            cfg,
+            ServerHooks {
+                disk_probe: Arc::new(FixedDiskProbe(10 * 1024 * 1024)),
+                clock: Arc::new(FixedClock(1_796_474_101)),
+                log_sink: Arc::new(NullLogSink),
+            },
+        )
+        .unwrap();
+
+        let state = Arc::clone(&server.state);
+        let _ = thread::spawn({
+            let s = Arc::clone(&state);
+            move || {
+                let _g = s.rate_limiter.lock().unwrap();
+                panic!("poison rate_limiter");
+            }
+        })
+        .join();
+        let _ = thread::spawn({
+            let s = Arc::clone(&state);
+            move || {
+                let _g = s.spent_nonces.lock().unwrap();
+                panic!("poison spent_nonces");
+            }
+        })
+        .join();
+        let _ = thread::spawn({
+            let s = Arc::clone(&state);
+            move || {
+                let _g = s.storage.lock().unwrap();
+                panic!("poison storage");
+            }
+        })
+        .join();
+
+        assert!(state.rate_limiter.is_poisoned());
+        assert!(state.spent_nonces.is_poisoned());
+        assert!(state.storage.is_poisoned());
+
+        let addr = server.local_addr();
+        let ch_req = b"GET /api/v1/reports/challenge HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.write_all(ch_req).unwrap();
+        let mut raw_ch = Vec::new();
+        s1.read_to_end(&mut raw_ch).unwrap();
+        let split = raw_ch.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let challenge: PowChallenge = serde_json::from_slice(&raw_ch[split + 4..]).unwrap();
+
+        let mut sub = minimal_submission();
+        sub.challenge = Some(challenge.solve());
+        let body = serde_json::to_vec(&sub).unwrap();
+        let post_head = format!(
+            "POST /api/v1/reports HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(post_head.as_bytes()).unwrap();
+        s2.write_all(&body).unwrap();
+        let mut raw_post = Vec::new();
+        s2.read_to_end(&mut raw_post).unwrap();
+        let head = std::str::from_utf8(&raw_post[..raw_post.len().min(32)]).unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 201 Created"),
+            "unexpected response: {head:?}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn single_pass_attachment_validator_rejects_bad_dims_and_bad_game() {
+        let bad_dims = ReportAttachments {
+            film: None,
+            screenshot: Some(ScreenshotAttachment {
+                format: "png".to_owned(),
+                width: 0,
+                height: 720,
+                encoding: "base64".to_owned(),
+                data: base64_encode(b"\x89PNG\r\n\x1a\nvalid"),
+            }),
+        };
+        assert_eq!(
+            validate_and_decode_attachments(Some(&bad_dims)).unwrap_err(),
+            AttachmentError::Invalid
+        );
+
+        let bad_game = ReportAttachments {
+            film: Some(FilmAttachment {
+                game: "doom".to_owned(),
+                encoding: "base64".to_owned(),
+                data: base64_encode(b"fake"),
+            }),
+            screenshot: None,
+        };
+        assert_eq!(
+            validate_and_decode_attachments(Some(&bad_game)).unwrap_err(),
+            AttachmentError::Invalid
+        );
+    }
+
+    #[test]
+    fn challenge_shape_rejects_oversized_or_non_hex_tokens() {
+        let oversized = ChallengePayload {
+            nonce: "aa".repeat(MAX_NONCE_HEX_BYTES),
+            issued_at: 1,
+            difficulty: 16,
+            mac: "bb".repeat(32),
+            solution: 0,
+        };
+        assert!(!has_valid_challenge_shape(&oversized));
+
+        let non_hex = ChallengePayload {
+            nonce: "zz".repeat(16),
+            issued_at: 1,
+            difficulty: 16,
+            mac: "bb".repeat(32),
+            solution: 0,
+        };
+        assert!(!has_valid_challenge_shape(&non_hex));
+
+        let valid_shape = ChallengePayload {
+            nonce: "aa".repeat(16),
+            issued_at: 1,
+            difficulty: 16,
+            mac: "bb".repeat(32),
+            solution: 0,
+        };
+        assert!(has_valid_challenge_shape(&valid_shape));
+    }
 }

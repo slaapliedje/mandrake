@@ -57,6 +57,7 @@ impl BallisticApp {
 
             ui.menu_button("Edit", |ui| {
                 let active_mesh = self.active_mesh_tab_info();
+                let active_tag = self.active_tag_editor_tab_info();
                 let (can_undo, undo_lbl, can_redo, redo_lbl, can_del) = match active_mesh {
                     Some((key, false)) => self.mesh_sessions.get(&key).map_or(
                         (false, None, false, None, false),
@@ -70,7 +71,15 @@ impl BallisticApp {
                             )
                         },
                     ),
-                    _ => (false, None, false, None, false),
+                    _ => match active_tag {
+                        Some((key, false)) => self
+                            .tag_editors
+                            .get(&key)
+                            .map_or((false, None, false, None, false), |e| {
+                                (e.can_undo(), None, e.can_redo(), None, false)
+                            }),
+                        _ => (false, None, false, None, false),
+                    },
                 };
                 let undo_btn = match undo_lbl {
                     Some(l) => format!("Undo {l}  (Ctrl+Z)"),
@@ -86,11 +95,13 @@ impl BallisticApp {
                 {
                     ui.close();
                     if let Some((key, false)) = active_mesh {
-                        let mut acts = Vec::new();
-                        if let Some(s) = self.mesh_sessions.get_mut(&key) {
-                            s.run_undo(&mut acts);
-                        }
-                        self.process_mesh_actions(&ctx, key, acts);
+                        self.undo_mesh(&ctx, key);
+                    } else if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.tag_editors.get_mut(&tag_key)
+                        && editor.undo()
+                    {
+                        self.status_message = format!("Undid edit to {tag_key}");
+                        ctx.request_repaint();
                     }
                 }
                 if ui
@@ -99,11 +110,13 @@ impl BallisticApp {
                 {
                     ui.close();
                     if let Some((key, false)) = active_mesh {
-                        let mut acts = Vec::new();
-                        if let Some(s) = self.mesh_sessions.get_mut(&key) {
-                            s.run_redo(&mut acts);
-                        }
-                        self.process_mesh_actions(&ctx, key, acts);
+                        self.redo_mesh(&ctx, key);
+                    } else if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.tag_editors.get_mut(&tag_key)
+                        && editor.redo()
+                    {
+                        self.status_message = format!("Redid edit to {tag_key}");
+                        ctx.request_repaint();
                     }
                 }
                 ui.separator();
@@ -230,6 +243,24 @@ impl BallisticApp {
                         if let Some(session) = self.mesh_sessions.get_mut(&key) {
                             session.open_map_actions_popout();
                         }
+                    }
+                }
+                if ui
+                    .add_enabled(is_mesh_active, egui::Button::new("Bake Lightmap..."))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((key, _)) = active_mesh {
+                        self.open_bake_lightmap_modal(key);
+                    }
+                }
+                if ui
+                    .add_enabled(is_mesh_active, egui::Button::new("Validate Map..."))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((key, _)) = active_mesh {
+                        self.open_problems_drawer(key);
                     }
                 }
                 ui.separator();
@@ -417,6 +448,23 @@ impl BallisticApp {
                         } else {
                             MeshBottomDrawer::None
                         };
+                    }
+                }
+                let mut problems_open = active_mesh
+                    .and_then(|(key, _)| self.mesh_sessions.get(&key))
+                    .is_some_and(|s| s.bottom_drawer == MeshBottomDrawer::Problems);
+                if ui
+                    .add_enabled(
+                        is_mesh_active,
+                        egui::Checkbox::new(&mut problems_open, "Show Problems Drawer"),
+                    )
+                    .changed()
+                    && let Some((key, _)) = active_mesh
+                {
+                    if problems_open {
+                        self.open_problems_drawer(key);
+                    } else if let Some(session) = self.mesh_sessions.get_mut(&key) {
+                        session.bottom_drawer = MeshBottomDrawer::None;
                     }
                 }
             });

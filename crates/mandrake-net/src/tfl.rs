@@ -11,6 +11,22 @@ pub const NO_PLUGIN: u32 = u32::MAX;
 pub type DataChecksums = [u32; 2];
 const NOBODY: u8 = 0xff;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TflWireMode {
+    #[default]
+    Mandrake,
+    Stock15,
+}
+
+impl TflWireMode {
+    pub const fn version_word(self) -> u32 {
+        match self {
+            Self::Mandrake => TFL_GAMEPLAY_VERSION,
+            Self::Stock15 => 0,
+        }
+    }
+}
+
 pub fn description(
     parameters: &GameParameters,
     checksums: DataChecksums,
@@ -18,10 +34,28 @@ pub fn description(
     map_name: &[u8],
     password: bool,
 ) -> GameDescription {
+    description_with_mode(
+        parameters,
+        checksums,
+        game_name,
+        map_name,
+        password,
+        TflWireMode::Mandrake,
+    )
+}
+
+pub fn description_with_mode(
+    parameters: &GameParameters,
+    checksums: DataChecksums,
+    game_name: &[u8],
+    map_name: &[u8],
+    password: bool,
+    wire_mode: TflWireMode,
+) -> GameDescription {
     let mut parameters = parameters.clone();
     parameters.flags = 0;
     parameters.build = 0;
-    parameters.version = TFL_GAMEPLAY_VERSION;
+    parameters.version = wire_mode.version_word();
     parameters.field_28 = 0;
     parameters.plugin_count = 0;
     GameDescription {

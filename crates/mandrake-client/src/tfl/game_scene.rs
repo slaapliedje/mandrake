@@ -107,6 +107,9 @@ pub(super) struct GameView {
     pub(super) film_ui: Option<tfl_input::FilmInterface>,
     pub(super) film_mouse: Mouse,
     pub(super) film_time: u64,
+    pub(super) replay_theater:
+        Option<crate::replay_hud::ReplayTheater<mandrake_tfl_sim::TflSimCheckpoint>>,
+    pub(super) replay_tracker: super::replay_theater::TflReplayTracker,
 }
 
 pub(super) const RESTORE_FRAME_BUDGET: Duration = Duration::from_millis(100);
@@ -161,6 +164,7 @@ pub(super) struct HudGpu {
     pub(super) fps: crate::hud::FpsOverlay,
     pub(super) minimap: crate::minimap::MinimapImages,
     pub(super) minimap_revision: Option<u64>,
+    pub(super) replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
 }
 
 pub(super) fn sound_log_enabled() -> bool {
@@ -595,7 +599,15 @@ impl GameView {
             false,
             &[],
         );
-        Self {
+        let replay_theater = if mode == 0 {
+            replay
+                .as_ref()
+                .and_then(TflReplay::sim)
+                .map(|sim| super::replay_theater::new_tfl_replay_theater(&map, sim))
+        } else {
+            None
+        };
+        let mut view = Self {
             map,
             smooth: view.smoothing,
             sound_rules: view.sound_rules,
@@ -608,6 +620,8 @@ impl GameView {
             film_ui: None,
             film_mouse: Mouse::default(),
             film_time: 0,
+            replay_theater,
+            replay_tracker: super::replay_theater::TflReplayTracker::default(),
             camera_before: camera.current_state(),
             render_camera: camera.clone(),
             motion: MotionClock::default(),
@@ -638,7 +652,9 @@ impl GameView {
             hud,
             hud_gpu: None,
             world: 0,
-        }
+        };
+        view.reseed_tfl_alive_monsters();
+        view
     }
 
     pub(super) fn camera_frame(&self) -> mandrake_view::model_surfaces::WorldFrame {
@@ -734,6 +750,7 @@ impl TflApp {
         let held = !matches!(self.load, LoadFlow::Idle);
         if let Some(game) = self.game.as_mut() {
             self.last_tick = catch_up_from(self.last_tick, now);
+            let was_seeking = !held && game.is_replay_seeking();
             while !held && now.duration_since(self.last_tick) >= TICK {
                 if game.live.is_some()
                     && let Some(sim) = game.replay.as_mut().and_then(TflReplay::sim_mut)
@@ -917,14 +934,23 @@ impl TflApp {
                         r.set_overhead_map_state(hud.map_state());
                     }
                     let mut stepped = 0;
-                    let paused = game.paused || game.quit.is_some();
-                    for _ in 0..game.speed.advance(1, paused) {
-                        if !steps_on(Some(r), game.film_end) || !r.step() {
-                            break;
+                    if !was_seeking && !game.is_replay_seeking() {
+                        let paused = game.paused || game.quit.is_some();
+                        let steps = game.speed.advance(1, paused);
+                        for _ in 0..steps {
+                            let ok = game
+                                .replay
+                                .as_mut()
+                                .is_some_and(|r| steps_on(Some(r), game.film_end) && r.step());
+                            if !ok {
+                                break;
+                            }
+                            game.record_tfl_kills();
+                            game.maybe_capture_tfl_checkpoint();
+                            stepped += 1;
                         }
-                        stepped += 1;
+                        track(game);
                     }
-                    track(game);
                     if let (Some(film), Some(sim)) = (
                         game.film_ui.as_mut(),
                         game.replay.as_ref().and_then(TflReplay::sim),
@@ -938,38 +964,41 @@ impl TflApp {
                             );
                         }
                     }
-                    let Some(r) = game.replay.as_mut() else {
-                        continue;
-                    };
-                    let sound = game.film_sound.get_or_insert_with(|| {
-                        let sources = r
-                            .sim()
-                            .map(|s| s.sound_sources().to_vec())
-                            .unwrap_or_default();
-                        let link = self.audio.clone().filter(|_| !self.args.mute);
-                        let flags = crate::app::sound::sound_preference_flags(&self.args.archive);
-                        let sound = tfl_sound::TflLevelSound::open_with_config(
+                    if !was_seeking && !game.is_replay_seeking() {
+                        let Some(r) = game.replay.as_mut() else {
+                            continue;
+                        };
+                        let sound = game.film_sound.get_or_insert_with(|| {
+                            let sources = r
+                                .sim()
+                                .map(|s| s.sound_sources().to_vec())
+                                .unwrap_or_default();
+                            let link = self.audio.clone().filter(|_| !self.args.mute);
+                            let flags =
+                                crate::app::sound::sound_preference_flags(&self.args.archive);
+                            let sound = tfl_sound::TflLevelSound::open_with_config(
+                                &game.map,
+                                &sources,
+                                link,
+                                flags,
+                                game.sound_rules,
+                                self.args.sound_3d_enabled(),
+                                self.args.reverb_mode(),
+                            );
+                            println!("TFL film: sound: {}", sound.summary());
+                            sound
+                        });
+                        play_sounds(
+                            sound,
                             &game.map,
-                            &sources,
-                            link,
-                            flags,
-                            game.sound_rules,
-                            self.args.sound_3d_enabled(),
-                            self.args.reverb_mode(),
+                            game.scene.as_mut(),
+                            &mut game.replay,
+                            &game.observer,
+                            stepped,
+                            Vec::new(),
+                            game.hud.as_mut(),
                         );
-                        println!("TFL film: sound: {}", sound.summary());
-                        sound
-                    });
-                    play_sounds(
-                        sound,
-                        &game.map,
-                        game.scene.as_mut(),
-                        &mut game.replay,
-                        &game.observer,
-                        stepped,
-                        Vec::new(),
-                        game.hud.as_mut(),
-                    );
+                    }
                 }
                 if let (Some((tick, objects)), Some(r)) = (before, game.replay.as_mut())
                     && r.tick() != tick
@@ -1010,9 +1039,17 @@ impl TflApp {
                     self.exit = true;
                 }
             }
+            let frame_now = if !held && game.is_replay_seeking() {
+                game.step_replay_seek_budgeted();
+                let after = Instant::now();
+                self.last_tick = after;
+                after
+            } else {
+                now
+            };
             game.place_camera();
             game.begin_frame(
-                now.duration_since(self.last_tick),
+                frame_now.duration_since(self.last_tick),
                 self.started.elapsed().as_millis() as u32,
             );
         }
@@ -1298,6 +1335,7 @@ impl TflApp {
                     hud.set_held_keys(&self.controls, &self.keys, self.caps_lock_key.is_down());
                     hud.update_speed_popup(game.speed.polls());
                 }
+                game.sync_replay_theater_for_render();
                 draw_hud(
                     &gpu,
                     game,
@@ -1392,6 +1430,7 @@ pub(super) fn draw_hud(
         fps,
         minimap,
         minimap_revision,
+        replay_hud_renderer,
     } = game.hud_gpu.get_or_insert_with(|| HudGpu {
         overlay: OverlayRenderer::new(gpu.device, gpu.interface_format),
         images: Vec::new(),
@@ -1400,6 +1439,7 @@ pub(super) fn draw_hud(
         fps: crate::hud::FpsOverlay::default(),
         minimap: Default::default(),
         minimap_revision: None,
+        replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
     });
     let fps_frame = hud.view_frame(logical);
     let mut fps_buf = [0u8; 32];
@@ -1429,6 +1469,12 @@ pub(super) fn draw_hud(
     } else {
         Vec::new()
     };
+    let replay_theater = game
+        .live
+        .is_none()
+        .then(|| game.replay_theater.as_ref().filter(|t| t.state.visible))
+        .flatten();
+    let replay_prompt_tags = replay_theater.and_then(|_| hud.prompt_tags());
     let layers = hud.layers(logical, now);
     lap(parts, Part::HudLayers);
     images.resize_with(layers.len().max(images.len()), Default::default);
@@ -1451,6 +1497,28 @@ pub(super) fn draw_hud(
         [x0, y0, x1 - x0, y1 - y0]
     });
     let map_count = map_draws.len();
+    if let Some(theater) = replay_theater {
+        let (font, locale) = replay_prompt_tags
+            .as_ref()
+            .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+        replay_hud_renderer.update(
+            overlay,
+            gpu.device,
+            gpu.queue,
+            logical.0,
+            logical.1,
+            &theater.state,
+            &theater.stats,
+            &theater.kill_feed,
+            font,
+            locale,
+        );
+    }
+    let replay_draws = replay_theater
+        .map(|theater| {
+            replay_hud_renderer.draws(logical.0, logical.1, &theater.state, &theater.stats)
+        })
+        .unwrap_or_default();
     let draws: Vec<_> = map_draws
         .into_iter()
         .chain(images.iter().zip(&layers).filter_map(|(slot, l)| {
@@ -1458,6 +1526,7 @@ pub(super) fn draw_hud(
             Some(OverlayDraw::at(l.layer, image, l.x, l.y, l.alpha))
         }))
         .chain(fps.draw())
+        .chain(replay_draws)
         .collect();
     if !ui.is_scaled() {
         overlay.encode(gpu.device, gpu.queue, encoder, target, size, &draws);
@@ -1566,10 +1635,15 @@ impl FrameScene for TflApp {
                 live.game.tick()
             );
         }
+        let mut replay_hud_moved_consumed = false;
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = Some((position.x.floor() as i32, position.y.floor() as i32));
-                self.bar_moved();
+                if self.replay_hud_moved() {
+                    replay_hud_moved_consumed = true;
+                } else {
+                    self.bar_moved();
+                }
             }
             WindowEvent::CursorLeft { .. } => self.mouse = None,
             WindowEvent::Focused(false) => self.mouse = None,
@@ -1665,8 +1739,27 @@ impl FrameScene for TflApp {
                 if let Some(game) = self.game.as_mut() {
                     game.observer.stop();
                     game.volume_adjust.reset();
+                    if let Some(theater) = game.replay_theater.as_mut() {
+                        theater.state.on_pointer_up();
+                    }
                 }
             }
+            WindowEvent::CursorMoved { .. } if replay_hud_moved_consumed => {}
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.replay_hud_click() => {}
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if self.replay_hud_release() => {}
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if self.replay_hud_contains_cursor() => {}
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,

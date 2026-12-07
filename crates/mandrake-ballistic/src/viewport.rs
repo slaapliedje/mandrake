@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use egui::{Color32, CornerRadius, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use mandrake_tag::TagArchive;
-use mandrake_tag::m3::{M3EditableMesh, M3MeshTag};
+use mandrake_tag::m3::{M3EditableMesh, M3MeshTag, TxstTag};
+use mandrake_view::landscape::PixelRect;
 
 use crate::camera::{CameraMoveInput, EditorCamera, world_to_cell_coords};
 use crate::catalog::TagKey;
@@ -407,12 +408,73 @@ impl MeshViewport {
                     false
                 }
             }
+            b"txst" => {
+                if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_mut())
+                    && scene.mesh().header.terrain_txst == Some(key.id)
+                    && let Ok(txst) = TxstTag::from_bytes(bytes)
+                {
+                    scene.sync_terrain_txst(&state.device, &state.queue, &txst)
+                } else {
+                    false
+                }
+            }
+            b"unit" | b"mons" | b"scen" | b"proj" | b"lpgr" => {
+                if let Ok(archive) = archive_fn() {
+                    self.ensure_ballistic_helper(game_dir);
+                    let helper = self
+                        .cached_helper
+                        .as_ref()
+                        .and_then(|(_, arch)| arch.as_ref());
+                    if let (Some(state), Some(scene)) =
+                        (self.wgpu_state.as_ref(), self.scene.as_mut())
+                    {
+                        scene.refresh_markers(&state.device, &state.queue, &archive, helper);
+                        self.last_overlay_signature = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if synced {
             self.viewport_dirty = true;
         }
         synced
+    }
+
+    pub fn write_landscape_region(&mut self, rect: PixelRect, rgba: &[u8]) -> bool {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_ref())
+            && scene.write_landscape_region(&state.queue, rect, rgba)
+        {
+            self.viewport_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn replace_landscape_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_mut()) {
+            scene.replace_landscape_rgba(&state.device, &state.queue, width, height, rgba);
+            self.viewport_dirty = true;
+        }
+    }
+
+    pub fn set_custom_lightmap(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_mut()) {
+            scene.set_custom_lightmap(&state.device, &state.queue, width, height, rgba);
+            self.viewport_dirty = true;
+        }
+    }
+
+    pub fn restore_glli_lightmap(&mut self) {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_mut()) {
+            scene.restore_glli_lightmap(&state.device, &state.queue);
+            self.viewport_dirty = true;
+        }
     }
 
     pub fn update_editor_overlays(

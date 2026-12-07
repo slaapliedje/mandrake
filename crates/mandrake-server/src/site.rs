@@ -282,11 +282,45 @@ pub fn game_list(config: &SiteConfig) -> String {
     format!("[{}]\n", rows.join(","))
 }
 
+fn is_valid_tfl_plugin(path: &Path) -> bool {
+    let has_gor_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gor"));
+    if !has_gor_ext {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(Some((header, file_len))) = mandrake_tag::tfl::gor::read_gor_header(&mut f) else {
+        return false;
+    };
+    if !header.is_valid_external_plugin(file_len) {
+        return false;
+    }
+    let Ok(Some((header, tags))) = mandrake_tag::tfl::gor::read_gor_directory(&mut f) else {
+        return false;
+    };
+    header.holds_its_data(&tags)
+}
+
 pub fn tfl_list(config: &SiteConfig) -> String {
     let mut rows = Vec::new();
     if let Some(t) = &config.tfl_dir {
         let tags = t.join("tags");
         push_list_rows(&mut rows, "tags", &tags);
+        let plugins_dir = tags.join("plugins");
+        for (name, meta) in files_of(&plugins_dir).unwrap_or_default() {
+            if is_valid_tfl_plugin(&plugins_dir.join(&name)) {
+                rows.push(format!(
+                    "{{\"path\":{},\"size\":{},\"version\":{}}}",
+                    json_string(&format!("tags/plugins/{name}")),
+                    meta.len(),
+                    json_string(&version(&meta))
+                ));
+            }
+        }
         let mut groups: Vec<String> = fs::read_dir(tags.join("Local"))
             .map(|d| {
                 d.filter_map(|e| e.ok())
@@ -541,6 +575,16 @@ pub fn answer_range(
         ["game", "tfl", "tags", name] if config.tfl_dir.is_some() => {
             let dir = config.tfl_dir.as_ref()?.join("tags");
             Some(segment(name).map_or_else(not_found, |n| game_file(&dir, &n)))
+        }
+        ["game", "tfl", "tags", "plugins", name] if config.tfl_dir.is_some() => {
+            let dir = config.tfl_dir.as_ref()?.join("tags").join("plugins");
+            Some(segment(name).map_or_else(not_found, |n| {
+                if is_valid_tfl_plugin(&dir.join(&n)) {
+                    game_file(&dir, &n)
+                } else {
+                    not_found()
+                }
+            }))
         }
         ["game", "tfl", "tags", "Local", group, name] if config.tfl_dir.is_some() => {
             let dir = config.tfl_dir.as_ref()?.join("tags").join("Local");
@@ -970,6 +1014,90 @@ mod tests {
         assert_eq!(offered_plugin(&c, 0x5566_7788), Some(p.clone()));
         fs::remove_file(&p).unwrap();
         assert_eq!(offered_plugin(&c, 0x5566_7788), None);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    fn synthetic_tfl_gor(name: &str, tags: &[(&[u8; 4], &[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = vec![0u8; mandrake_tag::tfl::gor::GorHeader::DATA_START as usize];
+        let mut dir = Vec::new();
+        for (group, id, data) in tags {
+            let mut e = [0u8; mandrake_tag::tfl::gor::GorTagHeader::SIZE];
+            e[..4].copy_from_slice(&id[..]);
+            e[0x20..0x24].copy_from_slice(&group[..]);
+            e[0x24..0x28].copy_from_slice(&id[..]);
+            e[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+            e[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+            e[0x34..0x38].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            e[0x3c..0x40].copy_from_slice(b"myth");
+            out.extend_from_slice(data);
+            dir.extend_from_slice(&e);
+        }
+        let dir_off = out.len() as u32;
+        out[0..2].copy_from_slice(&1u16.to_be_bytes());
+        out[2..4].copy_from_slice(&1u16.to_be_bytes());
+        let nb = name.as_bytes();
+        let n = nb.len().min(31);
+        out[4..4 + n].copy_from_slice(&nb[..n]);
+        out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+        out[0x2c..0x2e].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+        out[0x2e..0x30].copy_from_slice(&64u16.to_be_bytes());
+        out.extend_from_slice(&dir);
+        out
+    }
+
+    #[test]
+    fn the_site_lists_and_serves_valid_tfl_plugins_safely() {
+        let (mut c, base) = site("tfl-plugins");
+        let tfl = base.join("tfl");
+        let plugins_dir = tfl.join("tags/plugins");
+        fs::create_dir_all(plugins_dir.join("nested")).unwrap();
+        let valid = synthetic_tfl_gor("Custom Pack", &[(b"mesh", b"cust", b"payload")]);
+        fs::write(plugins_dir.join("Custom Pack.gor"), &valid).unwrap();
+        fs::write(plugins_dir.join("UPPER.GOR"), &valid).unwrap();
+        fs::write(plugins_dir.join(".hidden.gor"), &valid).unwrap();
+        fs::write(plugins_dir.join("not_a_gor.gor"), b"garbage").unwrap();
+        fs::write(plugins_dir.join("no_ext"), &valid).unwrap();
+        fs::write(plugins_dir.join("partial.gor.part"), &valid).unwrap();
+        fs::write(tfl.join("tags/secret.gor"), &valid).unwrap();
+        c.tfl_dir = Some(tfl);
+
+        let Reply::Bytes { body, .. } = answer(&c, "/game/tfl/list", None, None).unwrap() else {
+            panic!("expected list bytes");
+        };
+        let list = String::from_utf8_lossy(&body);
+        assert!(list.contains("\"tags/plugins/Custom Pack.gor\""), "{list}");
+        assert!(list.contains("\"tags/plugins/UPPER.GOR\""), "{list}");
+        assert!(!list.contains(".hidden.gor"), "{list}");
+        assert!(!list.contains("not_a_gor.gor"), "{list}");
+        assert!(!list.contains("no_ext"), "{list}");
+        assert!(!list.contains("partial.gor.part"), "{list}");
+
+        let ok = answer(&c, "/game/tfl/tags/plugins/Custom%20Pack.gor", None, None).unwrap();
+        assert_eq!(ok.status(), "200");
+        assert!(text(&ok).contains("Cache-Control: no-store"));
+        assert!(
+            matches!(&ok, Reply::File { path, .. } if path.ends_with("tags/plugins/Custom Pack.gor"))
+        );
+
+        let upper = answer(&c, "/game/tfl/tags/plugins/UPPER.GOR", None, None).unwrap();
+        assert_eq!(upper.status(), "200");
+
+        for bad in [
+            "/game/tfl/tags/plugins/..%2Fsecret.gor",
+            "/game/tfl/tags/plugins/../secret.gor",
+            "/game/tfl/tags/plugins/%2e%2e",
+            "/game/tfl/tags/plugins/.hidden.gor",
+            "/game/tfl/tags/plugins/not_a_gor.gor",
+            "/game/tfl/tags/plugins/no_ext",
+            "/game/tfl/tags/plugins/partial.gor.part",
+            "/game/tfl/tags/plugins/nested",
+        ] {
+            assert_eq!(
+                answer(&c, bad, None, None).unwrap().status(),
+                "404",
+                "{bad}"
+            );
+        }
         fs::remove_dir_all(base).unwrap();
     }
 }

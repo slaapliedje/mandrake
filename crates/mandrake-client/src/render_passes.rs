@@ -92,8 +92,8 @@ pub(crate) struct WorldTargets<'v> {
 
 pub(crate) use mandrake_sprites::frame::finish_sprites_into;
 pub(crate) use mandrake_sprites::rules::PassRule;
-
 pub(crate) type ModelDraw<'r> = (&'r wgpu::BindGroup, &'r ModelMesh);
+pub(crate) type ModelBoundSphere = ([f32; 3], f32);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PassSkips {
@@ -121,6 +121,11 @@ pub(crate) struct WorldDraws<'r> {
     pub(crate) water: Option<&'r mandrake_render::water::WaterShading>,
     pub(crate) fire: Option<&'r mandrake_render::fire::FireShading>,
     pub(crate) device: Option<&'r wgpu::Device>,
+    pub(crate) queue: Option<&'r wgpu::Queue>,
+    pub(crate) point_shadow_atlas: Option<&'r mandrake_render::PointLightShadowAtlas>,
+    pub(crate) point_shadows: Option<&'r mandrake_render::SelectedPointShadows>,
+    pub(crate) shadow_models: &'r [ModelDraw<'r>],
+    pub(crate) shadow_model_bounds: Option<&'r [ModelBoundSphere]>,
     pub(crate) opaque_models: &'r [ModelDraw<'r>],
     pub(crate) translucent: &'r TranslucentBatch,
     pub(crate) translucent_draws: &'r [ModelDraw<'r>],
@@ -174,6 +179,28 @@ pub(crate) fn encode_world(
     };
     let scene = &draws.terrain_renderer.uniform_bind_group;
     let rule = passes.order(draws.water.is_some());
+    if let (Some(atlas), Some(queue)) = (draws.point_shadow_atlas, draws.queue) {
+        if let Some(selected) = draws.point_shadows.filter(|s| !s.is_empty()) {
+            atlas.render_myth2_tfl_with_bounds(
+                draws.device,
+                queue,
+                encoder,
+                selected,
+                draws.terrain_mesh,
+                draws.shadow_models,
+                draws.shadow_model_bounds,
+                draws.billboard_renderer,
+                draws.atlases.atlas,
+                draws.atlases.team,
+                TEAM_CACHE_FLAG,
+                draws.billboard_buf,
+                draws.billboards,
+                0..draws.billboards.len() as u32,
+            );
+        } else {
+            atlas.upload_disabled(queue);
+        }
+    }
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Scene Pass"),
@@ -891,6 +918,28 @@ pub(crate) struct WorldLook<'a> {
     pub(crate) fog: Option<(&'a MapFog, f32)>,
     pub(crate) lighting: Option<SceneLighting<'a>>,
     pub(crate) fire_lights: &'a [mandrake_render::PointLight],
+    pub(crate) point_shadows_enabled: bool,
+}
+
+pub(crate) fn select_world_point_shadows(
+    uniforms: &SceneUniforms,
+    camera_target: [f32; 3],
+    enabled: bool,
+    ground_height_fn: impl Fn(f32, f32) -> f32,
+) -> mandrake_render::SelectedPointShadows {
+    if !enabled {
+        return mandrake_render::SelectedPointShadows::empty();
+    }
+    let active = (uniforms.light_params[0] as usize).min(mandrake_render::MAX_LIGHTS);
+    if active == 0 {
+        return mandrake_render::SelectedPointShadows::empty();
+    }
+    mandrake_render::select_shadowed_lights(
+        &uniforms.lights[..active],
+        camera_target,
+        mandrake_render::MAX_SHADOWED_POINT_LIGHTS,
+        ground_height_fn,
+    )
 }
 
 pub(crate) fn world_uniforms(
@@ -1008,6 +1057,87 @@ mod team_cache_tests {
                 ((true, 1), 5..6),
                 ((false, 0), 6..7),
             ]
+        );
+    }
+
+    #[test]
+    fn point_shadows_toggle_and_light_index_alignment() {
+        let camera = mandrake_view::camera::Camera::new([10.0, 0.0, 10.0], 15.0, 0.0, 0.7);
+        let torch = mandrake_render::PointLight {
+            pos: [11.0, 0.1, 10.0, 10.0],
+            color: [1.0, 0.65, 0.2, 1.35],
+        };
+        let fire_bounce = mandrake_render::PointLight {
+            pos: [15.0, 0.2, 10.0, 8.0],
+            color: [1.0, 0.5, 0.15, 1.8],
+        };
+
+        let look_off = WorldLook {
+            filtering: WorldFiltering::Myth2 {
+                sampling: Sampling::Software,
+                sprite_filter: None,
+            },
+            fog: None,
+            lighting: Some(SceneLighting {
+                ambient_tint: [0.3, 0.35, 0.45],
+                enabled: true,
+                lights: &[torch],
+            }),
+            fire_lights: &[fire_bounce],
+            point_shadows_enabled: false,
+        };
+        let u_off = world_uniforms(&camera, (1024, 768), &look_off);
+        let sel_off = select_world_point_shadows(&u_off, camera.target, false, |_, _| 0.0);
+        assert!(sel_off.is_empty());
+        assert_eq!(sel_off.uniforms.meta[0], 0);
+
+        let look_merged = WorldLook {
+            point_shadows_enabled: true,
+            ..look_off
+        };
+        let u_merged = world_uniforms(&camera, (1024, 768), &look_merged);
+        assert_eq!(u_merged.light_params[0], 2);
+        let sel_merged = select_world_point_shadows(&u_merged, camera.target, true, |_, _| 0.0);
+        assert_eq!(sel_merged.count, 2);
+        assert_eq!(sel_merged.uniforms.meta[0], 2);
+        let slot0 = sel_merged.uniforms.slot_for_light(0).unwrap();
+        let slot1 = sel_merged.uniforms.slot_for_light(1).unwrap();
+        assert_ne!(slot0, slot1);
+        assert!((sel_merged.selected[slot0].origin[0] - torch.pos[0]).abs() < 1e-5);
+        assert!((sel_merged.selected[slot1].origin[0] - fire_bounce.pos[0]).abs() < 1e-5);
+        assert!(
+            (sel_merged.selected[slot0].origin[1]
+                - mandrake_render::point_shadow::POINT_SHADOW_GROUND_LIFT)
+                .abs()
+                < 1e-5
+        );
+
+        let look_day_fire = WorldLook {
+            filtering: WorldFiltering::Myth2 {
+                sampling: Sampling::Software,
+                sprite_filter: None,
+            },
+            fog: None,
+            lighting: Some(SceneLighting {
+                ambient_tint: [1.0, 1.0, 1.0],
+                enabled: false,
+                lights: &[],
+            }),
+            fire_lights: &[fire_bounce],
+            point_shadows_enabled: true,
+        };
+        let u_day_fire = world_uniforms(&camera, (1024, 768), &look_day_fire);
+        assert_eq!(u_day_fire.ambient_tint[3], 0.0);
+        assert_eq!(u_day_fire.light_params[0], 1);
+        assert_eq!(u_day_fire.light_params[1], 1);
+        let sel_day = select_world_point_shadows(&u_day_fire, camera.target, true, |_, _| 1.0);
+        assert_eq!(sel_day.count, 1);
+        assert_eq!(sel_day.uniforms.slot_for_light(0), Some(0));
+        assert!(
+            (sel_day.selected[0].origin[1]
+                - (1.0 + mandrake_render::point_shadow::POINT_SHADOW_GROUND_LIFT))
+                .abs()
+                < 1e-5
         );
     }
 }

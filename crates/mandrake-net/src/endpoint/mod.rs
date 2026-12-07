@@ -1,7 +1,7 @@
 mod host;
 mod joiner;
 
-pub use host::{Host, HostEvent, HostOptions, JOIN_REQUEST_TIMEOUT_MS};
+pub use host::{Host, HostEvent, HostMode, HostOptions, JOIN_REQUEST_TIMEOUT_MS};
 pub use joiner::{Event, Joiner};
 
 use std::collections::BTreeMap;
@@ -46,10 +46,27 @@ impl Endpoint {
         request: JoinRequest,
         now_ms: u64,
     ) -> io::Result<Endpoint> {
-        let mut connection = Connection::connect(host, CONNECT_TIMEOUT)?;
+        Endpoint::join_with_greeting(kind, host, request, now_ms, true)
+    }
+
+    pub fn join_with_greeting(
+        kind: GameKind,
+        host: SocketAddr,
+        request: JoinRequest,
+        now_ms: u64,
+        use_greeting: bool,
+    ) -> io::Result<Endpoint> {
+        let mut connection =
+            Connection::connect_with_greeting(host, CONNECT_TIMEOUT, use_greeting)?;
         let notify = Arc::new(Notify::default());
         connection.set_notify(notify.clone());
-        let joiner = Box::new(Joiner::new_as(kind, request, connection.udp_port(), now_ms));
+        let joiner = Box::new(Joiner::new_with_greeting(
+            kind,
+            request,
+            connection.udp_port(),
+            now_ms,
+            use_greeting,
+        ));
         let mut e = Endpoint {
             role: Role::Join {
                 connection,
@@ -59,6 +76,18 @@ impl Endpoint {
             notify,
         };
         e.flush();
+        Ok(e)
+    }
+
+    pub fn join_metaserver(
+        host: SocketAddr,
+        request: JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+        now_ms: u64,
+    ) -> io::Result<Endpoint> {
+        let mut e = Endpoint::join_with_greeting(GameKind::Myth2, host, request, now_ms, false)?;
+        e.joiner_mut()
+            .set_expected_foundation_checksum(expected_foundation_checksum);
         Ok(e)
     }
 
@@ -87,16 +116,40 @@ impl Endpoint {
     }
 
     pub fn host(port: u16, options: HostOptions, now_ms: u64) -> io::Result<Endpoint> {
-        Endpoint::host_at(
+        Endpoint::host_with_mode(port, options, HostMode::LAN, now_ms)
+    }
+
+    pub fn host_with_mode(
+        port: u16,
+        options: HostOptions,
+        mode: HostMode,
+        now_ms: u64,
+    ) -> io::Result<Endpoint> {
+        Endpoint::host_at_with_mode(
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
             options,
+            mode,
             now_ms,
         )
     }
 
     pub fn host_at(addr: SocketAddr, options: HostOptions, now_ms: u64) -> io::Result<Endpoint> {
+        Endpoint::host_at_with_mode(addr, options, HostMode::LAN, now_ms)
+    }
+
+    pub fn host_at_with_mode(
+        addr: SocketAddr,
+        options: HostOptions,
+        mode: HostMode,
+        now_ms: u64,
+    ) -> io::Result<Endpoint> {
         let listener = Listener::bind(addr)?;
-        let host = Box::new(Host::new(options, listener.udp_port(), now_ms));
+        let host = Box::new(Host::new_with_mode(
+            options,
+            mode,
+            listener.udp_port(),
+            now_ms,
+        ));
         Ok(Endpoint {
             role: Role::Host {
                 listener,
@@ -105,6 +158,20 @@ impl Endpoint {
             },
             notify: Arc::new(Notify::default()),
         })
+    }
+
+    pub fn accept_outbound_peer(&mut self, mut connection: Connection) -> Option<u8> {
+        let notify = self.notify.clone();
+        let Role::Host {
+            host, connections, ..
+        } = &mut self.role
+        else {
+            return None;
+        };
+        let id = host.accept_outbound_peer()?;
+        connection.set_notify(notify);
+        connections.insert(id, connection);
+        Some(id)
     }
 
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
@@ -155,7 +222,11 @@ impl Endpoint {
             } => {
                 for stream in listener.accept_all() {
                     if let Some(id) = host.accept() {
-                        match Connection::accepted(stream, listener.udp_port()) {
+                        match Connection::accepted_with_greeting(
+                            stream,
+                            listener.udp_port(),
+                            host.use_greeting(),
+                        ) {
                             Ok(mut c) => {
                                 c.set_notify(notify.clone());
                                 connections.insert(id, c);

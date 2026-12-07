@@ -1,0 +1,1437 @@
+use std::net::{SocketAddr, TcpListener};
+use std::time::Duration;
+
+use mandrake_net::endpoint::{Endpoint, Event, Host, HostEvent, HostMode, HostOptions, Joiner};
+use mandrake_net::game_description::{
+    FLAG_PASSWORD, GameDescription, GameParameters, PARAMETERS_SIZE, Plugin, PluginList,
+};
+use mandrake_net::game_kind::GameKind;
+use mandrake_net::lobby::{InvalidGame, check_as_with_checksum};
+use mandrake_net::metaserver::client::{
+    ClientPhase, KEEPALIVE_INTERVAL_MS, LoginConfig, MetaserverClient, MetaserverEvent,
+};
+use mandrake_net::metaserver::crypto::{
+    AuthType, CIPHER_OVERHEAD, CryptoError, DH_GENERATOR, DH_PRIME, DhKeyPair, decode_payload,
+    decode_saved_password, dh_derive_session_key, dh_power_mod, encode_payload,
+    encode_payload_with_nonce, encode_saved_password, md5_hex, password_challenge_response,
+};
+use mandrake_net::metaserver::wire::{
+    BUDDY_LIST_SLOTS, BuddyEntry, ChatPacket, FrameSplitter, GameAuxData, GameListEntry,
+    GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer, GameScoreTeam,
+    HEADER_SIZE, HostProxyConnect, LoginPacket, MAX_PACKET_SIZE, MetaserverGameBlob,
+    MetaserverPacket, MetaserverPlayerData, MetaserverWireError, OrderMember, PROTOCOL_VERSION,
+    PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, RoomInfo, encode_frame,
+    kind, message_code, player_mode, verb,
+};
+use mandrake_net::player_data::{
+    Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, JoinRequest, PlayerData, fixed,
+};
+use mandrake_net::topology::{Denial, HostTopology};
+use mandrake_net::transport::Connection;
+use mandrake_net::wire::Body;
+
+#[test]
+fn dh_key_agreement_matches_both_sides() {
+    assert_eq!(dh_power_mod(DH_GENERATOR, 0, DH_PRIME), 1);
+    assert_eq!(dh_power_mod(DH_GENERATOR, 1, DH_PRIME), DH_GENERATOR);
+
+    let alice = DhKeyPair::from_private_lanes([1234, 5678, 9012, 32715]);
+    let carol = DhKeyPair::from_private_lanes([22222, 3333, 4444, 15555]);
+
+    let k_alice = alice.derive_session_key(&carol.public_key);
+    let k_carol = carol.derive_session_key(&alice.public_key);
+    assert_eq!(k_alice, k_carol);
+    assert_eq!(
+        k_alice,
+        dh_derive_session_key(&alice.private_key, &carol.public_key)
+    );
+
+    for _ in 0..8 {
+        let a = DhKeyPair::generate();
+        let b = DhKeyPair::generate();
+        assert_eq!(
+            a.derive_session_key(&b.public_key),
+            b.derive_session_key(&a.public_key)
+        );
+    }
+}
+
+#[test]
+fn payload_cipher_round_trips_and_rejects_tampering() {
+    let key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let wrong_key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x89];
+
+    for len in [0usize, 1, 7, 8, 25, 128, 1024] {
+        let plain: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8)
+            .collect();
+        let cipher = encode_payload_with_nonce(&plain, &key, [1, 2, 3, 4], [5, 6, 7, 8]);
+        assert_eq!(cipher.len(), plain.len() + CIPHER_OVERHEAD);
+        assert_eq!(decode_payload(&cipher, &key).unwrap(), plain);
+        assert_eq!(
+            decode_payload(&cipher, &wrong_key),
+            Err(CryptoError::IntegrityCheckFailed)
+        );
+    }
+
+    let plain = b"hello metaserver payload";
+    let cipher = encode_payload(plain, &key);
+    assert_eq!(decode_payload(&cipher, &key).unwrap(), plain);
+
+    for bit_pos in 0..cipher.len() {
+        let mut tampered = cipher.clone();
+        tampered[bit_pos] ^= 0x01;
+        assert_eq!(
+            decode_payload(&tampered, &key),
+            Err(CryptoError::IntegrityCheckFailed),
+            "tamper at byte {bit_pos} was not rejected"
+        );
+    }
+
+    assert_eq!(
+        decode_payload(&[0u8; CIPHER_OVERHEAD - 1], &key),
+        Err(CryptoError::PayloadTooShort(CIPHER_OVERHEAD - 1))
+    );
+}
+
+#[test]
+fn md5_matches_rfc1321_standard_vectors() {
+    let vectors = [
+        (&b""[..], "d41d8cd98f00b204e9800998ecf8427e"),
+        (b"a", "0cc175b9c0f1b6a831c399e269772661"),
+        (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
+        (b"message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        (
+            b"abcdefghijklmnopqrstuvwxyz",
+            "c3fcd3d76192e4007dfb496cca67e13b",
+        ),
+        (
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            "d174ab98d277d9f5a5611c2c9f419d9f",
+        ),
+        (
+            b"12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            "57edf4a22be3c955ac49da2e2107b67a",
+        ),
+    ];
+    for (input, expected) in vectors {
+        assert_eq!(md5_hex(input), expected);
+    }
+}
+
+#[test]
+fn password_challenge_response_all_auth_types() {
+    let salt: [u8; 16] = *b"0123456789abcdef";
+
+    let plain_resp = password_challenge_response(b"secret", &salt, AuthType::Plaintext);
+    assert_eq!(plain_resp.len(), 16);
+    assert_eq!(&plain_resp[..7], b"secret\0");
+    assert!(plain_resp[7..].iter().all(|&b| b == 0));
+
+    let legacy_resp = password_challenge_response(b"secret", &salt, AuthType::Legacy);
+    assert_eq!(legacy_resp.len(), 16);
+    // Compute expected legacy 3-pass transform directly.
+    let mut expected_legacy = *b"secret\0#########";
+    for i in 0..16 {
+        expected_legacy[i] ^= salt[i];
+    }
+    for i in 1..16 {
+        expected_legacy[i] ^= expected_legacy[i - 1];
+    }
+    for i in 1..16 {
+        expected_legacy[i] = !(expected_legacy[i].wrapping_mul(expected_legacy[i - 1]));
+    }
+    assert_eq!(legacy_resp, expected_legacy);
+
+    let md5_resp = password_challenge_response(b"secret", &salt, AuthType::Md5);
+    assert_eq!(md5_resp.len(), 64);
+    let mut xored = b"secret".to_vec();
+    for i in 0..xored.len() {
+        xored[i] ^= salt[i];
+    }
+    let expected_hex = md5_hex(&xored);
+    assert_eq!(&md5_resp[..32], expected_hex.as_bytes());
+    assert_eq!(md5_resp[32], 0);
+    assert!(md5_resp[33..].iter().all(|&b| b == 0));
+
+    // When password[i] == salt[i], XOR yields 0 and truncates the C-string before MD5.
+    let nul_trigger_resp = password_challenge_response(b"0X", &salt, AuthType::Md5);
+    assert_eq!(&nul_trigger_resp[..32], md5_hex(b"").as_bytes());
+}
+
+#[test]
+fn saved_password_obfuscation_bijects_nonzero_bytes() {
+    let all_nonzero: Vec<u8> = (1u8..=255u8).collect();
+    let encoded = encode_saved_password(&all_nonzero);
+    assert_eq!(encoded.len(), all_nonzero.len());
+    assert!(!encoded.contains(&0));
+    assert_eq!(decode_saved_password(&encoded), all_nonzero);
+
+    let sample = b"MyMyth2Pass!99";
+    let enc = encode_saved_password(sample);
+    assert_ne!(enc, sample);
+    assert_eq!(decode_saved_password(&enc), sample);
+}
+
+fn sample_game_description() -> GameDescription {
+    let mut params = GameParameters::read(&[0u8; PARAMETERS_SIZE]);
+    params.mode = 1;
+    params.game_type = 2;
+    params.options = 0x102;
+    params.time_limit = 18000;
+    params.mesh = *b"wabe";
+    params.difficulty = 2;
+    params.max_players = 8;
+    params.seed_low = 0x1234;
+    params.field_16 = -1;
+    params.seed = 0x5678_1234;
+    params.planning_time = 900;
+    params.flags = 1;
+    params.build = BUILD_NUMBER;
+    params.version = u32::from(GAMEPLAY_VERSION);
+    params.plugin_count = 1;
+    GameDescription {
+        parameters: params,
+        plugins: PluginList(vec![Plugin {
+            checksum: 0x5982_c2c9,
+            name: b"Myth II 1.8.5".to_vec(),
+            url: b"http://www.projectmagma.net".to_vec(),
+        }]),
+        foundation_checksum: 0xdead_beef,
+        field_230: 0x1122_3344,
+        flags: FLAG_PASSWORD,
+        player_count: 3,
+        game_name: b"Gimble Room".to_vec(),
+        map_name: b"Gimble in the Wabe".to_vec(),
+    }
+}
+
+fn sample_player_data() -> MetaserverPlayerData {
+    let app = Appearance {
+        field_00: 3,
+        rank: 5,
+        name: fixed(b"Alric"),
+        team_name: fixed(b"Legion"),
+        colors: [0xffff, 0x0000, 0x8000, 0, 0x1000, 0x2000, 0x3000, 0],
+    };
+    MetaserverPlayerData::from_appearance(&app, false)
+}
+
+#[test]
+fn game_blob_and_player_data_round_trip() {
+    let desc = sample_game_description();
+    let blob = MetaserverGameBlob::from_game_description(&desc, 7);
+    assert_eq!(blob.room_id(), 7);
+    let raw = blob.to_bytes();
+    let decoded = MetaserverGameBlob::read(&raw).unwrap();
+    assert_eq!(decoded, blob);
+    let (desc2, room_id) = decoded.to_game_description();
+    assert_eq!(room_id, 7);
+    assert_eq!(desc2.foundation_checksum, desc.foundation_checksum);
+    assert_eq!(desc2.field_230, desc.field_230);
+    assert_eq!(desc2.flags, desc.flags);
+    assert_eq!(desc2.player_count, desc.player_count);
+    assert_eq!(desc2.game_name, desc.game_name);
+    assert_eq!(desc2.map_name, desc.map_name);
+    assert_eq!(desc2.plugins, desc.plugins);
+
+    let pd = sample_player_data();
+    let pd_raw = pd.to_bytes();
+    let pd2 = MetaserverPlayerData::read(&pd_raw).unwrap();
+    assert_eq!(pd2, pd);
+    assert_eq!(pd2.to_appearance().name, fixed::<32>(b"Alric"));
+    assert_eq!(pd2.to_appearance().team_name, fixed::<32>(b"Legion"));
+    assert_eq!(pd2.to_appearance().colors, pd.colors);
+}
+
+#[test]
+fn chat_packet_round_trips() {
+    let chat = ChatPacket::new(
+        [0xaaaa, 0xbbbb, 0xcccc, 0],
+        1,
+        42,
+        99,
+        b"Alric".to_vec(),
+        b"Ready for Gimble?".to_vec(),
+    );
+    let raw = chat.to_bytes();
+    let decoded = ChatPacket::read(&raw).unwrap();
+    assert_eq!(decoded, chat);
+}
+
+#[test]
+fn every_metaserver_packet_round_trips_unencrypted_and_encrypted() {
+    let pd_raw = sample_player_data().to_bytes();
+    let gb_raw =
+        MetaserverGameBlob::from_game_description(&sample_game_description(), 2).to_bytes();
+    let p_aux = PlayerAuxData {
+        verb: verb::ADD,
+        flags: 1,
+        ranking: 1500,
+        player_id: 101,
+        room_id: 2,
+        caste_icon: 12,
+        player_data_length: pd_raw.len() as u16,
+        order_id: 7,
+        unused: 0,
+    };
+    let g_aux = GameAuxData {
+        game_id: 500,
+        host_ip: 0x7f00_0001,
+        port: 3453,
+        verb: verb::ADD as u8,
+        scoring: 1,
+        unused_0c: 0,
+        seconds_remaining: 600,
+        game_data_length: gb_raw.len() as u16,
+        unused_16: [0; 2],
+        unused_18: [0; 8],
+    };
+
+    let mut info = PlayerInfoReply {
+        user_id: 101,
+        order_id: 7,
+        icon_index: 3,
+        caste_icon: 12,
+        colors: [1, 2, 3, 0, 4, 5, 6, 0],
+        totals: [120, 45],
+        strings: [
+            b"alric".to_vec(),
+            b"Legion".to_vec(),
+            b"The Nine".to_vec(),
+            b"Madrigal".to_vec(),
+            b"West".to_vec(),
+            b"Province".to_vec(),
+            b"Victory awaits.".to_vec(),
+        ],
+        ..PlayerInfoReply::default()
+    };
+    info.scores[0].games_played = 10;
+    info.scores[0].wins = 7;
+    info.scores[35].points = -25;
+    info.ranks[0].name = fixed(b"Overall");
+    info.ranks[0].values[0] = 1500;
+    info.ranks[35].values[9] = 42;
+
+    let mut score = GameScorePacket {
+        game_id: 500,
+        game_type: 2,
+        options_or_flags: 0x10,
+        coop_flag: 0,
+        time_limit: 18000,
+        elapsed_time: 5400,
+        host_player_id: 101,
+        player_count: 2,
+        team_count: 2,
+        ..GameScorePacket::default()
+    };
+    score.teams[0] = GameScoreTeam {
+        place: 0,
+        place_tie: 0,
+        spectators_or_valid: 1,
+        eliminated: 0,
+        team_score: 100,
+    };
+    score.players = vec![GameScorePlayer::default(); 16];
+    score.players[0] = GameScorePlayer {
+        team_index: 0,
+        dropped: 0,
+        player_id: 0,
+        units_killed: 12,
+        units_lost: 3,
+        damage_given: 450,
+        damage_taken: 120,
+        metaserver_id: 101,
+    };
+
+    let mut buddies = [BuddyEntry::default(); BUDDY_LIST_SLOTS];
+    buddies[0] = BuddyEntry {
+        player_id: 202,
+        buddy_type: 1,
+        padding: [0; 3],
+    };
+
+    let packets: Vec<MetaserverPacket> = vec![
+        MetaserverPacket::RoomList(vec![RoomInfo {
+            room_id: 1,
+            player_count: 14,
+            host_ip: 0x7f00_0001,
+            port: 6322,
+            game_count: 2,
+            room_type: 1,
+            room_flags: 3,
+            unused: [0; 4],
+        }]),
+        MetaserverPacket::PlayerList(vec![PlayerListEntry {
+            aux: p_aux,
+            raw_data: pd_raw.clone(),
+        }]),
+        MetaserverPacket::GameList(vec![GameListEntry {
+            aux: g_aux,
+            raw_data: gb_raw.clone(),
+        }]),
+        MetaserverPacket::Message {
+            code: message_code::ROOM_LOGIN_OK,
+            text: b"Welcome".to_vec(),
+        },
+        MetaserverPacket::ServerNotice {
+            code: 1,
+            text: b"Maintenance soon".to_vec(),
+        },
+        MetaserverPacket::DataChunkRequest {
+            file_type: 1,
+            offset: 64,
+            length: 256,
+            salt: 0x1234_5678,
+        },
+        MetaserverPacket::PasswordChallenge {
+            auth_type: 2,
+            salt: *b"saltsaltsaltsalt",
+        },
+        MetaserverPacket::LoginSuccessful {
+            user_id: 101,
+            order_id: 7,
+            unused: 0,
+            token: [0xab; 32],
+        },
+        MetaserverPacket::SetPlayerDataFromServer {
+            aux: p_aux,
+            data: pd_raw.clone(),
+        },
+        MetaserverPacket::RoomLoginSuccessful {
+            user_id: 101,
+            unused: 0,
+            max_players_per_room: 50,
+            extra: Vec::new(),
+        },
+        MetaserverPacket::MessageOfTheDay(b"Welcome to the lobby".to_vec()),
+        MetaserverPacket::Unused0b(vec![1, 2, 3]),
+        MetaserverPacket::VersionCheckRequest,
+        MetaserverPacket::GameSearchReply(vec![GameListEntry {
+            aux: g_aux,
+            raw_data: gb_raw.clone(),
+        }]),
+        MetaserverPacket::PlayerSearchReply(vec![PlayerSearchEntry {
+            room_id: 2,
+            aux: p_aux,
+            raw_data: pd_raw.clone(),
+        }]),
+        MetaserverPacket::BuddyQueryReply(vec![PlayerSearchEntry {
+            room_id: 3,
+            aux: p_aux,
+            raw_data: pd_raw.clone(),
+        }]),
+        MetaserverPacket::OrderQueryReply(vec![PlayerSearchEntry {
+            room_id: 4,
+            aux: p_aux,
+            raw_data: pd_raw.clone(),
+        }]),
+        MetaserverPacket::PlayerInfoReply(Box::new(info)),
+        MetaserverPacket::UpdateInfo {
+            major: 1,
+            minor: 8,
+            patch: 5,
+            build: BUILD_NUMBER,
+            extra: Vec::new(),
+        },
+        MetaserverPacket::BuddyList(buddies),
+        MetaserverPacket::OrderMemberList(vec![OrderMember {
+            player_id: 303,
+            flags: 2,
+        }]),
+        MetaserverPacket::Url {
+            header_extra: [0, 0, 0, 1],
+            message: b"Open stats?".to_vec(),
+            url: b"https://example.invalid/stats".to_vec(),
+        },
+        MetaserverPacket::HostProxyConnect(HostProxyConnect {
+            port: 3453,
+            host: b"127.0.0.1".to_vec(),
+        }),
+        MetaserverPacket::Login(Box::new(LoginPacket::new(b"alric", false, true, &pd_raw))),
+        MetaserverPacket::RoomLogin {
+            token: [0xcd; 32],
+            login: b"alric".to_vec(),
+        },
+        MetaserverPacket::Logout,
+        MetaserverPacket::SetPlayerData(pd_raw.clone()),
+        MetaserverPacket::GameData {
+            port: 3453,
+            order_index: 1,
+            game_data: gb_raw,
+        },
+        MetaserverPacket::RemoveGame,
+        MetaserverPacket::ChangeRoom { room_id: 2 },
+        MetaserverPacket::SetPlayerMode {
+            mode: player_mode::DEAF,
+        },
+        MetaserverPacket::DataChunkReply([1, 2, 3, 4]),
+        MetaserverPacket::PasswordResponse(vec![0x41; 64]),
+        MetaserverPacket::RequestFullUpdate,
+        MetaserverPacket::GamePlayerList {
+            game_id: 500,
+            player_ids: vec![101, 202],
+        },
+        MetaserverPacket::GameScore(Box::new(score)),
+        MetaserverPacket::ResetGame,
+        MetaserverPacket::StartGame {
+            game_id: 500,
+            unused: [0; 8],
+        },
+        MetaserverPacket::VersionControl {
+            protocol_version: PROTOCOL_VERSION,
+            game_version: u32::from(GAMEPLAY_VERSION),
+            language: 0,
+            build_number: u32::from(BUILD_NUMBER),
+        },
+        MetaserverPacket::PlayerSearchQuery {
+            query: b"Alric".to_vec(),
+        },
+        MetaserverPacket::BuddyQuery,
+        MetaserverPacket::OrderQuery,
+        MetaserverPacket::UpdateBuddy {
+            player_id: 202,
+            action: 1,
+        },
+        MetaserverPacket::PlayerInfoQuery { player_id: 101 },
+        MetaserverPacket::UpdatePlayerInfo {
+            city: b"Madrigal".to_vec(),
+            state: b"West".to_vec(),
+            country: b"Province".to_vec(),
+            quote: b"For the light".to_vec(),
+        },
+        MetaserverPacket::GamePlayerTeams(GamePlayerTeams {
+            game_id: 500,
+            flags: 0,
+            teams: vec![
+                GamePlayerTeamEntry {
+                    player_id: 101,
+                    team_index: 0,
+                    unused: 0,
+                },
+                GamePlayerTeamEntry {
+                    player_id: 202,
+                    team_index: 1,
+                    unused: 0,
+                },
+            ],
+        }),
+        MetaserverPacket::RoomBroadcast(
+            ChatPacket::new([0; 4], 0, 101, 0, b"Alric".to_vec(), b"Hello".to_vec()).to_bytes(),
+        ),
+        MetaserverPacket::DirectedData {
+            target_id: 202,
+            sender_id: 101,
+            payload: ChatPacket::new([0; 4], 1, 101, 202, b"Alric".to_vec(), b"Psst".to_vec())
+                .to_bytes(),
+        },
+        MetaserverPacket::Keepalive,
+        MetaserverPacket::SessionKey([1, 2, 3, 4, 5, 6, 7, 8]),
+        MetaserverPacket::RecordingStreamHeader(vec![0xaa, 0xbb, 0xcc]),
+        MetaserverPacket::RecordingStreamCommand(vec![0x11, 0x22, 0x33, 0x44]),
+        MetaserverPacket::RecordingStreamEnd { final_tick: 12345 },
+    ];
+
+    let session_key = [0x91, 0xa2, 0xb3, 0xc4, 0xd5, 0xe6, 0xf7, 0x08];
+    for key in [None, Some(session_key)] {
+        let mut splitter = FrameSplitter::new();
+        splitter.set_session_key(key);
+        for pkt in &packets {
+            let wire = pkt.encode(key.as_ref()).unwrap();
+            // Feed in small chunks to exercise streaming reassembly.
+            for chunk in wire.chunks(13) {
+                splitter.push(chunk);
+            }
+            let raw = splitter.next_frame().unwrap().expect("one frame");
+            let decoded = MetaserverPacket::decode_raw(&raw).unwrap();
+            assert_eq!(decoded, *pkt, "mismatch on packet kind {:#06x}", pkt.kind());
+            assert_eq!(splitter.next_frame().unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn frame_splitter_enforces_magic_and_size_bounds() {
+    let mut s = FrameSplitter::new();
+    s.push(&[0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08]);
+    assert_eq!(s.next_frame(), Err(MetaserverWireError::BadMagic(0xBEEF)));
+
+    let mut s = FrameSplitter::new();
+    s.push(&[0xDE, 0xAD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07]);
+    assert_eq!(s.next_frame(), Err(MetaserverWireError::BadLength(7)));
+
+    let mut s = FrameSplitter::new();
+    s.push(&[0xDE, 0xAD, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]);
+    assert_eq!(
+        s.next_frame(),
+        Err(MetaserverWireError::BadLength((MAX_PACKET_SIZE + 1) as u32))
+    );
+
+    let oversize = vec![0u8; MAX_PACKET_SIZE - HEADER_SIZE + 1];
+    assert_eq!(
+        encode_frame(kind::RECORDING_STREAM_COMMAND, &oversize, None),
+        Err(MetaserverWireError::TooLong(MAX_PACKET_SIZE + 1))
+    );
+}
+
+#[test]
+fn metaserver_client_full_login_room_chat_game_scoring_and_recording_flow() {
+    let config = LoginConfig {
+        login_host: "meta.local".to_string(),
+        login_port: 6321,
+        login: b"alric".to_vec(),
+        password: b"swordfish".to_vec(),
+        guest: false,
+        update_appearance: true,
+        player_data: sample_player_data(),
+        language: 0,
+    };
+    let client_dh = DhKeyPair::from_private_lanes([101, 202, 303, 404]);
+    let login_srv_dh = DhKeyPair::from_private_lanes([505, 606, 707, 808]);
+    let mut client = MetaserverClient::with_keypair(config, client_dh, 0);
+    assert_eq!(client.phase(), ClientPhase::LoginDhWait);
+
+    // 1. Client sends unencrypted 0x00cb DH public key.
+    let mut srv_split = FrameSplitter::new();
+    srv_split.push(&client.take_outgoing());
+    let first = MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    let MetaserverPacket::SessionKey(client_pub) = first else {
+        panic!("expected SessionKey, got {first:?}");
+    };
+    let login_key = login_srv_dh.derive_session_key(&client_pub);
+    srv_split.set_session_key(Some(login_key));
+
+    // 2. Login server sends its DH public key -> client encrypts and sends 0x0064 Login.
+    client.receive(
+        &MetaserverPacket::SessionKey(login_srv_dh.public_key)
+            .encode(None)
+            .unwrap(),
+    );
+    assert!(client.poll(10).is_empty());
+    assert_eq!(client.phase(), ClientPhase::LoginAuthWait);
+
+    srv_split.push(&client.take_outgoing());
+    let login_pkt =
+        MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    assert!(matches!(login_pkt, MetaserverPacket::Login(_)));
+
+    // 3. Login server sends MD5 challenge (auth_type = 2) -> client replies with 0x006d.
+    let salt = *b"1234567890abcdef";
+    client.receive(
+        &MetaserverPacket::PasswordChallenge { auth_type: 2, salt }
+            .encode(Some(&login_key))
+            .unwrap(),
+    );
+    assert!(client.poll(20).is_empty());
+    srv_split.push(&client.take_outgoing());
+    let pwd_pkt = MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    let expected_resp = password_challenge_response(b"swordfish", &salt, AuthType::Md5);
+    assert_eq!(pwd_pkt, MetaserverPacket::PasswordResponse(expected_resp));
+
+    // 4. Login server requests version check -> client replies with 0x0073.
+    client.receive(
+        &MetaserverPacket::VersionCheckRequest
+            .encode(Some(&login_key))
+            .unwrap(),
+    );
+    assert!(client.poll(30).is_empty());
+    srv_split.push(&client.take_outgoing());
+    let ver_pkt = MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        ver_pkt,
+        MetaserverPacket::VersionControl {
+            protocol_version: PROTOCOL_VERSION,
+            game_version: u32::from(GAMEPLAY_VERSION),
+            language: 0,
+            build_number: u32::from(BUILD_NUMBER),
+        }
+    );
+
+    // 5. Login server sends 0x0007 LoginSuccessful + 0x0000 RoomList (one with host_ip=0 reusing login_host).
+    let token = [0x77u8; 32];
+    let room = RoomInfo {
+        room_id: 5,
+        player_count: 1,
+        host_ip: 0,
+        port: 6325,
+        game_count: 0,
+        room_type: 1,
+        room_flags: 3,
+        unused: [0; 4],
+    };
+    client.receive(
+        &MetaserverPacket::LoginSuccessful {
+            user_id: 42,
+            order_id: 9,
+            unused: 0,
+            token,
+        }
+        .encode(Some(&login_key))
+        .unwrap(),
+    );
+    client.receive(
+        &MetaserverPacket::RoomList(vec![room])
+            .encode(Some(&login_key))
+            .unwrap(),
+    );
+    let evs = client.poll(40);
+    assert_eq!(client.phase(), ClientPhase::LoginReady);
+    assert_eq!(client.user_id(), Some(42));
+    assert_eq!(client.order_id(), 9);
+    assert!(evs.contains(&MetaserverEvent::LoggedIn {
+        user_id: 42,
+        order_id: 9
+    }));
+    assert!(evs.contains(&MetaserverEvent::RoomList(vec![room])));
+
+    // 6. Phase 2: connect to room 5 (reuses login_host because host_ip <= 0).
+    let room_client_dh = DhKeyPair::from_private_lanes([1111, 2222, 3333, 4444]);
+    let room_srv_dh = DhKeyPair::from_private_lanes([5555, 6666, 7777, 8888]);
+    let target = client
+        .connect_room_with_keypair(5, room_client_dh, 50)
+        .expect("room target");
+    assert_eq!(target.host, "meta.local");
+    assert_eq!(target.port, 6325);
+    assert_eq!(client.phase(), ClientPhase::RoomDhWait { room_id: 5 });
+
+    let mut room_split = FrameSplitter::new();
+    room_split.push(&client.take_outgoing());
+    let MetaserverPacket::SessionKey(room_c_pub) =
+        MetaserverPacket::decode_raw(&room_split.next_frame().unwrap().unwrap()).unwrap()
+    else {
+        panic!("expected room SessionKey");
+    };
+    let room_key = room_srv_dh.derive_session_key(&room_c_pub);
+    room_split.set_session_key(Some(room_key));
+
+    client.receive(
+        &MetaserverPacket::SessionKey(room_srv_dh.public_key)
+            .encode(None)
+            .unwrap(),
+    );
+    assert!(client.poll(60).is_empty());
+    assert_eq!(client.phase(), ClientPhase::RoomLoginWait { room_id: 5 });
+
+    room_split.push(&client.take_outgoing());
+    let rl = MetaserverPacket::decode_raw(&room_split.next_frame().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        rl,
+        MetaserverPacket::RoomLogin {
+            token,
+            login: b"alric".to_vec()
+        }
+    );
+    let pd_pkt = MetaserverPacket::decode_raw(&room_split.next_frame().unwrap().unwrap()).unwrap();
+    assert!(matches!(pd_pkt, MetaserverPacket::SetPlayerData(_)));
+
+    // 7. Room server accepts login, sends MOTD, player list, game list, keepalive, proxy connect.
+    client.receive(
+        &MetaserverPacket::RoomLoginSuccessful {
+            user_id: 42,
+            unused: 0,
+            max_players_per_room: 64,
+            extra: Vec::new(),
+        }
+        .encode(Some(&room_key))
+        .unwrap(),
+    );
+    client.receive(
+        &MetaserverPacket::Message {
+            code: message_code::ROOM_LOGIN_OK,
+            text: Vec::new(),
+        }
+        .encode(Some(&room_key))
+        .unwrap(),
+    );
+    client.receive(
+        &MetaserverPacket::MessageOfTheDay(b"GLHF".to_vec())
+            .encode(Some(&room_key))
+            .unwrap(),
+    );
+    client.receive(&MetaserverPacket::Keepalive.encode(Some(&room_key)).unwrap());
+    client.receive(
+        &MetaserverPacket::HostProxyConnect(HostProxyConnect {
+            port: 9999,
+            host: b"127.0.0.1".to_vec(),
+        })
+        .encode(Some(&room_key))
+        .unwrap(),
+    );
+    let evs = client.poll(70);
+    assert_eq!(client.phase(), ClientPhase::InRoom { room_id: 5 });
+    assert_eq!(client.motd(), Some(&b"GLHF"[..]));
+    assert!(evs.contains(&MetaserverEvent::RoomEntered {
+        room_id: 5,
+        user_id: 42,
+        max_players_per_room: 64,
+    }));
+    assert!(
+        evs.contains(&MetaserverEvent::HostProxyConnect(HostProxyConnect {
+            port: 9999,
+            host: b"127.0.0.1".to_vec(),
+        }))
+    );
+    // Keepalive echo was immediately queued.
+    room_split.push(&client.take_outgoing());
+    assert_eq!(
+        MetaserverPacket::decode_raw(&room_split.next_frame().unwrap().unwrap()).unwrap(),
+        MetaserverPacket::Keepalive
+    );
+
+    // 8. Proactive keepalive after 180 s idle.
+    assert!(client.poll(70 + KEEPALIVE_INTERVAL_MS - 1).is_empty());
+    assert!(client.take_outgoing().is_empty());
+    assert!(client.poll(70 + KEEPALIVE_INTERVAL_MS).is_empty());
+    room_split.push(&client.take_outgoing());
+    assert_eq!(
+        MetaserverPacket::decode_raw(&room_split.next_frame().unwrap().unwrap()).unwrap(),
+        MetaserverPacket::Keepalive
+    );
+
+    // 9. Chat, whisper, game host, scoring, recording stream, and logout.
+    let now = 70 + KEEPALIVE_INTERVAL_MS + 100;
+    let chat = ChatPacket::new([0; 4], 0, 42, 0, b"Alric".to_vec(), b"Hi".to_vec());
+    assert!(client.send_room_chat(&chat, now));
+    assert!(client.send_whisper(99, &chat, now));
+
+    let blob = MetaserverGameBlob::from_game_description(&sample_game_description(), 5);
+    assert!(client.add_game(3453, 0, &blob, now));
+    assert!(client.set_in_game(true, now));
+    assert!(client.set_player_mode(player_mode::DEAF, now));
+    assert!(client.reset_game_scoring(now));
+    assert!(client.send_game_player_list(700, &[42, 99], now));
+    assert!(client.send_game_player_teams(
+        GamePlayerTeams {
+            game_id: 700,
+            flags: 0,
+            teams: vec![GamePlayerTeamEntry {
+                player_id: 42,
+                team_index: 0,
+                unused: 0,
+            }],
+        },
+        now,
+    ));
+    assert!(client.send_start_game(700, now));
+
+    // Recording stream gated on recording_stream_enabled.
+    assert!(!client.send_recording_header(b"hdr", now));
+    client.set_recording_stream_enabled(true);
+    assert!(client.send_recording_header(b"hdr", now));
+    assert!(client.send_recording_command(b"cmd", now));
+    assert!(client.send_recording_end(900, now));
+    assert!(client.send_game_score(GameScorePacket::default(), now));
+    assert!(client.remove_game(now));
+    client.logout(now);
+    assert_eq!(client.phase(), ClientPhase::Disconnected);
+
+    room_split.push(&client.take_outgoing());
+    let mut kinds = Vec::new();
+    while let Some(raw) = room_split.next_frame().unwrap() {
+        kinds.push(raw.kind);
+    }
+    assert_eq!(
+        kinds,
+        vec![
+            kind::ROOM_BROADCAST,
+            kind::DIRECTED_DATA,
+            kind::GAME_DATA,
+            kind::SET_PLAYER_DATA,
+            kind::SET_PLAYER_MODE,
+            kind::RESET_GAME,
+            kind::GAME_PLAYER_LIST,
+            kind::GAME_PLAYER_TEAMS,
+            kind::START_GAME,
+            kind::RECORDING_STREAM_HEADER,
+            kind::RECORDING_STREAM_COMMAND,
+            kind::RECORDING_STREAM_END,
+            kind::GAME_SCORE,
+            kind::REMOVE_GAME,
+            kind::LOGOUT,
+        ]
+    );
+}
+
+#[test]
+fn host_topology_enforces_lan_vs_metaserver_flag() {
+    let mut lan = HostTopology::new(4, Vec::new());
+    let lan_peer = lan.accept().unwrap();
+    let mut meta_player = PlayerData::new(b"MetaJoiner", b"Team", [0; 8]);
+    meta_player.metaserver = 1;
+    let meta_req = Body::JoinRequest {
+        name: b"MetaJoiner".to_vec(),
+        password: Vec::new(),
+        player_data: meta_player.to_bytes().to_vec(),
+    };
+    assert_eq!(
+        lan.join_request(lan_peer, &meta_req),
+        Err(Denial::NotOnMetaserver)
+    );
+
+    let mut meta = HostTopology::new_with_metaserver(4, Vec::new(), true);
+    let p1 = meta.accept().unwrap();
+    let lan_player = PlayerData::new(b"LanJoiner", b"Team", [0; 8]);
+    let lan_req = Body::JoinRequest {
+        name: b"LanJoiner".to_vec(),
+        password: Vec::new(),
+        player_data: lan_player.to_bytes().to_vec(),
+    };
+    assert_eq!(meta.join_request(p1, &lan_req), Err(Denial::MetaserverOnly));
+    assert_eq!(
+        Denial::MetaserverOnly.body(),
+        Body::JoinDenied {
+            reason: b"Game only accepting players via metaserver".to_vec(),
+            error: None,
+        }
+    );
+
+    let p2 = meta.accept().unwrap();
+    assert!(meta.join_request(p2, &meta_req).is_ok());
+}
+
+#[test]
+fn no_greeting_metaserver_host_and_joiner_handshake_and_checksum_check() {
+    let desc = sample_game_description();
+    let mut host_player = PlayerData::new(b"Host", b"Team", [0; 8]);
+    host_player.metaserver = 1;
+    host_player.metaserver_id = 10;
+    let mut host = Host::new_with_mode(
+        HostOptions {
+            player: JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: host_player,
+            },
+            password: Vec::new(),
+            description: desc.clone(),
+        },
+        HostMode::METASERVER,
+        0,
+        0,
+    );
+    assert!(!host.use_greeting());
+    assert!(host.on_metaserver());
+    host.poll(0);
+
+    let peer_id = host.accept().unwrap();
+    // No 2-byte greeting queued on metaserver host.
+    assert!(host.peek_outgoing(peer_id).is_empty());
+
+    let mut join_player = PlayerData::new(b"Joiner", b"Team", [0; 8]);
+    join_player.metaserver = 1;
+    join_player.metaserver_id = 20;
+    let mut joiner = Joiner::new_with_greeting(
+        GameKind::Myth2,
+        JoinRequest {
+            name: b"Joiner".to_vec(),
+            password: Vec::new(),
+            player: join_player,
+        },
+        0,
+        0,
+        false,
+    );
+    assert!(!joiner.use_greeting());
+    joiner.set_expected_foundation_checksum(Some(desc.foundation_checksum));
+
+    // Byte 0 of joiner outgoing must be 0x80 0x00 (JOIN_REQUEST header), not a 2-byte UDP greeting.
+    let join_bytes = joiner.take_outgoing();
+    assert_eq!(&join_bytes[..2], &[0x80, 0x00]);
+
+    host.receive(peer_id, &join_bytes);
+    host.poll(10);
+    let host_events = host.take_events();
+    assert!(host_events.iter().any(|e| matches!(
+        e,
+        HostEvent::Joined { id, name } if *id == peer_id && name == b"Joiner"
+    )));
+
+    joiner.receive(&host.take_outgoing(peer_id));
+    let join_events = joiner.poll(10);
+    assert!(
+        join_events
+            .iter()
+            .any(|e| matches!(e, Event::Joined { id } if *id == peer_id))
+    );
+    assert!(!join_events.iter().any(|e| matches!(e, Event::Greeting(_))));
+    assert_eq!(joiner.description_check(), Some(Ok(())));
+
+    // Mismatched foundation checksum fails check.
+    joiner.set_expected_foundation_checksum(Some(0x1111_2222));
+    assert_eq!(
+        joiner.description_check(),
+        Some(Err(InvalidGame::FoundationChecksum {
+            expected: 0x1111_2222,
+            actual: desc.foundation_checksum,
+        }))
+    );
+    assert_eq!(check_as_with_checksum(GameKind::Myth2, &desc, None), Ok(()));
+}
+
+#[test]
+fn host_accept_outbound_peer_reverse_connect_over_loopback() {
+    let desc = sample_game_description();
+    let mut host_player = PlayerData::new(b"Host", b"Team", [0; 8]);
+    host_player.metaserver = 1;
+    let mut host_ep = Endpoint::host_at_with_mode(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        HostOptions {
+            player: JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: host_player,
+            },
+            password: Vec::new(),
+            description: desc.clone(),
+        },
+        HostMode::METASERVER,
+        0,
+    )
+    .unwrap();
+    host_ep.poll(0);
+
+    // Simulate a reverse-connect listener waiting for the host's outbound TCP connection.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let outbound = Connection::connect_outbound_host_peer(proxy_addr, Duration::from_secs(2))
+        .expect("outbound tcp connect");
+    let peer_id = host_ep
+        .accept_outbound_peer(outbound)
+        .expect("host accepted outbound peer");
+
+    let (join_stream, _) = proxy_listener.accept().unwrap();
+    let mut join_conn = Connection::accepted_with_greeting(join_stream, 0, false).unwrap();
+
+    let mut join_player = PlayerData::new(b"NatJoiner", b"Team", [0; 8]);
+    join_player.metaserver = 1;
+    let mut joiner = Joiner::new_with_greeting(
+        GameKind::Myth2,
+        JoinRequest {
+            name: b"NatJoiner".to_vec(),
+            password: Vec::new(),
+            player: join_player,
+        },
+        0,
+        0,
+        false,
+    );
+    join_conn.queue(&joiner.take_outgoing());
+    join_conn.flush();
+
+    let mut joined = false;
+    let mut got_description = false;
+    for step in 1..=100 {
+        let now = step * 10;
+        host_ep.poll(now);
+        let mut incoming = Vec::new();
+        join_conn.read(&mut incoming);
+        if !incoming.is_empty() {
+            joiner.receive(&incoming);
+        }
+        for ev in joiner.poll(now) {
+            match ev {
+                Event::Joined { id } if id == peer_id => joined = true,
+                Event::Description(d) if d.foundation_checksum == desc.foundation_checksum => {
+                    got_description = true;
+                }
+                _ => {}
+            }
+        }
+        let out = joiner.take_outgoing();
+        if !out.is_empty() {
+            join_conn.queue(&out);
+            join_conn.flush();
+        }
+        if joined && got_description {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(joined, "reverse-connected peer did not finish join");
+    assert!(
+        got_description,
+        "reverse-connected peer did not receive description"
+    );
+    host_ep.leave();
+}
+
+#[test]
+fn metaserver_client_guest_login_room_switch_and_deltas() {
+    let cfg = LoginConfig {
+        login_host: "meta.example.invalid".to_string(),
+        login_port: 6321,
+        login: b"Guest".to_vec(),
+        password: Vec::new(),
+        guest: true,
+        update_appearance: false,
+        player_data: sample_player_data(),
+        language: 0,
+    };
+    let client_dh = DhKeyPair::from_private_lanes([111, 222, 333, 444]);
+    let login_dh = DhKeyPair::from_private_lanes([555, 666, 777, 888]);
+    let mut client = MetaserverClient::with_keypair(cfg, client_dh, 0);
+
+    let mut login_split = FrameSplitter::new();
+    login_split.push(&client.take_outgoing());
+    let client_pub =
+        match MetaserverPacket::decode_raw(&login_split.next_frame().unwrap().unwrap()).unwrap() {
+            MetaserverPacket::SessionKey(k) => k,
+            other => panic!("expected SessionKey, got {other:?}"),
+        };
+    let login_key = login_dh.derive_session_key(&client_pub);
+    login_split.set_session_key(Some(login_key));
+    client.receive(
+        &MetaserverPacket::SessionKey(login_dh.public_key)
+            .encode(None)
+            .unwrap(),
+    );
+    client.poll(10);
+
+    login_split.push(&client.take_outgoing());
+    match MetaserverPacket::decode_raw(&login_split.next_frame().unwrap().unwrap()).unwrap() {
+        MetaserverPacket::Login(req) => {
+            assert_eq!(req.user_id, -1);
+            assert_eq!(req.max_authentication_type, 2);
+        }
+        other => panic!("expected guest Login, got {other:?}"),
+    }
+
+    // Guest login skips 0x0006 challenge and goes straight to version check -> LoginSuccessful.
+    client.receive(
+        &MetaserverPacket::VersionCheckRequest
+            .encode(Some(&login_key))
+            .unwrap(),
+    );
+    client.poll(20);
+    login_split.push(&client.take_outgoing());
+    assert!(matches!(
+        MetaserverPacket::decode_raw(&login_split.next_frame().unwrap().unwrap()).unwrap(),
+        MetaserverPacket::VersionControl { .. }
+    ));
+
+    client.receive(
+        &MetaserverPacket::LoginSuccessful {
+            user_id: 9001,
+            order_id: 0,
+            unused: 0,
+            token: [0x33; 32],
+        }
+        .encode(Some(&login_key))
+        .unwrap(),
+    );
+    let room_a = RoomInfo {
+        room_id: 1,
+        player_count: 1,
+        host_ip: 0,
+        port: 6322,
+        game_count: 0,
+        room_type: 0,
+        room_flags: 0,
+        unused: [0; 4],
+    };
+    let room_b = RoomInfo {
+        room_id: 2,
+        player_count: 2,
+        host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+        port: 6323,
+        game_count: 1,
+        room_type: 1,
+        room_flags: 3,
+        unused: [0; 4],
+    };
+    client.receive(
+        &MetaserverPacket::RoomList(vec![room_a, room_b])
+            .encode(Some(&login_key))
+            .unwrap(),
+    );
+    let evs = client.poll(30);
+    assert!(evs.contains(&MetaserverEvent::RoomList(vec![room_a, room_b])));
+
+    // Connect room 1 (host_ip == 0 reuses login host).
+    let room_client_dh = DhKeyPair::from_private_lanes([11, 22, 33, 44]);
+    let room_dh = DhKeyPair::from_private_lanes([55, 66, 77, 88]);
+    let target = client
+        .connect_room_with_keypair(1, room_client_dh, 40)
+        .expect("room 1 target");
+    assert_eq!(target.host, "meta.example.invalid");
+    assert_eq!(target.port, 6322);
+
+    let mut room_split = FrameSplitter::new();
+    room_split.push(&client.take_outgoing());
+    let cpub =
+        match MetaserverPacket::decode_raw(&room_split.next_frame().unwrap().unwrap()).unwrap() {
+            MetaserverPacket::SessionKey(k) => k,
+            other => panic!("expected SessionKey, got {other:?}"),
+        };
+    let room_key = room_dh.derive_session_key(&cpub);
+    room_split.set_session_key(Some(room_key));
+    client.receive(
+        &MetaserverPacket::SessionKey(room_dh.public_key)
+            .encode(None)
+            .unwrap(),
+    );
+    client.poll(50);
+    let _ = client.take_outgoing();
+    client.receive(
+        &MetaserverPacket::RoomLoginSuccessful {
+            user_id: 9001,
+            unused: 0,
+            max_players_per_room: 64,
+            extra: Vec::new(),
+        }
+        .encode(Some(&room_key))
+        .unwrap(),
+    );
+    client.receive(
+        &MetaserverPacket::Message {
+            code: message_code::ROOM_LOGIN_OK,
+            text: Vec::new(),
+        }
+        .encode(Some(&room_key))
+        .unwrap(),
+    );
+    client.poll(60);
+    assert_eq!(client.phase(), ClientPhase::InRoom { room_id: 1 });
+
+    // Test player add, change, delete deltas.
+    let pd_raw = sample_player_data().to_bytes();
+    let p_add = PlayerListEntry {
+        aux: PlayerAuxData {
+            verb: verb::ADD,
+            flags: 0,
+            ranking: 5,
+            player_id: 100,
+            room_id: 1,
+            caste_icon: 2,
+            player_data_length: pd_raw.len() as u16,
+            order_id: 0,
+            unused: 0,
+        },
+        raw_data: pd_raw,
+    };
+    client.receive(
+        &MetaserverPacket::PlayerList(vec![p_add.clone()])
+            .encode(Some(&room_key))
+            .unwrap(),
+    );
+    client.poll(70);
+    assert_eq!(client.players().len(), 1);
+    assert_eq!(client.players()[&100].aux.ranking, 5);
+
+    let mut p_chg = p_add.clone();
+    p_chg.aux.verb = verb::CHANGE;
+    p_chg.aux.ranking = 9;
+    client.receive(
+        &MetaserverPacket::PlayerList(vec![p_chg])
+            .encode(Some(&room_key))
+            .unwrap(),
+    );
+    client.poll(80);
+    assert_eq!(client.players().len(), 1);
+    assert_eq!(client.players()[&100].aux.ranking, 9);
+
+    let mut p_del = p_add;
+    p_del.aux.verb = verb::DELETE;
+    client.receive(
+        &MetaserverPacket::PlayerList(vec![p_del])
+            .encode(Some(&room_key))
+            .unwrap(),
+    );
+    client.poll(90);
+    assert!(client.players().is_empty());
+
+    // Test game add & delete deltas.
+    let gb_raw =
+        MetaserverGameBlob::from_game_description(&sample_game_description(), 1).to_bytes();
+    let g_add = GameListEntry {
+        aux: GameAuxData {
+            game_id: 500,
+            host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+            port: 3453,
+            verb: verb::ADD as u8,
+            scoring: 1,
+            unused_0c: 0,
+            seconds_remaining: 300,
+            game_data_length: gb_raw.len() as u16,
+            unused_16: [0; 2],
+            unused_18: [0; 8],
+        },
+        raw_data: gb_raw,
+    };
+    client.receive(
+        &MetaserverPacket::GameList(vec![g_add.clone()])
+            .encode(Some(&room_key))
+            .unwrap(),
+    );
+    client.poll(100);
+    assert_eq!(client.games().len(), 1);
+
+    let mut g_del = g_add;
+    g_del.aux.verb = verb::DELETE as u8;
+    client.receive(
+        &MetaserverPacket::GameList(vec![g_del])
+            .encode(Some(&room_key))
+            .unwrap(),
+    );
+    client.poll(110);
+    assert!(client.games().is_empty());
+
+    // UpdatePlayerInfo truncates combined payload to 0x1b0 bytes.
+    let raw_update = MetaserverPacket::UpdatePlayerInfo {
+        city: b"City".to_vec(),
+        state: b"ST".to_vec(),
+        country: b"Country".to_vec(),
+        quote: vec![b'X'; 0x200],
+    }
+    .encode(None)
+    .unwrap();
+    let mut sp = FrameSplitter::new();
+    sp.push(&raw_update);
+    let frame = sp.next_frame().unwrap().unwrap();
+    assert_eq!(frame.body.len(), 0x1b0);
+    match MetaserverPacket::decode_raw(&frame).unwrap() {
+        MetaserverPacket::UpdatePlayerInfo {
+            city,
+            state,
+            country,
+            quote,
+        } => {
+            assert_eq!(city, b"City");
+            assert_eq!(state, b"ST");
+            assert_eq!(country, b"Country");
+            assert!(quote.len() < 0x1b0);
+        }
+        other => panic!("expected UpdatePlayerInfo, got {other:?}"),
+    }
+
+    // Switching to room 2 returns explicit IPv4 target and enters RoomDhWait { room_id: 2 }.
+    let target2 = client
+        .connect_room_with_keypair(2, DhKeyPair::from_private_lanes([9, 8, 7, 6]), 120)
+        .expect("room 2 target");
+    assert_eq!(target2.host, "127.0.0.1");
+    assert_eq!(target2.port, 6323);
+    assert_eq!(client.phase(), ClientPhase::RoomDhWait { room_id: 2 });
+}
+
+#[test]
+fn endpoint_join_metaserver_over_loopback() {
+    let desc = sample_game_description();
+    let mut host_player = PlayerData::new(b"MetaHost", b"Team", [0; 8]);
+    host_player.metaserver = 1;
+    host_player.metaserver_id = 1;
+
+    let mut host_ep = Endpoint::host_at_with_mode(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        HostOptions {
+            player: JoinRequest {
+                name: b"MetaHost".to_vec(),
+                password: Vec::new(),
+                player: host_player,
+            },
+            password: Vec::new(),
+            description: desc.clone(),
+        },
+        HostMode::METASERVER,
+        0,
+    )
+    .unwrap();
+    let addr = host_ep.listen_addr().unwrap();
+    host_ep.poll(0);
+
+    let mut join_player = PlayerData::new(b"MetaClient", b"Team", [0; 8]);
+    join_player.metaserver = 1;
+    join_player.metaserver_id = 2;
+    let mut join_ep = Endpoint::join_metaserver(
+        addr,
+        JoinRequest {
+            name: b"MetaClient".to_vec(),
+            password: Vec::new(),
+            player: join_player,
+        },
+        Some(desc.foundation_checksum),
+        0,
+    )
+    .unwrap();
+
+    let mut joined = false;
+    let mut got_desc = false;
+    for step in 1..=100 {
+        let now = step * 10;
+        host_ep.poll(now);
+        for ev in join_ep.poll(now) {
+            match ev {
+                Event::Joined { .. } => joined = true,
+                Event::Description(d) if d.foundation_checksum == desc.foundation_checksum => {
+                    got_desc = true;
+                }
+                _ => {}
+            }
+        }
+        if joined && got_desc {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(joined);
+    assert!(got_desc);
+    assert_eq!(join_ep.joiner().description_check(), Some(Ok(())));
+    join_ep.leave();
+    host_ep.leave();
+}
+
+#[test]
+fn room_info_resolve_host_handles_high_bit_ipv4_and_sentinels() {
+    let fallback = "bagrada.net";
+    let with_ip = |octets: [u8; 4]| RoomInfo {
+        host_ip: u32::from_be_bytes(octets),
+        ..RoomInfo::default()
+    };
+
+    assert_eq!(
+        with_ip([192, 168, 1, 10]).resolve_host(fallback),
+        "192.168.1.10"
+    );
+    assert_eq!(with_ip([128, 0, 0, 1]).resolve_host(fallback), "128.0.0.1");
+    assert_eq!(with_ip([10, 0, 0, 5]).resolve_host(fallback), "10.0.0.5");
+    assert_eq!(with_ip([0, 0, 0, 0]).resolve_host(fallback), fallback);
+    assert_eq!(
+        with_ip([255, 255, 255, 255]).resolve_host(fallback),
+        fallback
+    );
+}
+
+#[test]
+fn message_code_constants_match_wire_protocol() {
+    assert_eq!(message_code::SERVER_DOWN, 1);
+    assert_eq!(message_code::OLD_VERSION, 2);
+    assert_eq!(message_code::BAD_AUTH, 3);
+    assert_eq!(message_code::BAD_PASSWORD, 3);
+    assert_eq!(message_code::INVALID_TOKEN, 6);
+    assert_eq!(message_code::ROOM_LOGIN_OK, 8);
+    assert_eq!(message_code::ALREADY_LOGGED_IN, 12);
+    assert_eq!(message_code::ROOM_FULL, 13);
+    assert_eq!(message_code::ACCOUNT_LOCKED, 14);
+    assert_eq!(message_code::UNSUPPORTED_SERVER, 15);
+    assert_eq!(message_code::GUEST_NOT_ALLOWED, 16);
+    assert_eq!(message_code::GUEST_NAME_TAKEN, 17);
+}
+
+#[test]
+fn os_csprng_random_bytes_and_dh_keypairs_vary() {
+    use mandrake_net::metaserver::crypto::{fill_random_bytes, random_bytes};
+
+    let a: [u8; 32] = random_bytes();
+    let b: [u8; 32] = random_bytes();
+    assert_ne!(a, [0u8; 32]);
+    assert_ne!(b, [0u8; 32]);
+    assert_ne!(a, b);
+
+    let mut buf = [0u8; 64];
+    fill_random_bytes(&mut buf);
+    assert!(buf.iter().any(|&byte| byte != 0));
+
+    let k1 = DhKeyPair::generate();
+    let k2 = DhKeyPair::generate();
+    assert_ne!(k1.private_key, k2.private_key);
+}

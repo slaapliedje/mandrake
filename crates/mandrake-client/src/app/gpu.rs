@@ -125,7 +125,6 @@ impl ClientApp {
         let interface_format = formats.interface;
         let shared = ctx.renderers.as_ref();
 
-        let terrain_texture = self.terrain_texture.take();
         let interface_collection = self.interface_collection.take();
         let hd_sprite_packs = std::mem::take(&mut self.hd_sprite_packs);
         let interface_colors = self.interface_colors.take();
@@ -142,7 +141,7 @@ impl ClientApp {
                 reflection_soft_edge: self.reflection_soft_edge,
                 fire_enhanced: self.fire_enhanced,
                 water: self.water.as_ref(),
-                terrain_texture: terrain_texture.as_ref(),
+                terrain_texture: self.terrain_texture.as_ref(),
                 landscape_detail: self.landscape_detail.as_deref(),
                 hd_sprites: self.hd_sprites,
                 hd_sprite_packs: &hd_sprite_packs,
@@ -160,7 +159,9 @@ impl ClientApp {
             },
             Some(&shared.world),
         );
-        drop(terrain_texture);
+        if self.replay_theater.is_none() {
+            self.terrain_texture = None;
+        }
         drop(interface_collection);
         drop(hd_sprite_packs);
 
@@ -183,6 +184,7 @@ impl ClientApp {
             hud_images: hud::HudImages::default(),
             detach_menu_images: super::detach::MenuImages::default(),
             minimap_images: minimap::MinimapImages::default(),
+            replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
             interface_scaler,
             dialog_scaler,
             gpu_timer,

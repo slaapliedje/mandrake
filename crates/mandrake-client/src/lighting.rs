@@ -79,6 +79,7 @@ pub struct MapLighting {
     pub enabled: bool,
     pub ambient_tint: [f32; 3],
     pub light_intensity: f32,
+    pub point_shadows: bool,
 }
 
 impl Default for MapLighting {
@@ -87,6 +88,7 @@ impl Default for MapLighting {
             enabled: false,
             ambient_tint: [1.0, 1.0, 1.0],
             light_intensity: DEFAULT_LIGHT_INTENSITY,
+            point_shadows: false,
         }
     }
 }
@@ -108,12 +110,14 @@ impl MapLighting {
             );
         }
         let tag = map_table(&config, mesh_tag.mesh_id.as_str(), mesh_name);
-        resolve_lighting(
+        let mut resolved = resolve_lighting(
             args.lighting.unwrap_or_default(),
             &config,
             &flag_layer(args),
             tag,
-        )
+        );
+        resolved.point_shadows = args.lighting != Some(Lighting::Off);
+        resolved
     }
 
     pub(crate) fn at_map_load_headless(
@@ -131,12 +135,14 @@ impl MapLighting {
             LightingConfig::defaults()
         };
         let tag = map_table(&config, mesh_tag.mesh_id.as_str(), mesh_name);
-        resolve_lighting(
+        let mut resolved = resolve_lighting(
             args.lighting.unwrap_or_default(),
             &config,
             &flag_layer(args),
             tag,
-        )
+        );
+        resolved.point_shadows = args.lighting == Some(Lighting::On);
+        resolved
     }
 }
 
@@ -207,7 +213,8 @@ impl LightingReload {
             Game::Myth2 => map_table(&config, &self.mesh_id, &self.mesh_name),
             Game::Tfl | Game::Myth3 => self.mesh_id.as_str(),
         };
-        let new = resolve_lighting_in(self.game, self.mode, &config, &self.flags, table);
+        let mut new = resolve_lighting_in(self.game, self.mode, &config, &self.flags, table);
+        new.point_shadows = lighting.point_shadows;
         let describe = |l: &MapLighting| {
             if l.enabled {
                 format!(
@@ -293,6 +300,7 @@ pub(crate) fn resolve_lighting_in(
         enabled: true,
         ambient_tint,
         light_intensity,
+        point_shadows: false,
     }
 }
 
@@ -648,5 +656,79 @@ light_intensity = 2.0
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("TOML syntax error"), "{diags:?}");
         assert_eq!(config, LightingConfig::defaults());
+    }
+
+    fn test_mesh(tag: &[u8; 4]) -> MeshTag {
+        let id = mandrake_common::FourCC::new(*tag);
+        MeshTag {
+            mesh_id: id,
+            landscape_tag: id,
+            media_tag: mandrake_common::FourCC::new(*b"    "),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width: 8,
+            cell_height: 8,
+            total_cells: 64,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        }
+    }
+
+    #[test]
+    fn point_shadows_toggle_policy_windowed_vs_headless() {
+        use clap::Parser;
+
+        let cr01 = test_mesh(b"cr01");
+        let day = test_mesh(b"00tm");
+
+        let default_args = crate::args::Args::parse_from(["mandrake"]);
+        let on_args = crate::args::Args::parse_from(["mandrake", "--lighting", "on"]);
+        let off_args = crate::args::Args::parse_from(["mandrake", "--lighting", "off"]);
+
+        let win_default_night = MapLighting::at_map_load(&default_args, &cr01, "Salvation");
+        assert!(win_default_night.enabled);
+        assert!(win_default_night.point_shadows);
+
+        let win_default_day = MapLighting::at_map_load(&default_args, &day, "Down a Broken Path");
+        assert!(!win_default_day.enabled);
+        assert!(win_default_day.point_shadows);
+
+        let win_off_night = MapLighting::at_map_load(&off_args, &cr01, "Salvation");
+        assert!(!win_off_night.enabled);
+        assert!(!win_off_night.point_shadows);
+
+        let win_off_day = MapLighting::at_map_load(&off_args, &day, "Down a Broken Path");
+        assert!(!win_off_day.enabled);
+        assert!(!win_off_day.point_shadows);
+
+        let hl_default_night = MapLighting::at_map_load_headless(&default_args, &cr01, "Salvation");
+        assert!(hl_default_night.enabled);
+        assert!(!hl_default_night.point_shadows);
+
+        let hl_on_night = MapLighting::at_map_load_headless(&on_args, &cr01, "Salvation");
+        assert!(hl_on_night.enabled);
+        assert!(hl_on_night.point_shadows);
+
+        let hl_on_day = MapLighting::at_map_load_headless(&on_args, &day, "Down a Broken Path");
+        assert!(!hl_on_day.enabled);
+        assert!(hl_on_day.point_shadows);
+
+        let hl_off_night = MapLighting::at_map_load_headless(&off_args, &cr01, "Salvation");
+        assert!(!hl_off_night.enabled);
+        assert!(!hl_off_night.point_shadows);
     }
 }

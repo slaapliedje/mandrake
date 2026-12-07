@@ -16,6 +16,60 @@ use tracing::{info, warn};
 
 const HOLD_FRAMES: u32 = 60;
 
+#[derive(Default)]
+pub(crate) struct SelectionInventoryCache {
+    valid: bool,
+    tick: u32,
+    selection: Vec<u32>,
+    inventory: Option<crate::command_bar::SelectionInventory>,
+    control_bar_synced: bool,
+}
+
+impl SelectionInventoryCache {
+    pub(crate) fn invalidate(&mut self) {
+        self.valid = false;
+        self.control_bar_synced = false;
+    }
+
+    pub(crate) fn mark_control_bar_unsynced(&mut self) {
+        self.control_bar_synced = false;
+    }
+
+    pub(crate) fn get_or_build(
+        &mut self,
+        tick: u32,
+        selection: &[u32],
+        build: impl FnOnce() -> Option<crate::command_bar::SelectionInventory>,
+    ) -> (&Option<crate::command_bar::SelectionInventory>, bool) {
+        if !self.valid || self.tick != tick || self.selection.as_slice() != selection {
+            self.inventory = build();
+            self.tick = tick;
+            self.selection.clear();
+            self.selection.extend_from_slice(selection);
+            self.valid = true;
+            self.control_bar_synced = false;
+            (&self.inventory, true)
+        } else {
+            (&self.inventory, false)
+        }
+    }
+
+    pub(crate) fn sync_control_bar(
+        &mut self,
+        tick: u32,
+        selection: &[u32],
+        build: impl FnOnce() -> Option<crate::command_bar::SelectionInventory>,
+    ) -> Option<Option<crate::command_bar::SelectionInventory>> {
+        let (_, rebuilt) = self.get_or_build(tick, selection, build);
+        if rebuilt || !self.control_bar_synced {
+            self.control_bar_synced = true;
+            Some(self.inventory.clone())
+        } else {
+            None
+        }
+    }
+}
+
 fn budget_scene(sim: &mandrake_sim::Simulation, billboards: usize, models: usize) -> FrameScene {
     let (mut xs, mut ys): (Vec<i32>, Vec<i32>) = sim
         .units
@@ -55,6 +109,7 @@ impl ClientApp {
             .as_mut()
             .map(|budget| budget.start_frame(self.sim.current_tick));
         self.update_physics_and_simulation();
+        self.sync_replay_theater_for_render();
         lap(&mut clock, Lap::Sim);
 
         let (
@@ -223,19 +278,25 @@ impl ClientApp {
         }
         if let Some(hud) = self.hud.as_mut() {
             if !self.controls.options.use_control_bar_inventory {
+                self.inventory_cache.mark_control_bar_unsynced();
                 if let Some(shown) = hud.exit_control_bar_inventory() {
                     crate::region_view::VIEW_BARS.set_control_bar(shown);
                 }
             } else if hud.control_bar_inventory_open() {
-                let monsters =
-                    crate::unit_info::selected_monsters(&self.sim.engine, &self.selected_unit_ids);
-                let inv = crate::command_bar::SelectionInventory::from_selection(
-                    &self.sim.engine,
-                    &monsters,
-                    hud.tags_lookup(),
-                    false,
-                );
-                hud.set_control_bar_inventory_items(inv);
+                let tick = self.sim.current_tick;
+                let selection = &self.selected_unit_ids;
+                let engine = &self.sim.engine;
+                let tags = hud.tags_lookup();
+                if let Some(inv) = self.inventory_cache.sync_control_bar(tick, selection, || {
+                    let monsters = crate::unit_info::selected_monsters(engine, selection);
+                    crate::command_bar::SelectionInventory::from_selection(
+                        engine, &monsters, tags, false,
+                    )
+                }) {
+                    hud.set_control_bar_inventory_items(inv);
+                }
+            } else {
+                self.inventory_cache.mark_control_bar_unsynced();
             }
         }
         let ingame_fade = (!skips.fade)
@@ -279,18 +340,19 @@ impl ClientApp {
                         .map(|stats| detach::menu_rows(w, stats.statistics)),
                     detach::MENU_ALLIANCES => Some(detach::alliance_menu_rows(w, &self.film_names)),
                     detach::MENU_INVENTORY | detach::MENU_INVENTORY_EAGER_FADE => {
-                        let monsters =
-                            crate::unit_info::selected_monsters(w, &self.selected_unit_ids);
-                        crate::command_bar::SelectionInventory::from_selection(
-                            w,
-                            &monsters,
-                            hud.tags_lookup(),
-                            false,
-                        )
-                        .map(|inv| {
+                        let tick = self.sim.current_tick;
+                        let selection = &self.selected_unit_ids;
+                        let tags = hud.tags_lookup();
+                        let (inv, _) = self.inventory_cache.get_or_build(tick, selection, || {
+                            let monsters = crate::unit_info::selected_monsters(w, selection);
+                            crate::command_bar::SelectionInventory::from_selection(
+                                w, &monsters, tags, false,
+                            )
+                        });
+                        inv.as_ref().map(|inv| {
                             let active = (mode == detach::MENU_INVENTORY_EAGER_FADE)
                                 .then(|| self.detach_menu.eager_slot());
-                            detach::inventory_menu_rows(&inv, active)
+                            detach::inventory_menu_rows(inv, active)
                         })
                     }
                     _ => None,
@@ -372,6 +434,29 @@ impl ClientApp {
             draws.extend(gpu.hud_images.fps_draws());
             draws.extend(gpu.hud_images.key_binding_draws());
             draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
+            if let Some(theater) = self.replay_theater.as_ref().filter(|t| t.state.visible) {
+                let (font, locale) = hud
+                    .prompt_tags()
+                    .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+                gpu.replay_hud_renderer.update(
+                    &gpu.overlay,
+                    &gpu.rig.device,
+                    &gpu.rig.queue,
+                    ui.logical.0 as i32,
+                    ui.logical.1 as i32,
+                    &theater.state,
+                    &theater.stats,
+                    &theater.kill_feed,
+                    font,
+                    locale,
+                );
+                draws.extend(gpu.replay_hud_renderer.draws(
+                    ui.logical.0 as i32,
+                    ui.logical.1 as i32,
+                    &theater.state,
+                    &theater.stats,
+                ));
+            }
             encode_hud_with_ingame_fade(
                 BarTargets {
                     device: &gpu.rig.device,
@@ -747,6 +832,98 @@ pub(crate) fn encode_hud_with_ingame_fade(
             &combined,
             &mut None,
         );
+    }
+}
+
+#[cfg(test)]
+mod inventory_cache_tests {
+    use super::SelectionInventoryCache;
+    use crate::command_bar::SelectionInventory;
+
+    fn sample_inventory(active_unique: i32) -> SelectionInventory {
+        SelectionInventory {
+            none_label: b"None".to_vec(),
+            items: Vec::new(),
+            active_unique,
+        }
+    }
+
+    #[test]
+    fn selection_inventory_cache_reuses_same_tick_and_selection_and_rebuilds_on_change() {
+        let mut cache = SelectionInventoryCache::default();
+        let mut builds = 0usize;
+
+        let (inv1, rebuilt1) = cache.get_or_build(10, &[1, 2], || {
+            builds += 1;
+            Some(sample_inventory(1))
+        });
+        assert!(rebuilt1);
+        assert_eq!(builds, 1);
+        assert_eq!(inv1.as_ref().map(|i| i.active_unique), Some(1));
+
+        for _ in 0..8 {
+            let (inv_hit, rebuilt_hit) = cache.get_or_build(10, &[1, 2], || {
+                builds += 1;
+                Some(sample_inventory(99))
+            });
+            assert!(!rebuilt_hit);
+            assert_eq!(builds, 1);
+            assert_eq!(inv_hit.as_ref().map(|i| i.active_unique), Some(1));
+        }
+
+        let (inv2, rebuilt2) = cache.get_or_build(11, &[1, 2], || {
+            builds += 1;
+            Some(sample_inventory(2))
+        });
+        assert!(rebuilt2);
+        assert_eq!(builds, 2);
+        assert_eq!(inv2.as_ref().map(|i| i.active_unique), Some(2));
+
+        let (inv3, rebuilt3) = cache.get_or_build(11, &[1, 3], || {
+            builds += 1;
+            Some(sample_inventory(3))
+        });
+        assert!(rebuilt3);
+        assert_eq!(builds, 3);
+        assert_eq!(inv3.as_ref().map(|i| i.active_unique), Some(3));
+
+        cache.invalidate();
+        let (inv4, rebuilt4) = cache.get_or_build(11, &[1, 3], || {
+            builds += 1;
+            Some(sample_inventory(4))
+        });
+        assert!(rebuilt4);
+        assert_eq!(builds, 4);
+        assert_eq!(inv4.as_ref().map(|i| i.active_unique), Some(4));
+
+        assert!(
+            cache
+                .sync_control_bar(11, &[1, 3], || {
+                    builds += 1;
+                    Some(sample_inventory(99))
+                })
+                .is_some()
+        );
+        assert_eq!(builds, 4);
+        assert!(
+            cache
+                .sync_control_bar(11, &[1, 3], || {
+                    builds += 1;
+                    Some(sample_inventory(99))
+                })
+                .is_none()
+        );
+        assert_eq!(builds, 4);
+        cache.mark_control_bar_unsynced();
+        assert!(
+            cache
+                .sync_control_bar(11, &[1, 3], || {
+                    builds += 1;
+                    Some(sample_inventory(99))
+                })
+                .is_some()
+        );
+        assert_eq!(builds, 4);
     }
 }
 

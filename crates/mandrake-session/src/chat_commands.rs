@@ -26,7 +26,7 @@ pub const DEFAULT_VETERANS_FILE: &[u8] = b"vets";
 pub const VETERANS_FOLDER: &str = "veterans";
 pub const PREFERENCE_SHOW_PING: u32 = 0x40_0000;
 
-const VERSION_LINE: &[u8] = b"You are using Myth II |iv1.8.5 - |pBuild 471b|i (x86_64)|p.";
+pub const VERSION_LINE: &[u8] = b"You are using Myth II |iv1.8.5 - |pBuild 471b|i (x86_64)|p.";
 const HELP_LINE: &[u8] = b"Available commands: .count, .help, .host, .info, .ping, .plugins, \
                            .userid, .version, .vets, .loadvets, .savevets";
 const USERID_LINE: &[u8] = b"The .userid command can only be used in metaserver hosted games.";
@@ -105,6 +105,24 @@ pub fn host_line(lobby: &Lobby) -> Option<Vec<u8>> {
 fn player_name(p: &PlayerData) -> &[u8] {
     let name = &p.appearance.name;
     &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())]
+}
+
+pub fn format_userid_line(name: &[u8], user_id: u32) -> Vec<u8> {
+    let mut line = name.to_vec();
+    line.extend_from_slice(format!(" is user ID {user_id} (0x{user_id:x})").as_bytes());
+    line
+}
+
+pub fn userid_lines(lobby: &Lobby) -> Vec<Vec<u8>> {
+    if !lobby.players.iter().any(|p| p.metaserver != 0) {
+        return vec![USERID_LINE.to_vec()];
+    }
+    lobby
+        .players
+        .iter()
+        .filter(|p| !crate::net::is_our_server(p))
+        .map(|p| format_userid_line(player_name(p), p.metaserver_id as u32))
+        .collect()
 }
 
 pub fn seeds_line(description: &GameDescription) -> Vec<u8> {
@@ -210,7 +228,7 @@ pub fn lines(command: &DotCommand, lobby: &Lobby, local: &[LocalPlugin]) -> Vec<
             lines.push(VERSION_LINE.to_vec());
             lines
         }
-        DotCommand::UserId => vec![USERID_LINE.to_vec()],
+        DotCommand::UserId => userid_lines(lobby),
         DotCommand::Seeds => vec![seeds_line(&lobby.description)],
         DotCommand::Help => vec![HELP_LINE.to_vec()],
         DotCommand::Vets | DotCommand::LoadVets(_) | DotCommand::SaveVets(_) | DotCommand::Ping => {

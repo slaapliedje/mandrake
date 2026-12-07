@@ -59,7 +59,7 @@ pub(crate) struct MapEnd {
     black_at: Option<f64>,
     updated_at: f64,
     hold_from: Option<f64>,
-    tag_files: Option<(PathBuf, Vec<String>)>,
+    tag_files: Option<(PathBuf, Vec<String>, Option<String>)>,
 }
 
 impl MapEnd {
@@ -75,17 +75,27 @@ impl MapEnd {
         }
     }
 
-    pub(crate) fn with_tag_files(mut self, game_dir: PathBuf, plugins: Vec<String>) -> Self {
-        self.tag_files = Some((game_dir, plugins));
+    pub(crate) fn with_tag_files(
+        mut self,
+        game_dir: PathBuf,
+        plugins: Vec<String>,
+        metaserver: Option<String>,
+    ) -> Self {
+        self.tag_files = Some((game_dir, plugins, metaserver));
         self
     }
 
     pub(crate) fn open_tags(&self) -> Option<TagLookup> {
-        let (game_dir, plugins) = self.tag_files.as_ref()?;
+        let (game_dir, plugins, metaserver) = self.tag_files.as_ref()?;
         let plugins: Vec<&str> = plugins.iter().map(String::as_str).collect();
-        Some(TagLookup::open(&mandrake_tag::engine_interface_tag_files(
-            game_dir, &plugins,
-        )))
+        Some(TagLookup::open(
+            &mandrake_tag::engine_interface_tag_files_with_options(
+                game_dir,
+                &plugins,
+                None,
+                metaserver.as_deref(),
+            ),
+        ))
     }
 
     pub(crate) fn alternative(&self) -> bool {

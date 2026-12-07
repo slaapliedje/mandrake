@@ -13,6 +13,7 @@ impl LauncherApp {
             if ui.button("Rescan Folders").clicked() {
                 self.folders.refresh_auto_detect();
                 self.interface_plugins_cache = (None, Vec::new());
+                self.tfl_sprite_cache.invalidate();
                 for g in ALL_GAMES {
                     self.sync_folder_input(g);
                 }
@@ -32,6 +33,9 @@ impl LauncherApp {
             let mut browse_now = false;
             let mut clear_now = false;
             let mut chosen_default: Option<PresetId> = None;
+            let mut start_tfl_cache_build = false;
+            let mut cancel_tfl_cache = false;
+            let mut switch_to_display = false;
             let mut inner_interacted = false;
 
             let card = ui.scope_builder(
@@ -222,6 +226,82 @@ impl LauncherApp {
                                     inner_interacted = true;
                                 }
                             });
+
+                            if game == Game::Tfl
+                                && validation.is_valid()
+                                && self.prefs.tfl_sprite_interpolation
+                            {
+                                if self.tfl_sprite_cache.is_building() {
+                                    let progress = self.tfl_sprite_cache.active_progress();
+                                    let fraction = progress.map_or(0.0, |p| p.fraction);
+                                    let label = match progress {
+                                        Some(p) if p.phase == "building" && p.total > 0 => {
+                                            format!(
+                                                "Building TFL sprite cache ({}/{})...",
+                                                p.done, p.total
+                                            )
+                                        }
+                                        Some(p) if !p.message.is_empty() => p.message.clone(),
+                                        _ => "Building TFL sprite cache...".to_owned(),
+                                    };
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::ProgressBar::new(fraction)
+                                                .desired_width(130.0)
+                                                .show_percentage(),
+                                        );
+                                        ui.label(
+                                            RichText::new(label)
+                                                .small()
+                                                .color(palette.secondary_text),
+                                        );
+                                        if ui.small_button("View").clicked() {
+                                            switch_to_display = true;
+                                            inner_interacted = true;
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            cancel_tfl_cache = true;
+                                            inner_interacted = true;
+                                        }
+                                    });
+                                } else if let Some(status) = self.tfl_sprite_cache.status()
+                                    && status.total > 0
+                                    && status.missing > 0
+                                {
+                                    let build_label = if status.cached > 0 {
+                                        "Resume Build"
+                                    } else {
+                                        "Build Cache"
+                                    };
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Sprite cache: {}/{} built",
+                                                status.cached, status.total
+                                            ))
+                                            .small()
+                                            .color(palette.status_warn_text),
+                                        );
+                                        let can_start = self.running_rx.is_none()
+                                            && !self.tfl_sprite_cache.is_busy();
+                                        let build_clicked = ui
+                                            .add_enabled_ui(can_start, |ui| {
+                                                ui.small_button(build_label).clicked()
+                                            })
+                                            .inner;
+                                        if build_clicked {
+                                            start_tfl_cache_build = true;
+                                            inner_interacted = true;
+                                        }
+                                        if ui.small_button("Display Settings").clicked() {
+                                            switch_to_display = true;
+                                            inner_interacted = true;
+                                        }
+                                    });
+                                }
+                            }
                         });
                 },
             );
@@ -246,18 +326,42 @@ impl LauncherApp {
                     self.error_notice = Some(format!("Failed to clear folder: {e}"));
                 } else {
                     self.sync_folder_input(game);
+                    if game == Game::Tfl {
+                        self.tfl_sprite_cache.invalidate();
+                    }
                     self.status_notice = Some(format!(
                         "Reset {} folder to auto-detection",
                         game_short_label(game)
                     ));
                 }
             }
+            if start_tfl_cache_build {
+                let ctx = ui.ctx().clone();
+                self.start_tfl_cache_build(&ctx);
+            }
+            if cancel_tfl_cache {
+                let ctx = ui.ctx().clone();
+                self.cancel_tfl_cache_job(&ctx);
+            }
+            if switch_to_display {
+                self.active_tab = LauncherTab::Display;
+            }
             ui.add_space(6.0);
         }
     }
 
     pub(super) fn render_display_tab(&mut self, ui: &mut egui::Ui) {
+        enum TflCacheUiAction {
+            Build,
+            Rebuild,
+            Clear,
+            Cancel,
+            Refresh,
+            OpenFolder(PathBuf),
+        }
+
         let mut changed = false;
+        let mut tfl_cache_action: Option<TflCacheUiAction> = None;
 
         Self::section_frame(
             ui,
@@ -377,12 +481,14 @@ impl LauncherApp {
                         );
                         ui.end_row();
 
-                        ui.label("Real-Time Lighting");
+                        let lighting_tip = "Toggle per-map real-time lighting and dynamic fire/light shadows across Myth II, TFL, and Myth III";
+                        ui.label("Real-Time Lighting").on_hover_text(lighting_tip);
                         if ui
                             .checkbox(
                                 &mut self.prefs.lighting,
-                                "Enable per-map lighting ([lighting])",
+                                "Enable real-time lighting and dynamic light shadows",
                             )
+                            .on_hover_text(lighting_tip)
                             .changed()
                         {
                             changed = true;
@@ -551,6 +657,199 @@ impl LauncherApp {
                         }
                         ui.end_row();
 
+                        ui.label("Sprite Cache");
+                        ui.vertical(|ui| {
+                            let palette = LauncherPalette::for_ui(ui);
+                            let tfl_valid = self.folders.validation(Game::Tfl).is_valid();
+                            let game_running = self.running_rx.is_some();
+
+                            if let Some(job_kind) = self.tfl_sprite_cache.active_job_kind() {
+                                match job_kind {
+                                    TflCacheJobKind::Clear => {
+                                        ui.label(
+                                            RichText::new("Clearing TFL sprite cache...")
+                                                .small()
+                                                .color(palette.muted_text),
+                                        );
+                                    }
+                                    TflCacheJobKind::Build | TflCacheJobKind::Rebuild => {
+                                        let progress = self.tfl_sprite_cache.active_progress();
+                                        let fraction = progress.map_or(0.0, |p| p.fraction);
+                                        let message = progress
+                                            .map(|p| p.message.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("Starting TFL sprite cache build...");
+
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::ProgressBar::new(fraction)
+                                                    .desired_width(320.0)
+                                                    .show_percentage(),
+                                            );
+                                            if ui.button("Cancel").clicked() {
+                                                tfl_cache_action = Some(TflCacheUiAction::Cancel);
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(message).small().color(palette.body_text),
+                                        );
+                                        if let Some(p) = progress {
+                                            let gpu_note = match (&p.adapter, p.integrated_or_cpu) {
+                                                (Some(adapter), true) => Some(format!(
+                                                    "GPU: {adapter} (paced for desktop responsiveness)"
+                                                )),
+                                                (Some(adapter), false) => {
+                                                    Some(format!("GPU: {adapter}"))
+                                                }
+                                                (None, true) => Some(
+                                                    "Paced for integrated GPU / CPU desktop responsiveness"
+                                                        .to_owned(),
+                                                ),
+                                                (None, false) => None,
+                                            };
+                                            if let Some(note) = gpu_note {
+                                                ui.label(
+                                                    RichText::new(note)
+                                                        .small()
+                                                        .color(palette.muted_text),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if !tfl_valid {
+                                ui.label(
+                                    RichText::new(
+                                        "Configure the TFL folder in Games & Folders to manage the sprite cache.",
+                                    )
+                                    .small()
+                                    .color(palette.muted_text),
+                                );
+                            } else {
+                                match self.tfl_sprite_cache.state() {
+                                    TflCacheState::Unconfigured | TflCacheState::Checking => {
+                                        ui.label(
+                                            RichText::new("Checking TFL sprite cache...")
+                                                .small()
+                                                .color(palette.muted_text),
+                                        );
+                                    }
+                                    TflCacheState::Ready(status) => {
+                                        let summary = format_status_summary(status);
+                                        let summary_color = if status.total == 0 {
+                                            palette.muted_text
+                                        } else if status.is_complete() {
+                                            palette.status_ok_text
+                                        } else {
+                                            palette.status_warn_text
+                                        };
+                                        ui.label(
+                                            RichText::new(summary).strong().color(summary_color),
+                                        );
+
+                                        ui.horizontal_wrapped(|ui| {
+                                            let can_run = !game_running && status.total > 0;
+                                            if status.is_complete() {
+                                                let resp = ui.add_enabled(
+                                                    can_run,
+                                                    egui::Button::new("Rebuild Cache"),
+                                                );
+                                                if game_running {
+                                                    resp.clone().on_disabled_hover_text(
+                                                        "Close the running game before managing the sprite cache.",
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    tfl_cache_action =
+                                                        Some(TflCacheUiAction::Rebuild);
+                                                }
+                                            } else {
+                                                let primary_label = if status.is_partial() {
+                                                    "Resume Build"
+                                                } else {
+                                                    "Build Cache"
+                                                };
+                                                let btn = if can_run {
+                                                    egui::Button::new(
+                                                        RichText::new(primary_label)
+                                                            .strong()
+                                                            .color(palette.selected_badge_text),
+                                                    )
+                                                    .fill(palette.selected_badge_bg)
+                                                } else {
+                                                    egui::Button::new(primary_label)
+                                                };
+                                                let resp = ui.add_enabled(can_run, btn);
+                                                if game_running {
+                                                    resp.clone().on_disabled_hover_text(
+                                                        "Close the running game before managing the sprite cache.",
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    tfl_cache_action =
+                                                        Some(TflCacheUiAction::Build);
+                                                }
+                                            }
+
+                                            let can_clear =
+                                                !game_running && status.has_cached_files();
+                                            let clear_resp = ui
+                                                .add_enabled(
+                                                    can_clear,
+                                                    egui::Button::new("Clear Cache"),
+                                                )
+                                                .on_hover_text(
+                                                    "Delete cached .m2si sprite files (preserves downloaded RIFE weights)",
+                                                );
+                                            if clear_resp.clicked() {
+                                                tfl_cache_action = Some(TflCacheUiAction::Clear);
+                                            }
+
+                                            let has_cache_dir =
+                                                !status.cache_dir.as_os_str().is_empty();
+                                            if ui
+                                                .add_enabled(
+                                                    has_cache_dir,
+                                                    egui::Button::new("Open Cache Folder"),
+                                                )
+                                                .clicked()
+                                            {
+                                                tfl_cache_action =
+                                                    Some(TflCacheUiAction::OpenFolder(
+                                                        status.cache_dir.clone(),
+                                                    ));
+                                            }
+
+                                            if ui
+                                                .add_enabled(
+                                                    !self.tfl_sprite_cache.is_checking(),
+                                                    egui::Button::new("Refresh"),
+                                                )
+                                                .clicked()
+                                            {
+                                                tfl_cache_action =
+                                                    Some(TflCacheUiAction::Refresh);
+                                            }
+                                        });
+                                    }
+                                    TflCacheState::Error(err) => {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .small()
+                                                .color(palette.status_error_text),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.button("Retry").clicked() {
+                                                tfl_cache_action =
+                                                    Some(TflCacheUiAction::Refresh);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("Hover Frames");
                         if ui
                             .checkbox(
@@ -603,6 +902,18 @@ impl LauncherApp {
                     });
             },
         );
+
+        if let Some(action) = tfl_cache_action {
+            let ctx = ui.ctx().clone();
+            match action {
+                TflCacheUiAction::Build => self.start_tfl_cache_build(&ctx),
+                TflCacheUiAction::Rebuild => self.start_tfl_cache_rebuild(&ctx),
+                TflCacheUiAction::Clear => self.start_tfl_cache_clear(&ctx),
+                TflCacheUiAction::Cancel => self.cancel_tfl_cache_job(&ctx),
+                TflCacheUiAction::Refresh => self.refresh_tfl_cache_status(&ctx),
+                TflCacheUiAction::OpenFolder(dir) => self.open_tfl_cache_folder(&dir),
+            }
+        }
 
         if changed {
             self.on_preferences_edited();

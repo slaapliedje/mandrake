@@ -227,6 +227,31 @@ impl ScenerySpatialGrid {
         }
         out.sort_unstable();
     }
+
+    pub(in crate::m3) fn query_sphere_into(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let r_sq = radius * radius;
+        for chunk in &self.chunks {
+            let dx = (chunk.bound_min[0] - center[0])
+                .max(0.0)
+                .max(center[0] - chunk.bound_max[0]);
+            let dy = (chunk.bound_min[1] - center[1])
+                .max(0.0)
+                .max(center[1] - chunk.bound_max[1]);
+            let dz = (chunk.bound_min[2] - center[2])
+                .max(0.0)
+                .max(center[2] - chunk.bound_max[2]);
+            if dx * dx + dy * dy + dz * dz > r_sq {
+                continue;
+            }
+            out.extend_from_slice(&self.entries[chunk.start as usize..chunk.end as usize]);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -359,10 +384,55 @@ pub(in crate::m3) fn bones_within_eps(a: &[[[f32; 4]; 4]], b: &[[[f32; 4]; 4]], 
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::m3) enum PoseBufferRef {
     Cached(SkmdPoseKey),
     DynamicArena(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::m3) struct PointShadowDynKey {
+    skmd_idx: usize,
+    part_idx: usize,
+    pose_ref: PoseBufferRef,
+    translation_bits: [u32; 4],
+}
+
+impl PointShadowDynKey {
+    #[inline]
+    pub(in crate::m3) fn from_entry(entry: &VisibleModelEntry) -> Self {
+        Self {
+            skmd_idx: entry.skmd_idx,
+            part_idx: entry.part_idx,
+            pose_ref: entry.pose_ref,
+            translation_bits: entry.uniforms.model_matrix[3].map(f32::to_bits),
+        }
+    }
+}
+
+pub(in crate::m3) fn deduplicate_point_shadow_dynamic_entries(
+    shadow_dynamic: &[VisibleModelEntry],
+    visible_dynamic: &[VisibleModelEntry],
+    seen_keys: &mut std::collections::HashSet<PointShadowDynKey>,
+    out: &mut Vec<VisibleModelEntry>,
+) {
+    seen_keys.clear();
+    out.clear();
+    for entry in shadow_dynamic {
+        if entry.uniforms.tint[3] < 0.5 {
+            continue;
+        }
+        seen_keys.insert(PointShadowDynKey::from_entry(entry));
+        out.push(*entry);
+    }
+    for entry in visible_dynamic {
+        if entry.uniforms.tint[3] < 0.5 {
+            continue;
+        }
+        if seen_keys.insert(PointShadowDynKey::from_entry(entry)) {
+            out.push(*entry);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -688,6 +758,66 @@ mod tests {
     }
 
     #[test]
+    fn scenery_spatial_grid_query_sphere_matches_linear_scan() {
+        let mut items = Vec::with_capacity(200);
+        let mut seed = 0x9e37_79b9u32;
+        let mut next_f = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for i in 0..200u32 {
+            let x = (next_f() - 0.5) * 160.0;
+            let z = (next_f() - 0.5) * 160.0;
+            let y = (next_f() - 0.5) * 6.0;
+            let bound_radius = 0.5 + next_f() * 4.5;
+            items.push(ScenerySpatialItem {
+                index: i,
+                world_pos: [x, y, z],
+                bound_center: [x, y + bound_radius * 0.3, z],
+                bound_radius,
+                has_lpgr: false,
+            });
+        }
+        let mut grid = ScenerySpatialGrid::default();
+        grid.build(&items);
+
+        let mut candidates = Vec::new();
+        for (center, radius) in [
+            ([0.0, 0.5, 0.0], 10.0),
+            ([35.0, 1.0, -25.0], 14.0),
+            ([-45.0, 0.0, 40.0], 8.5),
+        ] {
+            grid.query_sphere_into(center, radius, &mut candidates);
+            let mut from_grid: Vec<u32> = candidates
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let item = &items[idx as usize];
+                    let dx = item.bound_center[0] - center[0];
+                    let dy = item.bound_center[1] - center[1];
+                    let dz = item.bound_center[2] - center[2];
+                    let limit = radius + item.bound_radius;
+                    dx * dx + dy * dy + dz * dz <= limit * limit
+                })
+                .collect();
+            from_grid.sort_unstable();
+            let linear: Vec<u32> = items
+                .iter()
+                .filter(|item| {
+                    let dx = item.bound_center[0] - center[0];
+                    let dy = item.bound_center[1] - center[1];
+                    let dz = item.bound_center[2] - center[2];
+                    let limit = radius + item.bound_radius;
+                    dx * dx + dy * dy + dz * dz <= limit * limit
+                })
+                .map(|item| item.index)
+                .collect();
+            assert_eq!(from_grid, linear);
+            assert!(candidates.len() < items.len() / 2);
+        }
+    }
+
+    #[test]
     fn static_scenery_cache_key_normalizes_zero_and_invalidates_on_changes() {
         let pos_zero = [[0.0f32; 4]; 4];
         let neg_zero = [[-0.0f32; 4]; 4];
@@ -723,5 +853,141 @@ mod tests {
         let mut diff_alpha = base;
         diff_alpha.held_anim_alpha_bits = Some(0.5f32.to_bits());
         assert_ne!(base, diff_alpha);
+    }
+
+    #[test]
+    fn point_shadow_dynamic_dedup_matches_per_slot_linear_scan() {
+        let make_entry = |skmd_idx: usize,
+                          part_idx: usize,
+                          pose_ref: PoseBufferRef,
+                          pos: [f32; 3],
+                          alpha: f32| {
+            let m = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ];
+            let mut uniforms = M3ModelUniforms::from_matrix(m);
+            uniforms.tint[3] = alpha;
+            VisibleModelEntry {
+                skmd_idx,
+                part_idx,
+                pose_ref,
+                alpha_tested: false,
+                uniforms,
+            }
+        };
+        let pose_a = PoseBufferRef::DynamicArena(64);
+        let pose_b = PoseBufferRef::DynamicArena(128);
+        let shadow_dynamic = vec![
+            make_entry(0, 0, pose_a, [2.0, 0.0, 1.0], 1.0),
+            make_entry(1, 0, pose_b, [3.0, 0.0, 2.0], 0.2),
+            make_entry(2, 1, pose_a, [12.0, 0.0, 0.0], 1.0),
+            make_entry(0, 0, pose_a, [2.0, 0.0, 1.0], 1.0),
+        ];
+        let visible_dynamic = vec![
+            make_entry(0, 0, pose_a, [2.0, 0.0, 1.0], 1.0),
+            make_entry(1, 0, pose_b, [3.0, 0.0, 2.0], 1.0),
+            make_entry(1, 0, pose_b, [3.0, 0.0, 2.0], 1.0),
+            make_entry(3, 0, pose_b, [4.0, 0.0, 1.0], 0.4),
+            make_entry(4, 0, pose_b, [5.0, 0.0, -1.0], 1.0),
+        ];
+
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut deduped = Vec::new();
+        deduplicate_point_shadow_dynamic_entries(
+            &shadow_dynamic,
+            &visible_dynamic,
+            &mut seen_keys,
+            &mut deduped,
+        );
+
+        let lights: [([f32; 3], f32); 3] = [
+            ([0.0, 0.5, 0.0], 8.0),
+            ([10.0, 0.5, 0.0], 6.0),
+            ([2.0, 0.5, 1.0], 12.0),
+        ];
+        for (origin, max_r) in lights {
+            let limit_sq = (max_r + 2.0) * (max_r + 2.0);
+            let is_self_emitter = |pos: [f32; 3]| {
+                let ex = pos[0] - origin[0];
+                let ey = pos[1] - origin[1];
+                let ez = pos[2] - origin[2];
+                ex * ex + ez * ez < 0.35 * 0.35 && ey.abs() < 1.5
+            };
+            let mut expected = Vec::new();
+            for entry in &shadow_dynamic {
+                if entry.uniforms.tint[3] < 0.5 {
+                    continue;
+                }
+                let pos = [
+                    entry.uniforms.model_matrix[3][0],
+                    entry.uniforms.model_matrix[3][1],
+                    entry.uniforms.model_matrix[3][2],
+                ];
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                let dz = pos[2] - origin[2];
+                if dx * dx + dy * dy + dz * dz > limit_sq || is_self_emitter(pos) {
+                    continue;
+                }
+                expected.push(*entry);
+            }
+            for entry in &visible_dynamic {
+                if entry.uniforms.tint[3] < 0.5 {
+                    continue;
+                }
+                let pos = [
+                    entry.uniforms.model_matrix[3][0],
+                    entry.uniforms.model_matrix[3][1],
+                    entry.uniforms.model_matrix[3][2],
+                ];
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                let dz = pos[2] - origin[2];
+                if dx * dx + dy * dy + dz * dz > limit_sq || is_self_emitter(pos) {
+                    continue;
+                }
+                let already_added = expected.iter().any(|e| {
+                    e.skmd_idx == entry.skmd_idx
+                        && e.part_idx == entry.part_idx
+                        && e.pose_ref == entry.pose_ref
+                        && e.uniforms.model_matrix[3].map(f32::to_bits)
+                            == entry.uniforms.model_matrix[3].map(f32::to_bits)
+                });
+                if !already_added {
+                    expected.push(*entry);
+                }
+            }
+
+            let mut actual = Vec::new();
+            for entry in &deduped {
+                let pos = [
+                    entry.uniforms.model_matrix[3][0],
+                    entry.uniforms.model_matrix[3][1],
+                    entry.uniforms.model_matrix[3][2],
+                ];
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                let dz = pos[2] - origin[2];
+                if dx * dx + dy * dy + dz * dz > limit_sq || is_self_emitter(pos) {
+                    continue;
+                }
+                actual.push(*entry);
+            }
+
+            let sig = |e: &VisibleModelEntry| {
+                (
+                    e.skmd_idx,
+                    e.part_idx,
+                    e.pose_ref,
+                    e.uniforms.model_matrix[3].map(f32::to_bits),
+                )
+            };
+            let expected_sigs: Vec<_> = expected.iter().map(sig).collect();
+            let actual_sigs: Vec<_> = actual.iter().map(sig).collect();
+            assert_eq!(actual_sigs, expected_sigs);
+        }
     }
 }

@@ -5,7 +5,7 @@ use mandrake_common::FourCC;
 use mandrake_tag::m3::{M3EditableMesh, M3MeshHeader};
 use mandrake_tag::mesh::MeshFog;
 
-use crate::catalog::TagCatalog;
+use crate::catalog::{TagCatalog, TagKey};
 use crate::defaults::validate_fourcc_input;
 use crate::project::PluginProject;
 use crate::theme::BallisticPalette;
@@ -78,14 +78,43 @@ pub fn collect_tag_candidates(
             );
         }
     }
-    let mut list: Vec<TagCandidate> = map.into_values().collect();
-    list.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
+    let mut keyed: Vec<(String, TagCandidate)> = map
+        .into_values()
+        .map(|cand| (cand.name.to_ascii_lowercase(), cand))
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.id.as_bytes().cmp(b.1.id.as_bytes()))
     });
-    list
+    keyed.into_iter().map(|(_, cand)| cand).collect()
+}
+
+pub fn resolve_tag_picker_label(
+    value: Option<FourCC>,
+    groups: &[FourCC],
+    project: &PluginProject,
+    catalog: Option<&TagCatalog>,
+) -> String {
+    match value {
+        Some(id) => {
+            for &group in groups {
+                let key = TagKey::new(group, id);
+                if let Some(tag) = project.get_tag(key) {
+                    return format!("{id} — {}", tag.header.name_as_str());
+                }
+            }
+            if let Some(catalog) = catalog {
+                for &group in groups {
+                    let key = TagKey::new(group, id);
+                    if let Some(entry) = catalog.get(key) {
+                        return format!("{id} — {}", entry.name);
+                    }
+                }
+            }
+            format!("{id} (unlisted)")
+        }
+        None => "(None)".to_owned(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -100,17 +129,7 @@ pub fn render_tag_picker(
     read_only: bool,
 ) -> bool {
     let mut changed = false;
-    let candidates = collect_tag_candidates(project, catalog, groups);
-    let current_label = match *value {
-        Some(id) => {
-            if let Some(found) = candidates.iter().find(|c| c.id == id) {
-                format!("{id} — {}", found.name)
-            } else {
-                format!("{id} (unlisted)")
-            }
-        }
-        None => "(None)".to_owned(),
-    };
+    let current_label = resolve_tag_picker_label(*value, groups, project, catalog);
 
     ui.label(label);
     ui.horizontal(|ui| {
@@ -129,6 +148,7 @@ pub fn render_tag_picker(
                 .width(240.0)
                 .selected_text(&current_label)
                 .show_ui(ui, |ui| {
+                    let candidates = collect_tag_candidates(project, catalog, groups);
                     ui.add(
                         egui::TextEdit::singleline(&mut filter_text)
                             .hint_text("Filter by name or 4CC...")
@@ -942,4 +962,63 @@ pub fn render_mesh_header_window(
         action = MeshHeaderModalAction::Cancel;
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandrake_tag::archive_writer::MonolithTag;
+    use mandrake_tag::header::{SBTagHeader, encode_c_string};
+
+    fn make_tag(group: &[u8; 4], id: &[u8; 4], name: &str) -> MonolithTag {
+        MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string(name),
+                tag_type: FourCC(*group),
+                tag_id: FourCC(*id),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_tag_picker_label_resolves_without_scanning_candidates() {
+        let mut project = PluginProject::new_empty();
+        project.tags.push(make_tag(b"glli", b"gl02", "Zeta Light"));
+        project.tags.push(make_tag(b"glli", b"gl01", "alpha light"));
+        project.tags.push(make_tag(b"txst", b"tx01", "Terrain"));
+
+        let groups = [FourCC(*b"glli")];
+        assert_eq!(
+            resolve_tag_picker_label(None, &groups, &project, None),
+            "(None)"
+        );
+        assert_eq!(
+            resolve_tag_picker_label(Some(FourCC(*b"gl02")), &groups, &project, None),
+            "gl02 — Zeta Light"
+        );
+        assert_eq!(
+            resolve_tag_picker_label(Some(FourCC(*b"tx01")), &groups, &project, None),
+            "tx01 (unlisted)"
+        );
+        assert_eq!(
+            resolve_tag_picker_label(Some(FourCC(*b"miss")), &groups, &project, None),
+            "miss (unlisted)"
+        );
+
+        let cands = collect_tag_candidates(&project, None, &groups);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].id, FourCC(*b"gl01"));
+        assert_eq!(cands[1].id, FourCC(*b"gl02"));
+    }
 }

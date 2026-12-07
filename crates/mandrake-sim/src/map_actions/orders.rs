@@ -212,9 +212,13 @@ impl MapActions {
         let flra = self.long(i, b"flra", TYPE_DISTANCE).unwrap_or(0x400);
         let yect = self.long(i, b"yect", TYPE_INTEGER).unwrap_or(-1);
         let bect = self.long(i, b"bect", TYPE_INTEGER).unwrap_or(-1);
-        let route: Vec<(i32, i32)> = match kind {
+        let mut route = [(0i32, 0i32); 16];
+        let count: i32 = match kind {
             0 => match self.waypoints(i) {
-                Some(r) if r.len() <= 15 => r,
+                Some(r) if r.len() < route.len() => {
+                    route[..r.len()].copy_from_slice(&r);
+                    r.len() as i32
+                }
                 _ => return Ok(0),
             },
             1 => {
@@ -222,7 +226,10 @@ impl MapActions {
                     return Ok(0);
                 };
                 match w.monster_index_by_identifier(id as u16) {
-                    Some(m) => vec![w.monsters[m].position],
+                    Some(m) => {
+                        route[0] = w.monsters[m].position;
+                        1
+                    }
                     None => return Ok(3),
                 }
             }
@@ -237,13 +244,13 @@ impl MapActions {
                         format!("lead: 'obje' names {id}, a fade record's object"),
                     ));
                 }
-                let mut point = None;
+                let mut found = None;
                 for o in w.filter_objects() {
                     if id == 0 || o.identifier != id {
                         continue;
                     }
                     if !o.no_shape {
-                        point = Some(o.point);
+                        found = Some((o.point, false));
                         break;
                     }
                     let carrier = (0..w.monsters.len()).find(|&m| {
@@ -253,16 +260,21 @@ impl MapActions {
                             && i32::from(w.combat(m).carried) == o.index
                     });
                     if let Some(m) = carrier {
-                        point = Some(w.monsters[m].position);
+                        let friendly = w.monsters[m].team == w.monsters[leader].team;
+                        found = Some((w.monsters[m].position, friendly));
                         break;
                     }
                 }
-                match point {
-                    Some(p) => vec![p],
+                match found {
+                    Some((_, true)) => return Ok(4),
+                    Some((p, false)) => {
+                        route[0] = p;
+                        1
+                    }
                     None => return Ok(3),
                 }
             }
-            _ => Vec::new(),
+            _ => 0,
         };
         let mut code = -1;
         let mut stt = self.long(i, b"#stt", TYPE_INTEGER).unwrap_or(1);
@@ -271,7 +283,6 @@ impl MapActions {
         let mut tbe = self.long(i, b"#tbe", TYPE_INTEGER).unwrap_or(0);
         let mut bec = self.long(i, b"#bec", TYPE_INTEGER).unwrap_or(bect);
         let mut way = self.long(i, b"#way", TYPE_INTEGER).unwrap_or(0);
-        let count = route.len() as i32;
         let target = usize::try_from(way)
             .ok()
             .and_then(|k| route.get(k).copied())

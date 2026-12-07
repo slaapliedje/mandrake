@@ -1,9 +1,10 @@
 use anyhow::{Result, bail};
 use mandrake_common::FourCC;
 use mandrake_tag::m3::{
-    GlliTag, GrspSlot, GrspTag, LoliTag, M3AmsoTag, M3EditableMesh, M3JpegTag, M3MediTag,
-    M3MeshTag, M3TempTag, M3TextTag, M3WindTag, SkanTag, SkmdTag, SpriTag, TxstStack, TxstTag,
-    TxstTexture,
+    GlliTag, GrspSlot, GrspTag, LoliTag, M3AmsoTag, M3EditableLpgrTag, M3EditableMesh,
+    M3EditableMonsterTag, M3EditableProjectileGroupTag, M3EditableProjectileTag,
+    M3EditableSceneryTag, M3EditableUnitTag, M3JpegTag, M3MediTag, M3MeshTag, M3TempTag, M3TextTag,
+    M3WindTag, SkanTag, SkmdTag, SpriTag, TxstStack, TxstTag, TxstTexture,
 };
 use mandrake_tag::map_action::MeshMapActions;
 use mandrake_tag::stli::StringListTag;
@@ -59,6 +60,30 @@ pub const MVP_CREATABLE_GROUPS: &[MvpTagGroupInfo] = &[
         group: FourCC(*b"temp"),
         label: "Template (temp)",
     },
+    MvpTagGroupInfo {
+        group: FourCC(*b"unit"),
+        label: "Unit (unit)",
+    },
+    MvpTagGroupInfo {
+        group: FourCC(*b"mons"),
+        label: "Monster (mons)",
+    },
+    MvpTagGroupInfo {
+        group: FourCC(*b"proj"),
+        label: "Projectile (proj)",
+    },
+    MvpTagGroupInfo {
+        group: FourCC(*b"prgr"),
+        label: "Projectile Group (prgr)",
+    },
+    MvpTagGroupInfo {
+        group: FourCC(*b"lpgr"),
+        label: "Local Projectile Group (lpgr)",
+    },
+    MvpTagGroupInfo {
+        group: FourCC(*b"scen"),
+        label: "Scenery (scen)",
+    },
 ];
 
 pub fn group_display_name(group: FourCC) -> &'static str {
@@ -105,6 +130,7 @@ pub fn group_display_name(group: FourCC) -> &'static str {
 pub fn default_tag_version(group: FourCC) -> i16 {
     match &group.0 {
         b"mesh" => 11,
+        b"unit" | b"scen" | b"proj" => 2,
         _ => 1,
     }
 }
@@ -193,6 +219,12 @@ pub fn default_payload_for_group(group: FourCC, name: &str) -> Result<Vec<u8>> {
         }
         b"text" => Ok(M3TextTag::default().to_bytes()),
         b"temp" => Ok(M3TempTag::default().to_bytes()),
+        b"unit" => Ok(M3EditableUnitTag::default().to_bytes()),
+        b"mons" => Ok(M3EditableMonsterTag::default().to_bytes()),
+        b"proj" => Ok(M3EditableProjectileTag::default().to_bytes()),
+        b"prgr" => Ok(M3EditableProjectileGroupTag::default().to_bytes()),
+        b"lpgr" => Ok(M3EditableLpgrTag::default().to_bytes()),
+        b"scen" => Ok(M3EditableSceneryTag::default().to_bytes()),
         _ => bail!(
             "Creating default payloads for '{}' tags is not supported yet",
             group
@@ -632,6 +664,384 @@ pub fn inspect_tag(group: FourCC, data: &[u8]) -> TagInspection {
                         layer.texture_stack,
                         &format!("Layer {i} Texture"),
                     );
+                }
+            }
+            Err(e) => out.parse_error = Some(e.to_string()),
+        },
+        b"unit" => match M3EditableUnitTag::from_bytes(data) {
+            Ok(unit) => {
+                out.summary_lines
+                    .push(("Flags".to_owned(), format!("{:#010x}", unit.flags)));
+                out.summary_lines.push((
+                    "Primary Color (RGB16)".to_owned(),
+                    format!(
+                        "[{}, {}, {}]",
+                        unit.primary_color[0], unit.primary_color[1], unit.primary_color[2]
+                    ),
+                ));
+                out.summary_lines.push((
+                    "Secondary Color (RGB16)".to_owned(),
+                    format!(
+                        "[{}, {}, {}]",
+                        unit.secondary_color[0], unit.secondary_color[1], unit.secondary_color[2]
+                    ),
+                ));
+                let set_slots = unit.txst_slots.iter().filter(|s| s.is_some()).count();
+                out.summary_lines.push((
+                    "Texture Slots".to_owned(),
+                    format!("{set_slots} / {}", M3EditableUnitTag::TXST_SLOT_COUNT),
+                ));
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"mons",
+                    unit.monster_tag,
+                    "Monster",
+                );
+                for (i, &slot) in unit.txst_slots.iter().enumerate() {
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"txst",
+                        slot,
+                        &format!("Texture Slot {i}"),
+                    );
+                }
+            }
+            Err(e) => out.parse_error = Some(e.to_string()),
+        },
+        b"mons" => match M3EditableMonsterTag::from_bytes(data) {
+            Ok(mons) => {
+                out.summary_lines
+                    .push(("Flags".to_owned(), format!("{:#010x}", mons.flags)));
+                out.summary_lines
+                    .push(("Sight Range".to_owned(), mons.sight_range.to_string()));
+                out.summary_lines
+                    .push(("Movement Speed".to_owned(), mons.movement_speed.to_string()));
+                out.summary_lines
+                    .push(("Turn Rate".to_owned(), mons.turn_rate.to_string()));
+                out.summary_lines.push((
+                    "Radius / Height".to_owned(),
+                    format!("{} / {}", mons.radius, mons.height),
+                ));
+                out.summary_lines.push((
+                    "Active Attacks".to_owned(),
+                    format!(
+                        "{} / {}",
+                        mons.clamped_attack_count(),
+                        M3EditableMonsterTag::MAX_ATTACKS
+                    ),
+                ));
+                let impassable = mons
+                    .terrain_speed_factors
+                    .iter()
+                    .filter(|&&sf| sf == 0)
+                    .count();
+                out.summary_lines.push((
+                    "Impassable Terrains".to_owned(),
+                    format!(
+                        "{impassable} / {}",
+                        M3EditableMonsterTag::TERRAIN_TYPE_COUNT
+                    ),
+                ));
+                out.summary_lines.push((
+                    "Max Ammo / Max Mana".to_owned(),
+                    format!("{} / {}", mons.max_ammo, mons.max_mana),
+                ));
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"skmd",
+                    mons.skmd_tag,
+                    "Skeletal Model",
+                );
+                push_ref(&mut out.referenced_tags, b"obje", mons.object_tag, "Object");
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"lpgr",
+                    mons.lpgr_tag,
+                    "Local Group",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"proj",
+                    mons.proj_ammo,
+                    "Ammo Projectile",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"prgr",
+                    mons.prgr_exploding,
+                    "Exploding Group",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"prgr",
+                    mons.prgr_dying,
+                    "Dying Group",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"prgr",
+                    mons.prgr_melee_death,
+                    "Melee Death Group",
+                );
+                for (i, atk) in mons
+                    .attacks
+                    .iter()
+                    .take(mons.clamped_attack_count())
+                    .enumerate()
+                {
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"proj",
+                        atk.projectile_tag,
+                        &format!("Attack {} Projectile", i + 1),
+                    );
+                }
+                for (i, &stli) in mons.stli_refs.iter().enumerate() {
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"stli",
+                        stli,
+                        &format!("String List {i}"),
+                    );
+                }
+                for (i, &prgr) in mons.extra_prgr_refs.iter().enumerate() {
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"prgr",
+                        prgr,
+                        &format!("Extra Group {i}"),
+                    );
+                }
+                for (i, &soun) in mons.sound_tags.iter().enumerate() {
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"soun",
+                        soun,
+                        &format!("Sound {i}"),
+                    );
+                }
+            }
+            Err(e) => out.parse_error = Some(e.to_string()),
+        },
+        b"proj" => match M3EditableProjectileTag::from_bytes(data) {
+            Ok(proj) => {
+                out.summary_lines
+                    .push(("Flags".to_owned(), format!("{:#010x}", proj.flags)));
+                out.summary_lines.push((
+                    "Class / Carry Class".to_owned(),
+                    format!("{} / {}", proj.class, proj.carry_class),
+                ));
+                out.summary_lines.push((
+                    "Speed (base ± delta)".to_owned(),
+                    format!("{} ± {}", proj.speed, proj.speed_delta),
+                ));
+                out.summary_lines.push((
+                    "Lifespan (base ± delta)".to_owned(),
+                    format!("{} ± {}", proj.lifespan, proj.lifespan_delta),
+                ));
+                out.summary_lines.push((
+                    "Damage".to_owned(),
+                    format!(
+                        "type={}, amount {} ± {}, radius {} ± {}",
+                        proj.damage.damage_type,
+                        proj.damage.damage_min,
+                        proj.damage.damage_delta,
+                        proj.damage.radius_min,
+                        proj.damage.radius_delta
+                    ),
+                ));
+                push_ref(&mut out.referenced_tags, b"skmd", proj.visual_tag, "Visual");
+                push_ref(&mut out.referenced_tags, b"obje", proj.object_tag, "Object");
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"prgr",
+                    proj.detonation_group,
+                    "Detonation Group",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"ligh",
+                    proj.lightning_tag,
+                    "Lightning",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"proj",
+                    proj.secondary_projectile,
+                    "Secondary Projectile",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"prgr",
+                    proj.secondary_group,
+                    "Secondary Group",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"prgr",
+                    proj.prgr_7c,
+                    "Extra Group",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"txst",
+                    proj.txst_64,
+                    "Primary Texture Stack",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"txst",
+                    proj.texture_stack,
+                    "Effect Texture Stack",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"arti",
+                    proj.artifact_tag,
+                    "Artifact",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"lpgr",
+                    proj.lpgr_tag,
+                    "Local Group",
+                );
+                for (i, &snd) in proj.sounds.iter().enumerate() {
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"soun",
+                        snd,
+                        &format!("Sound {i}"),
+                    );
+                }
+            }
+            Err(e) => out.parse_error = Some(e.to_string()),
+        },
+        b"prgr" => match M3EditableProjectileGroupTag::from_bytes(data) {
+            Ok(prgr) => {
+                out.summary_lines
+                    .push(("Flags".to_owned(), format!("{:#010x}", prgr.flags)));
+                out.summary_lines.push((
+                    "Parts".to_owned(),
+                    format!(
+                        "{} / {}",
+                        prgr.part_count(),
+                        M3EditableProjectileGroupTag::MAX_PARTS
+                    ),
+                ));
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"meef",
+                    prgr.mesh_effect,
+                    "Mesh Effect",
+                );
+                push_ref(&mut out.referenced_tags, b"soun", prgr.sound, "Sound");
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"lpgr",
+                    prgr.local_group,
+                    "Local Group",
+                );
+                for (i, part) in prgr.parts.iter().enumerate() {
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"proj",
+                        part.projectile_tag,
+                        &format!("Part {i} Projectile"),
+                    );
+                    push_ref(
+                        &mut out.referenced_tags,
+                        b"proj",
+                        part.alt_projectile_tag,
+                        &format!("Part {i} Alt Projectile"),
+                    );
+                }
+            }
+            Err(e) => out.parse_error = Some(e.to_string()),
+        },
+        b"lpgr" => match M3EditableLpgrTag::from_bytes(data) {
+            Ok(lpgr) => {
+                out.summary_lines
+                    .push(("Flags".to_owned(), format!("{:#010x}", lpgr.flags)));
+                out.summary_lines.push((
+                    "Scale (base ± delta)".to_owned(),
+                    format!("{} ± {}", lpgr.scale_base, lpgr.scale_delta),
+                ));
+                out.summary_lines.push((
+                    "Target Count (base ± delta)".to_owned(),
+                    format!("{} ± {}", lpgr.target_count_base, lpgr.target_count_delta),
+                ));
+                out.summary_lines.push((
+                    "Initial Radius (base ± delta)".to_owned(),
+                    format!(
+                        "{} ± {}",
+                        lpgr.initial_radius_base, lpgr.initial_radius_delta
+                    ),
+                ));
+                out.summary_lines.push((
+                    "Lifespan (base ± delta)".to_owned(),
+                    format!("{} ± {}", lpgr.lifespan_base, lpgr.lifespan_delta),
+                ));
+                out.summary_lines.push((
+                    "Duration (base ± delta)".to_owned(),
+                    format!("{} ± {}", lpgr.duration_base, lpgr.duration_delta),
+                ));
+                push_ref(&mut out.referenced_tags, b"spri", lpgr.sprite_tag, "Sprite");
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"phys",
+                    lpgr.physics_tag,
+                    "Physics",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"lpgr",
+                    lpgr.next_lpgr_tag,
+                    "Next LPGR",
+                );
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"loli",
+                    lpgr.local_light_tag,
+                    "Local Light",
+                );
+            }
+            Err(e) => out.parse_error = Some(e.to_string()),
+        },
+        b"scen" => match M3EditableSceneryTag::from_bytes(data) {
+            Ok(scen) => {
+                out.summary_lines
+                    .push(("Flags".to_owned(), format!("{:#010x}", scen.flags)));
+                out.summary_lines.push((
+                    "Sequences (intact / destroyed)".to_owned(),
+                    format!(
+                        "{} / {}",
+                        scen.sequence_index, scen.destroyed_sequence_index
+                    ),
+                ));
+                for (i, &skmd) in scen.skmd_tags.iter().enumerate() {
+                    let label = match i {
+                        0 => "Intact Model",
+                        1 => "Destroyed Model",
+                        _ => "Extra Model",
+                    };
+                    push_ref(&mut out.referenced_tags, b"skmd", skmd, label);
+                }
+                push_ref(&mut out.referenced_tags, b"obje", scen.object_tag, "Object");
+                push_ref(
+                    &mut out.referenced_tags,
+                    b"proj",
+                    scen.projectile_tag,
+                    "Projectile",
+                );
+                for (i, &prgr) in scen.prgr_tags.iter().enumerate() {
+                    let label = match i {
+                        0 => "Impact Group",
+                        1 => "Destroyed Group",
+                        2 => "Extra Group 3",
+                        _ => "Extra Group 4",
+                    };
+                    push_ref(&mut out.referenced_tags, b"prgr", prgr, label);
                 }
             }
             Err(e) => out.parse_error = Some(e.to_string()),

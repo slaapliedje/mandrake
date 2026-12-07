@@ -1,4 +1,8 @@
 use mandrake_common::FourCC;
+use mandrake_m3_render::point_shadow::{
+    M3_POINT_SHADOW_CASTER_RADIUS_MARGIN, M3_POINT_SHADOW_SELF_EMITTER_CULL_RADIUS,
+    M3_POINT_SHADOW_SELF_EMITTER_MAX_DY,
+};
 use mandrake_m3_render::shadow_map::M3StaticOccluderKey;
 use mandrake_m3_render::{
     FireFrameParams, M3GroundMarkerDraw, M3SelectionTeamKind, M3SelectionUnitDraw,
@@ -22,11 +26,56 @@ use super::super::picking::monster_is_hidden_submerged_enemy;
 use super::super::ragdoll::{M3RagdollManager, PendingVisualLpgr};
 use super::super::skmd::{
     BoneEffectTag, MAX_CACHED_POSES_PER_SKMD, interpolate_projectile_transform, m3_fixed_to_world,
+    skan_anim_clamps,
 };
 use super::collect::CollectVisibleModelsCtx;
 use super::*;
 
 impl M3GpuScene {
+    pub(in crate::m3) fn reset_transient_vfx(&mut self) {
+        self.extinguished_lpgrs.clear();
+        self.last_lpgr_spawn_id = 0;
+        self.dynamic_effects.reset();
+        self.explosion_tracker.reset();
+        self.ground_fire_birth.clear();
+        self.last_ground_fire_t = None;
+        self.footprint_tracker = M3FootprintTracker::default();
+        if let Some(lightning) = self.lightning.as_mut() {
+            lightning.clear();
+        }
+    }
+
+    pub(in crate::m3) fn reset_for_rewind(&mut self, queue: &wgpu::Queue, map: &M3Map) {
+        self.reset_transient_vfx();
+        self.painted_blood_marks = 0;
+        self.painted_ground_stains = 0;
+        if self.terrain_stains.is_some()
+            && let Some(tex) = self.landscape_tex.as_ref()
+            && let Some(txst_id) = map.mesh.terrain_txst
+            && let Some(raw) = tag_data(&map.archive, b"txst", txst_id)
+            && let Ok(txst) = TxstTag::from_bytes(&raw)
+            && let Some((w, h, rgba)) = build_m3_landscape_rgba(&map.mesh.mesh, &txst, None)
+        {
+            tex.write_region(
+                queue,
+                mandrake_view::landscape::PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                },
+                &rgba,
+            );
+            self.terrain_stains = Some(M3TerrainStainSurface::new(
+                w,
+                h,
+                map.mesh.mesh.cell_width,
+                map.mesh.mesh.cell_height,
+                rgba,
+            ));
+        }
+    }
+
     pub(in crate::m3) fn paint_stains(
         &mut self,
         queue: &wgpu::Queue,
@@ -512,7 +561,7 @@ impl M3GpuScene {
                     self.prev_proj_lookup_key = Some(lookup_key);
                 }
             }
-            self.proj_sprites.update(
+            self.proj_sprites.update_with_contrail_scratch(
                 device,
                 queue,
                 &mut self.billboard_renderer,
@@ -531,6 +580,7 @@ impl M3GpuScene {
                     sparks: &mut fire_sparks,
                     t_sec,
                 }),
+                &mut self.contrail_scratch,
             );
         }
         if fire_enabled {
@@ -543,6 +593,7 @@ impl M3GpuScene {
                     sim_tick,
                     t_sec,
                     &mut self.ground_fire_birth,
+                    &mut self.ground_fire_stamp,
                     &mut self.last_ground_fire_t,
                     &mut fire_ground_cards,
                     &mut fire_sparks,
@@ -709,12 +760,16 @@ impl M3GpuScene {
                 || hud_state.units.iter().any(|u| u.selected || u.hovered);
             self.scratch_selection_units.clear();
             if any_unit_ring {
+                let local_team = hud_state.local_team;
+                let is_mp = hud_state.is_multiplayer;
                 self.scratch_unit_selection_extras.clear();
                 if let Some(snap) = snapshot {
                     self.scratch_unit_selection_extras.extend(
                         snap.monsters
                             .iter()
-                            .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m))
+                            .filter(|m| {
+                                m.active && !monster_is_hidden_submerged_enemy(m, local_team)
+                            })
                             .map(|m| UnitSelectionExtra {
                                 mana_fraction: m.mana_fraction,
                                 floats: m.floats,
@@ -727,7 +782,7 @@ impl M3GpuScene {
                 let extras_aligned =
                     self.scratch_unit_selection_extras.len() == hud_state.units.len();
                 for (idx, u) in hud_state.units.iter().enumerate() {
-                    if u.is_ambient || (u.submerged && u.team != 0) {
+                    if u.is_ambient || (local_team >= 0 && u.submerged && u.team != local_team) {
                         continue;
                     }
                     let extra = if extras_aligned {
@@ -742,17 +797,30 @@ impl M3GpuScene {
                         }
                     };
                     let show_status_bars = self.show_all_status_bars
-                        && u.team == 0
+                        && local_team >= 0
+                        && u.team == local_team
                         && extra.alive
                         && u.health_fraction > 0.0;
                     if !(u.selected || u.hovered || show_status_bars) {
                         continue;
                     }
-                    let team_kind = match u.team {
-                        0 if u.controllable => M3SelectionTeamKind::ControllableAlly,
-                        0 => M3SelectionTeamKind::UncontrollableAlly,
-                        1 => M3SelectionTeamKind::Enemy,
-                        _ => M3SelectionTeamKind::UncontrollableAlly,
+                    let team_kind = if local_team >= 0 && u.team == local_team {
+                        if u.controllable {
+                            M3SelectionTeamKind::ControllableAlly
+                        } else {
+                            M3SelectionTeamKind::UncontrollableAlly
+                        }
+                    } else if is_mp {
+                        if hud_state.is_allied_with_local(u.team) {
+                            M3SelectionTeamKind::UncontrollableAlly
+                        } else {
+                            M3SelectionTeamKind::Enemy
+                        }
+                    } else {
+                        match u.team {
+                            1 => M3SelectionTeamKind::Enemy,
+                            _ => M3SelectionTeamKind::UncontrollableAlly,
+                        }
                     };
                     let (radius_cells, height_cells) = self.selection_bounds_for_unit(
                         &map.archive,
@@ -796,6 +864,227 @@ impl M3GpuScene {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn prepare_point_light_shadows(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &M3Map,
+        snapshot: Option<&M3SimSnapshot>,
+        cam_target: [f32; 3],
+        sim_tick: u32,
+        frame_id: u64,
+        visible_dynamic: &[VisibleModelEntry],
+        shadow_dynamic: &[VisibleModelEntry],
+        ps_specs: &mut Vec<InstancedBatchSpec>,
+    ) -> [(usize, usize); MAX_SHADOWED_POINT_LIGHTS] {
+        let mut slot_spec_ranges = [(0usize, 0usize); MAX_SHADOWED_POINT_LIGHTS];
+        ps_specs.clear();
+        if !self.point_light_shadows_enabled || self.scratch_active_lights.is_empty() {
+            self.point_shadow_atlas.upload_disabled(queue);
+            self.last_selected_point_shadows = SelectedPointShadows::empty();
+            return slot_spec_ranges;
+        }
+        let half_w = f32::from(map.mesh.mesh.cell_width) * 0.5;
+        let half_d = f32::from(map.mesh.mesh.cell_height) * 0.5;
+        let selected = select_shadowed_lights(
+            &self.scratch_active_lights,
+            cam_target,
+            MAX_SHADOWED_POINT_LIGHTS,
+            |x, z| map.mesh.mesh.terrain_height_at(half_w - x, z + half_d),
+        );
+        if selected.is_empty() {
+            self.point_shadow_atlas.upload_disabled(queue);
+            self.last_selected_point_shadows = selected;
+            return slot_spec_ranges;
+        }
+        self.point_shadow_atlas.prepare_lights(queue, &selected);
+
+        let mut ps_uniforms = std::mem::take(&mut self.scratch_point_shadow_uniforms);
+        ps_uniforms.clear();
+        let mut slot_entries = std::mem::take(&mut self.scratch_point_shadow_entries);
+        let mut query_indices = std::mem::take(&mut self.scratch_point_shadow_scenery_indices);
+        let mut dyn_keys = std::mem::take(&mut self.scratch_point_shadow_dyn_keys);
+        let mut dedup_dynamic = std::mem::take(&mut self.scratch_point_shadow_dedup_dynamic);
+        deduplicate_point_shadow_dynamic_entries(
+            shadow_dynamic,
+            visible_dynamic,
+            &mut dyn_keys,
+            &mut dedup_dynamic,
+        );
+        let self_cull_r_sq =
+            M3_POINT_SHADOW_SELF_EMITTER_CULL_RADIUS * M3_POINT_SHADOW_SELF_EMITTER_CULL_RADIUS;
+
+        for (slot, light) in selected
+            .selected
+            .iter()
+            .take(MAX_SHADOWED_POINT_LIGHTS)
+            .enumerate()
+        {
+            slot_entries.clear();
+            let origin = light.origin;
+            let max_r = light.z_far;
+            let is_self_emitter = |pos: [f32; 3]| -> bool {
+                let ex = pos[0] - origin[0];
+                let ey = pos[1] - origin[1];
+                let ez = pos[2] - origin[2];
+                ex * ex + ez * ez < self_cull_r_sq && ey.abs() < M3_POINT_SHADOW_SELF_EMITTER_MAX_DY
+            };
+
+            if let Some(snap) = snapshot {
+                self.scenery_spatial.static_grid.query_sphere_into(
+                    origin,
+                    max_r,
+                    &mut query_indices,
+                );
+                for &idx_u32 in &query_indices {
+                    let idx = idx_u32 as usize;
+                    let Some(c) = self
+                        .scenery_transform_cache
+                        .get(idx)
+                        .and_then(|o| o.as_ref())
+                        .copied()
+                    else {
+                        continue;
+                    };
+                    let dx = c.bound_center[0] - origin[0];
+                    let dy = c.bound_center[1] - origin[1];
+                    let dz = c.bound_center[2] - origin[2];
+                    let limit = max_r + c.bound_radius;
+                    if dx * dx + dy * dy + dz * dz > limit * limit || is_self_emitter(c.world_pos) {
+                        continue;
+                    }
+                    let pose_key =
+                        if let Some(cur_anim) = snap.scenery.get(idx).and_then(|s| s.anim_index) {
+                            let s = &snap.scenery[idx];
+                            let clamp = s.anim_clamped
+                                || skan_anim_clamps(
+                                    self.skmd_cache[c.skmd_idx].skan.as_deref(),
+                                    cur_anim,
+                                );
+                            self.ensure_cached_pose(
+                                device,
+                                c.skmd_idx,
+                                c.part_idx,
+                                Some(usize::from(cur_anim)),
+                                f32::from(s.frame_index) + s.frame_frac,
+                                clamp,
+                                frame_id,
+                            )
+                        } else {
+                            self.ensure_cached_pose(
+                                device, c.skmd_idx, c.part_idx, None, 0.0, false, frame_id,
+                            )
+                        };
+                    slot_entries.push(VisibleModelEntry {
+                        skmd_idx: c.skmd_idx,
+                        part_idx: c.part_idx,
+                        pose_ref: PoseBufferRef::Cached(pose_key),
+                        alpha_tested: c.alpha_tested,
+                        uniforms: c.uniforms,
+                    });
+                }
+            } else {
+                for idx in 0..self.placed_models.len() {
+                    let (
+                        world_pos,
+                        skmd_idx,
+                        part_idx,
+                        model_matrix,
+                        anim_index,
+                        frame_offset,
+                        animated,
+                    ) = {
+                        let p = &self.placed_models[idx];
+                        (
+                            p.world_pos,
+                            p.skmd_idx,
+                            p.part_idx,
+                            p.model_matrix,
+                            p.anim_index,
+                            p.frame_offset,
+                            p.animated,
+                        )
+                    };
+                    let bounds = self.ensure_part_bounds(skmd_idx, part_idx);
+                    let scale = mat4_max_scale(&model_matrix);
+                    let bound_center = transform_point_mat4(&model_matrix, bounds.center);
+                    let bound_radius = bounds.mesh_radius * scale * 1.25 + 1.0;
+                    let dx = bound_center[0] - origin[0];
+                    let dy = bound_center[1] - origin[1];
+                    let dz = bound_center[2] - origin[2];
+                    let limit = max_r + bound_radius;
+                    if dx * dx + dy * dy + dz * dz > limit * limit || is_self_emitter(world_pos) {
+                        continue;
+                    }
+                    let frame = if animated {
+                        sim_tick as usize + frame_offset
+                    } else {
+                        0
+                    };
+                    let pose_key = self.ensure_cached_pose(
+                        device,
+                        skmd_idx,
+                        part_idx,
+                        anim_index,
+                        frame as f32,
+                        false,
+                        frame_id,
+                    );
+                    if let Some(part) = self.skmd_cache[skmd_idx].parts.get(part_idx) {
+                        slot_entries.push(VisibleModelEntry {
+                            skmd_idx,
+                            part_idx,
+                            pose_ref: PoseBufferRef::Cached(pose_key),
+                            alpha_tested: part.gpu.alpha_tested,
+                            uniforms: M3ModelUniforms::from_matrix(model_matrix),
+                        });
+                    }
+                }
+            }
+
+            let dyn_limit = max_r + M3_POINT_SHADOW_CASTER_RADIUS_MARGIN;
+            let dyn_limit_sq = dyn_limit * dyn_limit;
+            for entry in &dedup_dynamic {
+                let pos = [
+                    entry.uniforms.model_matrix[3][0],
+                    entry.uniforms.model_matrix[3][1],
+                    entry.uniforms.model_matrix[3][2],
+                ];
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                let dz = pos[2] - origin[2];
+                if dx * dx + dy * dy + dz * dz > dyn_limit_sq || is_self_emitter(pos) {
+                    continue;
+                }
+                slot_entries.push(*entry);
+            }
+
+            let spec_start = ps_specs.len();
+            pack_instanced_batches(&mut slot_entries, true, &mut ps_uniforms, ps_specs);
+            slot_spec_ranges[slot] = (spec_start, ps_specs.len());
+        }
+
+        if !ps_uniforms.is_empty() && ps_uniforms != self.uploaded_point_shadow_uniforms {
+            self.point_shadow_instance_buffer
+                .upload(device, queue, &ps_uniforms);
+            self.uploaded_point_shadow_uniforms.clear();
+            self.uploaded_point_shadow_uniforms
+                .extend_from_slice(&ps_uniforms);
+            #[cfg(all(test, feature = "slow-tests"))]
+            {
+                self.point_shadow_upload_count = self.point_shadow_upload_count.wrapping_add(1);
+            }
+        }
+        self.scratch_point_shadow_uniforms = ps_uniforms;
+        self.scratch_point_shadow_entries = slot_entries;
+        self.scratch_point_shadow_scenery_indices = query_indices;
+        self.scratch_point_shadow_dyn_keys = dyn_keys;
+        self.scratch_point_shadow_dedup_dynamic = dedup_dynamic;
+        self.last_selected_point_shadows = selected;
+        slot_spec_ranges
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_main_pass(
         &self,
         device: &wgpu::Device,
@@ -811,6 +1100,8 @@ impl M3GpuScene {
         dynamic_batches: &[M3InstancedBatch<'_>],
         shadow_dynamic_batches: &[M3InstancedBatch<'_>],
         translucent_batches: &[M3InstancedBatch<'_>],
+        point_shadow_batches: &[M3InstancedBatch<'_>],
+        point_shadow_slot_ranges: &[(usize, usize); MAX_SHADOWED_POINT_LIGHTS],
     ) {
         let terrain_vb = self
             .lowered_terrain_vb
@@ -841,6 +1132,31 @@ impl M3GpuScene {
         }
         self.shadow_map
             .render_shadow_map(encoder, dynamic_buf, shadow_dynamic_batches);
+
+        if !self.last_selected_point_shadows.is_empty() {
+            let ps_buf = self.point_shadow_instance_buffer.buffer();
+            let mut slot_draws = [M3PointShadowSlotDraws::empty(); MAX_SHADOWED_POINT_LIGHTS];
+            let count = self
+                .last_selected_point_shadows
+                .len()
+                .min(MAX_SHADOWED_POINT_LIGHTS);
+            for (slot, &(start, end)) in point_shadow_slot_ranges.iter().take(count).enumerate() {
+                if start < end {
+                    slot_draws[slot] = M3PointShadowSlotDraws::static_only(
+                        ps_buf,
+                        &point_shadow_batches[start..end],
+                    );
+                }
+            }
+            self.point_shadow_renderer.render_lights_per_slot(
+                encoder,
+                &self.point_shadow_atlas,
+                &self.last_selected_point_shadows,
+                &self.terrain_mesh,
+                terrain_vb,
+                &slot_draws[..count],
+            );
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1187,7 +1503,57 @@ impl M3GpuScene {
         hud_state: &M3HudState,
         ground_markers: &[M3GroundMarkerDraw],
         sim_tick: u32,
+        ragdolls: Option<&mut M3RagdollManager>,
+    ) -> usize {
+        self.render_scaled_with_replay_hud(
+            device,
+            queue,
+            encoder,
+            color,
+            interface,
+            depth,
+            scene_scale,
+            ui,
+            ui_filter,
+            camera,
+            map,
+            snapshot,
+            prev_snapshot,
+            alpha,
+            hud_state,
+            ground_markers,
+            sim_tick,
+            ragdolls,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::m3) fn render_scaled_with_replay_hud(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        interface: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        scene_scale: Option<&mandrake_render::SceneScaleTarget>,
+        ui: UiScale,
+        ui_filter: Option<UiFilter>,
+        camera: &Camera,
+        map: &M3Map,
+        snapshot: Option<&M3SimSnapshot>,
+        prev_snapshot: Option<&M3SimSnapshot>,
+        alpha: f32,
+        hud_state: &M3HudState,
+        ground_markers: &[M3GroundMarkerDraw],
+        sim_tick: u32,
         mut ragdolls: Option<&mut M3RagdollManager>,
+        replay_hud: Option<(
+            &crate::replay_hud::ReplayHudState,
+            &crate::replay_hud::ReplayStatsSnapshot,
+            &crate::replay_hud::KillFeedLog,
+        )>,
     ) -> usize {
         self.render_frame_id = self.render_frame_id.wrapping_add(1);
         let frame_id = self.render_frame_id;
@@ -1320,6 +1686,7 @@ impl M3GpuScene {
             shadow_frustum: &shadow_frustum,
             sim_tick,
             frame_id,
+            local_team: hud_state.local_team,
             rewound,
             static_cache_hit,
             ragdolls: ragdolls.as_deref_mut(),
@@ -1500,6 +1867,20 @@ impl M3GpuScene {
                 .extend_from_slice(&self.scratch_arena_manifest);
         }
 
+        let mut point_shadow_specs = std::mem::take(&mut self.scratch_point_shadow_specs);
+        let point_shadow_slot_ranges = self.prepare_point_light_shadows(
+            device,
+            queue,
+            map,
+            snapshot,
+            cam_target,
+            sim_tick,
+            frame_id,
+            &visible_dynamic,
+            &shadow_dynamic,
+            &mut point_shadow_specs,
+        );
+
         let dynamic_vb = self.dynamic_vertex_buffer.buffer();
         let resolve_batches = |specs: &[InstancedBatchSpec]| -> Vec<M3InstancedBatch<'_>> {
             let mut out = Vec::with_capacity(specs.len());
@@ -1561,6 +1942,11 @@ impl M3GpuScene {
         let dynamic_batches = resolve_batches(&dynamic_specs);
         let shadow_dynamic_batches = resolve_batches(&shadow_dynamic_specs);
         let translucent_batches = resolve_batches(&translucent_specs);
+        let point_shadow_batches = if !self.last_selected_point_shadows.is_empty() {
+            resolve_batches(&point_shadow_specs)
+        } else {
+            Vec::new()
+        };
 
         let (scene_color, scene_interface, scene_depth) = match scene_scale {
             Some(scaled) => (
@@ -1584,6 +1970,8 @@ impl M3GpuScene {
             &dynamic_batches,
             &shadow_dynamic_batches,
             &translucent_batches,
+            &point_shadow_batches,
+            &point_shadow_slot_ranges,
         );
         self.encode_billboard_pass(device, encoder, scene_interface, scene_depth);
         if let Some(ef) = self.enhanced_fire.as_mut() {
@@ -1629,6 +2017,8 @@ impl M3GpuScene {
         drop(dynamic_batches);
         drop(shadow_dynamic_batches);
         drop(translucent_batches);
+        drop(point_shadow_batches);
+        self.scratch_point_shadow_specs = point_shadow_specs;
         self.scratch_visible_scenery = visible_scenery;
         self.scratch_shadow_static = shadow_static;
         self.scratch_visible_dynamic = visible_dynamic;
@@ -1643,8 +2033,8 @@ impl M3GpuScene {
         self.scratch_shadow_dynamic_batch_specs = shadow_dynamic_specs;
         self.scratch_translucent_batch_specs = translucent_specs;
 
-        self.hud.render(
-            device, queue, encoder, interface, ui, ui_filter, camera, hud_state,
+        self.hud.render_with_replay_hud(
+            device, queue, encoder, interface, ui, ui_filter, camera, hud_state, replay_hud,
         );
 
         draw_count

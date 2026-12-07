@@ -14,6 +14,7 @@ mod mesh_pick_tests;
 pub mod model;
 pub mod overlay;
 pub mod pipeline;
+pub mod point_shadow;
 pub mod reflection_edge;
 pub mod rife46;
 pub mod scene_scale;
@@ -48,6 +49,13 @@ pub use model::{
 };
 pub use overlay::{OverlayDraw, OverlayImage, OverlayLayer, OverlayRenderer};
 pub use pipeline::{LandscapeTexture, RenderPipelineConfig, TerrainRenderer};
+pub use point_shadow::{
+    MAX_SHADOWED_POINT_LIGHTS, POINT_SHADOW_ATLAS_HEIGHT, POINT_SHADOW_ATLAS_WIDTH,
+    POINT_SHADOW_FACE_SIZE, POINT_SHADOW_FACES, POINT_SHADOW_NO_SLOT, POINT_SHADOW_TAN_HALF_X,
+    POINT_SHADOW_TAN_HALF_Y, POINT_SHADOW_Z_NEAR, PointLightShadowAtlas, PointLightShadowUniforms,
+    PointShadowFaceUniforms, PointShadowLight, PointShadowPipelines, SelectedPointShadow,
+    SelectedPointShadows, face_view_proj, scene_uniform_bind_group_layout, select_shadowed_lights,
+};
 pub use reflection_edge::ReflectionEdge;
 pub use scene_scale::{SceneScaleTarget, is_native_scale, scaled_dimensions};
 pub use screen_fade::ScreenFade;

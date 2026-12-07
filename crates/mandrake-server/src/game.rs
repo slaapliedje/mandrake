@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use mandrake_common::game_options::COOPERATIVE;
 use mandrake_common::{FourCC, NativeVfs};
-use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostOptions};
+use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
 use mandrake_net::game_description::GameDescription;
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::code;
@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 use crate::autohost::{self, Action, Autohost, Seat};
 use crate::config::Config;
-use crate::owner::{Owner, Policy};
+use crate::owner::{Owner, Policy, PolicyKind};
 
 const COLORS: [u16; 8] = [0; 8];
 const POSTGAME: Duration = Duration::from_secs(2);
@@ -54,6 +54,9 @@ pub struct Server {
     pub(crate) tfl_sync_counter: i32,
     pub(crate) tfl_survivors: Vec<mandrake_tfl_sim::MonsterInitializer>,
     pub(crate) tfl_last_players: Vec<i16>,
+    pub(crate) m3_foundation_checksum: u32,
+    pub(crate) m3_sync_counter: i32,
+    pub(crate) m3_veterans: Vec<mandrake_rec::m3::M3MonsterInitializer>,
 }
 
 pub(crate) enum Next {
@@ -84,6 +87,7 @@ pub struct Hosted {
 enum LobbyEnd {
     Start(NewGameData, Option<Box<Simulation>>),
     StartTfl(mandrake_rec::tfl::TflNewGame),
+    StartM3(Box<mandrake_rec::m3::M3RecordingHeader>),
     TimedOut,
     OwnerLeft,
     Refused(String),
@@ -103,11 +107,13 @@ enum PlayPhase {
 }
 
 impl Server {
-    pub fn new(config: Config) -> anyhow::Result<Server> {
+    pub fn new(mut config: Config) -> anyhow::Result<Server> {
         let game_dir = config.game_dir()?;
         let mut description = config.description()?;
+        let mut m3_foundation_checksum = 0;
         match config.kind {
             GameKind::Tfl => {
+                config.tfl_data_words = mandrake_net::tfl::film_checksums(&description);
                 let name = crate::tfl_game::check_description_with_name(
                     &game_dir,
                     config.tfl_data_words,
@@ -119,6 +125,17 @@ impl Server {
             GameKind::Myth2 => {
                 crate::owner::check_description(&game_dir, &description)
                     .map_err(|e| anyhow!("[game]: {e} ({})", game_dir.display()))?;
+            }
+            GameKind::Myth3 => {
+                let checksum = mandrake_session::m3::m3_dir_foundation_checksum(&game_dir);
+                if config.game.description_file.is_none() {
+                    description.foundation_checksum = checksum;
+                }
+                let name =
+                    crate::m3_game::check_description_with_name(&game_dir, checksum, &description)
+                        .map_err(|e| anyhow!("[game]: {e} ({})", game_dir.display()))?;
+                description.map_name = name;
+                m3_foundation_checksum = checksum;
             }
         }
         std::fs::create_dir_all(&config.films_dir)
@@ -136,6 +153,9 @@ impl Server {
             tfl_sync_counter: 0,
             tfl_survivors: Vec::new(),
             tfl_last_players: Vec::new(),
+            m3_foundation_checksum,
+            m3_sync_counter: 0,
+            m3_veterans: Vec::new(),
         })
     }
 
@@ -143,7 +163,11 @@ impl Server {
         Policy {
             password: self.config.game.password.as_bytes().to_vec(),
             max_players: self.description.parameters.max_players,
-            tfl: (self.config.kind == GameKind::Tfl).then_some(self.config.tfl_data_words),
+            kind: match self.config.kind {
+                GameKind::Myth2 => PolicyKind::Myth2,
+                GameKind::Tfl => PolicyKind::Tfl(self.config.tfl_data_words),
+                GameKind::Myth3 => PolicyKind::Myth3(self.m3_foundation_checksum),
+            },
         }
     }
 
@@ -171,7 +195,12 @@ impl Server {
         lobby_timeout: Option<Duration>,
     ) -> anyhow::Result<Hosted> {
         let clock = Instant::now();
-        let mut endpoint = Endpoint::host_at(addr, self.options(), 0)
+        let mode = if self.config.kind == GameKind::Tfl {
+            HostMode::tfl(self.config.tfl_wire)
+        } else {
+            HostMode::LAN
+        };
+        let mut endpoint = Endpoint::host_at_with_mode(addr, self.options(), mode, 0)
             .map_err(|e| anyhow!("listening on {addr}: {e}"))?;
         anyhow::ensure!(
             endpoint.as_host().is_some_and(|h| h.is_dedicated()),
@@ -214,6 +243,26 @@ impl Server {
                             carry = LobbyCarry {
                                 vets: Some(Vec::new()),
                                 start_now: false,
+                            };
+                            continue;
+                        }
+                        Next::Leave => return Ok(hosted),
+                    }
+                }
+                LobbyEnd::StartM3(game) => {
+                    self.games += 1;
+                    let (result, next) = self.play_m3(endpoint, clock, *game, &mut owner)?;
+                    hosted.games.push(result);
+                    match next {
+                        Next::Lobby {
+                            endpoint: e,
+                            vets: v,
+                            start_now: now,
+                        } => {
+                            endpoint = e;
+                            carry = LobbyCarry {
+                                vets: Some(v),
+                                start_now: now,
                             };
                             continue;
                         }
@@ -275,7 +324,7 @@ impl Server {
         let mut rule = Autohost::new(opened.as_millis() as u64);
         let mut started = false;
         let mut preloaded: Option<(NewGameData, Box<Simulation>)> = None;
-        let tfl = self.config.kind == GameKind::Tfl;
+        let kind = self.config.kind;
         if carry.start_now {
             let host = endpoint.as_host_mut().expect("a host");
             info!(
@@ -304,11 +353,28 @@ impl Server {
                         flags: 0,
                         code: code::START,
                         ..
-                    } if started && tfl => {
+                    } if started && kind == GameKind::Tfl => {
                         return Ok(match endpoint.joiner().tfl_new_game() {
                             Some(Ok(g)) => LobbyEnd::StartTfl(g),
                             other => {
                                 let why = format!("no TFL new-game data at the start: {other:?}");
+                                warn!(
+                                    "lobby: the start is refused, every player is dropped: {why}"
+                                );
+                                LobbyEnd::Refused(why)
+                            }
+                        });
+                    }
+                    Event::Configuration {
+                        flags: 0,
+                        code: code::START,
+                        ..
+                    } if started && kind == GameKind::Myth3 => {
+                        return Ok(match endpoint.joiner().m3_new_game() {
+                            Some(Ok(g)) => LobbyEnd::StartM3(Box::new(g)),
+                            other => {
+                                let why =
+                                    format!("no Myth III new-game data at the start: {other:?}");
                                 warn!(
                                     "lobby: the start is refused, every player is dropped: {why}"
                                 );
@@ -728,6 +794,23 @@ impl Server {
                 self.config.tfl_data_words,
                 host.lobby().description(),
             )?;
+            host.start(ticks);
+            return Ok(None);
+        }
+        if self.config.kind == GameKind::Myth3 {
+            crate::m3_game::check_description(
+                &self.game_dir,
+                self.m3_foundation_checksum,
+                host.lobby().description(),
+            )?;
+            match host.m3_start_preview(ticks) {
+                Some(Ok(_)) => {}
+                other => {
+                    return Err(format!(
+                        "no Myth III new-game data for the start: {other:?}"
+                    ));
+                }
+            }
             host.start(ticks);
             return Ok(None);
         }

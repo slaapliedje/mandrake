@@ -32,6 +32,7 @@ pub struct IconPopup {
     open_rect: Rect,
     open: bool,
     colors: [[u16; 4]; 2],
+    inline: bool,
 }
 
 impl IconPopup {
@@ -52,7 +53,14 @@ impl IconPopup {
             open_rect: item.rect,
             open: false,
             colors: [[0; 4]; 2],
+            inline: false,
         }
+    }
+
+    pub fn new_inline(item: &ItemState, res: &mut Resources) -> Self {
+        let mut popup = Self::new(item, res);
+        popup.inline = true;
+        popup
     }
 
     pub fn set_information(
@@ -74,6 +82,23 @@ impl IconPopup {
         let Some(art) = self.art.clone() else {
             return;
         };
+        self.count = (art.frames(sequence) * art.views(sequence).max(1)) as i16;
+        if self.inline {
+            self.closed = item.rect;
+            self.open_rect = item.rect;
+            let root = (f64::from(self.count).sqrt() + 0.5) as i32;
+            self.columns = if self.count >= 64 {
+                16
+            } else if root == 0 {
+                1
+            } else {
+                root.min(16)
+            };
+            self.rows = self.default_rows().max(1);
+            self.layout();
+            item.dirty = true;
+            return;
+        }
         if let Some((b, _)) = art
             .bitmap(highlight, -1, 0)
             .or_else(|| art.bitmap(sequence, -1, 0))
@@ -86,7 +111,6 @@ impl IconPopup {
             }
         }
         item.rect = self.closed;
-        self.count = (art.frames(sequence) * art.views(sequence).max(1)) as i16;
         let root = (f64::from(self.count).sqrt() + 0.5) as i32;
         self.columns = if root == 0 { 1 } else { root.min(8) };
         self.rows = self.default_rows();
@@ -125,6 +149,16 @@ impl IconPopup {
     }
 
     fn layout(&mut self) {
+        if self.inline {
+            let area = inset(self.closed, 4, 4);
+            let cols = self.columns.max(1);
+            let rows = self.rows.max(1);
+            let cw = ((area.width() - self.spacing * (cols - 1)) / cols).max(1);
+            let ch = ((area.height() - self.spacing * (rows - 1)) / rows).max(1);
+            self.cell = (cw, ch);
+            self.open_rect = self.closed;
+            return;
+        }
         let (w, h) = self.cell;
         let s = self.spacing;
         self.open_rect = Rect::new(
@@ -133,6 +167,18 @@ impl IconPopup {
             self.closed.top + self.rows * (h + s) + 4 - s,
             self.closed.left + self.columns * (w + s) + 4 - s,
         );
+    }
+
+    pub fn set_value(&mut self, item: &mut ItemState, value: i16) {
+        let clamped = if self.count > 0 {
+            value.clamp(0, self.count - 1)
+        } else {
+            value
+        };
+        if self.value != clamped {
+            self.value = clamped;
+            item.dirty = true;
+        }
     }
 
     pub fn set_colors(&mut self, item: &mut ItemState, colors: [[u16; 4]; 2]) {
@@ -147,6 +193,9 @@ impl IconPopup {
     }
 
     const fn icon_at(&self, n: i16) -> i16 {
+        if self.inline {
+            return n;
+        }
         if n == 0 {
             self.value
         } else if n == self.value {
@@ -157,14 +206,15 @@ impl IconPopup {
     }
 
     fn cell_rect(&self, n: i16) -> Rect {
+        let pad = if self.inline { 4 } else { 2 };
         let area = inset(
             if self.open {
                 self.open_rect
             } else {
                 self.closed
             },
-            2,
-            2,
+            pad,
+            pad,
         );
         let (w, h) = self.cell;
         let (col, row) = (i32::from(n) % self.columns, i32::from(n) / self.columns);
@@ -197,14 +247,105 @@ fn draw_icon(
     copy_bitmap(bitmap, b, palette, x, y, cell, transparency);
 }
 
+fn draw_icon_scaled(
+    bitmap: &mut Bitmap32,
+    art: &InterfaceArt,
+    palette: &[[u8; 4]],
+    sequence: i32,
+    icon: i32,
+    cell: Rect,
+    transparency: u32,
+) {
+    let Some((b, _)) = art.bitmap(sequence, -1, icon) else {
+        return;
+    };
+    if b.width <= 0 || b.height <= 0 {
+        return;
+    }
+    let scale = ((cell.width() - 8) / b.width)
+        .min((cell.height() - 8) / b.height)
+        .clamp(1, 2);
+    if scale == 1 {
+        draw_icon(bitmap, art, palette, sequence, icon, cell, transparency);
+        return;
+    }
+    let dst_w = b.width * scale;
+    let dst_h = b.height * scale;
+    let x0 = cell.left + (cell.width() - dst_w) / 2;
+    let y0 = cell.top + (cell.height() - dst_h) / 2;
+    let level = transparency >> 12 & 0xf;
+    for sy in 0..b.height {
+        for sx in 0..b.width {
+            let Some((idx, _)) = b.pixels[(sy * b.width + sx) as usize] else {
+                continue;
+            };
+            let rgba = palette
+                .get(usize::from(idx))
+                .copied()
+                .unwrap_or([0, 0, 0, 255]);
+            if rgba[3] == 0 {
+                continue;
+            }
+            let px = mandrake_view::interface_bitmap::palette_pixel(rgba);
+            for dy in 0..scale {
+                let y = y0 + sy * scale + dy;
+                if y < cell.top || y >= cell.bottom || !(0..bitmap.height).contains(&y) {
+                    continue;
+                }
+                for dx in 0..scale {
+                    let x = x0 + sx * scale + dx;
+                    if x < cell.left || x >= cell.right || !(0..bitmap.width).contains(&x) {
+                        continue;
+                    }
+                    let v = if level == 0 {
+                        px
+                    } else {
+                        mandrake_view::interface_bitmap::blend_level(bitmap.get(x, y), px, level)
+                    };
+                    bitmap.set(x, y, v);
+                }
+            }
+        }
+    }
+}
+
 impl ControlProc for IconPopup {
     fn draw(&self, item: &ItemState, _ctx: &DrawContext<'_>, bitmap: &mut Bitmap32) {
+        let transparency = if item.enabled() { 0 } else { 0x8000 };
+        if self.inline {
+            let Some(art) = &self.art else { return };
+            let palette = Self::palette(art, &self.colors);
+            for n in 0..self.count {
+                let cell = self.cell_rect(n);
+                let selected = self.value == n;
+                let hovered = self.hot == n;
+                if selected || hovered {
+                    let frame_color = if selected {
+                        [0xf7f7, 0xe9e9, 0xa7a7]
+                    } else {
+                        [0xa000, 0x9000, 0x6000]
+                    };
+                    let inner = inset(cell, 2, 2);
+                    fill_rect(bitmap, [0x4000, 0x3500, 0x1800], inner, 0x6000);
+                    super::list::frame_rect(bitmap, frame_color, inner, transparency);
+                }
+                draw_icon_scaled(
+                    bitmap,
+                    art,
+                    &palette,
+                    self.sequence,
+                    i32::from(n),
+                    cell,
+                    transparency,
+                );
+            }
+            return;
+        }
         let rect = if self.open {
             self.open_rect
         } else {
             self.closed
         };
-        let transparency = if item.enabled() { 0 } else { 0x8000 };
         if let Some(baie) = &self.baie {
             tile_and_bevel_rectangle(bitmap, baie, BOX_SEQUENCE, -1, rect, None, Some(&BOX_ORDER));
             if !self.open {
@@ -266,6 +407,31 @@ impl ControlProc for IconPopup {
         let before = self.value;
         if self.art.is_none() {
             return false;
+        }
+        if self.inline {
+            let hit =
+                (0..self.count).find(|&n| self.cell_rect(n).contains(click.point.0, click.point.1));
+            if click.held {
+                let next_hot = hit.unwrap_or(-1);
+                if self.hot != next_hot {
+                    self.hot = next_hot;
+                    item.dirty = true;
+                }
+                if let Some(n) = hit {
+                    self.value = n;
+                    item.dirty = true;
+                }
+                return self.value != before;
+            }
+            if let Some(n) = hit {
+                self.value = n;
+                item.dirty = true;
+            }
+            if self.hot != -1 {
+                self.hot = -1;
+                item.dirty = true;
+            }
+            return self.value != before || hit.is_some();
         }
         if click.held {
             let area = if self.open {

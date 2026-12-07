@@ -401,7 +401,8 @@ impl Pipe {
                 self.answer_barrier(i);
             }
             NetRequest::ForceEnd(_) => {}
-            NetRequest::TradeUnits(_) | NetRequest::NetSave(_) => {}
+            NetRequest::TradeUnits(_) | NetRequest::NetSave(_) | NetRequest::SwitchTflPlugin(_) => {
+            }
         }
     }
 

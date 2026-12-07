@@ -187,9 +187,16 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
                     let d = max(sqrt(d2), 0.0001);
                     let L = to_light / d;
                     let diff = max(dot(N, L), 0.0);
-                    let norm_d = 1.0 - d / radius;
-                    let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
-                    lit_color += light.color.rgb * (light.color.w * atten * diff) * s;
+                    if (diff > 0.0) {
+                        let norm_d = 1.0 - d / radius;
+                        let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
+                        let weight = light.color.w * atten;
+                        var shadow = 1.0;
+                        if (weight * diff > 0.004) {
+                            shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
+                        }
+                        lit_color += light.color.rgb * (weight * diff * shadow) * s;
+                    }
                 }
             }
         }
@@ -211,7 +218,12 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
                 let wrap_diff = 0.42 + 0.58 * max(dot(N, L), 0.0);
                 let norm_d = 1.0 - d / radius;
                 let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
-                bounce += light.color.rgb * (light.color.w * atten * wrap_diff);
+                let weight = light.color.w * atten;
+                var shadow = 1.0;
+                if (weight > 0.004) {
+                    shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
+                }
+                bounce += light.color.rgb * (weight * wrap_diff * shadow);
             }
         }
         let luma = dot(s, vec3<f32>(0.299, 0.587, 0.114));

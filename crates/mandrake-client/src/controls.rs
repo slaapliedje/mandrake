@@ -589,6 +589,41 @@ mod tests {
     }
 
     #[test]
+    fn test_replay_hud_toggle_is_bound_to_f10_and_rebinds() {
+        let key = |name| MythKey::from_name(name).unwrap();
+        for c in [
+            Controls::defaults(),
+            Controls::preset("left_handed").unwrap(),
+            Controls::preset("tfl_right_handed").unwrap(),
+            Controls::preset("tfl_left_handed").unwrap(),
+        ] {
+            assert_eq!(
+                c.bindings(ControlAction::ToggleReplayHud)[0].to_string(),
+                "F10"
+            );
+            assert_eq!(
+                c.actions_for_press(key("F10"), &held(&["F10"])),
+                vec![ControlAction::ToggleReplayHud]
+            );
+            assert!(
+                !c.actions_for_press(key("F9"), &held(&["F9"]))
+                    .contains(&ControlAction::ToggleReplayHud)
+            );
+        }
+        assert!(!ControlAction::ToggleReplayHud.is_held_only());
+        assert_eq!(ControlAction::ToggleReplayHud.engine_id(), None);
+
+        let (c, diags) =
+            Controls::with_override("[bindings]\ntoggle_replay_hud = \"F11\"\n", "user.toml");
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            c.actions_for_press(key("F11"), &held(&["F11"])),
+            vec![ControlAction::ToggleReplayHud]
+        );
+        assert!(c.actions_for_press(key("F10"), &held(&["F10"])).is_empty());
+    }
+
+    #[test]
     fn test_fullscreen_toggle_is_bound_and_rebinds() {
         let key = |name| MythKey::from_name(name).unwrap();
         let alt = Modifiers {

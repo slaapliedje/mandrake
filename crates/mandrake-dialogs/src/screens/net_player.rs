@@ -1,6 +1,6 @@
 use mandrake_common::FourCC;
 use mandrake_session::net::{NetPlayer, NetProtocol, NetScreen, Protocol};
-use mandrake_session::{Action, Screen, Text};
+use mandrake_session::{Action, MetaserverAction, MetaserverSettings, Screen, Text};
 use mandrake_tag::Rect;
 use mandrake_tag::font::{STYLE_PLAIN, text_flags};
 
@@ -25,12 +25,12 @@ pub const SECONDARY: i16 = 7;
 pub const METASERVER: i16 = 8;
 pub const OTHER: i16 = 9;
 const THIRD: i16 = 10;
-const SAVE_PASSWORD: i16 = 11;
+pub const SAVE_PASSWORD: i16 = 11;
 pub const PROTOCOLS: i16 = 12;
-const LOGIN: i16 = 13;
-const PASSWORD: i16 = 14;
+pub const LOGIN: i16 = 13;
+pub const PASSWORD: i16 = 14;
 pub const INFO: i16 = 15;
-const UPDATE_APPEARANCE: i16 = 16;
+pub const UPDATE_APPEARANCE: i16 = 16;
 const PROTOCOLS_LABEL: i16 = 17;
 pub const SERVER: i16 = 0x32;
 
@@ -42,8 +42,11 @@ const GUEST_PLACEHOLDER: &[u8] = b"\xdc guest \xdd";
 const SERVER_NAME: &[u8] = b"Server";
 const STRING_PROTOCOL_INFO: usize = 10;
 const STRING_GUEST: usize = 12;
+const STRING_LOGIN: usize = 13;
 const STRING_OK: usize = 14;
 const STRING_VISIT: usize = 17;
+const LOGIN_LENGTH: usize = 31;
+const PASSWORD_LENGTH: usize = 15;
 const TCP_IP_NAME: &[u8] = b"TCP/IP (Internet)";
 const TCP_IP_PLAYERS: i32 = 16;
 const ICON_SEQUENCE: i32 = 0;
@@ -165,14 +168,29 @@ fn set_radio_family(dialog: &mut Dialog, chosen: i16) {
     }
 }
 
-fn show_half(dialog: &mut Dialog, half: Half, res: &mut Resources) {
+fn update_metaserver_ok_caption(dialog: &mut Dialog, enabled: bool, res: &mut Resources) {
+    let has_login = !dialog.edit_text_slice(LOGIN).is_empty();
+    let caption = if has_login {
+        res.string_line(INMN, STRING_LOGIN)
+    } else {
+        res.string_line(INMN, STRING_GUEST)
+    };
+    dialog.set_button_caption_if_changed(OK, caption);
+    dialog.set_enabled_if(SAVE_PASSWORD, enabled && has_login);
+}
+
+fn show_half(dialog: &mut Dialog, half: Half, metaserver_enabled: bool, res: &mut Resources) {
     let chosen = match half {
         Half::Metaserver => {
             dialog.set_static_text(INFO, res.string_line(INMN, STRING_VISIT));
-            dialog.set_enabled(SAVE_PASSWORD, false);
-            dialog.set_button_caption(OK, res.string_line(INMN, STRING_GUEST));
             for id in [METASERVER, LOGIN, PASSWORD, UPDATE_APPEARANCE, SERVER, OK] {
-                dialog.set_enabled(id, false);
+                dialog.set_enabled(id, metaserver_enabled);
+            }
+            if metaserver_enabled {
+                update_metaserver_ok_caption(dialog, true, res);
+            } else {
+                dialog.set_enabled(SAVE_PASSWORD, false);
+                dialog.set_button_caption(OK, res.string_line(INMN, STRING_GUEST));
             }
             METASERVER
         }
@@ -186,6 +204,7 @@ fn show_half(dialog: &mut Dialog, half: Half, res: &mut Resources) {
             dialog.set_button_caption(OK, res.string_line(INMN, STRING_OK));
             dialog.set_enabled(OK, true);
             dialog.set_enabled(SERVER, false);
+            dialog.set_enabled(METASERVER, metaserver_enabled);
             OTHER
         }
     };
@@ -207,6 +226,7 @@ pub fn open(
         NetScreen::Protocol(_) => (None, Half::Protocols),
         _ => return None,
     };
+    let metaserver_enabled = player.is_some_and(|p| p.metaserver);
     let def = res.dialog(NESP)?;
     main_menu::push_behind(res, stack);
     let inmg = res.art(INMG);
@@ -219,7 +239,11 @@ pub fn open(
             b.set_caption(item, b"");
         }
     }
+    if let Some((_, e)) = dialog.control_mut(LOGIN).and_then(|c| c.edit_mut()) {
+        e.set_max_length(LOGIN_LENGTH);
+    }
     if let Some((item, e)) = dialog.control_mut(PASSWORD).and_then(|c| c.edit_mut()) {
+        e.set_max_length(PASSWORD_LENGTH);
         e.set_placeholder(item, GUEST_PLACEHOLDER);
     }
     for (ids, flags) in [
@@ -239,7 +263,7 @@ pub fn open(
         let dx = -r.width() - 12;
         let rect = Rect::new(r.top, r.left + dx, r.bottom, r.right + dx);
         dialog.add_control(FourCC(*b"butt"), SERVER, rect, SERVER_NAME, res);
-        dialog.set_enabled(SERVER, false);
+        dialog.set_enabled(SERVER, metaserver_enabled);
     }
     let shown = player.map(Appearance::of);
     if let Some(a) = &shown {
@@ -268,23 +292,55 @@ pub fn open(
         list.select(0);
     }
     dialog.set_visible(THIRD, false);
-    show_half(&mut dialog, half, res);
+    show_half(&mut dialog, half, metaserver_enabled, res);
     dialog.set_focus(NAME);
     let original = appearance(&dialog);
+    let login_state = LoginState::read(&dialog);
     stack.push(dialog);
     Some(Box::new(Open {
         half,
+        metaserver_enabled,
         original: original.clone(),
         sent: original,
         appearance_changed: false,
+        settings_seeded: false,
+        last_login: login_state,
+        pending_metaserver_actions: Vec::new(),
+        pending_clicked_urls: Vec::new(),
     }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoginState {
+    login: Vec<u8>,
+    password: Vec<u8>,
+    save_password: bool,
+    update_appearance: bool,
+}
+
+impl LoginState {
+    fn read(dialog: &Dialog) -> Self {
+        let login = dialog.edit_text_slice(LOGIN);
+        let password = dialog.edit_text_slice(PASSWORD);
+        Self {
+            login: login[..login.len().min(LOGIN_LENGTH)].to_vec(),
+            password: password[..password.len().min(PASSWORD_LENGTH)].to_vec(),
+            save_password: dialog.is_checked(SAVE_PASSWORD),
+            update_appearance: dialog.is_checked(UPDATE_APPEARANCE),
+        }
+    }
 }
 
 struct Open {
     half: Half,
+    metaserver_enabled: bool,
     original: Appearance,
     sent: Appearance,
     appearance_changed: bool,
+    settings_seeded: bool,
+    last_login: LoginState,
+    pending_metaserver_actions: Vec<MetaserverAction>,
+    pending_clicked_urls: Vec<Text>,
 }
 
 impl Open {
@@ -300,18 +356,57 @@ impl Open {
 }
 
 impl OpenScreen for Open {
+    fn sync_metaserver_settings(
+        &mut self,
+        settings: Option<&MetaserverSettings>,
+        stack: &mut DialogStack,
+        res: &mut Resources,
+    ) {
+        if self.settings_seeded || !self.metaserver_enabled {
+            return;
+        }
+        let Some(settings) = settings else {
+            return;
+        };
+        let Some(dialog) = stack.find_mut(NESP) else {
+            return;
+        };
+        dialog.set_edit_text(LOGIN, &settings.login.0);
+        if settings.save_password {
+            dialog.set_edit_text(PASSWORD, &settings.password_plaintext());
+        } else {
+            dialog.set_edit_text(PASSWORD, b"");
+        }
+        dialog.set_checked(SAVE_PASSWORD, settings.save_password);
+        dialog.set_checked(UPDATE_APPEARANCE, settings.update_appearance);
+        if self.half == Half::Metaserver {
+            update_metaserver_ok_caption(dialog, true, res);
+        }
+        self.last_login = LoginState::read(dialog);
+        self.settings_seeded = true;
+    }
+
+    fn drain_metaserver_actions(&mut self, out: &mut Vec<MetaserverAction>) {
+        out.append(&mut self.pending_metaserver_actions);
+    }
+
+    fn drain_clicked_urls(&mut self, out: &mut Vec<Text>) {
+        out.append(&mut self.pending_clicked_urls);
+    }
+
     fn frame(&mut self, screen: &Screen<'_>, frame: &mut ScreenFrame<'_>) {
         let Screen::Net(net) = screen else { return };
-        let half = match net {
-            NetScreen::Player(_) => Half::Metaserver,
-            NetScreen::Protocol(NetProtocol { .. }) => Half::Protocols,
+        let (half, next_enabled) = match net {
+            NetScreen::Player(p) => (Half::Metaserver, p.metaserver),
+            NetScreen::Protocol(NetProtocol { .. }) => (Half::Protocols, self.metaserver_enabled),
             _ => return,
         };
         let Some(dialog) = frame.stack.find_mut(NESP) else {
             return;
         };
-        if half != self.half {
-            show_half(dialog, half, frame.res);
+        if half != self.half || next_enabled != self.metaserver_enabled {
+            self.metaserver_enabled = next_enabled;
+            show_half(dialog, half, self.metaserver_enabled, frame.res);
             self.half = half;
         }
         if !self
@@ -323,9 +418,54 @@ impl OpenScreen for Open {
             frame.out.actions.push(now.action());
             self.sent = now;
         }
-        for hit in frame.hits.iter().filter(|h| h.dialog == NESP) {
-            match (hit.item, self.half) {
+        if self.metaserver_enabled && self.half == Half::Metaserver {
+            update_metaserver_ok_caption(dialog, true, frame.res);
+            let now_login = LoginState::read(dialog);
+            if now_login != self.last_login {
+                self.pending_metaserver_actions
+                    .push(MetaserverAction::UpdateLogin {
+                        login: Text(now_login.login.clone()),
+                        password: Some(Text(now_login.password.clone())),
+                        save_password: now_login.save_password,
+                        update_appearance: now_login.update_appearance,
+                    });
+                self.last_login = now_login;
+            }
+        }
+        let hits: Vec<i16> = frame
+            .hits
+            .iter()
+            .filter(|h| h.dialog == NESP)
+            .map(|h| h.item)
+            .collect();
+        for item in hits {
+            match (item, self.half) {
                 (OTHER, Half::Metaserver) => frame.out.actions.push(Action::ChooseOther),
+                (SERVER, Half::Metaserver) if self.metaserver_enabled => {
+                    self.pending_metaserver_actions
+                        .push(MetaserverAction::OpenServerSelect);
+                }
+                (OK, Half::Metaserver) if self.metaserver_enabled => {
+                    let state = LoginState::read(dialog);
+                    let guest = state.login.is_empty();
+                    self.pending_metaserver_actions
+                        .push(MetaserverAction::Connect {
+                            login: Text(state.login),
+                            password: Text(state.password),
+                            guest,
+                            save_password: state.save_password && !guest,
+                            update_appearance: state.update_appearance,
+                        });
+                }
+                (INFO, Half::Metaserver) if self.metaserver_enabled => {
+                    if let Some((_, stat)) =
+                        dialog.control_mut(INFO).and_then(|c| c.static_text_mut())
+                        && let Some(link) = stat.take_clicked_link()
+                    {
+                        let url = super::metaserver::normalize_url(&link);
+                        self.pending_clicked_urls.push(Text(url));
+                    }
+                }
                 (OK, Half::Protocols) => {
                     let protocol = match net {
                         NetScreen::Protocol(p) => p.selected,

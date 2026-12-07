@@ -13,6 +13,8 @@ pub mod game_kind;
 pub mod gameplay;
 pub mod lan;
 pub mod lobby;
+pub mod m3;
+pub mod metaserver;
 pub mod midgame;
 pub mod netsave;
 pub mod ours;

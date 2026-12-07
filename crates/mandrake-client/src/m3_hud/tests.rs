@@ -158,9 +158,17 @@ fn frustum_trapezoid_stays_compact_across_pitches_and_aspects() {
 
 #[test]
 fn minimap_dot_colors_match_team_and_controllable() {
-    assert_eq!(minimap_unit_dot_color(0, true), [0, 255, 0]);
-    assert_eq!(minimap_unit_dot_color(0, false), [0, 0, 255]);
-    assert_eq!(minimap_unit_dot_color(1, false), [255, 0, 0]);
+    assert_eq!(minimap_unit_dot_color(0, 0, true), [0, 255, 0]);
+    assert_eq!(minimap_unit_dot_color(0, 0, false), [0, 0, 255]);
+    assert_eq!(minimap_unit_dot_color(1, 0, false), [255, 0, 0]);
+
+    assert_eq!(minimap_unit_dot_color(3, 3, true), [0, 255, 0]);
+    assert_eq!(minimap_unit_dot_color(3, 3, false), [0, 0, 255]);
+    assert_eq!(minimap_unit_dot_color(0, 3, true), [255, 0, 0]);
+    assert_eq!(minimap_unit_dot_color(0, 3, false), [255, 0, 0]);
+
+    assert_eq!(minimap_unit_dot_color(0, -1, true), [255, 0, 0]);
+    assert_eq!(minimap_unit_dot_color(3, -1, false), [255, 0, 0]);
 }
 
 #[test]

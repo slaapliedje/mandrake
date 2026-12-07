@@ -1342,3 +1342,60 @@ fn loading_progress_updates_and_resets() {
     s.game_event(GameEvent::Loaded);
     assert!(matches!(s.screen(), Screen::Playing { .. }));
 }
+
+#[test]
+fn briefing_preload_game_matches_emitted_load_and_is_none_outside_briefing() {
+    let mut s = session();
+    assert_eq!(s.briefing_preload_game(), None);
+
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
+    assert_eq!(s.briefing_preload_game(), None);
+
+    s.act(Action::ChooseDifficulty(3));
+    s.act(Action::StartLevel);
+    s.take_requests();
+    assert!(matches!(s.screen(), Screen::Briefing(_)));
+
+    let preloaded = s
+        .briefing_preload_game()
+        .expect("briefing should expose its GameStart");
+    assert_eq!(preloaded.mesh, WILLOW);
+    assert_eq!(preloaded.difficulty, 3);
+    assert_eq!(preloaded.start, LevelStart::NewGame);
+    assert!(preloaded.reset_rankings);
+
+    s.act(Action::BriefingDone);
+    let emitted = load_of(&s.take_requests());
+    assert_eq!(preloaded, emitted);
+    assert_eq!(s.briefing_preload_game(), None);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    assert_eq!(s.briefing_preload_game(), None);
+
+    let survivors = vec![veteran(1)];
+    map_over(&mut s, WIN, survivors.clone());
+    s.take_requests();
+    assert!(matches!(s.screen(), Screen::Postgame(_)));
+    assert_eq!(s.briefing_preload_game(), None);
+
+    s.act(Action::NextLevel);
+    s.take_requests();
+    assert!(matches!(s.screen(), Screen::Briefing(_)));
+
+    let next_preloaded = s
+        .briefing_preload_game()
+        .expect("next-level briefing should expose its GameStart");
+    assert_eq!(next_preloaded.mesh, SALVATION);
+    assert_eq!(next_preloaded.start, LevelStart::ChangeMap);
+    assert_eq!(next_preloaded.veterans, survivors);
+    assert!(!next_preloaded.reset_rankings);
+
+    s.act(Action::BriefingDone);
+    let next_emitted = load_of(&s.take_requests());
+    assert_eq!(next_preloaded, next_emitted);
+    assert_eq!(s.briefing_preload_game(), None);
+}

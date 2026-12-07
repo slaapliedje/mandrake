@@ -201,6 +201,18 @@ impl LauncherApp {
                     {
                         if self.active_tab != tab {
                             self.key_capture = None;
+                            if tab == LauncherTab::Display
+                                && !self.tfl_sprite_cache.is_busy()
+                                && !self.tfl_sprite_cache.is_checking()
+                            {
+                                let tfl_dir = self.valid_tfl_dir();
+                                let ctx = ui.ctx().clone();
+                                self.tfl_sprite_cache.refresh_status_quiet(
+                                    &self.mandrake_bin,
+                                    tfl_dir.as_deref(),
+                                    Some(&ctx),
+                                );
+                            }
                         }
                         self.active_tab = tab;
                     }
@@ -276,7 +288,12 @@ impl LauncherApp {
                     }
                 });
             if open_report {
-                self.open_report_modal(banner.pending_report, banner.source_pending_path);
+                let ctx = ui.ctx().clone();
+                self.open_report_modal(
+                    banner.pending_report,
+                    banner.source_pending_path,
+                    Some(ctx),
+                );
             } else if save_bundle {
                 let ctx = ui.ctx().clone();
                 self.trigger_banner_save_bundle(&ctx, banner.pending_report);
@@ -424,7 +441,8 @@ impl LauncherApp {
                     )
                     .clicked()
                 {
-                    self.open_manual_bug_report();
+                    let ctx = ui.ctx().clone();
+                    self.open_manual_bug_report(Some(ctx));
                 }
             });
         });

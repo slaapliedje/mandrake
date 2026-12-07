@@ -40,8 +40,12 @@ use crate::per_map::{
     AppendBlockResult, MapCatalogCache, MapEntry, PerMapBlockKind, PerMapError, PerMapGame,
     append_map_block, shipped_per_map_defaults, validate_per_map_toml,
 };
+use crate::plugins_tab::PluginsTabState;
 use crate::png_out::write_rgba_png;
 use crate::presets::{PresetId, PresetStore, ShippedPreset, validate_custom_name};
+use crate::tfl_sprite_cache::{
+    TflCacheJobKind, TflCacheNotice, TflCacheState, TflSpriteCacheManager, format_status_summary,
+};
 use crate::theme::{LauncherPalette, LauncherTheme, dark_visuals, light_visuals};
 
 const ALL_GAMES: [Game; 3] = [Game::Myth2, Game::Tfl, Game::Myth3];
@@ -49,6 +53,7 @@ const ALL_GAMES: [Game; 3] = [Game::Myth2, Game::Tfl, Game::Myth3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LauncherTab {
     GamesAndFolders,
+    Plugins,
     Display,
     Audio,
     Interface,
@@ -58,8 +63,9 @@ pub enum LauncherTab {
 }
 
 impl LauncherTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::GamesAndFolders,
+        Self::Plugins,
         Self::Display,
         Self::Audio,
         Self::Interface,
@@ -71,6 +77,7 @@ impl LauncherTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::GamesAndFolders => "Games & Folders",
+            Self::Plugins => "Plugins",
             Self::Display => "Display",
             Self::Audio => "Audio",
             Self::Interface => "Interface",
@@ -83,12 +90,13 @@ impl LauncherTab {
     pub const fn capture_filename(self) -> &'static str {
         match self {
             Self::GamesAndFolders => "01_games.png",
-            Self::Display => "02_display.png",
-            Self::Audio => "03_audio.png",
-            Self::Interface => "04_interface.png",
-            Self::Controls => "05_controls.png",
-            Self::PerMapOptions => "06_per_map.png",
-            Self::Advanced => "07_advanced.png",
+            Self::Plugins => "02_plugins.png",
+            Self::Display => "03_display.png",
+            Self::Audio => "04_audio.png",
+            Self::Interface => "05_interface.png",
+            Self::Controls => "06_controls.png",
+            Self::PerMapOptions => "07_per_map.png",
+            Self::Advanced => "08_advanced.png",
         }
     }
 }
@@ -176,6 +184,9 @@ pub struct LauncherApp {
     per_map_search: String,
     per_map_add_notice: Option<(bool, String)>,
 
+    plugins_tab: PluginsTabState,
+    tfl_sprite_cache: TflSpriteCacheManager,
+
     shipped_per_map_reference: String,
 
     modal: Option<ModalDialog>,
@@ -243,6 +254,7 @@ impl LauncherApp {
         let per_map_validation = validate_per_map_toml(&loaded.per_map_toml);
         let controls_profile = ControlsProfile::for_game(state.game);
         let per_map_game = PerMapGame::for_game(state.game);
+        let (plugins_tab, plugins_load_err) = PluginsTabState::load(&config_dir);
 
         Self {
             config_dir,
@@ -269,11 +281,13 @@ impl LauncherApp {
             per_map_selected_id: None,
             per_map_search: String::new(),
             per_map_add_notice: None,
+            plugins_tab,
+            tfl_sprite_cache: TflSpriteCacheManager::new(),
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
             report_modal: None,
             status_notice: None,
-            error_notice: None,
+            error_notice: plugins_load_err,
             launch_error: None,
             active_launch: None,
             running_rx: None,
@@ -372,6 +386,15 @@ impl eframe::App for LauncherApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_tab {
                         LauncherTab::GamesAndFolders => self.render_games_tab(ui),
+                        LauncherTab::Plugins => {
+                            let notice = self.plugins_tab.render_tab(
+                                ui,
+                                self.state.game,
+                                &self.config_dir,
+                                &self.folders,
+                            );
+                            self.apply_plugins_notice(notice);
+                        }
                         LauncherTab::Display => self.render_display_tab(ui),
                         LauncherTab::Audio => self.render_audio_tab(ui),
                         LauncherTab::Interface => self.render_interface_tab(ui),
@@ -381,6 +404,14 @@ impl eframe::App for LauncherApp {
                     });
             });
 
+        if self
+            .plugins_tab
+            .handle_dropped_files(&ctx, self.state.game, &self.folders)
+        {
+            self.active_tab = LauncherTab::Plugins;
+        }
+        let modal_notice = self.plugins_tab.render_modals(&ctx, &self.config_dir);
+        self.apply_plugins_notice(modal_notice);
         self.render_modals(&ctx);
         self.render_report_modal(&ctx);
         self.step_capture_script(&ctx);

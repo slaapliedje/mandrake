@@ -4,6 +4,7 @@ pub mod ground_marker;
 pub mod lightning;
 pub mod lpgr;
 pub mod model;
+pub mod point_shadow;
 pub mod selection;
 pub mod shadow_map;
 pub mod skmd_assets;
@@ -44,6 +45,7 @@ pub use model::{
     M3DynamicVertexBuffer, M3GpuStaticPart, M3InstanceBuffer, M3InstancedBatch, M3LightUniforms,
     M3ModelRenderer, M3ModelUniforms,
 };
+pub use point_shadow::{M3PointShadowRenderer, M3PointShadowSlotDraws};
 pub use selection::{
     M3SelectionAnimState, M3SelectionRenderer, M3SelectionTeamKind, M3SelectionUnitDraw,
     M3SelectionVertex, SEST_LAYER_CAPTAIN_MANA_RING, SEST_LAYER_CAPTAIN_RING, SEST_LAYER_GLOW_RING,

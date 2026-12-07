@@ -71,6 +71,10 @@ fn row_of(p: &PlayerData) -> PlayerRow {
         heading: false,
         right: client_label(p.version),
         right_under_bar: true,
+        rank_icon: None,
+        is_buddy: false,
+        is_gagged: false,
+        is_admin_watermark: false,
     }
 }
 

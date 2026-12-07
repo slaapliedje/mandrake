@@ -125,8 +125,12 @@ impl Shared {
     }
 }
 
-fn reader(mut stream: TcpStream, shared: Arc<Shared>, pongs: bool) {
-    let mut splitter = Splitter::with_greeting();
+fn reader(mut stream: TcpStream, shared: Arc<Shared>, pongs: bool, use_greeting: bool) {
+    let mut splitter = if use_greeting {
+        Splitter::with_greeting()
+    } else {
+        Splitter::without_greeting()
+    };
     let mut following = pongs;
     let mut buf = [0u8; 0x1000];
     loop {
@@ -269,17 +273,30 @@ pub struct Connection {
 
 impl Connection {
     pub fn connect(host: SocketAddr, timeout: Duration) -> io::Result<Connection> {
-        let local = match host {
-            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-            SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+        Self::connect_with_greeting(host, timeout, true)
+    }
+
+    pub fn connect_with_greeting(
+        host: SocketAddr,
+        timeout: Duration,
+        use_greeting: bool,
+    ) -> io::Result<Connection> {
+        let (udp, udp_port) = if use_greeting {
+            let local = match host {
+                SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+                SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+            };
+            let udp = UdpSocket::bind(local)?;
+            udp.set_nonblocking(true)?;
+            let port = udp.local_addr()?.port();
+            (Some(udp), port)
+        } else {
+            (None, 0)
         };
-        let udp = UdpSocket::bind(local)?;
-        udp.set_nonblocking(true)?;
         let stream = TcpStream::connect_timeout(&host, timeout)?;
-        let udp_port = udp.local_addr()?.port();
         Ok(Connection {
-            stream: Connection::threads(stream, true)?,
-            udp: Some(udp),
+            stream: Connection::threads(stream, true, use_greeting)?,
+            udp,
             udp_port,
             send: Vec::new(),
             lost: false,
@@ -287,9 +304,25 @@ impl Connection {
         })
     }
 
+    pub fn connect_outbound_host_peer(
+        peer: SocketAddr,
+        timeout: Duration,
+    ) -> io::Result<Connection> {
+        let stream = TcpStream::connect_timeout(&peer, timeout)?;
+        Self::accepted_with_greeting(stream, 0, false)
+    }
+
     pub fn accepted(stream: TcpStream, udp_port: u16) -> io::Result<Connection> {
+        Self::accepted_with_greeting(stream, udp_port, true)
+    }
+
+    pub fn accepted_with_greeting(
+        stream: TcpStream,
+        udp_port: u16,
+        use_greeting: bool,
+    ) -> io::Result<Connection> {
         Ok(Connection {
-            stream: Connection::threads(stream, false)?,
+            stream: Connection::threads(stream, false, use_greeting)?,
             udp: None,
             udp_port,
             send: Vec::new(),
@@ -298,7 +331,7 @@ impl Connection {
         })
     }
 
-    fn threads(stream: TcpStream, pongs: bool) -> io::Result<Stream> {
+    fn threads(stream: TcpStream, pongs: bool, use_greeting: bool) -> io::Result<Stream> {
         stream.set_nodelay(true)?;
         stream.set_nonblocking(false)?;
         let shared = Arc::new(Shared {
@@ -313,7 +346,7 @@ impl Connection {
         let (r, s) = (stream.try_clone()?, shared.clone());
         std::thread::Builder::new()
             .name("mandrake-net read".into())
-            .spawn(move || reader(r, s, pongs))?;
+            .spawn(move || reader(r, s, pongs, use_greeting))?;
         let (w, s) = (stream.try_clone()?, shared.clone());
         let spawned = std::thread::Builder::new()
             .name("mandrake-net write".into())

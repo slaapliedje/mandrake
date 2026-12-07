@@ -26,7 +26,48 @@ struct MultiShardCacheKey {
     keys: [u32; MULTI_ATLAS_SLOTS],
 }
 
-const MULTI_SHARD_BG_CACHE_CAP: usize = 32;
+const MULTI_SHARD_BG_CACHE_CAP: usize = 128;
+
+struct MultiShardLruCache<K, V> {
+    cap: usize,
+    entries: Vec<(K, V)>,
+}
+
+impl<K: PartialEq, V: Clone> MultiShardLruCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    fn get_promote(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().rposition(|(k, _)| k == key)?;
+        if pos + 1 < self.entries.len() {
+            self.entries[pos..].rotate_left(1);
+        }
+        self.entries.last().map(|(_, v)| v.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(pos) = self.entries.iter().rposition(|(k, _)| k == &key) {
+            self.entries[pos].1 = value;
+            if pos + 1 < self.entries.len() {
+                self.entries[pos..].rotate_left(1);
+            }
+            return;
+        }
+        if self.entries.len() >= self.cap {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 pub fn for_each_multi_shard_chunk(
     instances: &[BillboardInstance],
@@ -288,6 +329,18 @@ pub fn write_rgba8_rows_layer(
     width: u32,
     height: u32,
 ) {
+    write_rgba8_rows_subrect(queue, texture, layer, 0, pixels, width, height);
+}
+
+fn write_rgba8_rows_subrect(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    layer: u32,
+    y_offset: u32,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) {
     if width == 0 || height == 0 {
         return;
     }
@@ -304,7 +357,11 @@ pub fn write_rgba8_rows_layer(
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y, z: layer },
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: y_offset + y,
+                    z: layer,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             &pixels[start..start + rows as usize * row],
@@ -448,13 +505,17 @@ pub fn build_atlas_pages(
         );
     }
     let (atlas_w, atlas_h) = (layout.width, layout.height);
+    let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); layout.layers as usize];
+    for (idx, p) in layout.placements.iter().enumerate() {
+        by_layer[p.layer as usize].push(idx);
+    }
     let mut pages: Vec<image::RgbaImage> = (0..layout.layers)
         .map(|_| image::RgbaImage::new(atlas_w, atlas_h))
         .collect();
-    for (img, p) in images.iter().zip(layout.placements.iter()) {
-        let cell = atlas_cell_image(img);
-        image::imageops::replace(&mut pages[p.layer as usize], &cell, p.x.into(), p.y.into());
-    }
+    pack_pages_into_buffers(&mut pages, atlas_w, atlas_h, images, &by_layer, |idx| {
+        let p = layout.placements[idx];
+        (p.x, p.y, p.width, p.height)
+    });
     let frames = atlas_frames(images, offsets, &layout);
     (pages, frames)
 }
@@ -513,37 +574,26 @@ fn atlas_frames(
 
 pub use mandrake_view::billboard::AtlasFrameRef;
 
+fn identity_frame_refs(image_count: usize, offsets: &[(i16, i16)]) -> Vec<AtlasFrameRef> {
+    (0..image_count)
+        .map(|image_index| {
+            let (offset_x, offset_y) = offsets.get(image_index).copied().unwrap_or((0, 0));
+            AtlasFrameRef {
+                image_index,
+                offset_x,
+                offset_y,
+            }
+        })
+        .collect()
+}
+
 fn sharded_atlas_frames(
     images: &[image::RgbaImage],
     offsets: &[(i16, i16)],
     layout: &ShardedAtlasLayout,
 ) -> Vec<AtlasFrame> {
-    images
-        .iter()
-        .zip(layout.placements.iter())
-        .enumerate()
-        .map(|(idx, (img, p))| {
-            let spec = layout.shards[p.shard as usize];
-            let (atlas_w, atlas_h) = (spec.width, spec.height);
-            let (x, y) = (p.x + 1, p.y + 1);
-            let (w, h) = (img.width().max(1), img.height().max(1));
-            let (off_x, off_y) = offsets.get(idx).copied().unwrap_or((0, 0));
-            AtlasFrame {
-                index: idx,
-                uv_min: [x as f32 / atlas_w as f32, y as f32 / atlas_h as f32],
-                uv_max: [
-                    (x + w) as f32 / atlas_w as f32,
-                    (y + h) as f32 / atlas_h as f32,
-                ],
-                width: w,
-                height: h,
-                offset_x: off_x,
-                offset_y: off_y,
-                layer: p.layer,
-                shard: p.shard,
-            }
-        })
-        .collect()
+    let frame_refs = identity_frame_refs(images.len(), offsets);
+    sharded_shared_atlas_frames(images, &frame_refs, layout)
 }
 
 fn sharded_shared_atlas_frames(
@@ -683,34 +733,16 @@ fn fit_atlas_images<'a>(
             offsets: Cow::Borrowed(offsets),
         };
     }
-    let mut fitted_images = Vec::with_capacity(images.len());
-    let mut fitted_offsets = Vec::with_capacity(offsets.len());
-    for (idx, img) in images.iter().enumerate() {
-        let (w, h) = (img.width().max(1), img.height().max(1));
-        let (dw, dh) = fit_frame_size_to_cell_limit(w, h, limit);
-        if (dw, dh) != (w, h) {
-            tracing::warn!(
-                "Downscaling oversized atlas frame {} from {}x{} to {}x{} to fit max_dim={}",
-                idx,
-                w,
-                h,
-                dw,
-                dh,
-                limit,
-            );
-            fitted_images.push(downsample_mip_level(img, dw, dh));
-            if let Some(&(ox, oy)) = offsets.get(idx) {
-                fitted_offsets.push((scale_offset_i16(ox, w, dw), scale_offset_i16(oy, h, dh)));
-            }
-        } else {
-            fitted_images.push(img.clone());
-            if let Some(&off) = offsets.get(idx) {
-                fitted_offsets.push(off);
-            }
-        }
-    }
+    let frame_refs = identity_frame_refs(images.len(), offsets);
+    let fitted = fit_shared_atlas_images(images, &frame_refs, max_dim);
+    let fitted_offsets = fitted
+        .frame_refs
+        .iter()
+        .take(offsets.len())
+        .map(|fref| (fref.offset_x, fref.offset_y))
+        .collect();
     FittedAtlasInputs {
-        images: Cow::Owned(fitted_images),
+        images: Cow::Owned(fitted.images.into_owned()),
         offsets: Cow::Owned(fitted_offsets),
     }
 }
@@ -853,9 +885,15 @@ pub fn grow_atlas_from_images_with_offsets_with_budget(
                 },
             );
             queue.submit(std::iter::once(encoder.finish()));
+            let mut cell_buf = Vec::new();
+            let mut col_scratch = Vec::new();
             for &img_idx in new_indices {
                 let p = after.placements[img_idx];
-                let cell = atlas_cell_image(&images[img_idx]);
+                let img = &images[img_idx];
+                let (cw, ch) = frame_cell_size(img.width().max(1), img.height().max(1));
+                cell_buf.clear();
+                cell_buf.resize(cw as usize * ch as usize * 4, 0);
+                blit_atlas_cell_into_page(&mut cell_buf, cw, 0, 0, 0, img, &mut col_scratch);
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &texture,
@@ -867,15 +905,15 @@ pub fn grow_atlas_from_images_with_offsets_with_budget(
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    cell.as_raw(),
+                    &cell_buf,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(cell.width() * 4),
-                        rows_per_image: Some(cell.height()),
+                        bytes_per_row: Some(cw * 4),
+                        rows_per_image: Some(ch),
                     },
                     wgpu::Extent3d {
-                        width: cell.width(),
-                        height: cell.height(),
+                        width: cw,
+                        height: ch,
                         depth_or_array_layers: 1,
                     },
                 );
@@ -1090,9 +1128,15 @@ pub fn grow_atlas_append_with_budget(
                 },
             );
             queue.submit(std::iter::once(encoder.finish()));
+            let mut cell_buf = Vec::new();
+            let mut col_scratch = Vec::new();
             for &img_idx in new_indices {
                 let p = new_placements[img_idx];
-                let cell = atlas_cell_image(&images[img_idx]);
+                let img = &images[img_idx];
+                let (cw, ch) = frame_cell_size(img.width().max(1), img.height().max(1));
+                cell_buf.clear();
+                cell_buf.resize(cw as usize * ch as usize * 4, 0);
+                blit_atlas_cell_into_page(&mut cell_buf, cw, 0, 0, 0, img, &mut col_scratch);
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &texture,
@@ -1104,15 +1148,15 @@ pub fn grow_atlas_append_with_budget(
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    cell.as_raw(),
+                    &cell_buf,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(cell.width() * 4),
-                        rows_per_image: Some(cell.height()),
+                        bytes_per_row: Some(cw * 4),
+                        rows_per_image: Some(ch),
                     },
                     wgpu::Extent3d {
-                        width: cell.width(),
-                        height: cell.height(),
+                        width: cw,
+                        height: ch,
                         depth_or_array_layers: 1,
                     },
                 );
@@ -1392,34 +1436,82 @@ fn upload_atlas_shard(
     scratch_page: &mut Option<image::RgbaImage>,
 ) -> AtlasShard {
     let texture = create_atlas_texture(device, shard_idx, spec.width, spec.height, spec.layers);
-    let page = match scratch_page {
-        Some(buf) if buf.width() == spec.width && buf.height() == spec.height => {
-            buf.as_mut().fill(0);
-            buf
-        }
-        slot => slot.insert(image::RgbaImage::new(spec.width, spec.height)),
-    };
     let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); spec.layers as usize];
     for &idx in frame_indices {
         by_layer[placements[idx].layer as usize].push(idx);
     }
-    for (layer, layer_indices) in by_layer.iter().enumerate() {
-        if layer > 0 {
-            page.as_mut().fill(0);
+
+    let placement_of = |idx: usize| {
+        let p = placements[idx];
+        (p.x, p.y, p.width, p.height)
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let used_parallel = {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        if threads > 1 && should_parallel_pack(frame_indices, &placement_of) {
+            let tasks = build_shard_band_tasks(&by_layer, spec.height, threads, &placement_of);
+            if tasks.len() > 1 {
+                let upload_lock = Mutex::new(());
+                run_shard_band_tasks_parallel(
+                    &tasks,
+                    spec.width,
+                    images,
+                    threads,
+                    &placement_of,
+                    &|layer, y0, height, band| {
+                        let _guard = upload_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        write_rgba8_rows_subrect(
+                            queue, &texture, layer, y0, band, spec.width, height,
+                        );
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         }
-        for &idx in layer_indices {
-            let p = placements[idx];
-            let cell = atlas_cell_image(&images[idx]);
-            image::imageops::replace(page, &cell, p.x.into(), p.y.into());
+    };
+    #[cfg(target_arch = "wasm32")]
+    let used_parallel = false;
+
+    if !used_parallel {
+        let (page, mut needs_zero) = match scratch_page {
+            Some(buf) if buf.width() == spec.width && buf.height() == spec.height => (buf, true),
+            slot => (
+                slot.insert(image::RgbaImage::new(spec.width, spec.height)),
+                false,
+            ),
+        };
+        let mut col_scratch = Vec::new();
+        for (layer, layer_indices) in by_layer.iter().enumerate() {
+            if needs_zero {
+                page.as_mut().fill(0);
+            }
+            for &idx in layer_indices {
+                let (px, py, _, _) = placement_of(idx);
+                blit_atlas_cell_into_page(
+                    page.as_mut(),
+                    spec.width,
+                    0,
+                    px,
+                    py,
+                    &images[idx],
+                    &mut col_scratch,
+                );
+            }
+            needs_zero = true;
+            write_rgba8_rows_layer(
+                queue,
+                &texture,
+                layer as u32,
+                page.as_raw(),
+                spec.width,
+                spec.height,
+            );
         }
-        write_rgba8_rows_layer(
-            queue,
-            &texture,
-            layer as u32,
-            page.as_raw(),
-            spec.width,
-            spec.height,
-        );
     }
     if multi_shard || spec.estimated_bytes() > LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
         queue.submit(std::iter::empty());
@@ -1556,37 +1648,16 @@ pub fn create_atlas_from_images_with_offsets_with_budget(
     if images.is_empty() {
         return empty_texture_atlas(device, queue, layout);
     }
-
-    let max_dim = max_dim.min(device.limits().max_texture_dimension_2d).max(1);
-    let max_layers = atlas_max_layers(device);
-    let fitted = fit_atlas_images(images, offsets, max_dim);
-    let images = fitted.images.as_ref();
-    let offsets = fitted.offsets.as_ref();
-
-    let (sampler, shards, sharded) = pack_and_upload_sharded_images(
+    let frame_refs = identity_frame_refs(images.len(), offsets);
+    create_atlas_from_shared_images_with_budget(
         device,
         queue,
         layout,
         images,
+        &frame_refs,
         max_dim,
         max_shard_bytes,
-        max_layers,
-        &mut |_, _| {},
-    );
-
-    let frames = sharded_atlas_frames(images, offsets, &sharded);
-    let cursor = trailing_append_cursor(&sharded.shards, &sharded.placements);
-    let atlas = atlas_from_shards(sampler, shards, frames, cursor);
-    if atlas.shards.len() > 1 {
-        tracing::info!(
-            "Packed sprite atlas across {} shards ({} total layers, {} frames, est={:.1} MiB total)",
-            atlas.shards.len(),
-            atlas.layers,
-            atlas.frames.len(),
-            atlas.total_estimated_bytes() as f64 / (1024.0 * 1024.0),
-        );
-    }
-    atlas
+    )
 }
 
 pub fn create_atlas_from_shared_images(
@@ -1695,23 +1766,96 @@ fn create_atlas_from_shared_images_with_budget_and_progress(
     atlas
 }
 
-pub fn downsample_mip_level(src: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
-    let (sw, sh) = (src.width().max(1), src.height().max(1));
-    let (dw, dh) = (w.max(1), h.max(1));
-    let mut dst = image::RgbaImage::new(dw, dh);
-    let axis = |i: u32, dn: u32, sn: u32| -> (usize, usize, f32) {
-        let s = ((i as f32 + 0.5) * sn as f32 / dn as f32 - 0.5).clamp(0.0, (sn - 1) as f32);
-        let i0 = s.floor() as u32;
-        (i0 as usize, (i0 + 1).min(sn - 1) as usize, s - i0 as f32)
-    };
-    let columns: Vec<_> = (0..dw).map(|x| axis(x, dw, sw)).collect();
-    let (texels, row) = (src.as_raw(), sw as usize * 4);
-    let out = dst.as_mut();
+#[inline]
+fn mip_axis(i: u32, dn: u32, sn: u32) -> (usize, usize, f32) {
+    let s = ((i as f32 + 0.5) * sn as f32 / dn as f32 - 0.5).clamp(0.0, (sn - 1) as f32);
+    let i0 = s.floor() as u32;
+    (i0 as usize, (i0 + 1).min(sn - 1) as usize, s - i0 as f32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_rect_into(
+    src: &[u8],
+    src_row_stride: usize,
+    src_x_bytes: usize,
+    sw: u32,
+    sh: u32,
+    dst: &mut [u8],
+    dst_row_stride: usize,
+    dst_x_bytes: usize,
+    dw: u32,
+    dh: u32,
+    col_scratch: &mut Vec<(usize, usize, f32)>,
+) {
+    if sw == dw.saturating_mul(2) && sh == dh.saturating_mul(2) {
+        let src_width_bytes = sw as usize * 4;
+        let dst_width_bytes = dw as usize * 4;
+        for y in 0..dh as usize {
+            let r0 = &src[(y * 2) * src_row_stride + src_x_bytes..][..src_width_bytes];
+            let r1 = &src[(y * 2 + 1) * src_row_stride + src_x_bytes..][..src_width_bytes];
+            let out_row = &mut dst[y * dst_row_stride + dst_x_bytes..][..dst_width_bytes];
+            for (px, (top_pair, bot_pair)) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(
+                r0.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(r1.as_chunks::<8>().0.iter()),
+            ) {
+                for ch in 0..4 {
+                    let sum = u16::from(top_pair[ch])
+                        + u16::from(top_pair[ch + 4])
+                        + u16::from(bot_pair[ch])
+                        + u16::from(bot_pair[ch + 4])
+                        + 2;
+                    px[ch] = (sum >> 2) as u8;
+                }
+            }
+        }
+        return;
+    }
+    downsample_rect_general_into(
+        src,
+        src_row_stride,
+        src_x_bytes,
+        sw,
+        sh,
+        dst,
+        dst_row_stride,
+        dst_x_bytes,
+        dw,
+        dh,
+        col_scratch,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_rect_general_into(
+    src: &[u8],
+    src_row_stride: usize,
+    src_x_bytes: usize,
+    sw: u32,
+    sh: u32,
+    dst: &mut [u8],
+    dst_row_stride: usize,
+    dst_x_bytes: usize,
+    dw: u32,
+    dh: u32,
+    col_scratch: &mut Vec<(usize, usize, f32)>,
+) {
+    col_scratch.clear();
+    col_scratch.extend((0..dw).map(|x| mip_axis(x, dw, sw)));
+    let src_width_bytes = sw as usize * 4;
+    let dst_width_bytes = dw as usize * 4;
     for y in 0..dh {
-        let (y0, y1, fy) = axis(y, dh, sh);
-        let (r0, r1) = (&texels[y0 * row..][..row], &texels[y1 * row..][..row]);
-        let out_row = &mut out[y as usize * dw as usize * 4..][..dw as usize * 4];
-        for (px, &(x0, x1, fx)) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+        let (y0, y1, fy) = mip_axis(y, dh, sh);
+        let r0 = &src[y0 * src_row_stride + src_x_bytes..][..src_width_bytes];
+        let r1 = &src[y1 * src_row_stride + src_x_bytes..][..src_width_bytes];
+        let out_row = &mut dst[y as usize * dst_row_stride + dst_x_bytes..][..dst_width_bytes];
+        for (px, &(x0, x1, fx)) in out_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(col_scratch.iter())
+        {
             for ch in 0..4 {
                 let (a, b) = (r0[x0 * 4 + ch] as f32, r0[x1 * 4 + ch] as f32);
                 let (c, d) = (r1[x0 * 4 + ch] as f32, r1[x1 * 4 + ch] as f32);
@@ -1721,6 +1865,560 @@ pub fn downsample_mip_level(src: &image::RgbaImage, w: u32, h: u32) -> image::Rg
             }
         }
     }
+}
+
+fn blit_rgba_clipped(
+    page: &mut [u8],
+    page_w: u32,
+    page_h: u32,
+    px: u32,
+    rel_py: u32,
+    src: &image::RgbaImage,
+) {
+    if px >= page_w || rel_py >= page_h {
+        return;
+    }
+    let copy_w = src.width().min(page_w - px) as usize;
+    let copy_h = src.height().min(page_h - rel_py) as usize;
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let page_row = page_w as usize * 4;
+    let src_row = src.width() as usize * 4;
+    let copy_bytes = copy_w * 4;
+    let dst_x_bytes = px as usize * 4;
+    let raw = src.as_raw();
+    for y in 0..copy_h {
+        let dst_start = (rel_py as usize + y) * page_row + dst_x_bytes;
+        let src_start = y * src_row;
+        page[dst_start..dst_start + copy_bytes]
+            .copy_from_slice(&raw[src_start..src_start + copy_bytes]);
+    }
+}
+
+fn blit_atlas_cell_into_page(
+    page: &mut [u8],
+    page_w: u32,
+    page_y_offset: u32,
+    px: u32,
+    py: u32,
+    img: &image::RgbaImage,
+    col_scratch: &mut Vec<(usize, usize, f32)>,
+) {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || page_w == 0 {
+        return;
+    }
+    let page_row = page_w as usize * 4;
+    let page_h = (page.len() / page_row) as u32;
+    let (cw, ch) = frame_cell_size(w, h);
+    let Some(rel_py) = py.checked_sub(page_y_offset) else {
+        return;
+    };
+    if px.saturating_add(cw) > page_w || rel_py.saturating_add(ch) > page_h {
+        let cell = atlas_cell_image(img);
+        blit_rgba_clipped(page, page_w, page_h, px, rel_py, &cell);
+        return;
+    }
+
+    let dst0_x_bytes = (px + 1) as usize * 4;
+    let dst0_y = (rel_py + 1) as usize;
+    let src_row = w as usize * 4;
+    let raw = img.as_raw();
+    for y in 0..h as usize {
+        let dst_start = (dst0_y + y) * page_row + dst0_x_bytes;
+        let src_start = y * src_row;
+        page[dst_start..dst_start + src_row].copy_from_slice(&raw[src_start..src_start + src_row]);
+    }
+
+    if w == 1 && h == 1 {
+        return;
+    }
+
+    let mip_x_bytes = (px + w + 2) as usize * 4;
+    let mut prev_w = w;
+    let mut prev_h = h;
+    let mut prev_y_in_page = 0usize;
+    let mut cur_oy = 0u32;
+    let mut level_idx = 1usize;
+
+    loop {
+        let dw = (prev_w >> 1).max(1);
+        let dh = (prev_h >> 1).max(1);
+        let dst_y = (rel_py + cur_oy + 1) as usize;
+
+        if level_idx == 1 {
+            let dst_slice = &mut page[dst_y * page_row..];
+            downsample_rect_into(
+                raw,
+                src_row,
+                0,
+                prev_w,
+                prev_h,
+                dst_slice,
+                page_row,
+                mip_x_bytes,
+                dw,
+                dh,
+                col_scratch,
+            );
+        } else {
+            let (upper, lower) = page.split_at_mut(dst_y * page_row);
+            let src_slice = &upper[prev_y_in_page * page_row..];
+            downsample_rect_into(
+                src_slice,
+                page_row,
+                mip_x_bytes,
+                prev_w,
+                prev_h,
+                lower,
+                page_row,
+                mip_x_bytes,
+                dw,
+                dh,
+                col_scratch,
+            );
+        }
+
+        prev_w = dw;
+        prev_h = dh;
+        prev_y_in_page = dst_y;
+        cur_oy += dh + 1;
+        level_idx += 1;
+        if dw == 1 && dh == 1 {
+            break;
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowBandChunk {
+    y_start: u32,
+    y_end: u32,
+    indices: Vec<usize>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn partition_row_bands(
+    indices: &[usize],
+    page_h: u32,
+    max_chunks: usize,
+    rect_of: impl Fn(usize) -> (u32, u32, u32),
+) -> Vec<RowBandChunk> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(u32, u32, u64, usize)> = indices
+        .iter()
+        .map(|&idx| {
+            let (y, w, h) = rect_of(idx);
+            let y_start = y.min(page_h);
+            let y_end = y.saturating_add(h).min(page_h).max(y_start);
+            let work = u64::from(w.max(1)) * u64::from(h.max(1));
+            (y_start, y_end, work, idx)
+        })
+        .collect();
+    sorted.sort_unstable_by_key(|&(y_start, y_end, _, idx)| (y_start, y_end, idx));
+
+    struct Band {
+        y_start: u32,
+        y_end: u32,
+        work: u64,
+        start: usize,
+        end: usize,
+    }
+
+    let mut bands: Vec<Band> = Vec::new();
+    for (i, &(y_start, y_end, work, _)) in sorted.iter().enumerate() {
+        if let Some(last) = bands.last_mut()
+            && y_start < last.y_end
+        {
+            last.y_end = last.y_end.max(y_end);
+            last.work = last.work.saturating_add(work);
+            last.end = i + 1;
+        } else {
+            bands.push(Band {
+                y_start,
+                y_end,
+                work,
+                start: i,
+                end: i + 1,
+            });
+        }
+    }
+
+    let target_chunks = max_chunks.max(1).min(bands.len());
+    if target_chunks <= 1 {
+        let y_start = bands.first().map_or(0, |b| b.y_start);
+        let y_end = bands.last().map_or(0, |b| b.y_end);
+        return vec![RowBandChunk {
+            y_start,
+            y_end,
+            indices: sorted.into_iter().map(|(_, _, _, idx)| idx).collect(),
+        }];
+    }
+
+    let mut remaining_work: u64 = bands.iter().map(|b| b.work).sum();
+    let mut remaining_chunks = target_chunks;
+    let mut band_cursor = 0usize;
+    let mut chunks = Vec::with_capacity(target_chunks);
+
+    while band_cursor < bands.len() {
+        let chunk_start = band_cursor;
+        let mut chunk_end = band_cursor + 1;
+        let mut chunk_work = bands[band_cursor].work;
+
+        if remaining_chunks <= 1 {
+            chunk_end = bands.len();
+            chunk_work = remaining_work;
+        } else {
+            let target = remaining_work.div_ceil(remaining_chunks as u64);
+            while chunk_end < bands.len() && chunk_work < target {
+                let next_work = bands[chunk_end].work;
+                if chunk_work + next_work > target
+                    && (chunk_work + next_work - target) > (target - chunk_work)
+                {
+                    break;
+                }
+                chunk_work = chunk_work.saturating_add(next_work);
+                chunk_end += 1;
+            }
+        }
+
+        let y_start = bands[chunk_start].y_start;
+        let y_end = bands[chunk_end - 1].y_end;
+        let sorted_start = bands[chunk_start].start;
+        let sorted_end = bands[chunk_end - 1].end;
+        let chunk_indices = sorted[sorted_start..sorted_end]
+            .iter()
+            .map(|&(_, _, _, idx)| idx)
+            .collect();
+        chunks.push(RowBandChunk {
+            y_start,
+            y_end,
+            indices: chunk_indices,
+        });
+
+        remaining_work = remaining_work.saturating_sub(chunk_work);
+        remaining_chunks = remaining_chunks.saturating_sub(1);
+        band_cursor = chunk_end;
+    }
+
+    chunks
+}
+
+#[cfg(test)]
+fn pack_chunks_parallel(
+    page: &mut [u8],
+    page_w: u32,
+    page_h: u32,
+    needs_zero: bool,
+    images: &[image::RgbaImage],
+    chunks: &[RowBandChunk],
+    placement_of: &(impl Fn(usize) -> (u32, u32, u32, u32) + Sync),
+) {
+    let row_bytes = page_w as usize * 4;
+    let chunk_count = chunks.len();
+    std::thread::scope(|scope| {
+        let mut rest = page;
+        let mut cursor_y = 0u32;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let slice_y0 = cursor_y;
+            let slice_y1 = if i + 1 == chunk_count {
+                page_h
+            } else {
+                chunk.y_end.max(slice_y0).min(page_h)
+            };
+            let split_bytes = (slice_y1 - slice_y0) as usize * row_bytes;
+            let (band, tail) = rest.split_at_mut(split_bytes);
+            rest = tail;
+            cursor_y = slice_y1;
+            let indices = chunk.indices.as_slice();
+            let mut work = move || {
+                if needs_zero {
+                    band.fill(0);
+                }
+                let mut col_scratch = Vec::new();
+                for &idx in indices {
+                    let (px, py, _, _) = placement_of(idx);
+                    blit_atlas_cell_into_page(
+                        band,
+                        page_w,
+                        slice_y0,
+                        px,
+                        py,
+                        &images[idx],
+                        &mut col_scratch,
+                    );
+                }
+            };
+            if i + 1 == chunk_count {
+                work();
+            } else {
+                scope.spawn(work);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_PACK_MIN_SPRITES: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_PACK_MIN_PIXELS: u64 = 1_048_576;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn should_parallel_pack(
+    indices: &[usize],
+    placement_of: &(impl Fn(usize) -> (u32, u32, u32, u32) + Sync),
+) -> bool {
+    indices.len() >= PARALLEL_PACK_MIN_SPRITES
+        || (indices.len() >= 8
+            && indices
+                .iter()
+                .map(|&idx| {
+                    let (_, _, w, h) = placement_of(idx);
+                    u64::from(w) * u64::from(h)
+                })
+                .sum::<u64>()
+                >= PARALLEL_PACK_MIN_PIXELS)
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+struct LayerBandTask {
+    layer: u32,
+    y0: u32,
+    y1: u32,
+    indices: Vec<usize>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn build_shard_band_tasks(
+    by_layer: &[Vec<usize>],
+    page_h: u32,
+    max_chunks_per_layer: usize,
+    placement_of: &(impl Fn(usize) -> (u32, u32, u32, u32) + Sync),
+) -> Vec<LayerBandTask> {
+    let mut tasks = Vec::new();
+    for (layer, layer_indices) in by_layer.iter().enumerate() {
+        if layer_indices.is_empty() {
+            if page_h > 0 {
+                tasks.push(LayerBandTask {
+                    layer: layer as u32,
+                    y0: 0,
+                    y1: page_h,
+                    indices: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let chunks = partition_row_bands(layer_indices, page_h, max_chunks_per_layer, |idx| {
+            let (_, y, w, h) = placement_of(idx);
+            (y, w, h)
+        });
+        let chunk_count = chunks.len();
+        let mut cursor_y = 0u32;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let y0 = cursor_y;
+            let y1 = if i + 1 == chunk_count {
+                page_h
+            } else {
+                chunk.y_end.max(y0).min(page_h)
+            };
+            cursor_y = y1;
+            if y1 > y0 {
+                tasks.push(LayerBandTask {
+                    layer: layer as u32,
+                    y0,
+                    y1,
+                    indices: chunk.indices,
+                });
+            }
+        }
+    }
+    tasks
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn run_shard_band_tasks_parallel(
+    tasks: &[LayerBandTask],
+    page_w: u32,
+    images: &[image::RgbaImage],
+    threads: usize,
+    placement_of: &(impl Fn(usize) -> (u32, u32, u32, u32) + Sync),
+    on_band: &(impl Fn(u32, u32, u32, &[u8]) + Sync),
+) {
+    if tasks.is_empty() {
+        return;
+    }
+    let row_bytes = page_w as usize * 4;
+    let workers = threads.max(1).min(tasks.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run_worker = || {
+        let mut band_buf = Vec::new();
+        let mut col_scratch = Vec::new();
+        loop {
+            let task_idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(task) = tasks.get(task_idx) else {
+                break;
+            };
+            let height = task.y1 - task.y0;
+            let byte_len = height as usize * row_bytes;
+            if band_buf.len() < byte_len {
+                band_buf.resize(byte_len, 0);
+            }
+            let band = &mut band_buf[..byte_len];
+            band.fill(0);
+            for &idx in &task.indices {
+                let (px, py, _, _) = placement_of(idx);
+                blit_atlas_cell_into_page(
+                    band,
+                    page_w,
+                    task.y0,
+                    px,
+                    py,
+                    &images[idx],
+                    &mut col_scratch,
+                );
+            }
+            on_band(task.layer, task.y0, height, band);
+        }
+    };
+    if workers <= 1 {
+        run_worker();
+        return;
+    }
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(run_worker);
+        }
+        run_worker();
+    });
+}
+
+fn pack_pages_into_buffers(
+    pages: &mut [image::RgbaImage],
+    page_w: u32,
+    page_h: u32,
+    images: &[image::RgbaImage],
+    by_layer: &[Vec<usize>],
+    placement_of: impl Fn(usize) -> (u32, u32, u32, u32) + Sync,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let total_sprites: usize = by_layer.iter().map(Vec::len).sum();
+        let should_parallel = threads > 1
+            && (total_sprites >= PARALLEL_PACK_MIN_SPRITES
+                || (total_sprites >= 8
+                    && by_layer
+                        .iter()
+                        .flatten()
+                        .map(|&idx| {
+                            let (_, _, w, h) = placement_of(idx);
+                            u64::from(w) * u64::from(h)
+                        })
+                        .sum::<u64>()
+                        >= PARALLEL_PACK_MIN_PIXELS));
+        if should_parallel {
+            let row_bytes = page_w as usize * 4;
+            let mut work_items: Vec<(u32, &mut [u8], Vec<usize>)> = Vec::new();
+            for (page, layer_indices) in pages.iter_mut().zip(by_layer) {
+                if layer_indices.is_empty() {
+                    continue;
+                }
+                let chunks = partition_row_bands(layer_indices, page_h, threads, |idx| {
+                    let (_, y, w, h) = placement_of(idx);
+                    (y, w, h)
+                });
+                let chunk_count = chunks.len();
+                let mut rest = page.as_mut();
+                let mut cursor_y = 0u32;
+                for (i, chunk) in chunks.into_iter().enumerate() {
+                    let y0 = cursor_y;
+                    let y1 = if i + 1 == chunk_count {
+                        page_h
+                    } else {
+                        chunk.y_end.max(y0).min(page_h)
+                    };
+                    let split_bytes = (y1 - y0) as usize * row_bytes;
+                    let (band, tail) = rest.split_at_mut(split_bytes);
+                    rest = tail;
+                    cursor_y = y1;
+                    work_items.push((y0, band, chunk.indices));
+                }
+            }
+            if work_items.len() > 1 {
+                let workers = threads.min(work_items.len());
+                let queue = Mutex::new(work_items.into_iter());
+                let run_worker = || {
+                    let mut col_scratch = Vec::new();
+                    loop {
+                        let next_item = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((y0, band, indices)) = next_item else {
+                            break;
+                        };
+                        for idx in indices {
+                            let (px, py, _, _) = placement_of(idx);
+                            blit_atlas_cell_into_page(
+                                band,
+                                page_w,
+                                y0,
+                                px,
+                                py,
+                                &images[idx],
+                                &mut col_scratch,
+                            );
+                        }
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..workers {
+                        scope.spawn(run_worker);
+                    }
+                    run_worker();
+                });
+                return;
+            }
+        }
+    }
+
+    let _ = page_h;
+    let mut col_scratch = Vec::new();
+    for (page, layer_indices) in pages.iter_mut().zip(by_layer) {
+        for &idx in layer_indices {
+            let (px, py, _, _) = placement_of(idx);
+            blit_atlas_cell_into_page(
+                page.as_mut(),
+                page_w,
+                0,
+                px,
+                py,
+                &images[idx],
+                &mut col_scratch,
+            );
+        }
+    }
+}
+
+pub fn downsample_mip_level(src: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
+    let (sw, sh) = (src.width().max(1), src.height().max(1));
+    let (dw, dh) = (w.max(1), h.max(1));
+    let mut dst = image::RgbaImage::new(dw, dh);
+    let mut col_scratch = Vec::with_capacity(dw as usize);
+    downsample_rect_into(
+        src.as_raw(),
+        sw as usize * 4,
+        0,
+        sw,
+        sh,
+        dst.as_mut(),
+        dw as usize * 4,
+        0,
+        dw,
+        dh,
+        &mut col_scratch,
+    );
     dst
 }
 
@@ -1768,7 +2466,7 @@ pub struct BillboardRenderer {
     pub default_texture_bind_group: wgpu::BindGroup,
     instance_buffer: GrowableGpuBuffer<BillboardInstance>,
     uploaded_instances: Vec<u8>,
-    multi_bg_cache: Mutex<Vec<(MultiShardCacheKey, wgpu::BindGroup)>>,
+    multi_bg_cache: Mutex<MultiShardLruCache<MultiShardCacheKey, wgpu::BindGroup>>,
 }
 
 impl BillboardRenderer {
@@ -1803,50 +2501,31 @@ impl BillboardRenderer {
         )
     }
 
-    pub fn with_interface_format(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        config: &RenderPipelineConfig,
-        interface_format: wgpu::TextureFormat,
-    ) -> Self {
-        let uniform_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Billboard Scene Uniform Bind Group Layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
+    pub(crate) fn single_texture_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Billboard Texture Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
                     },
                     count: None,
-                }],
-            });
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        })
+    }
 
-        let texture_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Billboard Texture Bind Group Layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2Array,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-
+    pub(crate) fn multi_texture_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         let mut multi_entries = Vec::with_capacity(MULTI_ATLAS_SLOTS + 2);
         for binding in 0..MULTI_ATLAS_SLOTS as u32 {
             multi_entries.push(wgpu::BindGroupLayoutEntry {
@@ -1878,11 +2557,22 @@ impl BillboardRenderer {
             },
             count: None,
         });
-        let multi_texture_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Billboard Multi-Shard Texture Bind Group Layout"),
-                entries: &multi_entries,
-            });
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Billboard Multi-Shard Texture Bind Group Layout"),
+            entries: &multi_entries,
+        })
+    }
+
+    pub fn with_interface_format(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        config: &RenderPipelineConfig,
+        interface_format: wgpu::TextureFormat,
+    ) -> Self {
+        let uniform_bind_group_layout =
+            crate::point_shadow::scene_uniform_bind_group_layout(device);
+        let texture_bind_group_layout = Self::single_texture_bind_group_layout(device);
+        let multi_texture_bind_group_layout = Self::multi_texture_bind_group_layout(device);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Billboard Pipeline Layout"),
@@ -2211,7 +2901,7 @@ impl BillboardRenderer {
                 "Billboard Instance Buffer",
             ),
             uploaded_instances: Vec::new(),
-            multi_bg_cache: Mutex::new(Vec::new()),
+            multi_bg_cache: Mutex::new(MultiShardLruCache::new(MULTI_SHARD_BG_CACHE_CAP)),
         }
     }
 
@@ -2231,8 +2921,8 @@ impl BillboardRenderer {
             .multi_bg_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((_, bg)) = cache.iter().find(|(k, _)| *k == cache_key) {
-            return bg.clone();
+        if let Some(bg) = cache.get_promote(&cache_key) {
+            return bg;
         }
         let fallback_view = atlas.shard_view(0);
         let view_for_key = |key: u32| -> &wgpu::TextureView {
@@ -2274,10 +2964,7 @@ impl BillboardRenderer {
             layout: &self.multi_texture_bind_group_layout,
             entries: &entries,
         });
-        if cache.len() >= MULTI_SHARD_BG_CACHE_CAP {
-            cache.remove(0);
-        }
-        cache.push((cache_key, bg.clone()));
+        cache.insert(cache_key, bg.clone());
         bg
     }
 
@@ -4271,5 +4958,367 @@ mod tests {
             (fitted.frame_refs[1].offset_x, fitted.frame_refs[1].offset_y),
             (expected_x1, expected_y1)
         );
+    }
+
+    #[test]
+    fn blit_atlas_cell_into_page_matches_reference_sequential_and_parallel() {
+        let dims: &[(u32, u32)] = &[
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (1, 17),
+            (19, 1),
+            (2, 2),
+            (3, 5),
+            (5, 3),
+            (7, 7),
+            (8, 8),
+            (13, 19),
+            (16, 16),
+            (3, 41),
+            (45, 5),
+            (32, 24),
+            (27, 31),
+            (11, 6),
+            (9, 14),
+            (18, 9),
+            (25, 13),
+        ];
+        let images: Vec<image::RgbaImage> = dims
+            .iter()
+            .enumerate()
+            .map(|(idx, &(w, h))| {
+                image::RgbaImage::from_fn(w, h, |x, y| {
+                    let seed = (idx as u32 * 37 + x * 13 + y * 29) & 0xff;
+                    let a = if (x + y + idx as u32).is_multiple_of(5) {
+                        0
+                    } else {
+                        ((seed * 3 + 55) & 0xff) as u8
+                    };
+                    let premul = |c: u8| ((u32::from(c) * u32::from(a)) / 255) as u8;
+                    image::Rgba([
+                        premul((seed.wrapping_mul(5).wrapping_add(17)) as u8),
+                        premul((seed.wrapping_mul(11).wrapping_add(73)) as u8),
+                        premul((seed.wrapping_mul(19).wrapping_add(131)) as u8),
+                        a,
+                    ])
+                })
+            })
+            .collect();
+
+        let sizes = super::atlas_cell_sizes(&images);
+        let layout = atlas_layout(&sizes, 256);
+        assert_eq!(layout.layers, 1);
+
+        let mut reference = image::RgbaImage::new(layout.width, layout.height);
+        for (img, p) in images.iter().zip(&layout.placements) {
+            let cell = super::atlas_cell_image(img);
+            image::imageops::replace(&mut reference, &cell, p.x.into(), p.y.into());
+        }
+
+        let mut direct_seq = image::RgbaImage::new(layout.width, layout.height);
+        let mut col_scratch = Vec::new();
+        for (img, p) in images.iter().zip(&layout.placements) {
+            super::blit_atlas_cell_into_page(
+                direct_seq.as_mut(),
+                layout.width,
+                0,
+                p.x,
+                p.y,
+                img,
+                &mut col_scratch,
+            );
+        }
+        assert_eq!(
+            direct_seq.as_raw(),
+            reference.as_raw(),
+            "single-threaded direct blit must be byte-for-byte identical to atlas_cell_image + replace"
+        );
+
+        let indices: Vec<usize> = (0..images.len()).collect();
+        let chunks = super::partition_row_bands(&indices, layout.height, 4, |idx| {
+            let p = layout.placements[idx];
+            (p.y, p.width, p.height)
+        });
+        assert!(
+            chunks.len() >= 2,
+            "multi-row layout should produce multiple disjoint row-band chunks, got {}",
+            chunks.len()
+        );
+        let mut direct_par = image::RgbaImage::from_pixel(
+            layout.width,
+            layout.height,
+            image::Rgba([99, 88, 77, 66]),
+        );
+        super::pack_chunks_parallel(
+            direct_par.as_mut(),
+            layout.width,
+            layout.height,
+            true,
+            &images,
+            &chunks,
+            &|idx| {
+                let p = layout.placements[idx];
+                (p.x, p.y, p.width, p.height)
+            },
+        );
+        assert_eq!(
+            direct_par.as_raw(),
+            reference.as_raw(),
+            "parallel row-band blit (with dirty-page zeroing) must be byte-for-byte identical to reference"
+        );
+    }
+
+    #[test]
+    fn partition_row_bands_merges_overlapping_intervals_and_preserves_disjoint_shelves() {
+        let rects: &[(u32, u32, u32)] = &[
+            (80, 40, 20),
+            (20, 40, 25),
+            (50, 40, 20),
+            (10, 40, 20),
+            (110, 40, 20),
+            (40, 40, 10),
+            (50, 40, 15),
+        ];
+        let indices: Vec<usize> = (0..rects.len()).collect();
+        let chunks = super::partition_row_bands(&indices, 200, 8, |i| rects[i]);
+
+        assert_eq!(chunks.len(), 4);
+        assert_eq!((chunks[0].y_start, chunks[0].y_end), (10, 50));
+        assert_eq!((chunks[1].y_start, chunks[1].y_end), (50, 70));
+        assert_eq!((chunks[2].y_start, chunks[2].y_end), (80, 100));
+        assert_eq!((chunks[3].y_start, chunks[3].y_end), (110, 130));
+
+        for pair in chunks.windows(2) {
+            assert!(
+                pair[0].y_end <= pair[1].y_start,
+                "chunks must be disjoint in y: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let mut seen: Vec<usize> = chunks
+            .iter()
+            .flat_map(|c| c.indices.iter().copied())
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, indices);
+
+        for chunk in &chunks {
+            for &idx in &chunk.indices {
+                let (y, _, h) = rects[idx];
+                assert!(y >= chunk.y_start && y + h <= chunk.y_end);
+            }
+        }
+
+        let balanced = super::partition_row_bands(&indices, 200, 2, |i| rects[i]);
+        assert_eq!(balanced.len(), 2);
+        assert!(balanced[0].y_end <= balanced[1].y_start);
+        let mut seen_balanced: Vec<usize> = balanced
+            .iter()
+            .flat_map(|c| c.indices.iter().copied())
+            .collect();
+        seen_balanced.sort_unstable();
+        assert_eq!(seen_balanced, indices);
+    }
+
+    #[test]
+    fn downsample_2x2_integer_fast_path_matches_general_f32_bit_for_bit() {
+        for (sw, sh) in [(2u32, 2u32), (4, 6), (16, 16), (64, 32), (128, 96)] {
+            let dw = sw / 2;
+            let dh = sh / 2;
+            let mut src = vec![0u8; sw as usize * sh as usize * 4];
+            for y in 0..sh as usize {
+                for x in 0..sw as usize {
+                    let off = (y * sw as usize + x) * 4;
+                    src[off] = ((x * 53 + y * 97) & 0xff) as u8;
+                    src[off + 1] = ((x * 131 + y * 17 + 3) & 0xff) as u8;
+                    src[off + 2] = ((x ^ y).wrapping_mul(29) & 0xff) as u8;
+                    src[off + 3] = if (x + y) % 5 == 0 { 0 } else { 255 };
+                }
+            }
+            let mut fast = vec![0xaa; dw as usize * dh as usize * 4];
+            let mut general = vec![0x55; dw as usize * dh as usize * 4];
+            let mut scratch = Vec::new();
+            super::downsample_rect_into(
+                &src,
+                sw as usize * 4,
+                0,
+                sw,
+                sh,
+                &mut fast,
+                dw as usize * 4,
+                0,
+                dw,
+                dh,
+                &mut scratch,
+            );
+            super::downsample_rect_general_into(
+                &src,
+                sw as usize * 4,
+                0,
+                sw,
+                sh,
+                &mut general,
+                dw as usize * 4,
+                0,
+                dw,
+                dh,
+                &mut scratch,
+            );
+            assert_eq!(fast, general, "2x2 fast path diverged for {sw}x{sh}");
+        }
+
+        let vals = [0u8, 1, 2, 3, 126, 127, 128, 129, 253, 254, 255];
+        let mut scratch = Vec::new();
+        for &a in &vals {
+            for &b in &vals {
+                for &c in &vals {
+                    for &d in &vals {
+                        let src = [a, b, c, d, b, c, d, a, c, d, a, b, d, a, b, c];
+                        let mut fast = [0u8; 4];
+                        let mut general = [0u8; 4];
+                        super::downsample_rect_into(
+                            &src,
+                            8,
+                            0,
+                            2,
+                            2,
+                            &mut fast,
+                            4,
+                            0,
+                            1,
+                            1,
+                            &mut scratch,
+                        );
+                        super::downsample_rect_general_into(
+                            &src,
+                            8,
+                            0,
+                            2,
+                            2,
+                            &mut general,
+                            4,
+                            0,
+                            1,
+                            1,
+                            &mut scratch,
+                        );
+                        assert_eq!(fast, general, "rounding mismatch on ({a},{b},{c},{d})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shard_band_tasks_pack_multiple_layers_identically_to_sequential() {
+        let images: Vec<image::RgbaImage> = (0..18u32)
+            .map(|i| {
+                let w = 12 + (i % 5) * 6;
+                let h = 10 + (i % 4) * 5;
+                image::RgbaImage::from_fn(w, h, |x, y| {
+                    image::Rgba([
+                        (x * 19 + i * 31) as u8,
+                        (y * 23 + i * 11) as u8,
+                        ((x + y + i) * 7) as u8,
+                        if (x + y) % 4 == 0 { 0 } else { 220 },
+                    ])
+                })
+            })
+            .collect();
+        let page_w = 128u32;
+        let page_h = 128u32;
+        let mut placements = Vec::new();
+        let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(), Vec::new(), Vec::new()];
+        let mut x = [0u32; 3];
+        let mut y = [0u32; 3];
+        let mut row_h = [0u32; 3];
+        for (idx, img) in images.iter().enumerate() {
+            let layer = if idx < 9 { 0 } else { 2 };
+            let (cw, ch) = super::frame_cell_size(img.width(), img.height());
+            if x[layer] + cw > page_w {
+                x[layer] = 0;
+                y[layer] += row_h[layer];
+                row_h[layer] = 0;
+            }
+            placements.push((x[layer], y[layer], cw, ch));
+            by_layer[layer].push(idx);
+            x[layer] += cw;
+            row_h[layer] = row_h[layer].max(ch);
+        }
+
+        let mut expected: Vec<Vec<u8>> = (0..3)
+            .map(|_| vec![0u8; page_w as usize * page_h as usize * 4])
+            .collect();
+        let mut col_scratch = Vec::new();
+        for (layer, indices) in by_layer.iter().enumerate() {
+            for &idx in indices {
+                let (px, py, _, _) = placements[idx];
+                super::blit_atlas_cell_into_page(
+                    &mut expected[layer],
+                    page_w,
+                    0,
+                    px,
+                    py,
+                    &images[idx],
+                    &mut col_scratch,
+                );
+            }
+        }
+
+        let placement_of = |idx: usize| placements[idx];
+        let tasks = super::build_shard_band_tasks(&by_layer, page_h, 4, &placement_of);
+        assert!(tasks.len() >= 3);
+
+        let actual = std::sync::Mutex::new(
+            (0..3)
+                .map(|_| vec![0xfe; page_w as usize * page_h as usize * 4])
+                .collect::<Vec<_>>(),
+        );
+        let row_bytes = page_w as usize * 4;
+        super::run_shard_band_tasks_parallel(
+            &tasks,
+            page_w,
+            &images,
+            4,
+            &placement_of,
+            &|layer, y0, height, band| {
+                let mut pages = actual.lock().unwrap();
+                let start = y0 as usize * row_bytes;
+                let end = start + height as usize * row_bytes;
+                pages[layer as usize][start..end].copy_from_slice(band);
+            },
+        );
+        assert_eq!(actual.into_inner().unwrap(), expected);
+    }
+
+    #[test]
+    fn multi_shard_bg_cache_lru_promotes_hot_entries_past_cap() {
+        assert_eq!(super::MULTI_SHARD_BG_CACHE_CAP, 128);
+        let mut cache = super::MultiShardLruCache::new(super::MULTI_SHARD_BG_CACHE_CAP);
+        for k in 0..super::MULTI_SHARD_BG_CACHE_CAP {
+            cache.insert(k, k * 10);
+        }
+        assert_eq!(cache.len(), 128);
+
+        assert_eq!(cache.get_promote(&0), Some(0));
+        assert_eq!(cache.get_promote(&1), Some(10));
+
+        for k in 128..250 {
+            if k % 16 == 0 {
+                assert_eq!(cache.get_promote(&0), Some(0));
+                assert_eq!(cache.get_promote(&1), Some(10));
+            }
+            cache.insert(k, k * 10);
+        }
+
+        assert_eq!(cache.len(), 128);
+        assert_eq!(cache.get_promote(&0), Some(0));
+        assert_eq!(cache.get_promote(&1), Some(10));
+        assert_eq!(cache.get_promote(&2), None);
+        assert_eq!(cache.get_promote(&50), None);
+        assert_eq!(cache.get_promote(&249), Some(2490));
     }
 }

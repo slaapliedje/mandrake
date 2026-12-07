@@ -9,6 +9,7 @@ use mandrake_view::interface_bitmap::{
     tile_and_bevel_rectangle,
 };
 
+use super::game_list::{self, GameRow};
 use super::lobby_rows::{self, ChatRow, PlayerRow};
 use super::mpll::{self, MissingPluginRow};
 use super::{Click, ControlProc, DrawContext, ItemState, Key};
@@ -41,6 +42,8 @@ const BAR_SEQUENCE: i32 = 0;
 const TRACK_SEQUENCE: i32 = 4;
 const SIZED_THUMB_FRAMES: i32 = 7;
 const TYPE_AHEAD_TICKS: u64 = 30;
+const COUNTDOWN_TICKS_PER_SECOND: u64 = 30;
+const REFRESH_INTERVAL_TICKS: u64 = 60 * 30;
 const CHAT_ROWS: usize = 0x400;
 const PLUGIN_NAME_BYTES: usize = 31;
 const MARK_OPEN: u8 = 0xc3;
@@ -63,6 +66,9 @@ enum Kind {
     Plugins,
     Tags,
     Players,
+    Buddies,
+    Order,
+    Games,
     Chat,
     Carnage,
     MissingPlugins,
@@ -111,11 +117,16 @@ pub struct List {
     gutters: (i32, i32),
     carnage: Option<super::carnage::StatsRows>,
     players: Vec<PlayerRow>,
+    games: Vec<GameRow>,
     chat: VecDeque<ChatRow>,
     chat_base: usize,
     missing: Vec<MissingPluginRow>,
     sba: Option<Arc<InterfaceArt>>,
     nepi: Option<Arc<InterfaceArt>>,
+    negi: Option<Arc<InterfaceArt>>,
+    last_countdown_tick: Option<u64>,
+    last_refresh_tick: Option<u64>,
+    refresh_needed: bool,
     last_row: Option<usize>,
     double_click_item: Option<i16>,
     line_height: i32,
@@ -192,7 +203,10 @@ impl List {
             b"lstm" => Kind::Entries,
             b"lstp" => Kind::Plugins,
             b"lstg" => Kind::Tags,
-            b"plli" => Kind::Players,
+            b"plli" | b"plig" => Kind::Players,
+            b"pbli" => Kind::Buddies,
+            b"poli" => Kind::Order,
+            b"gaml" => Kind::Games,
             b"chat" => Kind::Chat,
             b"cstt" => Kind::Carnage,
             b"mpll" => Kind::MissingPlugins,
@@ -204,7 +218,9 @@ impl List {
                 lf::FOCUSABLE | lf::KEEP_SELECTION | lf::FRAME | lf::TILED_TRACK
             }
             Kind::Tags => lf::FOCUSABLE | lf::FRAME | lf::TILED_TRACK,
-            Kind::Players => lf::TILED_TRACK | lf::CLICK_UNSELECTS | lf::SELECT_DISABLED,
+            Kind::Players | Kind::Buddies | Kind::Order | Kind::Games => {
+                lf::TILED_TRACK | lf::CLICK_UNSELECTS | lf::SELECT_DISABLED
+            }
             Kind::Carnage => lf::TILED_TRACK,
             Kind::Chat => lf::TILED_TRACK,
             Kind::MissingPlugins => lf::FRAME | lf::TILED_TRACK | lf::SELECT_DISABLED,
@@ -214,9 +230,15 @@ impl List {
         } else {
             None
         };
+        let negi = if kind == Kind::Games {
+            res.art(mandrake_common::FourCC(*b"negi"))
+        } else {
+            None
+        };
         let family = res.font(0).cloned();
         let (line_height, gutters) = match kind {
-            Kind::Carnage | Kind::Players => (0x15, (2, 2)),
+            Kind::Carnage | Kind::Players | Kind::Buddies | Kind::Order => (0x15, (2, 2)),
+            Kind::Games => (game_list::row_height(negi.as_ref()), (2, 2)),
             Kind::Chat => (
                 family
                     .as_ref()
@@ -237,11 +259,16 @@ impl List {
             gutters,
             carnage: None,
             players: Vec::new(),
+            games: Vec::new(),
             chat: VecDeque::new(),
             chat_base: 0,
             missing: Vec::new(),
             sba,
             nepi: None,
+            negi,
+            last_countdown_tick: None,
+            last_refresh_tick: None,
+            refresh_needed: false,
             bounds: item.rect,
             flags,
             rows: Vec::new(),
@@ -333,6 +360,58 @@ impl List {
             self.within = within;
         }
         self.layout();
+    }
+
+    pub fn set_game_rows(
+        &mut self,
+        rows: Vec<GameRow>,
+        negi: Option<Arc<InterfaceArt>>,
+        now_tick: u64,
+    ) {
+        let chosen = self.selected_value();
+        let (first, within) = (self.first, self.within);
+        self.rows.clear();
+        for row in &rows {
+            self.add_row(&row.name, row.game_id as i32, true);
+        }
+        self.games = rows;
+        if let Some(art) = negi {
+            self.line_height = game_list::row_height(Some(&art));
+            for r in &mut self.rows {
+                r.height = self.line_height;
+            }
+            self.negi = Some(art);
+        }
+        self.last_countdown_tick = Some(now_tick);
+        if let Some(id) = chosen {
+            self.select_value(id);
+        }
+        if first < self.rows.len() {
+            self.first = first;
+            self.within = within;
+        }
+        self.layout();
+    }
+
+    pub fn game_rows(&self) -> &[GameRow] {
+        &self.games
+    }
+
+    pub fn selected_game_id(&self) -> Option<u32> {
+        self.selected_value().map(|v| v as u32)
+    }
+
+    pub fn take_refresh_needed(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_needed)
+    }
+
+    pub fn reset_refresh_timer(&mut self, now_tick: u64) {
+        self.last_refresh_tick = Some(now_tick);
+        self.refresh_needed = false;
+    }
+
+    pub const fn needs_idle_timer(&self) -> bool {
+        matches!(self.kind, Kind::Games | Kind::Buddies | Kind::Order)
     }
 
     pub fn set_missing_plugin_rows(&mut self, rows: Vec<MissingPluginRow>) {
@@ -907,7 +986,7 @@ impl List {
     ) {
         let Some(family) = &self.family else { return };
         let c = &self.colors;
-        if row.selected {
+        if row.selected && (self.kind != Kind::Games || self.games.is_empty()) {
             let area = Rect::new(
                 rect.top.max(clip.top),
                 rect.left.max(clip.left),
@@ -923,7 +1002,7 @@ impl List {
         };
         let (color, flags) = match self.kind {
             Kind::Plain => return,
-            Kind::Players if self.players.is_empty() => {
+            Kind::Players | Kind::Buddies | Kind::Order if self.players.is_empty() => {
                 let color = if row.selected {
                     c[7]
                 } else if enabled {
@@ -933,14 +1012,14 @@ impl List {
                 };
                 (color, 0)
             }
-            Kind::Players | Kind::Chat => {
+            Kind::Players | Kind::Buddies | Kind::Order | Kind::Chat => {
                 let art = lobby_rows::RowArt {
                     family,
                     locale: ctx.res.locale(),
                     nepi: self.nepi.as_ref(),
                 };
                 let index = usize::try_from(row.value).unwrap_or(usize::MAX);
-                if self.kind == Kind::Players {
+                if matches!(self.kind, Kind::Players | Kind::Buddies | Kind::Order) {
                     if let Some(p) = self.players.iter().find(|p| p.id == row.value) {
                         lobby_rows::draw_player(p, rect, clip, enabled, &art, bitmap);
                     }
@@ -949,6 +1028,27 @@ impl List {
                     .and_then(|i| self.chat.get(i))
                 {
                     lobby_rows::draw_chat(c, rect, clip, &art, bitmap);
+                }
+                return;
+            }
+            Kind::Games if self.games.is_empty() => {
+                let color = if row.selected {
+                    c[7]
+                } else if enabled {
+                    c[3]
+                } else {
+                    c[4]
+                };
+                (color, 0)
+            }
+            Kind::Games => {
+                let art = game_list::GameRowArt {
+                    family,
+                    locale: ctx.res.locale(),
+                    negi: self.negi.as_ref(),
+                };
+                if let Some(g) = self.games.iter().find(|g| g.game_id as i32 == row.value) {
+                    game_list::draw_game(g, rect, clip, row.selected, enabled, &art, bitmap);
                 }
                 return;
             }
@@ -1153,6 +1253,45 @@ impl ControlProc for List {
 
     fn take_press_request(&mut self) -> Option<i16> {
         self.press_request.take()
+    }
+
+    fn idle(&mut self, item: &mut ItemState, now_tick: u64) -> bool {
+        match self.kind {
+            Kind::Games => {
+                let Some(last) = self.last_countdown_tick else {
+                    self.last_countdown_tick = Some(now_tick);
+                    return false;
+                };
+                let delta = now_tick.saturating_sub(last);
+                if delta < COUNTDOWN_TICKS_PER_SECOND {
+                    return false;
+                }
+                let secs = delta / COUNTDOWN_TICKS_PER_SECOND;
+                self.last_countdown_tick = Some(last + secs * COUNTDOWN_TICKS_PER_SECOND);
+                let mut changed = false;
+                for g in &mut self.games {
+                    if g.tick_second(secs as i32) {
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            Kind::Buddies | Kind::Order => {
+                if !item.visible() {
+                    return false;
+                }
+                let Some(last) = self.last_refresh_tick else {
+                    self.last_refresh_tick = Some(now_tick);
+                    return false;
+                };
+                if now_tick.saturating_sub(last) >= REFRESH_INTERVAL_TICKS {
+                    self.last_refresh_tick = Some(now_tick);
+                    self.refresh_needed = true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     fn wheel(&mut self, item: &mut ItemState, delta: i32) -> bool {

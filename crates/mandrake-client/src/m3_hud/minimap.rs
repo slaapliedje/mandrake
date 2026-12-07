@@ -218,10 +218,14 @@ pub(super) fn push_line_draws<'a>(
     push_line_draws_sized(draws, white, p0, p1, color, alpha, clip, 1);
 }
 
-pub(super) fn minimap_unit_dot_color(team: i16, controllable: bool) -> [u8; 3] {
-    match team {
-        0 if controllable => [0, 255, 0],
-        0 => [0, 0, 255],
-        _ => [255, 0, 0],
+pub(super) fn minimap_unit_dot_color(team: i16, local_team: i16, controllable: bool) -> [u8; 3] {
+    if local_team >= 0 && team == local_team {
+        if controllable {
+            [0, 255, 0]
+        } else {
+            [0, 0, 255]
+        }
+    } else {
+        [255, 0, 0]
     }
 }

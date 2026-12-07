@@ -52,6 +52,7 @@ pub(crate) struct Myth2WorldPipelines {
     models: ModelRenderer,
     billboards: BillboardRenderer,
     reflection_edge: std::sync::OnceLock<mandrake_render::ReflectionEdge>,
+    point_shadow: Arc<std::sync::OnceLock<mandrake_render::PointShadowPipelines>>,
 }
 
 impl Myth2WorldPipelines {
@@ -71,6 +72,7 @@ impl Myth2WorldPipelines {
                 interface_format,
             ),
             reflection_edge: std::sync::OnceLock::new(),
+            point_shadow: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -306,6 +308,7 @@ pub(crate) struct Myth2RenderRig {
     pub(crate) stain_random: LocalRandom,
     pub(crate) scene_scale: Option<mandrake_render::SceneScaleTarget>,
     pub(crate) reflection_edge: Option<mandrake_render::ReflectionEdge>,
+    pub(crate) point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
     pub(crate) water: Option<mandrake_render::water::WaterShading>,
     pub(crate) fire: Option<mandrake_render::fire::FireShading>,
     pub(crate) ripple_sources: crate::water_ripples_input::RippleSources,
@@ -847,6 +850,9 @@ impl Myth2RenderRig {
                 ),
             };
         terrain_renderer.set_detail(&device, &queue, spec.landscape_detail);
+        let point_shadow_atlas = mandrake_render::PointLightShadowAtlas::new_lazy(
+            shared.map(|s| Arc::clone(&s.point_shadow)),
+        );
 
         let translucent_batch = TranslucentBatch::new(&device);
         let category2_batch = TranslucentBatch::new(&device);
@@ -1096,6 +1102,7 @@ impl Myth2RenderRig {
             stain_random: LocalRandom::new(0),
             scene_scale,
             reflection_edge,
+            point_shadow_atlas,
             water,
             fire,
             ripple_sources: Default::default(),
@@ -1479,7 +1486,7 @@ impl Myth2RenderRig {
         );
         let device = &self.device;
         let queue = &self.queue;
-        let terrain_renderer = &self.terrain_renderer;
+        let terrain_renderer = &mut self.terrain_renderer;
         let terrain_mesh = &self.terrain_mesh;
         let model_renderer = &self.model_renderer;
         let billboard_renderer = &mut self.billboard_renderer;
@@ -1490,6 +1497,7 @@ impl Myth2RenderRig {
         let reflection_batch = &mut self.reflection_batch;
         let translucent_batch = &mut self.translucent_batch;
         let reflection_edge = self.reflection_edge.as_ref();
+        let point_shadow_atlas = &self.point_shadow_atlas;
         let static_shadows = &self.static_shadows;
         let static_lights = &self.static_lights;
         let landscape = &mut self.landscape;
@@ -1521,10 +1529,179 @@ impl Myth2RenderRig {
         let frame_caches = &mut self.frame_caches;
 
         let fire_enhanced = fire.is_some();
-        let mut myth2 = Myth2Gpu {
+        let mut fire_state = frame.fire_state;
+        let scene_size = frame.scene_size;
+        let fire_time = frame.fire_time;
+        let camera = frame.camera;
+        let mesh_tag = frame.mesh_tag;
+        let sim_tick = frame.sim.current_tick;
+        let landscape_mode = frame.landscape;
+
+        let scene = {
+            let terrain_ref: &TerrainRenderer = &*terrain_renderer;
+            let mut myth2 = Myth2Gpu {
+                device,
+                queue,
+                terrain_renderer: terrain_ref,
+                terrain_mesh,
+                model_renderer,
+                billboard_renderer,
+                sprite_mgr,
+                model_instances,
+                model_meshes,
+                category2_batch,
+                reflection_batch,
+                translucent_batch,
+                reflection_edge,
+                point_shadow_atlas,
+                fire_state: fire_state.as_deref_mut(),
+            };
+            Myth2World::prepare(
+                &Myth2View {
+                    mesh_tag,
+                    sim: frame.sim,
+                    world: frame.world,
+                    camera,
+                    size: scene_size,
+                    bars: frame.bars,
+                    animator: frame.animator,
+                    interface: frame.interface,
+                    local_time: frame.local_time,
+                    band: frame.band,
+                    gesture: frame.gesture,
+                    markers: frame.markers,
+                    particles: frame.particles,
+                    local_projectiles: frame.local_projectiles,
+                    local_overlays: frame.local_overlays,
+                    sampling: frame.sampling,
+                    sprite_filter: frame.sprite_filter,
+                    fog: frame.fog,
+                    lighting: Some(Myth2Lighting {
+                        ambient_tint: frame.lighting.ambient_tint,
+                        enabled: frame.lighting.enabled,
+                        intensity: frame.lighting.light_intensity,
+                        static_lights,
+                        point_shadows: frame.lighting.point_shadows,
+                    }),
+                    fire_enhanced,
+                    fire_time,
+                    fire_paused: frame.fire_paused,
+                    fire_static_lights: static_lights,
+                },
+                &mut myth2,
+                frame_scenery,
+                frame_caches,
+                frame.lightning_random,
+                clock,
+                |new_shadows| match landscape_mode {
+                    RigLandscapeMode::Incremental { edits } => {
+                        upload_landscape_changes(
+                            LandscapeChangeContext {
+                                device,
+                                queue,
+                                sprite_mgr,
+                                model_instances,
+                                static_shadows,
+                                landscape,
+                                scenery_shadow_rects,
+                                landscape_upload,
+                                static_shadow_grid,
+                                overlay_diff_scratch,
+                                deferred_tiles,
+                                camera,
+                                scene_size,
+                                landscape_edits_applied,
+                                stain_random,
+                                moving_shadows,
+                            },
+                            edits,
+                            new_shadows,
+                            encoder,
+                        );
+                    }
+                    RigLandscapeMode::Whole {
+                        texture,
+                        water_settings,
+                        edits,
+                    } => {
+                        let bed = repainted_water_bed(
+                            texture,
+                            water.as_ref(),
+                            water_settings,
+                            sprite_mgr.scenery_objects.media.as_deref(),
+                            mesh_tag,
+                        );
+                        *landscape = texture.map(|original| {
+                            let tex = bed.as_ref().unwrap_or(original);
+                            let mut texels = LandscapeTexels::new(tex, &mesh_tag.landscape_shading);
+                            let mut whole_stain_random = LocalRandom::new(0);
+                            match &sprite_mgr.projfx_log {
+                                Some(trace) => {
+                                    for s in trace.stains_before(sim_tick) {
+                                        apply_stain(
+                                            sprite_mgr,
+                                            &mut texels,
+                                            (s.collection, s.sequence),
+                                            s.point,
+                                            s.random,
+                                            s.mirror,
+                                        );
+                                    }
+                                }
+                                None => {
+                                    for edit in edits {
+                                        apply_landscape_edit(
+                                            sprite_mgr,
+                                            &mut texels,
+                                            edit,
+                                            &mut whole_stain_random,
+                                        );
+                                    }
+                                }
+                            }
+                            let overlays: Vec<ShadeOverlay<'_>> = new_shadows
+                                .iter()
+                                .map(ObjectShadow::overlay)
+                                .chain(animating_shadow_overlays(model_instances))
+                                .collect();
+                            let rgba = texels.rgba(&overlays);
+                            if let Some(water) = water.as_mut() {
+                                let painted = bed.as_ref().map(|_| {
+                                    crate::water_bed::painted_rgba(
+                                        &rgba,
+                                        &texels,
+                                        &original.color_index,
+                                    )
+                                });
+                                water.set_landscape(
+                                    queue,
+                                    mesh_tag,
+                                    &texels,
+                                    painted.as_deref().unwrap_or(&rgba),
+                                );
+                            }
+                            let gpu_tex = terrain_ref.create_landscape_texture(
+                                device,
+                                queue,
+                                texels.width,
+                                texels.height,
+                                &rgba,
+                            );
+                            (texels, gpu_tex)
+                        });
+                    }
+                },
+            )
+        };
+
+        if !scene.frame.point_shadows.is_empty() && point_shadow_atlas.ensure_allocated(device) {
+            terrain_renderer.attach_point_shadow_atlas(device, point_shadow_atlas);
+        }
+
+        let myth2 = Myth2Gpu {
             device,
             queue,
-            terrain_renderer,
+            terrain_renderer: &*terrain_renderer,
             terrain_mesh,
             model_renderer,
             billboard_renderer,
@@ -1535,150 +1712,9 @@ impl Myth2RenderRig {
             reflection_batch,
             translucent_batch,
             reflection_edge,
-            fire_state: frame.fire_state,
+            point_shadow_atlas,
+            fire_state,
         };
-        let scene_size = frame.scene_size;
-        let fire_time = frame.fire_time;
-        let camera = frame.camera;
-        let mesh_tag = frame.mesh_tag;
-        let sim_tick = frame.sim.current_tick;
-        let landscape_mode = frame.landscape;
-
-        let scene = Myth2World::prepare(
-            &Myth2View {
-                mesh_tag,
-                sim: frame.sim,
-                world: frame.world,
-                camera,
-                size: scene_size,
-                bars: frame.bars,
-                animator: frame.animator,
-                interface: frame.interface,
-                local_time: frame.local_time,
-                band: frame.band,
-                gesture: frame.gesture,
-                markers: frame.markers,
-                particles: frame.particles,
-                local_projectiles: frame.local_projectiles,
-                local_overlays: frame.local_overlays,
-                sampling: frame.sampling,
-                sprite_filter: frame.sprite_filter,
-                fog: frame.fog,
-                lighting: Some(Myth2Lighting {
-                    ambient_tint: frame.lighting.ambient_tint,
-                    enabled: frame.lighting.enabled,
-                    intensity: frame.lighting.light_intensity,
-                    static_lights,
-                }),
-                fire_enhanced,
-                fire_time,
-                fire_paused: frame.fire_paused,
-                fire_static_lights: static_lights,
-            },
-            &mut myth2,
-            frame_scenery,
-            frame_caches,
-            frame.lightning_random,
-            clock,
-            |new_shadows| match landscape_mode {
-                RigLandscapeMode::Incremental { edits } => {
-                    upload_landscape_changes(
-                        LandscapeChangeContext {
-                            device,
-                            queue,
-                            sprite_mgr,
-                            model_instances,
-                            static_shadows,
-                            landscape,
-                            scenery_shadow_rects,
-                            landscape_upload,
-                            static_shadow_grid,
-                            overlay_diff_scratch,
-                            deferred_tiles,
-                            camera,
-                            scene_size,
-                            landscape_edits_applied,
-                            stain_random,
-                            moving_shadows,
-                        },
-                        edits,
-                        new_shadows,
-                        encoder,
-                    );
-                }
-                RigLandscapeMode::Whole {
-                    texture,
-                    water_settings,
-                    edits,
-                } => {
-                    let bed = repainted_water_bed(
-                        texture,
-                        water.as_ref(),
-                        water_settings,
-                        sprite_mgr.scenery_objects.media.as_deref(),
-                        mesh_tag,
-                    );
-                    *landscape = texture.map(|original| {
-                        let tex = bed.as_ref().unwrap_or(original);
-                        let mut texels = LandscapeTexels::new(tex, &mesh_tag.landscape_shading);
-                        let mut whole_stain_random = LocalRandom::new(0);
-                        match &sprite_mgr.projfx_log {
-                            Some(trace) => {
-                                for s in trace.stains_before(sim_tick) {
-                                    apply_stain(
-                                        sprite_mgr,
-                                        &mut texels,
-                                        (s.collection, s.sequence),
-                                        s.point,
-                                        s.random,
-                                        s.mirror,
-                                    );
-                                }
-                            }
-                            None => {
-                                for edit in edits {
-                                    apply_landscape_edit(
-                                        sprite_mgr,
-                                        &mut texels,
-                                        edit,
-                                        &mut whole_stain_random,
-                                    );
-                                }
-                            }
-                        }
-                        let overlays: Vec<ShadeOverlay<'_>> = new_shadows
-                            .iter()
-                            .map(ObjectShadow::overlay)
-                            .chain(animating_shadow_overlays(model_instances))
-                            .collect();
-                        let rgba = texels.rgba(&overlays);
-                        if let Some(water) = water.as_mut() {
-                            let painted = bed.as_ref().map(|_| {
-                                crate::water_bed::painted_rgba(
-                                    &rgba,
-                                    &texels,
-                                    &original.color_index,
-                                )
-                            });
-                            water.set_landscape(
-                                queue,
-                                mesh_tag,
-                                &texels,
-                                painted.as_deref().unwrap_or(&rgba),
-                            );
-                        }
-                        let gpu_tex = terrain_renderer.create_landscape_texture(
-                            device,
-                            queue,
-                            texels.width,
-                            texels.height,
-                            &rgba,
-                        );
-                        (texels, gpu_tex)
-                    });
-                }
-            },
-        );
 
         let world_targets = match scene_scale {
             Some(scaled) => WorldTargets {
@@ -1751,6 +1787,66 @@ impl Myth2RenderRig {
 
     pub(crate) fn view_region_version(&self) -> u64 {
         self.frame_caches.view_region_version
+    }
+
+    pub(crate) fn reset_landscape_for_rewind(
+        &mut self,
+        terrain_texture: Option<&TerrainTexture>,
+        water_settings: Option<&mandrake_view::water::WaterSettings>,
+        mesh_tag: &MeshTag,
+    ) {
+        let bed = repainted_water_bed(
+            terrain_texture,
+            self.water.as_ref(),
+            water_settings,
+            self.sprite_mgr.scenery_objects.media.as_deref(),
+            mesh_tag,
+        );
+        if let Some(original) = terrain_texture {
+            let tex = bed.as_ref().unwrap_or(original);
+            let mut texels = LandscapeTexels::new(tex, &mesh_tag.landscape_shading);
+            texels.prepare_stains();
+            let overlays: Vec<ShadeOverlay<'_>> = self
+                .static_shadows
+                .iter()
+                .map(ObjectShadow::overlay)
+                .chain(animating_shadow_overlays(&self.model_instances))
+                .collect();
+            let rgba = texels.rgba_tracking(&overlays);
+            if let Some(water) = self.water.as_mut() {
+                let painted = bed
+                    .as_ref()
+                    .map(|_| crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index));
+                water.set_landscape(
+                    &self.queue,
+                    mesh_tag,
+                    &texels,
+                    painted.as_deref().unwrap_or(&rgba),
+                );
+            }
+            let texture = self.terrain_renderer.create_landscape_texture(
+                &self.device,
+                &self.queue,
+                texels.width,
+                texels.height,
+                &rgba,
+            );
+            self.deferred_tiles =
+                DeferredLandscapeTiles::from_mesh(mesh_tag, texels.width, texels.height);
+            self.landscape = Some((texels, texture));
+        }
+        self.landscape_edits_applied = 0;
+        self.stain_random = LocalRandom::new(0);
+        self.moving_shadows.clear();
+        self.scenery_shadow_rects.clear();
+        self.static_shadow_grid.valid = false;
+        self.invalidate_dynamic_caches_after_jump();
+    }
+
+    pub(crate) fn invalidate_dynamic_caches_after_jump(&mut self) {
+        self.team_cache_tick = None;
+        self.scenery_ripples_time = None;
+        self.dynamic_scenery_cache = DynamicSceneryCache::default();
     }
 
     pub(crate) fn default_world_passes(

@@ -68,6 +68,22 @@ mod tests {
     }
 
     #[test]
+    fn redacts_paths_and_ips_while_preserving_localhost() {
+        let raw = concat!(
+            "Error at /",
+            "home",
+            "/player/game/main.js connecting 203.0.113.55 vs 127.0.0.1 and myth.beaz.dev"
+        );
+        let redacted = redact_web_text(raw);
+        assert!(!redacted.contains("player"));
+        assert!(!redacted.contains("203.0.113.55"));
+        assert!(redacted.contains(concat!("/", "home", "/<USER>/game/main.js")));
+        assert!(redacted.contains("<IP>"));
+        assert!(redacted.contains("127.0.0.1"));
+        assert!(redacted.contains("myth.beaz.dev"));
+    }
+
+    #[test]
     fn signature_matches_common_and_stabilizes_volatile_tokens() {
         let a = compute_web_signature(
             "fatal_error",
@@ -160,7 +176,7 @@ mod tests {
                   "contact": "@tester"
                 }},
                 "log_tail": "INFO started\n",
-                "config_toml": "[net]\nplayer_name = \"<PLAYER>\"\n",
+                "config_toml": "[net]\nname = \"<PLAYER>\"\nteam = \"<TEAM>\"\n[net.metaserver]\nlogin = \"<LOGIN>\"\npassword = \"<REDACTED>\"\n",
                 "attachments": {{
                   "film": {{
                     "game": "myth2",

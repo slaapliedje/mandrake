@@ -21,6 +21,7 @@ use mandrake_tag::media::MediaDefinition;
 use mandrake_tag::mesh::{MarkerPaletteEntry, MeshFog};
 use mandrake_tag::{ObjectDefinition, TagArchive};
 use mandrake_view::billboard::BillboardInstance;
+use mandrake_view::landscape::PixelRect;
 use mandrake_view::m3::{
     M3GlobalLight, M3LocalLightParams, M3WaterParams, M3WaterTexture, build_m3_detail_map,
     build_m3_landscape_rgba, build_m3_terrain_lightmap_rgba, extract_m3_water_textures,
@@ -753,6 +754,16 @@ impl BallisticMeshScene {
         &self.mesh
     }
 
+    pub fn light(&self) -> M3GlobalLight {
+        self.light
+    }
+
+    pub fn landscape_dimensions(&self) -> Option<(u32, u32)> {
+        self.landscape_tex
+            .as_ref()
+            .map(|t| (t.texture.width(), t.texture.height()))
+    }
+
     pub fn stats(&self) -> SceneStats {
         self.stats
     }
@@ -999,7 +1010,16 @@ impl BallisticMeshScene {
         self.mesh.mesh.palette_count = self.mesh.mesh.palettes.len() as u32;
         self.mesh.mesh.markers = editable.mesh.markers.clone();
         self.mesh.mesh.marker_count = self.mesh.mesh.markers.len() as u32;
+        self.refresh_markers(device, queue, archive, ballistic_helper);
+    }
 
+    pub fn refresh_markers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        archive: &TagArchive,
+        ballistic_helper: Option<&TagArchive>,
+    ) {
         let (
             skmd_cache,
             placed_markers,
@@ -1028,6 +1048,116 @@ impl BallisticMeshScene {
         self.stats.other_markers = other_markers;
         self.stats.local_lights = self.local_lights.len();
         self.stats.ballistic_helpers_loaded = ballistic_helpers_loaded;
+    }
+
+    pub fn write_landscape_region(
+        &self,
+        queue: &wgpu::Queue,
+        rect: PixelRect,
+        rgba: &[u8],
+    ) -> bool {
+        if rect.width == 0 || rect.height == 0 {
+            return false;
+        }
+        let Some(tex) = self.landscape_tex.as_ref() else {
+            return false;
+        };
+        let tex_w = tex.texture.width();
+        let tex_h = tex.texture.height();
+        let in_bounds = rect.x.checked_add(rect.width).is_some_and(|x1| x1 <= tex_w)
+            && rect
+                .y
+                .checked_add(rect.height)
+                .is_some_and(|y1| y1 <= tex_h);
+        if !in_bounds
+            || mandrake_render::checked_rgba_len(rect.width, rect.height) != Some(rgba.len())
+        {
+            tracing::warn!(
+                "Skipping misaligned landscape region write ({},{} {}x{}, {} B) for {}x{} texture",
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                rgba.len(),
+                tex_w,
+                tex_h,
+            );
+            return false;
+        }
+        tex.write_region(queue, rect, rgba);
+        true
+    }
+
+    pub fn replace_landscape_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        if width == 0
+            || height == 0
+            || mandrake_render::checked_rgba_len(width, height) != Some(rgba.len())
+        {
+            return;
+        }
+        if let Some(tex) = self.landscape_tex.as_ref()
+            && tex.texture.width() == width
+            && tex.texture.height() == height
+        {
+            tex.write_region(
+                queue,
+                PixelRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                rgba,
+            );
+        } else {
+            self.landscape_tex = Some(
+                self.terrain_renderer
+                    .create_landscape_texture(device, queue, width, height, rgba),
+            );
+        }
+        self.stats.has_colormap = self.landscape_tex.is_some();
+    }
+
+    pub fn sync_terrain_txst(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        txst: &TxstTag,
+    ) -> bool {
+        let Some((w, h, rgba)) = build_m3_landscape_rgba(&self.mesh.mesh, txst, None) else {
+            return false;
+        };
+        self.replace_landscape_rgba(device, queue, w, h, &rgba);
+        true
+    }
+
+    pub fn set_custom_lightmap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        self.detail_renderer
+            .update_lightmap(device, queue, width, height, rgba);
+        self.untextured_detail_renderer
+            .update_lightmap(device, queue, width, height, rgba);
+    }
+
+    pub fn restore_glli_lightmap(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let (lm_w, lm_h, lm_rgba) = build_m3_terrain_lightmap_rgba(&self.mesh.mesh, &self.light);
+        self.detail_renderer
+            .update_lightmap(device, queue, lm_w, lm_h, &lm_rgba);
+        self.untextured_detail_renderer
+            .update_lightmap(device, queue, lm_w, lm_h, &lm_rgba);
     }
 
     pub fn sync_glli(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, glli: &GlliTag) {

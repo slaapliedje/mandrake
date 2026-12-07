@@ -16,12 +16,16 @@ use crate::{InterfaceFilter, InterfacePicture, Layer, MenuCanvas};
 pub mod briefing;
 pub mod cutscene;
 pub mod films;
+pub mod lobby;
 pub mod main_menu;
 pub mod modals;
+pub mod net;
 pub mod new_game;
+pub mod options;
 pub mod overlays;
 pub mod postgame;
 pub mod saved_games;
+pub mod unit_trading;
 
 pub const CANVAS: (u32, u32) = (1600, 1200);
 pub const TEXT_COLOR: RgbColor = [0xf7f7, 0xe9e9, 0xa7a7];
@@ -129,8 +133,21 @@ impl M3Dialogs {
     fn is_compact_overlay(kind: ScreenKind) -> bool {
         matches!(
             kind,
-            ScreenKind::Playing | ScreenKind::Paused | ScreenKind::Hints
+            ScreenKind::Playing | ScreenKind::Paused | ScreenKind::Hints | ScreenKind::UnitTrading
         )
+    }
+
+    const fn screen_group(kind: ScreenKind) -> ScreenKind {
+        match kind {
+            ScreenKind::NetPlayer | ScreenKind::NetJoin => ScreenKind::NetPlayer,
+            ScreenKind::Lobby
+            | ScreenKind::GameOptions
+            | ScreenKind::NetPostgame
+            | ScreenKind::MissingPlugins
+            | ScreenKind::DownloadingPlugins
+            | ScreenKind::LobbyFailed => ScreenKind::Lobby,
+            other => other,
+        }
     }
 
     pub fn picture(&mut self, size: (u32, u32)) -> InterfacePicture<'_> {
@@ -239,7 +256,7 @@ impl FrontEnd for M3Dialogs {
     fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
         let mut out = FrameOutput::default();
         self.host.set_window(input.size);
-        let kind = ScreenKind::of(screen);
+        let kind = Self::screen_group(ScreenKind::of(screen));
         let compact_overlay = Self::is_compact_overlay(kind);
         let canvas_size = self.host.canvas_size();
         let screen_size = if compact_overlay {
@@ -251,7 +268,8 @@ impl FrontEnd for M3Dialogs {
             .place((screen_size.0 as i32, screen_size.1 as i32));
         if self.kind != Some(kind) {
             self.stack.clear();
-            let (open, backdrop, fade) = open_screen(screen, &mut self.res, &mut self.stack);
+            let (open, backdrop, fade) =
+                open_screen(screen, input.size, &mut self.res, &mut self.stack);
             self.open = open;
             self.backdrop = backdrop;
             self.fade_to_black = fade;
@@ -300,10 +318,10 @@ impl FrontEnd for M3Dialogs {
             self.host.invalidate_canvas();
         }
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
-        let opacity_sig = self
-            .stack
-            .iter()
-            .fold(0u64, |acc, d| acc.rotate_left(9) ^ u64::from(d.opacity()));
+        let opacity_sig = self.stack.iter().fold(0u64, |acc, d| {
+            let tag = u64::from(u32::from_be_bytes(d.id.0));
+            acc.rotate_left(9) ^ (tag << 8) ^ u64::from(d.opacity())
+        });
         let opacity_changed = opacity_sig != self.last_opacity_sig;
         if opacity_changed {
             self.last_opacity_sig = opacity_sig;
@@ -319,6 +337,7 @@ impl FrontEnd for M3Dialogs {
 
 fn open_screen(
     screen: &Screen<'_>,
+    window_size: (u32, u32),
     res: &mut Resources,
     stack: &mut DialogStack,
 ) -> (
@@ -351,14 +370,32 @@ fn open_screen(
         Screen::Playing {
             overlay: Some(Overlay::Hints(data)),
         } => (overlays::open_hints(data, res, stack), None, None),
+        Screen::Playing {
+            overlay: Some(Overlay::UnitTrading(data)),
+        } => (
+            unit_trading::open(data, window_size.0, res, stack),
+            None,
+            None,
+        ),
         Screen::Restoring(data) => (overlays::open_restoring(data, res, stack), None, None),
-        Screen::Playing { overlay: None }
-        | Screen::Loading(_)
-        | Screen::Net(_)
-        | Screen::Quit
-        | Screen::Playing {
-            overlay: Some(Overlay::UnitTrading(_)),
-        } => (None, None, None),
+        Screen::Net(
+            ref n @ (mandrake_session::NetScreen::Player(_)
+            | mandrake_session::NetScreen::Protocol(_)
+            | mandrake_session::NetScreen::HostOrJoin(_)
+            | mandrake_session::NetScreen::Joining(_)
+            | mandrake_session::NetScreen::JoinFailed(_)
+            | mandrake_session::NetScreen::EndBarrier { .. }
+            | mandrake_session::NetScreen::Notice(_)),
+        ) => (net::open(n, res, stack), None, None),
+        Screen::Net(
+            ref n @ (mandrake_session::NetScreen::Lobby(_)
+            | mandrake_session::NetScreen::GameOptions(_)
+            | mandrake_session::NetScreen::Postgame(..)
+            | mandrake_session::NetScreen::MissingPlugins(..)
+            | mandrake_session::NetScreen::Downloading(..)
+            | mandrake_session::NetScreen::LobbyFailed(..)),
+        ) => (lobby::open(n, res, stack), None, None),
+        Screen::Playing { overlay: None } | Screen::Loading(_) | Screen::Quit => (None, None, None),
     }
 }
 

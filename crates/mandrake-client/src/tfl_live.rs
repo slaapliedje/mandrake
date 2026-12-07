@@ -93,6 +93,7 @@ pub(crate) struct TflLive {
     films: Option<PathBuf>,
     written_at: Option<u32>,
     restored_ambient_volumes: Vec<(i16, i16)>,
+    checksums: [u32; 2],
 }
 
 pub(crate) const CHECKPOINT_TICKS: u32 = crate::app::recording::CHECKPOINT_TICKS;
@@ -181,6 +182,7 @@ impl TflLive {
             films: None,
             written_at: None,
             restored_ambient_volumes: Vec::new(),
+            checksums: film::checksums(game_dir, None),
         };
         let bytes = live.film(0);
         map.film = mandrake_rec::tfl::TflRecording::from_bytes(&bytes)
@@ -234,8 +236,9 @@ impl TflLive {
     }
 
     pub(crate) fn film(&self, end_tick: u32) -> Vec<u8> {
-        film::solo_film(
+        film::solo_film_with_checksums(
             &self.game,
+            self.checksums,
             LAST_RECORDING_NAME,
             LAST_RECORDING_ID,
             end_tick,
@@ -254,8 +257,9 @@ impl TflLive {
         snapshot: Option<mandrake_rec::saved_game::Snapshot>,
     ) -> save::TflSave {
         save::TflSave::of_film(
-            film::solo_film(
+            film::solo_film_with_checksums(
                 &self.game,
+                self.checksums,
                 name,
                 save::SAVE_ID,
                 self.tick,

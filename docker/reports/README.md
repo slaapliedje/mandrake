@@ -111,7 +111,7 @@ scripts/reports.sh prune --older-than 30d --dry-run
 scripts/reports.sh prune --older-than 30d
 ```
 
-To inspect a reports directory on the host itself (without SSH/rsync), pass `--local-dir /path/to/reports` (or set `MYTH_REPORTS_LOCAL_DIR`). After `delete` or `prune` on a running container, restart the service (`docker compose -f docker/reports/compose.yaml restart`) so its in-memory storage quota counters rescan the volume.
+To inspect a reports directory on the host itself (without SSH/rsync), pass `--local-dir /path/to/reports` (or set `MYTH_REPORTS_LOCAL_DIR`). `scripts/reports.sh delete` and `prune` coordinate `index.jsonl` updates with the running container via `.index.lock`, preserve `index.jsonl` ownership and `0600` permissions when run as root or the container UID (`1001`), and `mandrake-reports` automatically rescans the volume before returning `507` so no container restart is required.
 
 ## 5. Update or stop
 

@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use mandrake_tag::Rect;
 use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, TextLocale, text_flags};
-use mandrake_view::interface_bitmap::{InterfaceArt, draw_bitmap_from_sequence_shaded};
+use mandrake_view::interface_bitmap::{
+    InterfaceArt, copy_bitmap, draw_bitmap_from_sequence_shaded,
+};
 
 use super::list::fill_rect;
 
@@ -11,7 +13,12 @@ const ICON_HEIGHT: i32 = 0x11;
 const ICON_WIDTH: i32 = 0x16;
 const TEAM_INDENT: i32 = 8;
 const ICON_SEQUENCE: i32 = 0;
+const RANK_SEQUENCE: i32 = 2;
 const READY_SEQUENCE: i32 = 4;
+const ADMIN_WATERMARK_TEXT: &[u8] = b"myth  myth  myth  myth  myth  myth  myth";
+const SPECIAL_MAX_RANK: u16 = 800;
+const BUDDY_FRAME: i32 = 2;
+const GAG_FRAME: i32 = 3;
 const CENTRED: u32 = 0x10;
 const NAME_FLAGS: u32 = text_flags::MIDDLE | text_flags::SHADOW;
 const RIGHT_FLAGS: u32 =
@@ -22,7 +29,7 @@ const CHAT_TEXT_FLAGS: u32 = text_flags::MIDDLE | text_flags::SHADOW | text_flag
 const NOTICE_TRANSPARENCY: u32 = 0x8000;
 pub const CHAT_WRAP_MARGIN: i32 = 0x7a;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlayerRow {
     pub id: i32,
     pub icon: i16,
@@ -34,6 +41,10 @@ pub struct PlayerRow {
     pub heading: bool,
     pub right: Vec<u8>,
     pub right_under_bar: bool,
+    pub rank_icon: Option<u16>,
+    pub is_buddy: bool,
+    pub is_gagged: bool,
+    pub is_admin_watermark: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +159,24 @@ pub fn draw_player(
         clip_to(bar, clip),
         bar_transparency,
     );
+    if row.is_admin_watermark {
+        for i in 0..3 {
+            let pen = (if i == 1 { 20 } else { 0 }, i * 10 - 3);
+            font::draw_string_at(
+                bitmap,
+                pen,
+                bar,
+                TextClip::Rect(clip),
+                art.family,
+                font::STYLE_PLAIN,
+                ADMIN_WATERMARK_TEXT,
+                WHITE,
+                0,
+                bar_transparency,
+                art.locale,
+            );
+        }
+    }
     if (row.ready || row.host)
         && let (Some(nepi), Some(palette)) = (art.nepi, &palette)
     {
@@ -164,9 +193,102 @@ pub fn draw_player(
             text_transparency,
         );
     }
-    text(bitmap, &row.name, NAME_FLAGS);
+    let mut name_left = bar.left;
+    let mut name_right = bar.right;
+    if let (Some(rank), Some(nepi)) = (row.rank_icon, art.nepi) {
+        let count = nepi.frames(RANK_SEQUENCE) * nepi.views(RANK_SEQUENCE).max(1);
+        if count > 0 {
+            let frame = if rank == SPECIAL_MAX_RANK {
+                count - 1
+            } else {
+                i32::from(rank).min(count - 1)
+            };
+            if let Some((badge, _)) = nepi.bitmap(RANK_SEQUENCE, -1, frame) {
+                let bx = bar.left + 2;
+                let by = bar.top + (bar.height() - badge.height) / 2;
+                copy_bitmap(
+                    bitmap,
+                    badge,
+                    nepi.palette(),
+                    bx,
+                    by,
+                    clip_to(bar, clip),
+                    text_transparency,
+                );
+                name_left = bar.left + badge.width + 4;
+            }
+        }
+    }
+    if let (Some(nepi), Some(palette)) = (art.nepi, &palette) {
+        let badge_count = nepi.frames(READY_SEQUENCE) * nepi.views(READY_SEQUENCE).max(1);
+        if row.is_gagged && GAG_FRAME < badge_count {
+            draw_bitmap_from_sequence_shaded(
+                bitmap,
+                nepi,
+                palette,
+                READY_SEQUENCE,
+                -1,
+                GAG_FRAME,
+                icon,
+                CENTRED,
+                0,
+                text_transparency,
+            );
+        }
+        if row.is_buddy && BUDDY_FRAME < badge_count {
+            let buddy_box = Rect::new(
+                bar.top,
+                (name_right - 18).max(name_left),
+                bar.bottom,
+                name_right,
+            );
+            draw_bitmap_from_sequence_shaded(
+                bitmap,
+                nepi,
+                palette,
+                READY_SEQUENCE,
+                -1,
+                BUDDY_FRAME,
+                buddy_box,
+                CENTRED,
+                0,
+                text_transparency,
+            );
+            name_right = buddy_box.left;
+        }
+    }
+    let name_trans = if row.is_gagged {
+        0x8000
+    } else {
+        text_transparency
+    };
+    let name_rect = Rect::new(bar.top, name_left, bar.bottom, name_right);
+    font::draw_string(
+        bitmap,
+        name_rect,
+        TextClip::Rect(clip_to(name_rect, clip)),
+        art.family,
+        font::STYLE_PLAIN,
+        &row.name,
+        WHITE,
+        NAME_FLAGS,
+        name_trans,
+        art.locale,
+    );
     if !row.right_under_bar && !row.right.is_empty() {
-        text(bitmap, &row.right, RIGHT_FLAGS);
+        let right_rect = Rect::new(bar.top, name_left, bar.bottom, name_right);
+        font::draw_string(
+            bitmap,
+            right_rect,
+            TextClip::Rect(clip),
+            art.family,
+            font::STYLE_PLAIN,
+            &row.right,
+            WHITE,
+            RIGHT_FLAGS,
+            name_trans,
+            art.locale,
+        );
     }
 }
 

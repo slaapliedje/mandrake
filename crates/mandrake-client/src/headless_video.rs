@@ -6,7 +6,7 @@ use crate::effects::{
 use crate::game_speed::NORMAL_SPEED;
 use crate::headless::{HeadlessInterface, UnitTickRecord, record_unit_tick};
 use crate::headless_render::{Offscreen, headless_device};
-use crate::interface_setup::{load_hud, load_minimap, world_frame};
+use crate::interface_setup::{load_hud_with_metaserver, load_minimap_with_metaserver, world_frame};
 use crate::model_instances::{follow_sim_model_animations, tick_model_animations};
 use crate::myth2_rig::{
     Myth2RenderRig, RigBuildMode, RigBuildSpec, RigFrame, RigLandscapeMode, RigTargets,
@@ -16,17 +16,229 @@ use crate::render_passes::{BarTargets, PassSkips, encode_bars, scale_bars};
 use crate::scenery_billboards::refresh_static_scenery;
 use crate::startup::Startup;
 use crate::unit_anim::{self, UnitAnimator};
-use crate::video_capture::{CaptureSpec, FfmpegPipe};
+use crate::video_capture::{
+    AUDIO_SAMPLES_PER_TICK, CAPTURE_AUDIO_RATE, CAPTURE_AUDIO_SEED, CaptureSpec, FfmpegPipe,
+    WavWriter,
+};
 use crate::world_assembly::LocalOverlays;
 use crate::{
     camera_control, console, controls, corpse, film_report, hud, interface_state, map_sound, media,
     minimap, move_marker, object_history, ui_scale,
 };
-use mandrake_common::LocalRandom;
+use mandrake_common::{FourCC, LocalRandom};
 use mandrake_render::{BillboardRenderer, OverlayRenderer};
+use mandrake_tag::{ModelAnimationTag, TagArchive};
 use mandrake_view::camera::ObserverController;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::info;
+
+struct Myth2OfflineAudio {
+    audio: mandrake_audio::SharedAudio,
+    sound_archives: Vec<TagArchive>,
+    map_sound: map_sound::MapSound,
+    wav: WavWriter,
+    tick_buf: Vec<f32>,
+    output_path: PathBuf,
+}
+
+impl Myth2OfflineAudio {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        audio_path: &Path,
+        args: &Args,
+        archive: &TagArchive,
+        large_archive: Option<&TagArchive>,
+        mesh_tag: &mandrake_tag::MeshTag,
+        ambient_tag: Option<FourCC>,
+        sim: &mandrake_sim::Simulation,
+        particle_field: Option<&crate::particles::ParticleField>,
+        model_instances: &[crate::model_instances::ModelInstance],
+        initial_distance: f32,
+    ) -> anyhow::Result<Self> {
+        let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        let sound_archives = crate::app::sound::open_sound_archives(&args.archive);
+        let archives: Vec<&TagArchive> = std::iter::once(archive)
+            .chain(large_archive)
+            .chain(sound_archives.iter())
+            .collect();
+        let mut map_sound = map_sound::MapSound::load(
+            mesh_tag,
+            ambient_tag,
+            &archives,
+            initial_distance,
+            CAPTURE_AUDIO_SEED,
+        );
+        if let Some(ambient) = particle_field.and_then(|field| field.ambient_sound()) {
+            map_sound.load_particle_sound(ambient, &archives);
+        }
+        map_sound
+            .apply_sound_preferences(mandrake_audio::sound_manager::DEFAULT_SOUND_PREFERENCE_FLAGS);
+        map_sound.apply_sound_config(args.sound_3d_enabled(), args.reverb_mode());
+        map_sound.sync_reverb(&audio);
+
+        let mut archetypes: Vec<FourCC> = sim.units.values().map(|u| u.archetype).collect();
+        archetypes.sort_unstable_by_key(|a| a.as_u32());
+        archetypes.dedup();
+        for arch in archetypes {
+            if let Some(unit) = archive
+                .find_tag_by_id(FourCC::new(*b"unit"), arch)
+                .or_else(|| archive.find_tag(FourCC::new(*b"unit"), arch.as_str()))
+                .and_then(|e| mandrake_tag::UnitTag::from_archive(archive, e).ok())
+            {
+                let _ = map_sound.load_monster_voices(arch, &unit, &archives);
+            }
+        }
+        let catalog = &sim.engine.catalog;
+        let sim_tags = map_sound::SimSoundTags::from_catalog(catalog);
+        let _ = map_sound.load_sim_sounds(sim_tags, catalog, &archives);
+        if let Some(actions) = sim.engine.map_actions.as_ref() {
+            let _ = map_sound.load_action_sounds(actions, &archives);
+        }
+        if let Some(list) = archives.iter().rev().find_map(|a| {
+            a.find_tag_by_id(FourCC(*b"soli"), map_sound::GAME_SOUND_LIST)
+                .and_then(|e| a.get_tag_data(e).ok())
+        }) {
+            map_sound.load_game_sounds(&list, &archives);
+        }
+        let running = sim.engine_stop.is_none();
+        for anim in model_instances.iter().filter_map(|i| i.animation.as_ref()) {
+            for id in anim.definition.sounds.iter().flatten() {
+                let _ = map_sound.load_sound(*id, &archives);
+            }
+            if anim.definition.flags & ModelAnimationTag::FLAG_RANDOM_START_FRAME != 0
+                || (running && !anim.in_sim)
+            {
+                continue;
+            }
+            if let Some(index) = anim
+                .playback
+                .creation_sound(&anim.definition)
+                .and_then(|id| map_sound.manager.sound_index(id))
+            {
+                map_sound.queue_one_shot(index, anim.location);
+            }
+        }
+        let wav = WavWriter::create(audio_path, CAPTURE_AUDIO_RATE)?;
+        Ok(Self {
+            audio,
+            sound_archives,
+            map_sound,
+            wav,
+            tick_buf: vec![0.0; AUDIO_SAMPLES_PER_TICK],
+            output_path: audio_path.to_path_buf(),
+        })
+    }
+
+    fn listener(&self, camera: &mandrake_view::camera::Camera) -> mandrake_audio::SoundListener {
+        self.map_sound.listener(camera)
+    }
+
+    fn tick_initial(
+        &mut self,
+        listener: &mandrake_audio::SoundListener,
+        particle_volume: Option<i16>,
+        record: bool,
+    ) -> anyhow::Result<()> {
+        if let Some(vol) = particle_volume {
+            self.map_sound.manager.particle_volume = vol;
+        }
+        self.map_sound.update(1, listener, &self.audio);
+        self.audio.fill_stereo(&mut self.tick_buf);
+        if record {
+            self.wav.write_f32_samples(&self.tick_buf)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_tick(
+        &mut self,
+        sim: &mut mandrake_sim::Simulation,
+        combat_events: &[mandrake_sim::CombatEvent],
+        mut sequences: Vec<mandrake_sim::combat::SequenceSound>,
+        plays: &[mandrake_sim::map_actions::SoundActionPlay],
+        local_sounds: &[mandrake_sim::combat::SequenceSound],
+        anim_sounds: &[(FourCC, mandrake_audio::WorldPoint)],
+        archive: &TagArchive,
+        large_archive: Option<&TagArchive>,
+        minimap_visible: Option<&[u32]>,
+        listener: &mandrake_audio::SoundListener,
+        particle_volume: Option<i16>,
+        record: bool,
+    ) -> anyhow::Result<()> {
+        let options = sim.game_option_flags();
+        let requests = std::mem::take(&mut sim.engine.game.game_sound_requests);
+        for id in requests {
+            self.map_sound
+                .game_sounds
+                .queue(u32::from(id), options, false);
+        }
+        let mut game_sounds = std::mem::take(&mut self.map_sound.game_sounds);
+        if let Some(id) = game_sounds.update(1, |s| self.map_sound.sound_is_playing(s))
+            && let Some(index) = self
+                .map_sound
+                .game_sound_tags
+                .get(usize::from(id))
+                .copied()
+                .flatten()
+                .and_then(|t| self.map_sound.manager.sound_index(t))
+        {
+            self.map_sound.play_game_sound(index, listener, &self.audio);
+            game_sounds.started(index);
+        }
+        self.map_sound.game_sounds = game_sounds;
+
+        if !plays.is_empty() {
+            let _ = self
+                .map_sound
+                .play_action_sounds(plays, &sim.engine, listener, &self.audio);
+        }
+
+        if let Some(visible) = minimap_visible {
+            let (cells, opts) = (sim.engine.mesh_cells, sim.engine.game_options);
+            sequences.retain(|s| {
+                map_sound::sequence_sound_gate(visible, cells, opts, s.world[0], s.world[1])
+            });
+        }
+        let archives: Vec<&TagArchive> = std::iter::once(archive)
+            .chain(large_archive)
+            .chain(self.sound_archives.iter())
+            .collect();
+        for s in &sequences {
+            self.map_sound.load_sequence_sounds(s.collection, &archives);
+        }
+        self.map_sound
+            .play_sim_sounds(combat_events, &sequences, listener, &self.audio);
+        self.map_sound.follow_objects(sim, &self.audio);
+        self.map_sound.read_fire(sim);
+
+        if !local_sounds.is_empty() {
+            let _ =
+                self.map_sound
+                    .play_sequence_sounds(local_sounds, &archives, listener, &self.audio);
+        }
+        for &(id, location) in anim_sounds {
+            if let Some(index) = self.map_sound.manager.sound_index(id) {
+                self.map_sound.play(index, location, listener, &self.audio);
+            }
+        }
+        if let Some(vol) = particle_volume {
+            self.map_sound.manager.particle_volume = vol;
+        }
+        self.map_sound.update(1, listener, &self.audio);
+        self.audio.fill_stereo(&mut self.tick_buf);
+        if record {
+            self.wav.write_f32_samples(&self.tick_buf)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> anyhow::Result<(u64, PathBuf)> {
+        let frames = self.wav.finish()?;
+        Ok((frames, self.output_path))
+    }
+}
 
 pub(crate) fn run_myth2_video_capture(
     args: Args,
@@ -44,6 +256,7 @@ pub(crate) fn run_myth2_video_capture(
         archive,
         large_archive,
         connectors,
+        ambient_tag,
         film_plugin_names,
         film_names,
         initial_camera,
@@ -63,8 +276,11 @@ pub(crate) fn run_myth2_video_capture(
     let view = crate::app::view_settings::ViewSettings::of(&args);
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
-    let water_settings = (args.water == Some(args::Water::Enhanced))
-        .then(|| crate::water_config::load(args.conf.as_deref(), true, mesh_tag.mesh_id.as_str()));
+    let water_settings = crate::headless_run::headless_water_settings(
+        &view,
+        args.conf.as_deref(),
+        mesh_tag.mesh_id.as_str(),
+    );
 
     if let Some(team) = args.select_team {
         for unit in sim.units.values_mut() {
@@ -87,11 +303,13 @@ pub(crate) fn run_myth2_video_capture(
     let ui_filter = ui_mode.filter(args.ui_filter);
     let (logical_w, logical_h) = ui.logical;
 
+    let metaserver = args.metaserver_plugin.as_deref();
     let mut headless_minimap = if args.hud {
-        load_minimap(
+        load_minimap_with_metaserver(
             &args.archive,
             &film_plugins,
             interface.menu_art.plugin_name(),
+            metaserver,
             Some(&mesh_data),
             &mesh_tag,
             &sim,
@@ -108,9 +326,10 @@ pub(crate) fn run_myth2_video_capture(
         );
     }
     let mut headless_hud = if args.hud {
-        load_hud(
+        load_hud_with_metaserver(
             &args.archive,
             &film_plugins,
+            metaserver,
             Some(&mesh_data),
             &mesh_tag,
             &sim,
@@ -261,6 +480,23 @@ pub(crate) fn run_myth2_video_capture(
             );
         }
 
+        let mut offline_audio = match spec.audio_output.as_deref() {
+            Some(audio_path) => Some(Myth2OfflineAudio::new(
+                audio_path,
+                &args,
+                &archive,
+                large_archive.as_ref(),
+                &mesh_tag,
+                ambient_tag,
+                &sim,
+                particle_field.as_ref(),
+                &rig.model_instances,
+                initial_camera.distance,
+            )?),
+            None => None,
+        };
+        let audio_preroll_start = spec.audio_preroll_start();
+
         let mut unit_scratch: Vec<UnitTickRecord> = Vec::with_capacity(1);
 
         macro_rules! step_tick {
@@ -277,6 +513,11 @@ pub(crate) fn run_myth2_video_capture(
                 }
                 film_report::step(&mut sim);
                 let combat_events = sim.drain_combat_events();
+                let sequences = if offline_audio.is_some() {
+                    sim.drain_sequence_sounds()
+                } else {
+                    Vec::new()
+                };
                 for event in &combat_events {
                     landscape_edits.extend(crate::world_view::myth2::landscape_edit(event, &sim));
                     if let Some(local) = local_projectiles.as_mut() {
@@ -312,15 +553,26 @@ pub(crate) fn run_myth2_video_capture(
                     .sprite_mgr
                     .scenery_objects
                     .follow(crate::world_view::myth2::scenery_view(&sim.engine));
-                if sim.engine_stop.is_some() {
-                    tick_model_animations(&mut rig.model_instances);
+                let anim_sounds = if sim.engine_stop.is_some() {
+                    tick_model_animations(&mut rig.model_instances)
                 } else {
                     follow_sim_model_animations(
                         &mut rig.model_instances,
                         &sim,
                         &mut rig.sprite_mgr.scenery_objects.media,
                     );
-                }
+                    if offline_audio.is_some() {
+                        sim.take_model_animation_sounds()
+                            .into_iter()
+                            .map(|s| {
+                                let (x, y, z) = s.position;
+                                (s.sound, mandrake_audio::WorldPoint::new(x, y, z))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
                 rig.sync_models_and_terrain_after_tick(
                     &mesh_tag,
                     &sim,
@@ -369,13 +621,51 @@ pub(crate) fn run_myth2_video_capture(
                         1,
                     );
                 }
+                let local_sounds = if offline_audio.is_some() {
+                    local_projectiles
+                        .as_mut()
+                        .map_or_else(Vec::new, |l| l.take_sounds())
+                } else {
+                    Vec::new()
+                };
                 let mut plays = console::take_sound_plays(&mut sim);
+                let audio_listener = if tick >= audio_preroll_start {
+                    offline_audio.as_ref().map(|a| {
+                        let cam = crate::screenshot::frame_camera(&ambient_camera(
+                            &headless_observer,
+                            camera_runs > 0,
+                        ));
+                        a.listener(&cam)
+                    })
+                } else {
+                    None
+                };
                 map_sound::resolve_nearest_visible(
                     &mut plays,
                     &sim.engine,
                     headless_minimap.as_ref().map(|m| m.vis.visible.as_slice()),
-                    None,
+                    audio_listener.as_ref(),
                 );
+                if let Some(audio) = offline_audio.as_mut() {
+                    if tick < audio_preroll_start {
+                        sim.engine.game.game_sound_requests.clear();
+                    } else if let Some(listener) = audio_listener.as_ref() {
+                        audio.step_tick(
+                            &mut sim,
+                            &combat_events,
+                            sequences,
+                            &plays,
+                            &local_sounds,
+                            &anim_sounds,
+                            &archive,
+                            large_archive.as_ref(),
+                            headless_minimap.as_ref().map(|m| m.vis.visible.as_slice()),
+                            listener,
+                            particle_field.as_ref().map(|f| f.ambient_volume()),
+                            tick >= spec.range.start,
+                        )?;
+                    }
+                }
                 if let Some(hud) = headless_hud.as_mut() {
                     let _ = hud.print_sound_plays(&plays);
                 }
@@ -405,6 +695,20 @@ pub(crate) fn run_myth2_video_capture(
                 "Advancing Myth II simulation to tick {}...",
                 spec.range.start
             );
+            if audio_preroll_start == 0
+                && let Some(audio) = offline_audio.as_mut()
+            {
+                let cam = crate::screenshot::frame_camera(&ambient_camera(
+                    &headless_observer,
+                    camera_runs > 0,
+                ));
+                let listener = audio.listener(&cam);
+                audio.tick_initial(
+                    &listener,
+                    particle_field.as_ref().map(|f| f.ambient_volume()),
+                    false,
+                )?;
+            }
             for tick in 1..=spec.range.start {
                 step_tick!(tick);
                 if camera_control.user_camera_locked() {
@@ -417,6 +721,17 @@ pub(crate) fn run_myth2_video_capture(
                     );
                 }
             }
+        } else if let Some(audio) = offline_audio.as_mut() {
+            let cam = crate::screenshot::frame_camera(&ambient_camera(
+                &headless_observer,
+                camera_runs > 0,
+            ));
+            let listener = audio.listener(&cam);
+            audio.tick_initial(
+                &listener,
+                particle_field.as_ref().map(|f| f.ambient_volume()),
+                true,
+            )?;
         }
 
         let mut ffmpeg = FfmpegPipe::spawn(width, height, spec.fps, &spec.output)?;
@@ -619,6 +934,16 @@ pub(crate) fn run_myth2_video_capture(
         }
 
         let frames = ffmpeg.finish()?;
+        if let Some(audio) = offline_audio {
+            let (audio_frames, audio_path) = audio.finish()?;
+            println!(
+                "Myth II audio capture: {} frames ({:.2} s @ {} Hz stereo) -> {}",
+                audio_frames,
+                audio_frames as f64 / f64::from(CAPTURE_AUDIO_RATE),
+                CAPTURE_AUDIO_RATE,
+                audio_path.display()
+            );
+        }
         film_report::finish(&sim);
         println!(
             "Myth II video capture: {} frames ({}x{} @ {} fps, ticks {}..={}) in {:.2} s -> {}",

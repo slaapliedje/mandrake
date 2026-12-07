@@ -109,7 +109,7 @@ pub fn m3_entry_tags(paths: &[PathBuf]) -> Vec<SBEntryTag> {
     out
 }
 
-fn find_patch_archive(game_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_patch_archive(game_dir: &Path) -> Option<PathBuf> {
     let exact = game_dir.join("plugins").join(M3_PATCH_ARCHIVE);
     if is_dng2_archive(&exact) {
         return Some(exact);
@@ -317,7 +317,7 @@ pub fn read_loose_m3_tag(bytes: &[u8]) -> Result<(SBTagHeader, Vec<u8>), M2Error
     Ok((header, payload.to_vec()))
 }
 
-fn resolve_local_dir(game_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_local_dir(game_dir: &Path) -> Option<PathBuf> {
     let vfs = mandrake_common::game_vfs();
     let is_dir = |p: &Path| {
         let s = p.to_string_lossy();

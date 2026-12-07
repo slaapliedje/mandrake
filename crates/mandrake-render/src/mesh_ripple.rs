@@ -1096,6 +1096,7 @@ impl TerrainMesh {
         let Some(slots) = self.slots.as_ref() else {
             return stats;
         };
+        let indices_changed = writes.indices.is_some();
         if let Some(range) = writes.indices {
             let bytes = (slots.indices.len() * 4) as u64;
             if bytes > self.index_buffer.size() {
@@ -1121,6 +1122,9 @@ impl TerrainMesh {
         self.num_indices = slots.indices.len() as u32;
         self.num_media_indices = 3 * slots.seg[slots.nb()];
         self.num_occluder_vertices = 3 * (slots.spare_occ + slots.occ_chunks_used * CHUNK);
+        if indices_changed {
+            self.rebuild_shadow_chunks(device, queue);
+        }
         stats
     }
 }

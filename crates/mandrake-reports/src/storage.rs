@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ReportsConfig;
 use crate::limits::{DedupKey, DedupTracker};
-use crate::sys::{DiskSpaceProbe, LogSink, UtcDateTime, fill_random};
+use crate::sys::{DiskSpaceProbe, FileLock, LogSink, UtcDateTime, fill_random};
 
 const QUOTA_WARN_COOLDOWN_SECS: u64 = 3_600;
 const MAX_LOG_FIELD_CHARS: usize = 160;
+const INDEX_LOCK_FILE: &str = ".index.lock";
 
 #[derive(Debug)]
 pub struct DecodedAttachments {
@@ -152,7 +153,10 @@ impl StorageManager {
 
         let (total_bytes, report_count) = scan_volume(&config.data_dir)?;
         let mut dedup = DedupTracker::new();
-        seed_dedup_from_index(&config.data_dir.join("index.jsonl"), &mut dedup, now_unix);
+        {
+            let _lock = FileLock::acquire(&config.data_dir.join(INDEX_LOCK_FILE))?;
+            seed_dedup_from_index(&config.data_dir.join("index.jsonl"), &mut dedup, now_unix);
+        }
 
         Ok(Self {
             data_dir: config.data_dir.clone(),
@@ -167,6 +171,13 @@ impl StorageManager {
             disk_probe,
             log_sink,
         })
+    }
+
+    fn refresh_volume_usage(&mut self) -> io::Result<()> {
+        let (total_bytes, report_count) = scan_volume(&self.data_dir)?;
+        self.total_bytes = total_bytes;
+        self.report_count = report_count;
+        Ok(())
     }
 
     pub fn persist(
@@ -185,6 +196,11 @@ impl StorageManager {
             return Err(StorageError::QuotaExceeded(reason));
         }
 
+        let mut rescanned = false;
+        if self.report_count >= self.max_reports {
+            self.refresh_volume_usage()?;
+            rescanned = true;
+        }
         if self.report_count >= self.max_reports {
             let reason = format!(
                 "report count limit reached ({} >= {})",
@@ -194,6 +210,10 @@ impl StorageManager {
             return Err(StorageError::QuotaExceeded(reason));
         }
 
+        if self.total_bytes >= self.max_storage_bytes && !rescanned {
+            self.refresh_volume_usage()?;
+            rescanned = true;
+        }
         if self.total_bytes >= self.max_storage_bytes {
             let reason = format!(
                 "storage quota reached ({} >= {} bytes)",
@@ -232,6 +252,9 @@ impl StorageManager {
             };
             let line = serialize_jsonl(&entry)?;
             let line_len = line.len() as u64;
+            if self.total_bytes.saturating_add(line_len) > self.max_storage_bytes && !rescanned {
+                self.refresh_volume_usage()?;
+            }
             if self.total_bytes.saturating_add(line_len) > self.max_storage_bytes {
                 let reason = format!(
                     "storage quota exceeded ({} + {} > {} bytes)",
@@ -334,6 +357,9 @@ impl StorageManager {
         let index_line = serialize_jsonl(&index_entry)?;
         let incoming_total = dir_bytes.saturating_add(index_line.len() as u64);
 
+        if self.total_bytes.saturating_add(incoming_total) > self.max_storage_bytes && !rescanned {
+            self.refresh_volume_usage()?;
+        }
         if self.total_bytes.saturating_add(incoming_total) > self.max_storage_bytes {
             let reason = format!(
                 "storage quota exceeded ({} + {} > {} bytes)",
@@ -346,6 +372,9 @@ impl StorageManager {
         let tmp_dir = self.data_dir.join(".tmp").join(&report_id);
         let date_dir = self.data_dir.join(&date_str);
         let final_dir = date_dir.join(&report_id);
+        let lock_path = self.data_dir.join(INDEX_LOCK_FILE);
+        let index_path = self.data_dir.join("index.jsonl");
+        let mut renamed = false;
 
         let write_result: io::Result<()> = (|| {
             create_dir_0700(&tmp_dir)?;
@@ -365,13 +394,20 @@ impl StorageManager {
             sync_dir(&tmp_dir)?;
             ensure_dir_0700(&date_dir)?;
             fs::rename(&tmp_dir, &final_dir)?;
+            renamed = true;
             sync_dir(&date_dir)?;
-            append_line_0600(&self.data_dir.join("index.jsonl"), &index_line)?;
+            let _lock = FileLock::acquire(&lock_path)?;
+            append_line_0600(&index_path, &index_line)?;
             Ok(())
         })();
 
         if let Err(err) = write_result {
             let _ = fs::remove_dir_all(&tmp_dir);
+            if renamed {
+                let _ = fs::remove_dir_all(&final_dir);
+                let _ = fs::remove_dir(&date_dir);
+                let _ = sync_dir(&date_dir);
+            }
             return Err(StorageError::Io(err));
         }
 
@@ -546,7 +582,7 @@ fn scan_volume(data_dir: &Path) -> io::Result<(u64, usize)> {
     for entry in fs::read_dir(data_dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".tmp" {
+        if name == ".tmp" || name == INDEX_LOCK_FILE {
             continue;
         }
         let path = entry.path();
@@ -604,5 +640,201 @@ fn seed_dedup_from_index(index_path: &Path, dedup: &mut DedupTracker, now_unix: 
             };
             dedup.record(key, entry.received_at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use mandrake_common::report::{ReportSurface, SCHEMA_VERSION, compute_signature};
+
+    use super::*;
+
+    struct FixedDiskProbe(u64);
+
+    impl DiskSpaceProbe for FixedDiskProbe {
+        fn free_bytes(&self, _path: &Path) -> io::Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    struct NullLogSink;
+
+    impl LogSink for NullLogSink {
+        fn log_line(&self, _line: &str) {}
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mandrake-reports-storage-{}-{id}-{tag}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_submission(tag: &str) -> ReportSubmission {
+        ReportSubmission {
+            schema_version: SCHEMA_VERSION,
+            challenge: None,
+            kind: ReportKind::Panic,
+            signature: compute_signature(
+                ReportKind::Panic,
+                Some("myth2"),
+                Some(&format!("src/{tag}.rs:1:1")),
+                Some(tag),
+            ),
+            build: BuildInfo {
+                version: "0.1.0".to_owned(),
+                commit: "abcdef123".to_owned(),
+                profile: "release".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                surface: ReportSurface::DesktopStandalone,
+            },
+            environment: EnvironmentInfo::default(),
+            session: SessionTelemetry {
+                game: Some("myth2".to_owned()),
+                ..SessionTelemetry::default()
+            },
+            failure: None,
+            user: None,
+            log_tail: None,
+            config_toml: None,
+            attachments: None,
+        }
+    }
+
+    fn empty_attachments() -> DecodedAttachments {
+        DecodedAttachments {
+            film: None,
+            screenshot: None,
+        }
+    }
+
+    #[test]
+    fn external_delete_refreshes_quota_without_restart() {
+        let dir = TestDir::new("rescan-count");
+        let cfg = ReportsConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_reports: 2,
+            min_free_bytes: 1,
+            ..ReportsConfig::default()
+        };
+        let now = 1_796_474_101;
+        let mut mgr = StorageManager::open(
+            &cfg,
+            Arc::new(FixedDiskProbe(10 * 1024 * 1024)),
+            Arc::new(NullLogSink),
+            now,
+        )
+        .unwrap();
+
+        let id1 = match mgr
+            .persist(&make_submission("a"), &empty_attachments(), now)
+            .unwrap()
+        {
+            StoreOutcome::Stored { report_id, .. } => report_id,
+            StoreOutcome::Deduplicated { .. } => panic!("expected stored"),
+        };
+        assert!(matches!(
+            mgr.persist(&make_submission("b"), &empty_attachments(), now),
+            Ok(StoreOutcome::Stored { .. })
+        ));
+        assert!(matches!(
+            mgr.persist(&make_submission("c"), &empty_attachments(), now),
+            Err(StorageError::QuotaExceeded(_))
+        ));
+
+        fs::remove_dir_all(dir.path().join("2026-12-05").join(&id1)).unwrap();
+
+        assert!(matches!(
+            mgr.persist(&make_submission("c"), &empty_attachments(), now),
+            Ok(StoreOutcome::Stored { .. })
+        ));
+    }
+
+    #[test]
+    fn external_delete_refreshes_byte_quota_without_restart() {
+        let dir = TestDir::new("rescan-bytes");
+        let cfg = ReportsConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_reports: 100,
+            max_storage_bytes: 1_400,
+            min_free_bytes: 1,
+            ..ReportsConfig::default()
+        };
+        let now = 1_796_474_101;
+        let mut mgr = StorageManager::open(
+            &cfg,
+            Arc::new(FixedDiskProbe(10 * 1024 * 1024)),
+            Arc::new(NullLogSink),
+            now,
+        )
+        .unwrap();
+
+        let id1 = match mgr
+            .persist(&make_submission("bytes-a"), &empty_attachments(), now)
+            .unwrap()
+        {
+            StoreOutcome::Stored { report_id, .. } => report_id,
+            StoreOutcome::Deduplicated { .. } => panic!("expected stored"),
+        };
+        assert!(matches!(
+            mgr.persist(&make_submission("bytes-b"), &empty_attachments(), now),
+            Err(StorageError::QuotaExceeded(_))
+        ));
+
+        fs::remove_dir_all(dir.path().join("2026-12-05").join(&id1)).unwrap();
+
+        assert!(matches!(
+            mgr.persist(&make_submission("bytes-b"), &empty_attachments(), now),
+            Ok(StoreOutcome::Stored { .. })
+        ));
+    }
+
+    #[test]
+    fn index_append_failure_rolls_back_renamed_report_dir() {
+        let dir = TestDir::new("rollback");
+        let cfg = ReportsConfig {
+            data_dir: dir.path().to_path_buf(),
+            min_free_bytes: 1,
+            ..ReportsConfig::default()
+        };
+        let now = 1_796_474_101;
+        let mut mgr = StorageManager::open(
+            &cfg,
+            Arc::new(FixedDiskProbe(10 * 1024 * 1024)),
+            Arc::new(NullLogSink),
+            now,
+        )
+        .unwrap();
+
+        fs::create_dir(dir.path().join("index.jsonl")).unwrap();
+
+        let err = mgr.persist(&make_submission("fail-idx"), &empty_attachments(), now);
+        assert!(matches!(err, Err(StorageError::Io(_))));
+
+        let date_dir = dir.path().join("2026-12-05");
+        assert!(!date_dir.exists() || fs::read_dir(&date_dir).unwrap().count() == 0);
+        assert_eq!(fs::read_dir(dir.path().join(".tmp")).unwrap().count(), 0);
     }
 }

@@ -1,8 +1,8 @@
 #[cfg(test)]
 use crate::sprite_interp::CollectionCache;
 use crate::sprite_interp::{
-    Inbetween, MAGIC, STEPS, VERSION, cache_base_dir, cache_file_name, content_hash, next_forward,
-    portable_exe_dir, read_header_hash,
+    Inbetween, MAGIC, STEPS, VERSION, cache_base_dir, cache_dir, cache_file_name, content_hash,
+    next_forward, portable_exe_dir, read_header_hash,
 };
 use mandrake_common::FourCC;
 use mandrake_render::rife46::{
@@ -14,7 +14,8 @@ use mandrake_tag::collection::{
     CollectionSequence, CollectionTag, CorePermutations, displayed_views,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
+use std::fmt::Write as _;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -481,11 +482,17 @@ pub(crate) fn write_m2si_atomic(
     Ok(bytes.len())
 }
 
-fn find_local_weights_paths() -> Vec<PathBuf> {
+fn find_local_weights_paths(cache_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for var in ["SPRITE_INTERP_WEIGHTS", "RIFE46_WEIGHTS"] {
         if let Some(env_p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             paths.push(PathBuf::from(env_p));
+        }
+    }
+    if let Some(dir) = cache_dir {
+        paths.push(dir.join(RIFE46_M2RW_FILE));
+        if let Some(parent) = dir.parent() {
+            paths.push(parent.join(RIFE46_M2RW_FILE));
         }
     }
     if let Some(exe_dir) = portable_exe_dir() {
@@ -506,6 +513,12 @@ fn find_local_weights_paths() -> Vec<PathBuf> {
         paths.push(rife_dir.join("flownet_v4.6.pkl"));
     }
     paths
+}
+
+pub(crate) fn local_weights_present(cache_dir: Option<&Path>) -> bool {
+    find_local_weights_paths(cache_dir)
+        .into_iter()
+        .any(|p| p.is_file() && std::fs::metadata(&p).is_ok_and(|m| m.len() > 0))
 }
 
 fn save_m2rw_cache(weights: &Rife46Weights, cache_dir: &Path) {
@@ -531,7 +544,7 @@ fn save_m2rw_cache(weights: &Rife46Weights, cache_dir: &Path) {
 pub(crate) fn try_load_local_weights(
     cache_dir: Option<&Path>,
 ) -> Option<Result<Rife46Weights, String>> {
-    for path in find_local_weights_paths() {
+    for path in find_local_weights_paths(cache_dir) {
         if !path.is_file() {
             continue;
         }
@@ -1015,6 +1028,475 @@ impl TflSpriteCacheGen {
             }
         }
     }
+
+    fn is_downloading(&self) -> bool {
+        matches!(self.weights_phase, Some(WeightsPhase::Downloading(_, _)))
+    }
+
+    fn completed_in_run(&self) -> usize {
+        if self.active.is_some() {
+            self.next_plan.saturating_sub(1)
+        } else {
+            self.next_plan
+        }
+    }
+
+    fn current_collection_id(&self) -> Option<FourCC> {
+        self.active.as_ref().map(|a| self.missing[a.plan_idx].id)
+    }
+
+    fn download_fraction(&self) -> f32 {
+        if let Some(WeightsPhase::Downloading(_, prog)) = &self.weights_phase {
+            let dl = prog.downloaded.load(Ordering::Relaxed);
+            let tot = prog.total.load(Ordering::Relaxed);
+            if tot > 0 {
+                return (dl as f64 / tot as f64).clamp(0.0, 1.0) as f32;
+            }
+        }
+        0.0
+    }
+
+    fn build_fraction(&self) -> f32 {
+        (self.done_pairs as f64 / self.total_pairs.max(1) as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TflSpriteCacheStatus {
+    pub(crate) total: usize,
+    pub(crate) cached: usize,
+    pub(crate) missing: usize,
+    pub(crate) bytes: u64,
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) weights_present: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TflSpriteCachePhase {
+    Starting,
+    Downloading,
+    Building,
+}
+
+impl TflSpriteCachePhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Downloading => "downloading",
+            Self::Building => "building",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TflSpriteCacheEvent {
+    Status(TflSpriteCacheStatus),
+    Progress {
+        phase: TflSpriteCachePhase,
+        fraction: f32,
+        done: usize,
+        total: usize,
+        adapter: Option<String>,
+        integrated_or_cpu: bool,
+        message: String,
+    },
+    Done {
+        generated: usize,
+        total: usize,
+        cached: usize,
+        bytes: u64,
+        cache_dir: PathBuf,
+        elapsed_secs: f64,
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl TflSpriteCacheEvent {
+    pub(crate) fn to_json_line(&self) -> String {
+        match self {
+            Self::Status(s) => format!(
+                "{{\"kind\":\"status\",\"total\":{},\"cached\":{},\"missing\":{},\"bytes\":{},\"cache_dir\":{},\"weights_present\":{}}}",
+                s.total,
+                s.cached,
+                s.missing,
+                s.bytes,
+                json_string(&s.cache_dir.to_string_lossy()),
+                s.weights_present,
+            ),
+            Self::Progress {
+                phase,
+                fraction,
+                done,
+                total,
+                adapter,
+                integrated_or_cpu,
+                message,
+            } => {
+                let frac = if fraction.is_finite() {
+                    fraction.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let adapter_json = match adapter {
+                    Some(name) => json_string(name),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"kind\":\"progress\",\"phase\":{},\"fraction\":{frac:.4},\"done\":{done},\"total\":{total},\"adapter\":{adapter_json},\"integrated_or_cpu\":{integrated_or_cpu},\"message\":{}}}",
+                    json_string(phase.as_str()),
+                    json_string(message),
+                )
+            }
+            Self::Done {
+                generated,
+                total,
+                cached,
+                bytes,
+                cache_dir,
+                elapsed_secs,
+                message,
+            } => {
+                let secs = if elapsed_secs.is_finite() && *elapsed_secs >= 0.0 {
+                    *elapsed_secs
+                } else {
+                    0.0
+                };
+                format!(
+                    "{{\"kind\":\"done\",\"generated\":{generated},\"total\":{total},\"cached\":{cached},\"bytes\":{bytes},\"cache_dir\":{},\"elapsed_secs\":{secs:.2},\"message\":{}}}",
+                    json_string(&cache_dir.to_string_lossy()),
+                    json_string(message),
+                )
+            }
+            Self::Error { message } => {
+                format!(
+                    "{{\"kind\":\"error\",\"message\":{}}}",
+                    json_string(message)
+                )
+            }
+        }
+    }
+}
+
+fn emit_json_event(event: &TflSpriteCacheEvent) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{}", event.to_json_line());
+    let _ = stdout.flush();
+}
+
+fn is_sprite_cache_artifact(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".m2si") || lower.ends_with(".m2si.tmp") || lower.ends_with(".m2si.part")
+}
+
+pub(crate) fn inspect_tfl_sprite_cache(
+    archive: &TagArchive,
+    cache_dir: &Path,
+) -> TflSpriteCacheStatus {
+    let plans = discover_tfl_locomotion(archive);
+    let total = plans.len();
+    let mut cached = 0usize;
+
+    for plan in &plans {
+        let path = cache_dir.join(cache_file_name(plan.id));
+        if read_header_hash(&path) == Some(plan.hash) {
+            cached += 1;
+        }
+    }
+
+    let mut bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".m2si"))
+            {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    TflSpriteCacheStatus {
+        total,
+        cached,
+        missing: total.saturating_sub(cached),
+        bytes,
+        cache_dir: cache_dir.to_path_buf(),
+        weights_present: local_weights_present(Some(cache_dir)),
+    }
+}
+
+pub(crate) fn clear_tfl_sprite_cache(cache_dir: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_str().is_some_and(is_sprite_cache_artifact) {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn init_headless_gpu() -> Result<(wgpu::Device, wgpu::Queue, String, bool), String> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| format!("No compatible GPU adapter found: {e}"))?;
+    let info = adapter.get_info();
+    let adapter_name = info.name.clone();
+    let integrated_or_cpu = matches!(
+        info.device_type,
+        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+    );
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("TFL Sprite Cache Headless Device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: adapter.limits(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::default(),
+        trace: wgpu::Trace::Off,
+    }))
+    .map_err(|e| format!("Failed to create GPU device on {adapter_name}: {e}"))?;
+    Ok((device, queue, adapter_name, integrated_or_cpu))
+}
+
+fn run_tfl_sprite_cache_cli_inner(args: &crate::args::Args) -> Result<(), String> {
+    let tfl_dir = args
+        .tfl_data
+        .clone()
+        .unwrap_or_else(crate::tfl_map::default_tfl_dir);
+    let archive = mandrake_tag::tag_files::open_tfl_tags(&tfl_dir)
+        .map_err(|e| format!("Failed to open TFL tags in {}: {e}", tfl_dir.display()))?;
+    let target_cache_dir = cache_dir("tfl")
+        .ok_or_else(|| "Could not determine TFL sprite cache directory.".to_string())?;
+
+    if args.tfl_sprite_cache_status {
+        let status = inspect_tfl_sprite_cache(&archive, &target_cache_dir);
+        emit_json_event(&TflSpriteCacheEvent::Status(status));
+        return Ok(());
+    }
+
+    if args.clear_tfl_sprite_cache {
+        clear_tfl_sprite_cache(&target_cache_dir).map_err(|e| {
+            format!(
+                "Failed to clear TFL sprite cache in {}: {e}",
+                target_cache_dir.display()
+            )
+        })?;
+        let status = inspect_tfl_sprite_cache(&archive, &target_cache_dir);
+        emit_json_event(&TflSpriteCacheEvent::Status(status));
+        return Ok(());
+    }
+
+    if args.rebuild_tfl_sprite_cache {
+        clear_tfl_sprite_cache(&target_cache_dir).map_err(|e| {
+            format!(
+                "Failed to clear TFL sprite cache in {}: {e}",
+                target_cache_dir.display()
+            )
+        })?;
+    }
+
+    let initial_status = inspect_tfl_sprite_cache(&archive, &target_cache_dir);
+    if initial_status.missing == 0 {
+        emit_json_event(&TflSpriteCacheEvent::Done {
+            generated: 0,
+            total: initial_status.total,
+            cached: initial_status.cached,
+            bytes: initial_status.bytes,
+            cache_dir: initial_status.cache_dir,
+            elapsed_secs: 0.0,
+            message: format!(
+                "TFL sprite cache ready ({}/{}).",
+                initial_status.cached, initial_status.total
+            ),
+        });
+        return Ok(());
+    }
+
+    let run_start = Instant::now();
+    let initial_fraction = if initial_status.total > 0 {
+        initial_status.cached as f32 / initial_status.total as f32
+    } else {
+        0.0
+    };
+    emit_json_event(&TflSpriteCacheEvent::Progress {
+        phase: TflSpriteCachePhase::Starting,
+        fraction: initial_fraction,
+        done: initial_status.cached,
+        total: initial_status.total,
+        adapter: None,
+        integrated_or_cpu: false,
+        message: "Initializing GPU...".to_string(),
+    });
+
+    let (device, queue, adapter_name, integrated_or_cpu) = init_headless_gpu()?;
+    let archive = Arc::new(archive);
+    let Some(mut generator) =
+        TflSpriteCacheGen::start(Arc::clone(&archive), target_cache_dir.clone())
+    else {
+        let final_status = inspect_tfl_sprite_cache(&archive, &target_cache_dir);
+        emit_json_event(&TflSpriteCacheEvent::Done {
+            generated: 0,
+            total: final_status.total,
+            cached: final_status.cached,
+            bytes: final_status.bytes,
+            cache_dir: final_status.cache_dir,
+            elapsed_secs: run_start.elapsed().as_secs_f64(),
+            message: format!(
+                "TFL sprite cache ready ({}/{}).",
+                final_status.cached, final_status.total
+            ),
+        });
+        return Ok(());
+    };
+
+    const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(150);
+    let mut last_emit: Option<Instant> = None;
+    let mut last_phase: Option<TflSpriteCachePhase> = None;
+    let mut last_done: Option<usize> = None;
+    let mut last_coll: Option<FourCC> = None;
+
+    loop {
+        let step_start = Instant::now();
+        match generator.step(&device, &queue, Duration::from_millis(50)) {
+            StepResult::Working => {
+                let downloading = generator.is_downloading();
+                let phase = if downloading {
+                    TflSpriteCachePhase::Downloading
+                } else {
+                    TflSpriteCachePhase::Building
+                };
+                let done = (initial_status.cached + generator.completed_in_run())
+                    .min(initial_status.total);
+                let total = initial_status.total;
+                let current_coll = generator.current_collection_id();
+                let should_emit = last_phase != Some(phase)
+                    || last_done != Some(done)
+                    || last_coll != current_coll
+                    || last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_MIN_INTERVAL);
+
+                if should_emit {
+                    let fraction = if downloading {
+                        generator.download_fraction()
+                    } else {
+                        ((initial_status.cached as f64
+                            + f64::from(generator.build_fraction())
+                                * initial_status.missing as f64)
+                            / total.max(1) as f64)
+                            .clamp(0.0, 1.0) as f32
+                    };
+                    let message = if downloading {
+                        generator.status().0
+                    } else {
+                        match current_coll {
+                            Some(id) => format!(
+                                "Building sprite cache ({}/{}: {})...",
+                                (done + 1).min(total),
+                                total,
+                                id.to_string().trim()
+                            ),
+                            None => format!("Building sprite cache ({done}/{total})..."),
+                        }
+                    };
+                    emit_json_event(&TflSpriteCacheEvent::Progress {
+                        phase,
+                        fraction,
+                        done,
+                        total,
+                        adapter: Some(adapter_name.clone()),
+                        integrated_or_cpu,
+                        message,
+                    });
+                    last_emit = Some(Instant::now());
+                    last_phase = Some(phase);
+                    last_done = Some(done);
+                    last_coll = current_coll;
+                }
+
+                if downloading {
+                    std::thread::sleep(Duration::from_millis(50));
+                } else {
+                    let cooldown = adaptive_step_cooldown(step_start.elapsed(), integrated_or_cpu);
+                    if !cooldown.is_zero() {
+                        std::thread::sleep(cooldown);
+                    }
+                }
+            }
+            StepResult::Done { generated, .. } => {
+                let final_status = inspect_tfl_sprite_cache(&archive, &target_cache_dir);
+                emit_json_event(&TflSpriteCacheEvent::Done {
+                    generated,
+                    total: final_status.total,
+                    cached: final_status.cached,
+                    bytes: final_status.bytes,
+                    cache_dir: final_status.cache_dir,
+                    elapsed_secs: run_start.elapsed().as_secs_f64(),
+                    message: format!(
+                        "TFL sprite cache ready ({}/{}).",
+                        final_status.cached, final_status.total
+                    ),
+                });
+                return Ok(());
+            }
+            StepResult::Failed(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) fn run_tfl_sprite_cache_cli(args: &crate::args::Args) -> anyhow::Result<()> {
+    if let Err(message) = run_tfl_sprite_cache_cli_inner(args) {
+        emit_json_event(&TflSpriteCacheEvent::Error {
+            message: message.clone(),
+        });
+        return Err(anyhow::anyhow!("{message}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1220,6 +1702,46 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read empty m2si");
         let parsed = CollectionCache::parse(&bytes, hash).expect("parse empty m2si");
         assert!(parsed.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn clear_tfl_sprite_cache_removes_m2si_artifacts_and_preserves_weights() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "m2-clear-tfl-sprite-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(clear_tfl_sprite_cache(&tmp_dir).unwrap(), 0);
+
+        std::fs::create_dir_all(tmp_dir.join("subdir.m2si")).unwrap();
+        std::fs::write(tmp_dir.join("77617272.m2si"), b"cache-a").unwrap();
+        std::fs::write(tmp_dir.join("62657273.m2si.tmp"), b"tmp-b").unwrap();
+        std::fs::write(tmp_dir.join("64776172.m2si.part"), b"part-c").unwrap();
+        std::fs::write(tmp_dir.join("rife46.bin"), b"weights-bin").unwrap();
+        std::fs::write(tmp_dir.join(RIFE46_M2RW_FILE), b"weights-m2rw").unwrap();
+        std::fs::write(tmp_dir.join("keep.txt"), b"unrelated").unwrap();
+
+        let removed = clear_tfl_sprite_cache(&tmp_dir).unwrap();
+        assert_eq!(removed, 3);
+        assert!(!tmp_dir.join("77617272.m2si").exists());
+        assert!(!tmp_dir.join("62657273.m2si.tmp").exists());
+        assert!(!tmp_dir.join("64776172.m2si.part").exists());
+        assert_eq!(
+            std::fs::read(tmp_dir.join("rife46.bin")).unwrap(),
+            b"weights-bin"
+        );
+        assert_eq!(
+            std::fs::read(tmp_dir.join(RIFE46_M2RW_FILE)).unwrap(),
+            b"weights-m2rw"
+        );
+        assert_eq!(
+            std::fs::read(tmp_dir.join("keep.txt")).unwrap(),
+            b"unrelated"
+        );
+        assert!(tmp_dir.join("subdir.m2si").is_dir());
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

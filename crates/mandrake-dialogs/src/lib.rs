@@ -15,13 +15,19 @@ pub use mandrake_view::interface_picture::{
     BackdropGpuLayer, InterfaceFilter, InterfaceLayer as Layer, InterfacePicture, MenuCanvas,
 };
 
-use mandrake_session::{FrameInput, FrameOutput, FrontEnd, Screen, UiEvent};
+use mandrake_session::net::DEFAULT_PORT;
+use mandrake_session::{
+    FrameInput, FrameOutput, FrontEnd, MetaserverAction, MetaserverScreen, MetaserverSettings,
+    Screen, Text, UiEvent,
+};
 use mandrake_tag::TagLookup;
 use mandrake_tag::font::Bitmap32;
 
 use crate::canvas::CanvasFit;
 use crate::core::{CANVAS_BLACK, DialogCanvasHost, DialogStack};
 use crate::resources::Resources;
+pub use crate::screens::metaserver::MetaserverFrameOutput;
+use crate::screens::metaserver::{MetaserverController, MetaserverFrame};
 use crate::screens::{OpenScreen, ScreenFrame, ScreenKind};
 
 pub struct EngineDialogs {
@@ -29,6 +35,12 @@ pub struct EngineDialogs {
     stack: DialogStack,
     kind: Option<ScreenKind>,
     open: Option<Box<dyn OpenScreen>>,
+    metaserver: MetaserverController,
+    metaserver_settings: Option<MetaserverSettings>,
+    metaserver_host_port: u16,
+    metaserver_game_name: Text,
+    pending_metaserver_actions: Vec<MetaserverAction>,
+    pending_clicked_urls: Vec<Text>,
     host: DialogCanvasHost,
     hints_scale: f64,
     menu_filter: InterfaceFilter,
@@ -50,6 +62,12 @@ impl EngineDialogs {
             stack: DialogStack::new(),
             kind: None,
             open: None,
+            metaserver: MetaserverController::new(),
+            metaserver_settings: None,
+            metaserver_host_port: DEFAULT_PORT,
+            metaserver_game_name: Text::default(),
+            pending_metaserver_actions: Vec::new(),
+            pending_clicked_urls: Vec::new(),
             host: DialogCanvasHost::new(canvas_size),
             hints_scale: 1.5,
             menu_filter: InterfaceFilter::default(),
@@ -88,6 +106,43 @@ impl EngineDialogs {
         self
     }
 
+    pub fn set_metaserver_settings(&mut self, settings: Option<MetaserverSettings>) {
+        self.metaserver_settings = settings;
+    }
+
+    pub fn set_metaserver_host_port(&mut self, port: u16) {
+        self.metaserver_host_port = port;
+    }
+
+    pub fn set_metaserver_game_name(&mut self, name: Text) {
+        self.metaserver_game_name = name;
+    }
+
+    pub fn set_metaserver_alt_layout(&mut self, alt_layout: bool) {
+        self.metaserver.set_alt_layout(alt_layout);
+    }
+
+    pub fn reload_tags(&mut self, tags: TagLookup) {
+        self.reload_resources(Resources::new(tags));
+    }
+
+    pub fn reload_resources(&mut self, res: Resources) {
+        self.res = res;
+        self.stack.clear();
+        self.kind = None;
+        self.open = None;
+        self.metaserver.clear();
+        self.host.mark_dirty(true, true);
+    }
+
+    pub fn drain_metaserver_actions(&mut self) -> Vec<MetaserverAction> {
+        std::mem::take(&mut self.pending_metaserver_actions)
+    }
+
+    pub fn drain_clicked_urls(&mut self) -> Vec<Text> {
+        std::mem::take(&mut self.pending_clicked_urls)
+    }
+
     pub fn stack(&self) -> &DialogStack {
         &self.stack
     }
@@ -109,7 +164,7 @@ impl EngineDialogs {
     }
 
     fn full_art_dialog(&self) -> Option<&core::Dialog> {
-        if self.kind.is_some_and(ScreenKind::over_the_game) {
+        if !self.metaserver.is_active() && self.kind.is_some_and(ScreenKind::over_the_game) {
             return None;
         }
         let bottom = self.stack.bottom()?;
@@ -122,6 +177,8 @@ impl EngineDialogs {
                 | screens::game_options::NGP
                 | screens::net_postgame::ENDI
                 | screens::net_postgame::END
+                | screens::metaserver::MEDI
+                | screens::metaserver::ALT_MDI
         ) {
             let bounds = bottom.bounds();
             let dialog_size = (bounds.width().max(1) as u32, bounds.height().max(1) as u32);
@@ -161,7 +218,9 @@ impl EngineDialogs {
 
     pub fn picture(&mut self, size: (u32, u32)) -> InterfacePicture<'_> {
         self.host.set_window_invalidating(size);
-        if self.kind.is_some_and(|kind| !kind.over_the_game()) {
+        let in_menu =
+            self.metaserver.is_active() || self.kind.is_some_and(|kind| !kind.over_the_game());
+        if in_menu {
             let use_saved = self.use_last_full_art(size).is_some();
             if !use_saved {
                 let canvas_size = self.active_menu_canvas(size);
@@ -232,6 +291,14 @@ impl EngineDialogs {
 
     pub fn layers(&self) -> Vec<Layer<'_>> {
         let window = self.host.window();
+        if self.metaserver.is_active() {
+            let size = self.active_menu_canvas(window);
+            let fit = CanvasFit::new(window, size);
+            return vec![Layer {
+                bitmap: self.canvas(),
+                dst: [fit.origin.0, fit.origin.1, fit.size.0, fit.size.1],
+            }];
+        }
         match self.kind {
             Some(kind) if kind.over_the_game() => self
                 .stack
@@ -281,12 +348,92 @@ impl EngineDialogs {
         }
         bitmap
     }
+
+    pub fn frame_metaserver(
+        &mut self,
+        metaserver: &MetaserverScreen<'_>,
+        input: &FrameInput<'_>,
+    ) -> MetaserverFrameOutput {
+        let mut out = MetaserverFrameOutput::default();
+        self.host.set_window_invalidating(input.size);
+        if self.open.is_some() || self.kind.is_some() {
+            self.open = None;
+            self.kind = None;
+        }
+        if self
+            .metaserver
+            .ensure_open(metaserver, &mut self.res, &mut self.stack)
+        {
+            self.host.mark_dirty(true, true);
+            self.last_full_art = None;
+        }
+        let screen_size = self.active_menu_canvas(input.size);
+        self.stack
+            .place((screen_size.0 as i32, screen_size.1 as i32));
+        let fit = CanvasFit::new(input.size, screen_size);
+        let mut hits = Vec::new();
+        self.stack.set_shift_held(input.shift_held);
+        for event in input.events {
+            let event = match *event {
+                UiEvent::PointerMoved { x, y } => {
+                    let (x, y) = fit.to_canvas(x, y);
+                    UiEvent::PointerMoved { x, y }
+                }
+                e => e,
+            };
+            self.stack.event(&event, &mut hits);
+        }
+        let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
+        self.stack.tick(ticks, now_tick, &mut hits);
+        self.metaserver.frame(
+            metaserver,
+            &mut MetaserverFrame {
+                stack: &mut self.stack,
+                res: &mut self.res,
+                input,
+                now_tick,
+                ticks,
+                hits: &hits,
+                host_port: self.metaserver_host_port,
+                host_game_name: &self.metaserver_game_name,
+                out: &mut out,
+            },
+        );
+        let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
+        self.host.mark_dirty(any_dirty, static_dirty);
+        out
+    }
+
+    pub fn frame_with_metaserver(
+        &mut self,
+        screen: &Screen<'_>,
+        metaserver: Option<&MetaserverScreen<'_>>,
+        input: &FrameInput<'_>,
+    ) -> MetaserverFrameOutput {
+        if let Some(ms) = metaserver {
+            return self.frame_metaserver(ms, input);
+        }
+        let base = self.frame(screen, input);
+        MetaserverFrameOutput {
+            actions: base.actions,
+            metaserver_actions: self.drain_metaserver_actions(),
+            sounds: base.sounds,
+            clicked_urls: self.drain_clicked_urls(),
+        }
+    }
 }
 
 impl FrontEnd for EngineDialogs {
     fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
         let mut out = FrameOutput::default();
         self.host.set_window_invalidating(input.size);
+        if self.metaserver.is_active() {
+            self.metaserver.clear();
+            self.stack.clear();
+            self.kind = None;
+            self.open = None;
+            self.host.mark_dirty(true, true);
+        }
         let kind = ScreenKind::of(screen);
         let over_the_game = kind.over_the_game();
         if self.kind != Some(kind) {
@@ -362,6 +509,11 @@ impl FrontEnd for EngineDialogs {
         self.stack.tick(ticks, now_tick, &mut hits);
         let had_dialog = !self.stack.is_empty();
         if let Some(open) = &mut self.open {
+            open.sync_metaserver_settings(
+                self.metaserver_settings.as_ref(),
+                &mut self.stack,
+                &mut self.res,
+            );
             open.frame(
                 screen,
                 &mut ScreenFrame {
@@ -374,6 +526,8 @@ impl FrontEnd for EngineDialogs {
                     out: &mut out,
                 },
             );
+            open.drain_metaserver_actions(&mut self.pending_metaserver_actions);
+            open.drain_clicked_urls(&mut self.pending_clicked_urls);
         }
         let has_dialog = !self.stack.is_empty();
         if self.kind == Some(ScreenKind::Loading) && has_dialog {

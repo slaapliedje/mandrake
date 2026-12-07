@@ -1,19 +1,29 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use mandrake_math::engine::{arctangent, isqrt};
 use mandrake_tag::Rect;
 use mandrake_tag::collection::{hsv_to_rgb, rgb_to_hsv};
 use mandrake_tag::font::Bitmap32;
+use mandrake_view::interface_bitmap::{InterfaceArt, draw_bitmap_from_sequence, placement};
 
 use super::list::{fill_rect, frame_rect};
 use super::{Click, ControlProc, DrawContext, ItemState};
 
+struct M3Art {
+    overlay: Option<Arc<InterfaceArt>>,
+    wheel_blip: Option<Arc<InterfaceArt>>,
+    slider_blip: Option<Arc<InterfaceArt>>,
+}
+
 pub struct ColorPicker {
+    original: Rect,
     color: [u16; 4],
     wheel: Rect,
     slider: Rect,
     swatch: Rect,
     wheel_cache: RefCell<Option<(u16, Vec<u32>)>>,
+    m3: Option<M3Art>,
 }
 
 impl ColorPicker {
@@ -28,12 +38,35 @@ impl ColorPicker {
             Rect::new(top + r.top, left + r.left, bottom + r.top, right + r.left)
         };
         Self {
+            original: r,
             color: [0; 4],
             wheel: at(0, 0, 3 * q, 3 * q),
             slider: at(0, 3 * q + 3, 3 * q, 4 * q + 3),
             swatch: at(3 * q + 3, 0, 4 * q + 3, 4 * q + 3),
             wheel_cache: RefCell::new(None),
+            m3: None,
         }
+    }
+
+    pub fn set_m3_layout(
+        &mut self,
+        item: &mut ItemState,
+        overlay: Option<Arc<InterfaceArt>>,
+        wheel_blip: Option<Arc<InterfaceArt>>,
+        slider_blip: Option<Arc<InterfaceArt>>,
+    ) {
+        let r = self.original;
+        item.rect = r;
+        self.swatch = Rect::new(r.top + 4, r.left + 4, r.top + 82, r.left + 82);
+        self.wheel = Rect::new(r.top + 62, r.left + 51, r.top + 300, r.left + 289);
+        self.slider = Rect::new(r.top + 74, r.left + 312, r.top + 310, r.left + 338);
+        self.wheel_cache.borrow_mut().take();
+        self.m3 = Some(M3Art {
+            overlay,
+            wheel_blip,
+            slider_blip,
+        });
+        item.dirty = true;
     }
 
     pub const fn color(&self) -> [u16; 4] {
@@ -148,7 +181,7 @@ fn draw_slider(bitmap: &mut Bitmap32, rect: Rect, hue: u16, saturation: u16) {
 }
 
 impl ControlProc for ColorPicker {
-    fn draw(&self, _item: &ItemState, _ctx: &DrawContext<'_>, bitmap: &mut Bitmap32) {
+    fn draw(&self, item: &ItemState, _ctx: &DrawContext<'_>, bitmap: &mut Bitmap32) {
         let [hue, saturation, value] = self.hsv();
         let mut cache = self.wheel_cache.borrow_mut();
         let pixels = match cache.as_ref() {
@@ -158,6 +191,71 @@ impl ControlProc for ColorPicker {
                 &cache.as_ref().unwrap().1
             }
         };
+        if let Some(m3) = &self.m3 {
+            let swatch_px = pixel([self.color[0], self.color[1], self.color[2]]);
+            let sr = self.swatch.width().min(self.swatch.height()) >> 1;
+            let scx = self.swatch.left + sr;
+            let scy = self.swatch.top + sr;
+            for y in self.swatch.top..self.swatch.bottom {
+                let dy = y - scy;
+                for x in self.swatch.left..self.swatch.right {
+                    let dx = x - scx;
+                    if dx * dx + dy * dy <= sr * sr {
+                        put(bitmap, x, y, swatch_px);
+                    }
+                }
+            }
+            blit_wheel(bitmap, self.wheel, pixels);
+            if let Some(overlay) = &m3.overlay {
+                draw_bitmap_from_sequence(
+                    bitmap,
+                    overlay,
+                    0,
+                    0,
+                    0,
+                    item.rect,
+                    placement::LEFT | placement::TOP,
+                    0,
+                    0,
+                );
+            }
+            draw_slider(bitmap, self.slider, hue, saturation);
+            if let Some(blip) = &m3.wheel_blip {
+                let r = (self.wheel.width().min(self.wheel.height()) >> 1) as f64;
+                let angle = f64::from(hue) * std::f64::consts::TAU / 65536.0;
+                let dist = r * (f64::from(saturation) / 65536.0);
+                let cx = self.wheel.left + (r + dist * angle.cos()).round() as i32;
+                let cy = self.wheel.top + (r + dist * angle.sin()).round() as i32;
+                draw_bitmap_from_sequence(
+                    bitmap,
+                    blip,
+                    0,
+                    0,
+                    0,
+                    Rect::new(cy - 17, cx - 17, cy + 17, cx + 17),
+                    placement::REGISTRATION,
+                    0,
+                    0,
+                );
+            }
+            if let Some(blip) = &m3.slider_blip {
+                let h = self.slider.height().max(1);
+                let cy = self.slider.top + (i64::from(value) * i64::from(h) / 0xffff) as i32;
+                let cx = self.slider.left + self.slider.width() / 2;
+                draw_bitmap_from_sequence(
+                    bitmap,
+                    blip,
+                    0,
+                    0,
+                    0,
+                    Rect::new(cy - 13, cx - 18, cy + 13, cx + 18),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            return;
+        }
         blit_wheel(bitmap, self.wheel, pixels);
         draw_slider(bitmap, self.slider, hue, saturation);
         let rgb = [self.color[0], self.color[1], self.color[2]];

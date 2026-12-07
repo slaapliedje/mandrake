@@ -679,6 +679,24 @@ fn enhancement_packs_toml_preset_key_parses_and_cli_wins() {
     );
     assert_eq!(cli.enhancement_packs, vec!["Pack B", "Pack C"]);
 
+    let cli_single = read(
+        "[display]\nenhancement_packs = [\"Pack A\"]\n",
+        &["--enhancement-pack", "Pack B, v2"],
+    );
+    assert_eq!(
+        cli_single.enhancement_pack_selection(),
+        crate::args::EnhancementPackSelection::Explicit(vec!["Pack B, v2".to_owned()])
+    );
+
+    let cli_none = read(
+        "[display]\nenhancement_packs = [\"Pack A\"]\n",
+        &["--enhancement-pack", "none"],
+    );
+    assert_eq!(
+        cli_none.enhancement_pack_selection(),
+        crate::args::EnhancementPackSelection::None
+    );
+
     let bad = read("[display]\nenhancement_packs = [123]\nfog = \"off\"\n", &[]);
     assert!(bad.enhancement_packs.is_empty());
     assert_eq!(bad.fog, Some(crate::args::Fog::Off));

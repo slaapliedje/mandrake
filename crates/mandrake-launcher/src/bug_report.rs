@@ -8,14 +8,17 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use mandrake_common::report::{
     BuildInfo, EnvironmentInfo, FailureInfo, FilmAttachment, LocalReportBundle, MAX_BODY_BYTES,
-    MAX_CLI_ARG_BYTES, MAX_CONFIG_TOML_BYTES, MAX_CONTACT_BYTES, MAX_DESCRIPTION_BYTES,
-    MAX_FAILURE_MESSAGE_BYTES, MAX_FILM_BYTES, MAX_LIST_ENTRIES, MAX_LOG_TAIL_BYTES,
-    MAX_SCREENSHOT_BYTES, MAX_SHORT_FIELD_BYTES, MAX_UNCOMPRESSED_BYTES, PendingCrashReport,
-    PowChallenge, RedactionContext, ReportAttachments, ReportKind, ReportSubmission, ReportSurface,
-    SCHEMA_VERSION, ScreenshotAttachment, SessionTelemetry, UserNote, base64_encode,
-    read_pending_report, read_session_telemetry, redact_cli_args, redact_config_toml,
-    redact_submission, redact_text, validate_film_bytes, validate_screenshot_magic,
-    validate_submission, write_bundle,
+    MAX_CONFIG_TOML_BYTES, MAX_CONTACT_BYTES, MAX_DESCRIPTION_BYTES, MAX_FAILURE_MESSAGE_BYTES,
+    MAX_FILM_BYTES, MAX_LOG_TAIL_BYTES, MAX_SCREENSHOT_BYTES, MAX_SHORT_FIELD_BYTES,
+    MAX_UNCOMPRESSED_BYTES, PendingCrashReport, PowChallenge, RedactionContext, ReportAttachments,
+    ReportKind, ReportSubmission, ReportSurface, SCHEMA_VERSION, ScreenshotAttachment,
+    SessionTelemetry, UserNote, base64_encode, read_pending_report, read_session_telemetry,
+    redact_config_toml, redact_submission, redact_text, sanitize_cli_args, validate_film_bytes,
+    validate_screenshot_magic, validate_submission, write_bundle,
+};
+pub use mandrake_common::report::{
+    crash_dir, detect_os_version, last_session_path, logs_dir, running_lock_path,
+    truncate_utf8_head, truncate_utf8_tail, unix_timestamp_secs,
 };
 use mandrake_tag::tfl::Game;
 
@@ -66,22 +69,6 @@ pub struct SubmissionDraft<'a> {
     pub include_log_and_config: bool,
     pub film: Option<&'a FilmAttachment>,
     pub screenshot: Option<&'a ScreenshotAttachment>,
-}
-
-pub fn crash_dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("crash")
-}
-
-pub fn logs_dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("logs")
-}
-
-pub fn last_session_path(config_dir: &Path) -> PathBuf {
-    crash_dir(config_dir).join("last-session.json")
-}
-
-pub fn running_lock_path(config_dir: &Path) -> PathBuf {
-    crash_dir(config_dir).join("running.lock")
 }
 
 pub fn latest_log_path(config_dir: &Path) -> PathBuf {
@@ -135,12 +122,6 @@ pub fn format_byte_size(bytes: usize) -> String {
     }
 }
 
-pub fn unix_timestamp_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 pub fn launcher_build_info() -> BuildInfo {
     let commit = option_env!("M2_CLIENT_COMMIT").unwrap_or(if cfg!(debug_assertions) {
         "dev"
@@ -160,27 +141,6 @@ pub fn launcher_build_info() -> BuildInfo {
         arch: std::env::consts::ARCH.to_owned(),
         surface: ReportSurface::DesktopLauncher,
     }
-}
-
-pub fn detect_os_version() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
-                    let cleaned = rest.trim().trim_matches('"').trim();
-                    if !cleaned.is_empty() {
-                        return Some(truncate_utf8_head(cleaned, MAX_SHORT_FIELD_BYTES));
-                    }
-                }
-            }
-        }
-    }
-    Some(format!(
-        "{} ({})",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    ))
 }
 
 pub fn find_recent_pending_report(
@@ -930,7 +890,9 @@ pub fn upload_report(
 
     let challenge: PowChallenge = serde_json::from_slice(&challenge_body)
         .map_err(|e| format!("Invalid challenge response from server: {e}"))?;
-    let solved = challenge.solve();
+    let solved = challenge
+        .solve_checked()
+        .map_err(|e| format!("Server challenge rejected: {e}"))?;
     submission.challenge = Some(solved);
 
     let json_bytes =
@@ -1094,14 +1056,6 @@ pub fn strip_newlines_in_place(text: &mut String) {
     }
 }
 
-fn sanitize_cli_args(args: &[String], ctx: &RedactionContext) -> Vec<String> {
-    redact_cli_args(args, ctx)
-        .into_iter()
-        .take(MAX_LIST_ENTRIES)
-        .map(|arg| truncate_utf8_head(&arg, MAX_CLI_ARG_BYTES))
-        .collect()
-}
-
 fn enforce_submission_field_caps(sub: &mut ReportSubmission) {
     if let Some(log) = sub.log_tail.as_mut()
         && log.len() > MAX_LOG_TAIL_BYTES
@@ -1119,28 +1073,6 @@ fn enforce_submission_field_caps(sub: &mut ReportSubmission) {
     {
         *msg = truncate_utf8_head(msg, MAX_FAILURE_MESSAGE_BYTES);
     }
-}
-
-pub fn truncate_utf8_head(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-pub fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
 }
 
 fn file_label(path: &Path) -> String {

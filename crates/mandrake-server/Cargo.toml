@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# Headless dedicated server for Myth II and TFL network games ("Server is Observer" host with its
-# own authoritative sim). Binaries: `mandrake-server`, `mandrake-ws-proxy`, and `mandrake-ws-tunnel`.
+# Headless dedicated server for Myth II, TFL, and Myth III network games ("Server is Observer" host
+# with its own authoritative sim). Binaries: `mandrake-server`, `mandrake-ws-proxy`, and `mandrake-ws-tunnel`.
 [[bin]]
 name = "mandrake-server"
 path = "src/main.rs"
@@ -16,6 +16,7 @@ mandrake-tag.workspace = true
 mandrake-rec.workspace = true
 mandrake-sim.workspace = true
 mandrake-tfl-sim.workspace = true
+mandrake-m3-sim.workspace = true
 mandrake-net.workspace = true
 mandrake-session.workspace = true
 anyhow.workspace = true

@@ -423,3 +423,256 @@ fn a_myth_ii_game_keeps_its_pause_and_forced_end() {
     let requests = pipe.peers[h].session.take_requests();
     assert!(requests.contains(&Request::Net(NetRequest::ForceEnd(2))));
 }
+
+#[test]
+fn tfl_external_plugin_switching_and_joiner_auto_switch() {
+    use mandrake_session::net::{TFL_NO_PLUGIN_LABEL, TflExternalPlugin};
+    use std::path::PathBuf;
+
+    let alpha_checksum = 0xaaaa_1111;
+    let beta_checksum = 0xbbbb_2222;
+    let gamma_checksum = 0xcccc_3333;
+    let mk = |name: &str, checksum: u32| TflExternalPlugin {
+        path: PathBuf::from(format!("tags/plugins/{name}.gor")),
+        name: name.to_owned(),
+        checksum,
+        tag_count: 1,
+    };
+
+    let mut pipe = Pipe::default();
+    let h = pipe.add("Host", GameKind::Tfl, DATA);
+    let j1 = pipe.add("JoinerWithPlugins", GameKind::Tfl, DATA);
+    let j2 = pipe.add("JoinerWithoutPlugins", GameKind::Tfl, DATA);
+    pipe.peers[h].session.set_tfl_external_plugins(vec![
+        mk("Alpha Mod", alpha_checksum),
+        mk("Beta Mod", beta_checksum),
+        mk("Gamma OnlyHost", gamma_checksum),
+    ]);
+    pipe.peers[j1].session.set_tfl_external_plugins(vec![
+        mk("Alpha Mod", alpha_checksum),
+        mk("Beta Mod", beta_checksum),
+    ]);
+
+    pipe.host(h, "");
+    pipe.act(h, Action::OpenOptions);
+    let NetScreen::GameOptions(options) = pipe.net(h) else {
+        panic!("expected GameOptions");
+    };
+    let names: Vec<(&[u8], u32)> = options
+        .tfl_plugins()
+        .iter()
+        .map(|p| (p.name.as_slice(), p.checksum))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (TFL_NO_PLUGIN_LABEL, DATA[1]),
+            (&b"Alpha Mod"[..], alpha_checksum),
+            (&b"Beta Mod"[..], beta_checksum),
+            (&b"Gamma OnlyHost"[..], gamma_checksum),
+        ]
+    );
+
+    pipe.act(h, Action::SelectTflPlugin(beta_checksum));
+    assert_eq!(pipe.peers[h].session.tfl_data()[1], beta_checksum);
+    pipe.act(h, Action::Cancel);
+    assert_eq!(pipe.peers[h].session.tfl_data()[1], DATA[1]);
+
+    pipe.act(h, Action::OpenOptions);
+    pipe.act(h, Action::SelectTflPlugin(alpha_checksum));
+    pipe.act(h, Action::Ok);
+    assert!(
+        pipe.peers[h]
+            .requests
+            .contains(&Request::Net(NetRequest::SwitchTflPlugin(alpha_checksum)))
+    );
+
+    pipe.join(j1, "");
+    assert!(
+        matches!(pipe.net(j1), NetScreen::Lobby(_)),
+        "joiner with Alpha Mod should auto-switch into lobby: {:?}",
+        pipe.net(j1)
+    );
+    assert_eq!(pipe.peers[j1].session.tfl_data()[1], alpha_checksum);
+    assert!(
+        pipe.peers[j1]
+            .requests
+            .contains(&Request::Net(NetRequest::SwitchTflPlugin(alpha_checksum)))
+    );
+
+    pipe.join(j2, "");
+    let (reason, text) = join_failed_text(&pipe, j2);
+    assert_eq!(reason, JoinFailure::InvalidGame);
+    assert!(
+        text.contains("aaaa1111"),
+        "expected missing plugin checksum in notice: {text}"
+    );
+
+    pipe.act(h, Action::OpenOptions);
+    pipe.act(h, Action::SelectTflPlugin(beta_checksum));
+    pipe.act(h, Action::Ok);
+    assert!(matches!(pipe.net(j1), NetScreen::Lobby(_)));
+    assert_eq!(pipe.peers[j1].session.tfl_data()[1], beta_checksum);
+
+    pipe.act(h, Action::OpenOptions);
+    pipe.act(h, Action::SelectTflPlugin(gamma_checksum));
+    pipe.act(h, Action::Ok);
+    match pipe.net(j1) {
+        NetScreen::LobbyFailed(_, failed) => {
+            assert_eq!(failed.reason, JoinFailure::InvalidGame);
+            let msg = String::from_utf8_lossy(&failed.text.0);
+            assert!(msg.contains("cccc3333"), "expected missing plugin: {msg}");
+        }
+        other => panic!("expected LobbyFailed when host picks missing plugin, got {other:?}"),
+    }
+}
+
+#[test]
+fn tfl_session_reloads_maps_when_switching_real_synthetic_gor_plugin() {
+    use mandrake_session::tfl::TflGame;
+
+    type SyntheticTag<'a> = ([u8; 4], [u8; 4], &'a str, &'a [u8]);
+
+    fn build_gor(name: &str, checksum: u32, gor_type: i16, tags: &[SyntheticTag<'_>]) -> Vec<u8> {
+        use mandrake_tag::tfl::gor::{GorHeader, GorTagHeader};
+        let mut out = vec![0u8; GorHeader::DATA_START as usize];
+        let mut dir = Vec::new();
+        for &(group, id, tag_name, payload) in tags {
+            let mut entry = [0u8; GorTagHeader::SIZE];
+            let nb = tag_name.as_bytes();
+            let nlen = nb.len().min(31);
+            entry[..nlen].copy_from_slice(&nb[..nlen]);
+            entry[0x20..0x24].copy_from_slice(&group);
+            entry[0x24..0x28].copy_from_slice(&id);
+            entry[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+            entry[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+            entry[0x34..0x38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            entry[0x3c..0x40].copy_from_slice(&GorTagHeader::SIGNATURE.0);
+            out.extend_from_slice(payload);
+            dir.extend_from_slice(&entry);
+        }
+        let dir_off = out.len() as u32;
+        out[0..2].copy_from_slice(&gor_type.to_be_bytes());
+        out[2..4].copy_from_slice(&1u16.to_be_bytes());
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(31);
+        out[4..4 + nlen].copy_from_slice(&nb[..nlen]);
+        out[0x24..0x28].copy_from_slice(&checksum.to_be_bytes());
+        out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+        out[0x2c..0x2e].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+        out[0x2e..0x30].copy_from_slice(&(GorTagHeader::SIZE as u16).to_be_bytes());
+        out.extend_from_slice(&dir);
+        out
+    }
+
+    fn mesh_payload(flags: u32, max_teams: i32) -> Vec<u8> {
+        let mut d = vec![0u8; 0x110];
+        d[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+        d[0x54..0x58].copy_from_slice(&max_teams.to_be_bytes());
+        d
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "mandrake_tfl_plugin_switch_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let tags_dir = tmp.join("tags");
+    let plugins_dir = tags_dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let base_mesh = mesh_payload(0x1, 4);
+    let mod_mesh = mesh_payload(0x3, 6);
+    std::fs::write(
+        tags_dir.join("ARTSOUND.GOR"),
+        build_gor(
+            "ARTSOUND",
+            0x1111_0000,
+            0,
+            &[(*b"soun", *b"s001", "snd", &[1, 2, 3, 4])],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tags_dir.join("TAGS.GOR"),
+        build_gor(
+            "TAGS",
+            0x0000_2222,
+            0,
+            &[(*b"mesh", *b"58cm", "01 base", &base_mesh)],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tags_dir.join("PRIVATE.GOR"),
+        build_gor(
+            "PRIVATE",
+            0x22cb_50e1,
+            0,
+            &[(*b"text", *b"t001", "priv", b"hi")],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugins_dir.join("mod_alpha.gor"),
+        build_gor(
+            "Alpha Pack",
+            0xabcd_ef01,
+            1,
+            &[(*b"mesh", *b"m001", "02 alpha map", &mod_mesh)],
+        ),
+    )
+    .unwrap();
+
+    let checksums = mandrake_tag::tag_files::tfl_data_checksums(&tmp, None).unwrap();
+    assert_eq!(checksums, [0x1111_2222, 0x22cb_50e1]);
+    let game = TflGame::new(&tmp, None).unwrap();
+    let mut session = Session::new_tfl(game, Some(Progress::default()), checksums);
+    session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+        settings: settings("Host"),
+        plugins: Vec::new(),
+        foundation_checksum: 0,
+        allow_downloads: false,
+        server: None,
+    }))));
+    session.act(Action::Multiplayer);
+    session.act(Action::Ok);
+    session.act(Action::HostGame {
+        name: text("Game"),
+        password: text(""),
+        port: 3453,
+    });
+    session.game_event(GameEvent::Net(NetEvent::Listening));
+    session.act(Action::OpenOptions);
+    let Screen::Net(NetScreen::GameOptions(o)) = session.screen() else {
+        panic!("expected GameOptions");
+    };
+    assert_eq!(o.tfl_plugins().len(), 2);
+    assert_eq!(o.mapsets[0].maps.len(), 1);
+    assert_eq!(o.mapsets[0].maps[0].mesh, FourCC(*b"58cm"));
+
+    session.act(Action::SelectTflPlugin(0xabcd_ef01));
+    let Screen::Net(NetScreen::GameOptions(o)) = session.screen() else {
+        panic!("expected GameOptions");
+    };
+    let meshes: Vec<FourCC> = o.mapsets[0].maps.iter().map(|m| m.mesh).collect();
+    assert!(meshes.contains(&FourCC(*b"58cm")));
+    assert!(meshes.contains(&FourCC(*b"m001")));
+    assert_eq!(
+        session.tfl().unwrap().active_plugin_path(),
+        Some(plugins_dir.join("mod_alpha.gor").as_path())
+    );
+
+    session.act(Action::SelectTflPlugin(0x22cb_50e1));
+    let Screen::Net(NetScreen::GameOptions(o)) = session.screen() else {
+        panic!("expected GameOptions");
+    };
+    let meshes: Vec<FourCC> = o.mapsets[0].maps.iter().map(|m| m.mesh).collect();
+    assert_eq!(meshes, [FourCC(*b"58cm")]);
+    assert!(session.tfl().unwrap().active_plugin_path().is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

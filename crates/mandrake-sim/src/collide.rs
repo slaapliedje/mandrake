@@ -737,8 +737,9 @@ pub(crate) mod tests {
             height: 160,
             flags: vec![0; 160 * 160],
             models: vec![-1; 160 * 160],
-        };
-        w.heights = vec![(0, 0); 160 * 160];
+        }
+        .into();
+        w.heights = vec![(0, 0); 160 * 160].into();
         w.collections.insert(C, vec![seq(3), seq(3), seq(30)]);
         let mut mons = vec![0u8; 0x224];
         for (o, v) in [(0x0a, 0i16), (0x0e, 2), (0x10, -1), (0x5a, 77), (0x82, 1)] {

@@ -13,11 +13,19 @@ use tracing::{info, warn};
 
 pub const SERVER_NAME: &[u8] = b"Server";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PolicyKind {
+    #[default]
+    Myth2,
+    Tfl(mandrake_net::tfl::DataChecksums),
+    Myth3(u32),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policy {
     pub password: Vec<u8>,
     pub max_players: i16,
-    pub tfl: Option<mandrake_net::tfl::DataChecksums>,
+    pub kind: PolicyKind,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,14 +99,21 @@ impl Owner {
         match ours {
             Ours::Description(raw) => match GameDescription::read(&raw)
                 .map_err(|e| e.to_string())
-                .and_then(|mut d| match policy.tfl {
-                    Some(words) => {
+                .and_then(|mut d| match policy.kind {
+                    PolicyKind::Tfl(words) => {
                         let name =
                             crate::tfl_game::check_description_with_name(game_dir, words, &d)?;
                         d.map_name = name;
                         Ok(d)
                     }
-                    None => {
+                    PolicyKind::Myth3(checksum) => {
+                        let name =
+                            crate::m3_game::check_description_with_name(game_dir, checksum, &d)?;
+                        d.map_name = name;
+                        d.parameters.options |= mandrake_net::m3::M3_HOST_OBSERVER;
+                        Ok(d)
+                    }
+                    PolicyKind::Myth2 => {
                         check_description(game_dir, &d)?;
                         d.parameters.options |= HOST_OBSERVER;
                         Ok(d)
@@ -307,7 +322,7 @@ mod tests {
         Policy {
             password: b"config".to_vec(),
             max_players: 4,
-            tfl: None,
+            kind: PolicyKind::Myth2,
         }
     }
 

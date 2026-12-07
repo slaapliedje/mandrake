@@ -478,6 +478,7 @@ control_actions! {
     ShowScores => ("show_scores", None, "Show Scores (Held)", GameAndClient);
     ToggleScores => ("toggle_scores", None, "Toggle Scores", GameAndClient);
     ShowKeyBindings => ("show_key_bindings", None, "Show Key Bindings (Held)", GameAndClient);
+    ToggleReplayHud => ("toggle_replay_hud", None, "Toggle Replay HUD", GameAndClient);
 }
 
 pub const LEFT_HANDED_CAMERA_BINDINGS: [(ControlAction, &str); 10] = [

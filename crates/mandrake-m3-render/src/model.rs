@@ -296,9 +296,9 @@ fn select_draw_pipeline(alpha_tested: bool, translucent: bool) -> M3DrawPipeline
     }
 }
 
-struct CachedM3ModelBatchEntry {
+struct CachedM3BatchEntry {
     alpha_tested: bool,
-    texture_bg: wgpu::BindGroup,
+    texture_bg: Option<wgpu::BindGroup>,
     vertex_buffer: wgpu::Buffer,
     vertex_offset: u64,
     index_buffer: wgpu::Buffer,
@@ -306,24 +306,29 @@ struct CachedM3ModelBatchEntry {
     instances: std::ops::Range<u32>,
 }
 
-struct CachedM3ModelBundle {
+struct CachedM3InstancedBundle {
     scene_bg: wgpu::BindGroup,
-    light_bg: wgpu::BindGroup,
+    secondary_bg: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
     batch_epoch: Option<u64>,
-    entries: Vec<CachedM3ModelBatchEntry>,
+    entries: Vec<CachedM3BatchEntry>,
     bundle: wgpu::RenderBundle,
 }
 
-impl CachedM3ModelBundle {
-    fn matches_batches(&self, batches: &[M3InstancedBatch<'_>]) -> bool {
+impl CachedM3InstancedBundle {
+    fn matches_batches(&self, batches: &[M3InstancedBatch<'_>], texture_for_opaque: bool) -> bool {
         let mut iter = batches.iter().filter(|b| !b.instances.is_empty());
         for entry in &self.entries {
             let Some(batch) = iter.next() else {
                 return false;
             };
+            let tex_matches = if texture_for_opaque || batch.part.alpha_tested {
+                entry.texture_bg.as_ref() == Some(&batch.part.texture_bind_group)
+            } else {
+                entry.texture_bg.is_none()
+            };
             if entry.alpha_tested != batch.part.alpha_tested
-                || entry.texture_bg != batch.part.texture_bind_group
+                || !tex_matches
                 || entry.vertex_buffer != *batch.vertex_buffer
                 || entry.vertex_offset != batch.vertex_offset
                 || entry.index_buffer != batch.part.index_buffer
@@ -334,6 +339,190 @@ impl CachedM3ModelBundle {
             }
         }
         iter.next().is_none()
+    }
+}
+
+pub(crate) struct M3InstancedBundleSpec<'a> {
+    pub label: &'static str,
+    pub target_format: wgpu::TextureFormat,
+    pub depth_format: Option<wgpu::TextureFormat>,
+    pub opaque_pipeline: &'a wgpu::RenderPipeline,
+    pub alpha_pipeline: &'a wgpu::RenderPipeline,
+    pub secondary_bg: &'a wgpu::BindGroup,
+    pub secondary_slot: u32,
+    pub texture_slot: u32,
+    pub texture_for_opaque: bool,
+}
+
+pub(crate) struct M3InstancedBundleCache {
+    cached: Mutex<Option<CachedM3InstancedBundle>>,
+    builds: AtomicU64,
+}
+
+impl M3InstancedBundleCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+            builds: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn build_count(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn has_cached(
+        &self,
+        scene_bind_group: &wgpu::BindGroup,
+        secondary_bg: &wgpu::BindGroup,
+        instance_buffer: &wgpu::Buffer,
+        batch_epoch: u64,
+    ) -> bool {
+        if batch_epoch == 0 {
+            return false;
+        }
+        let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|cached| {
+            cached.batch_epoch == Some(batch_epoch)
+                && cached.scene_bg == *scene_bind_group
+                && cached.secondary_bg == *secondary_bg
+                && cached.instance_buffer == *instance_buffer
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_or_rebuild(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        spec: &M3InstancedBundleSpec<'_>,
+        scene_bind_group: &wgpu::BindGroup,
+        instance_buffer: &wgpu::Buffer,
+        batch_epoch: u64,
+        batches: Option<&[M3InstancedBatch<'_>]>,
+    ) {
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if batch_epoch != 0
+            && let Some(cached) = guard.as_ref()
+            && cached.batch_epoch == Some(batch_epoch)
+            && cached.scene_bg == *scene_bind_group
+            && cached.secondary_bg == *spec.secondary_bg
+            && cached.instance_buffer == *instance_buffer
+        {
+            pass.execute_bundles(std::iter::once(&cached.bundle));
+            return;
+        }
+        let Some(batches) = batches else {
+            return;
+        };
+        if batches.iter().all(|b| b.instances.is_empty()) {
+            return;
+        }
+        let reuse = guard.as_mut().is_some_and(|cached| {
+            if cached.scene_bg == *scene_bind_group
+                && cached.secondary_bg == *spec.secondary_bg
+                && cached.instance_buffer == *instance_buffer
+                && cached.matches_batches(batches, spec.texture_for_opaque)
+            {
+                cached.batch_epoch = (batch_epoch != 0).then_some(batch_epoch);
+                true
+            } else {
+                false
+            }
+        });
+        if !reuse {
+            let mut bundle_encoder =
+                device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                    label: Some(spec.label),
+                    color_formats: &[Some(spec.target_format)],
+                    depth_stencil: spec
+                        .depth_format
+                        .map(|format| wgpu::RenderBundleDepthStencil {
+                            format,
+                            depth_read_only: false,
+                            stencil_read_only: true,
+                        }),
+                    sample_count: 1,
+                    multiview: None,
+                });
+            bundle_encoder.set_bind_group(0, scene_bind_group, &[]);
+            bundle_encoder.set_bind_group(spec.secondary_slot, spec.secondary_bg, &[]);
+            bundle_encoder.set_vertex_buffer(1, instance_buffer.slice(..));
+            let mut current_alpha: Option<bool> = None;
+            let mut last_tex: Option<&wgpu::BindGroup> = None;
+            let mut last_vb: Option<(&wgpu::Buffer, u64)> = None;
+            let mut last_ib: Option<&wgpu::Buffer> = None;
+            let mut entries = Vec::with_capacity(batches.len());
+            for batch in batches {
+                if batch.instances.is_empty() {
+                    continue;
+                }
+                if current_alpha != Some(batch.part.alpha_tested) {
+                    let pipeline = if batch.part.alpha_tested {
+                        spec.alpha_pipeline
+                    } else {
+                        spec.opaque_pipeline
+                    };
+                    bundle_encoder.set_pipeline(pipeline);
+                    current_alpha = Some(batch.part.alpha_tested);
+                    if !spec.texture_for_opaque {
+                        last_tex = None;
+                    }
+                }
+                let bind_tex = spec.texture_for_opaque || batch.part.alpha_tested;
+                if bind_tex && last_tex != Some(&batch.part.texture_bind_group) {
+                    bundle_encoder.set_bind_group(
+                        spec.texture_slot,
+                        &batch.part.texture_bind_group,
+                        &[],
+                    );
+                    last_tex = Some(&batch.part.texture_bind_group);
+                }
+                if last_vb != Some((batch.vertex_buffer, batch.vertex_offset)) {
+                    bundle_encoder
+                        .set_vertex_buffer(0, batch.vertex_buffer.slice(batch.vertex_offset..));
+                    last_vb = Some((batch.vertex_buffer, batch.vertex_offset));
+                }
+                if last_ib != Some(&batch.part.index_buffer) {
+                    bundle_encoder.set_index_buffer(
+                        batch.part.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    last_ib = Some(&batch.part.index_buffer);
+                }
+                bundle_encoder.draw_indexed(0..batch.part.index_count, 0, batch.instances.clone());
+                entries.push(CachedM3BatchEntry {
+                    alpha_tested: batch.part.alpha_tested,
+                    texture_bg: bind_tex.then(|| batch.part.texture_bind_group.clone()),
+                    vertex_buffer: batch.vertex_buffer.clone(),
+                    vertex_offset: batch.vertex_offset,
+                    index_buffer: batch.part.index_buffer.clone(),
+                    index_count: batch.part.index_count,
+                    instances: batch.instances.clone(),
+                });
+            }
+            let bundle = bundle_encoder.finish(&wgpu::RenderBundleDescriptor {
+                label: Some(spec.label),
+            });
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            *guard = Some(CachedM3InstancedBundle {
+                scene_bg: scene_bind_group.clone(),
+                secondary_bg: spec.secondary_bg.clone(),
+                instance_buffer: instance_buffer.clone(),
+                batch_epoch: (batch_epoch != 0).then_some(batch_epoch),
+                entries,
+                bundle,
+            });
+        }
+        if let Some(cached) = guard.as_ref() {
+            pass.execute_bundles(std::iter::once(&cached.bundle));
+        }
     }
 }
 
@@ -352,8 +541,7 @@ pub struct M3ModelRenderer {
     target_format: wgpu::TextureFormat,
     depth_format: Option<wgpu::TextureFormat>,
     pending_texture_alpha: Mutex<Vec<(wgpu::BindGroup, bool)>>,
-    static_bundle: Mutex<Option<CachedM3ModelBundle>>,
-    static_bundle_builds: AtomicU64,
+    static_bundle: M3InstancedBundleCache,
 }
 
 impl M3ModelRenderer {
@@ -637,8 +825,7 @@ impl M3ModelRenderer {
             target_format: config.target_format,
             depth_format: config.depth_format,
             pending_texture_alpha: Mutex::new(Vec::new()),
-            static_bundle: Mutex::new(None),
-            static_bundle_builds: AtomicU64::new(0),
+            static_bundle: M3InstancedBundleCache::new(),
         }
     }
 
@@ -674,13 +861,11 @@ impl M3ModelRenderer {
     }
 
     pub fn static_bundle_build_count(&self) -> u64 {
-        self.static_bundle_builds.load(Ordering::Relaxed)
+        self.static_bundle.build_count()
     }
 
     pub fn invalidate_static_bundle(&self) {
-        if let Ok(mut guard) = self.static_bundle.lock() {
-            *guard = None;
-        }
+        self.static_bundle.invalidate();
     }
 
     pub fn has_cached_static_bundle(
@@ -689,16 +874,12 @@ impl M3ModelRenderer {
         instance_buffer: &wgpu::Buffer,
         batch_epoch: u64,
     ) -> bool {
-        if batch_epoch == 0 {
-            return false;
-        }
-        let guard = self.static_bundle.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(|cached| {
-            cached.batch_epoch == Some(batch_epoch)
-                && cached.scene_bg == *scene_bind_group
-                && cached.light_bg == self.light_bind_group
-                && cached.instance_buffer == *instance_buffer
-        })
+        self.static_bundle.has_cached(
+            scene_bind_group,
+            &self.light_bind_group,
+            instance_buffer,
+            batch_epoch,
+        )
     }
 
     fn create_light_bind_group(
@@ -978,110 +1159,26 @@ impl M3ModelRenderer {
         batch_epoch: u64,
         batches: Option<&[M3InstancedBatch<'_>]>,
     ) {
-        let mut guard = self.static_bundle.lock().unwrap_or_else(|e| e.into_inner());
-        if batch_epoch != 0
-            && let Some(cached) = guard.as_ref()
-            && cached.batch_epoch == Some(batch_epoch)
-            && cached.scene_bg == *scene_bind_group
-            && cached.light_bg == self.light_bind_group
-            && cached.instance_buffer == *instance_buffer
-        {
-            pass.execute_bundles(std::iter::once(&cached.bundle));
-            return;
-        }
-        let Some(batches) = batches else {
-            return;
+        let spec = M3InstancedBundleSpec {
+            label: "M3 Static Scenery Bundle",
+            target_format: self.target_format,
+            depth_format: self.depth_format,
+            opaque_pipeline: &self.opaque_pipeline,
+            alpha_pipeline: &self.pipeline,
+            secondary_bg: &self.light_bind_group,
+            secondary_slot: 2,
+            texture_slot: 1,
+            texture_for_opaque: true,
         };
-        if batches.iter().all(|b| b.instances.is_empty()) {
-            return;
-        }
-        let reuse = guard.as_mut().is_some_and(|cached| {
-            if cached.scene_bg == *scene_bind_group
-                && cached.light_bg == self.light_bind_group
-                && cached.instance_buffer == *instance_buffer
-                && cached.matches_batches(batches)
-            {
-                cached.batch_epoch = (batch_epoch != 0).then_some(batch_epoch);
-                true
-            } else {
-                false
-            }
-        });
-        if !reuse {
-            let mut bundle_encoder =
-                device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                    label: Some("M3 Static Scenery Bundle"),
-                    color_formats: &[Some(self.target_format)],
-                    depth_stencil: self
-                        .depth_format
-                        .map(|format| wgpu::RenderBundleDepthStencil {
-                            format,
-                            depth_read_only: false,
-                            stencil_read_only: true,
-                        }),
-                    sample_count: 1,
-                    multiview: None,
-                });
-            bundle_encoder.set_bind_group(0, scene_bind_group, &[]);
-            bundle_encoder.set_bind_group(2, &self.light_bind_group, &[]);
-            bundle_encoder.set_vertex_buffer(1, instance_buffer.slice(..));
-            let mut active_pipeline: Option<M3DrawPipelineKind> = None;
-            let mut last_tex: Option<&wgpu::BindGroup> = None;
-            let mut last_vb: Option<(&wgpu::Buffer, u64)> = None;
-            let mut last_ib: Option<&wgpu::Buffer> = None;
-            let mut entries = Vec::with_capacity(batches.len());
-            for batch in batches {
-                if batch.instances.is_empty() {
-                    continue;
-                }
-                let kind = select_draw_pipeline(batch.part.alpha_tested, false);
-                if active_pipeline != Some(kind) {
-                    bundle_encoder.set_pipeline(self.pipeline_for(kind));
-                    active_pipeline = Some(kind);
-                }
-                if last_tex != Some(&batch.part.texture_bind_group) {
-                    bundle_encoder.set_bind_group(1, &batch.part.texture_bind_group, &[]);
-                    last_tex = Some(&batch.part.texture_bind_group);
-                }
-                if last_vb != Some((batch.vertex_buffer, batch.vertex_offset)) {
-                    bundle_encoder
-                        .set_vertex_buffer(0, batch.vertex_buffer.slice(batch.vertex_offset..));
-                    last_vb = Some((batch.vertex_buffer, batch.vertex_offset));
-                }
-                if last_ib != Some(&batch.part.index_buffer) {
-                    bundle_encoder.set_index_buffer(
-                        batch.part.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    last_ib = Some(&batch.part.index_buffer);
-                }
-                bundle_encoder.draw_indexed(0..batch.part.index_count, 0, batch.instances.clone());
-                entries.push(CachedM3ModelBatchEntry {
-                    alpha_tested: batch.part.alpha_tested,
-                    texture_bg: batch.part.texture_bind_group.clone(),
-                    vertex_buffer: batch.vertex_buffer.clone(),
-                    vertex_offset: batch.vertex_offset,
-                    index_buffer: batch.part.index_buffer.clone(),
-                    index_count: batch.part.index_count,
-                    instances: batch.instances.clone(),
-                });
-            }
-            let bundle = bundle_encoder.finish(&wgpu::RenderBundleDescriptor {
-                label: Some("M3 Static Scenery Bundle"),
-            });
-            self.static_bundle_builds.fetch_add(1, Ordering::Relaxed);
-            *guard = Some(CachedM3ModelBundle {
-                scene_bg: scene_bind_group.clone(),
-                light_bg: self.light_bind_group.clone(),
-                instance_buffer: instance_buffer.clone(),
-                batch_epoch: (batch_epoch != 0).then_some(batch_epoch),
-                entries,
-                bundle,
-            });
-        }
-        if let Some(cached) = guard.as_ref() {
-            pass.execute_bundles(std::iter::once(&cached.bundle));
-        }
+        self.static_bundle.draw_or_rebuild(
+            device,
+            pass,
+            &spec,
+            scene_bind_group,
+            instance_buffer,
+            batch_epoch,
+            batches,
+        );
     }
 
     pub fn draw_instanced_groups<'a>(
@@ -1386,34 +1483,9 @@ mod tests {
             target_format: wgpu::TextureFormat::Rgba8Unorm,
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
         };
-        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Test Scene BGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let scene_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Test Scene Uniforms"),
-            contents: bytemuck::bytes_of(&mandrake_render::SceneUniforms::default()),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Test Scene BG"),
-            layout: &scene_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buf.as_entire_binding(),
-            }],
-        });
-
-        let mut renderer = M3ModelRenderer::new(&device, &queue, &scene_bgl, &config);
+        let terrain = mandrake_render::TerrainRenderer::new(&device, &queue, &config);
+        let mut renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
         let tex_bg = renderer.create_texture_bind_group(&device, &queue, 1, 1, &[255; 4]);
         let part = renderer.upload_static_part_with_alpha(&device, &[0, 1, 2], tex_bg, false);
         let verts = [
@@ -1494,7 +1566,12 @@ mod tests {
                     multiview_mask: None,
                 });
                 renderer.draw_instanced_cached_bundle(
-                    &device, &mut pass, &scene_bg, inst_buf, epoch, batches,
+                    &device,
+                    &mut pass,
+                    &terrain.uniform_bind_group,
+                    inst_buf,
+                    epoch,
+                    batches,
                 );
             }
             queue.submit(Some(encoder.finish()));
@@ -1508,14 +1585,22 @@ mod tests {
         }];
         run_draw(&renderer, inst_buf_a.buffer(), 1, Some(&batch_one));
         assert_eq!(renderer.static_bundle_build_count(), 1);
-        assert!(renderer.has_cached_static_bundle(&scene_bg, inst_buf_a.buffer(), 1));
+        assert!(renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_a.buffer(),
+            1
+        ));
 
         run_draw(&renderer, inst_buf_a.buffer(), 1, None);
         assert_eq!(renderer.static_bundle_build_count(), 1);
 
         run_draw(&renderer, inst_buf_a.buffer(), 2, Some(&batch_one));
         assert_eq!(renderer.static_bundle_build_count(), 1);
-        assert!(renderer.has_cached_static_bundle(&scene_bg, inst_buf_a.buffer(), 2));
+        assert!(renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_a.buffer(),
+            2
+        ));
 
         let batch_two = [M3InstancedBatch {
             part: &part,
@@ -1526,12 +1611,20 @@ mod tests {
         run_draw(&renderer, inst_buf_a.buffer(), 3, Some(&batch_two));
         assert_eq!(renderer.static_bundle_build_count(), 2);
 
-        assert!(!renderer.has_cached_static_bundle(&scene_bg, inst_buf_b.buffer(), 3));
+        assert!(!renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_b.buffer(),
+            3
+        ));
         run_draw(&renderer, inst_buf_b.buffer(), 3, Some(&batch_two));
         assert_eq!(renderer.static_bundle_build_count(), 3);
 
         renderer.set_envmap(&device, &queue, 1, 1, &[128, 128, 128, 255]);
-        assert!(!renderer.has_cached_static_bundle(&scene_bg, inst_buf_b.buffer(), 3));
+        assert!(!renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_b.buffer(),
+            3
+        ));
         run_draw(&renderer, inst_buf_b.buffer(), 4, Some(&batch_two));
         assert_eq!(renderer.static_bundle_build_count(), 4);
     }

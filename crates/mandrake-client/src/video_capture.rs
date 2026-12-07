@@ -1,6 +1,12 @@
 use std::path::{Path, PathBuf};
 
 pub(crate) const SIM_TICKS_PER_SECOND: u32 = 30;
+pub(crate) const CAPTURE_AUDIO_RATE: u32 = 48_000;
+pub(crate) const AUDIO_FRAMES_PER_TICK: usize =
+    (CAPTURE_AUDIO_RATE / SIM_TICKS_PER_SECOND) as usize;
+pub(crate) const AUDIO_SAMPLES_PER_TICK: usize = AUDIO_FRAMES_PER_TICK * 2;
+pub(crate) const AUDIO_PREROLL_TICKS: u32 = 150;
+pub(crate) const CAPTURE_AUDIO_SEED: u32 = 0x1234_5678;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CaptureRange {
@@ -49,6 +55,7 @@ pub(crate) struct CaptureSpec {
     pub(crate) range: CaptureRange,
     pub(crate) fps: u32,
     pub(crate) output: PathBuf,
+    pub(crate) audio_output: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +84,10 @@ impl CaptureSpec {
 
     pub(crate) fn total_frames(&self) -> u64 {
         u64::from(self.range.tick_count()) * u64::from(self.sub_steps())
+    }
+
+    pub(crate) fn audio_preroll_start(&self) -> u32 {
+        self.range.start.saturating_sub(AUDIO_PREROLL_TICKS)
     }
 
     pub(crate) fn frames_for_tick(&self, sim_tick: u32) -> impl Iterator<Item = SubTickFrame> {
@@ -237,6 +248,244 @@ impl FfmpegPipe {
     }
 }
 
+fn wav_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * u32::from(block_align);
+    let riff_size: u32 = 36u32.saturating_add(data_bytes);
+
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes());
+    hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    hdr
+}
+
+fn f32_to_pcm16(sample: f32) -> i16 {
+    if !sample.is_finite() {
+        return 0;
+    }
+    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+pub(crate) struct WavWriter {
+    writer: std::io::BufWriter<std::fs::File>,
+    sample_rate: u32,
+    data_bytes: u64,
+    pcm_scratch: Vec<u8>,
+}
+
+impl WavWriter {
+    pub(crate) fn create(path: &Path, sample_rate: u32) -> anyhow::Result<Self> {
+        use std::io::Write;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        writer.write_all(&wav_header(sample_rate, 0))?;
+        Ok(Self {
+            writer,
+            sample_rate,
+            data_bytes: 0,
+            pcm_scratch: Vec::new(),
+        })
+    }
+
+    pub(crate) fn write_f32_samples(&mut self, interleaved_stereo: &[f32]) -> anyhow::Result<()> {
+        use std::io::Write;
+
+        anyhow::ensure!(
+            interleaved_stereo.len().is_multiple_of(2),
+            "stereo WAV expects an even number of interleaved samples, got {}",
+            interleaved_stereo.len()
+        );
+        self.pcm_scratch.clear();
+        self.pcm_scratch.reserve(interleaved_stereo.len() * 2);
+        for &sample in interleaved_stereo {
+            self.pcm_scratch
+                .extend_from_slice(&f32_to_pcm16(sample).to_le_bytes());
+        }
+        self.writer.write_all(&self.pcm_scratch)?;
+        self.data_bytes += self.pcm_scratch.len() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> anyhow::Result<u64> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        anyhow::ensure!(
+            self.data_bytes <= u64::from(u32::MAX - 36),
+            "WAV payload exceeds 4 GiB RIFF limit ({} bytes)",
+            self.data_bytes
+        );
+        self.writer.flush()?;
+        let mut file = self.writer.into_inner()?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&wav_header(self.sample_rate, self.data_bytes as u32))?;
+        file.flush()?;
+        Ok(self.data_bytes / 4)
+    }
+}
+
+pub(crate) fn write_stereo_wav(
+    path: &Path,
+    sample_rate: u32,
+    interleaved_stereo: &[f32],
+) -> anyhow::Result<u64> {
+    let mut writer = WavWriter::create(path, sample_rate)?;
+    writer.write_f32_samples(interleaved_stereo)?;
+    writer.finish()
+}
+
+pub(crate) fn sound_buffer_to_stereo_f32(buf: &mandrake_audio::SoundBuffer) -> Vec<f32> {
+    let frames = buf.frame_count();
+    let mut out = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let (l, r) = buf.get_frame(i);
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+fn decode_sound_tag_to_stereo(
+    tag: &mandrake_tag::SoundTag,
+    permutation: usize,
+) -> anyhow::Result<Vec<f32>> {
+    let pcm = tag.decode_permutation(permutation).ok_or_else(|| {
+        anyhow::anyhow!("sound tag permutation {permutation} could not be decoded")
+    })?;
+    let buf = mandrake_audio::SoundBuffer::from_pcm16_interleaved(
+        pcm.channels,
+        pcm.sample_rate,
+        pcm.samples,
+    )
+    .ok_or_else(|| anyhow::anyhow!("sound tag permutation {permutation} produced invalid PCM"))?;
+    let resampled = mandrake_audio::resample_buffer(&buf, CAPTURE_AUDIO_RATE);
+    Ok(sound_buffer_to_stereo_f32(&resampled))
+}
+
+pub(crate) fn export_menu_music(args: &crate::args::Args, output: &Path) -> anyhow::Result<()> {
+    use mandrake_common::FourCC;
+    use mandrake_tag::tfl::Game;
+
+    let (game, data_dir) = crate::tfl_game::chosen_game(args);
+    let (game_label, track_id, index_used, stereo) = match game {
+        Game::Myth2 => {
+            let game_dir = args
+                .archive
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(mandrake_common::data_dirs::myth2_dir);
+            let config = crate::interface_config::load(args.conf.as_deref(), true)
+                .with_menu_art(args.menu_art.clone());
+            let files = mandrake_tag::tag_files::engine_interface_tag_files_with_options(
+                &game_dir,
+                &[],
+                config.menu_art.plugin_name(),
+                args.metaserver_plugin.as_deref(),
+            );
+            let lookup = mandrake_tag::TagLookup::open(&files);
+            let tracks = mandrake_session::catalog::MENU_MUSIC;
+            let idx = args.music_index % tracks.len();
+            let track = tracks[idx].tag;
+            let raw = lookup.get(FourCC(*b"soun"), track).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Myth II menu music tag 'soun/{track}' not found in {}",
+                    game_dir.display()
+                )
+            })?;
+            let tag = mandrake_tag::SoundTag::from_bytes(&raw)
+                .map_err(|e| anyhow::anyhow!("failed to parse Myth II sound '{track}': {e}"))?;
+            let stereo = decode_sound_tag_to_stereo(&tag, 0)?;
+            ("Myth II", track, idx, stereo)
+        }
+        Game::Tfl => {
+            let dir = data_dir.unwrap_or_else(mandrake_common::data_dirs::tfl_dir);
+            let archive = mandrake_tag::tag_files::open_tfl_tags(&dir).map_err(|e| {
+                anyhow::anyhow!("failed to open TFL tags in {}: {e}", dir.display())
+            })?;
+            let track = mandrake_tag::tfl::menus::TFL_MAIN_MENU_MUSIC;
+            let (version, raw) = mandrake_session::tfl::tfl_tag(&archive, b"soun", track)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "TFL menu music tag 'soun/{track}' not found in {}",
+                        dir.display()
+                    )
+                })?;
+            let tag = mandrake_tag::tfl::menus::tfl_menu_sound(track, version, &raw)
+                .map_err(|e| anyhow::anyhow!("failed to parse TFL menu music '{track}': {e}"))?;
+            let perm_count = tag.permutations.len().max(1);
+            let idx = args.music_index % perm_count;
+            let stereo = decode_sound_tag_to_stereo(&tag, idx)?;
+            ("TFL", track, idx, stereo)
+        }
+        Game::Myth3 => {
+            let dir = data_dir.unwrap_or_else(mandrake_common::data_dirs::myth3_dir);
+            let tracks = crate::m3_audio::M3_MENU_MUSIC_TRACKS;
+            let idx = args.music_index % tracks.len();
+            let track = tracks[idx];
+            let stereo = if let Some(mp3_path) = crate::m3_audio::resolve_m3_movie_mp3(&dir, track)
+            {
+                let buf = crate::m3_audio::decode_m3_mp3(&mp3_path, CAPTURE_AUDIO_RATE)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "failed to decode Myth III menu music MP3 {}",
+                            mp3_path.display()
+                        )
+                    })?;
+                sound_buffer_to_stereo_f32(&buf)
+            } else {
+                let archive = mandrake_tag::m3::open_m3_tags(&dir).map_err(|e| {
+                    anyhow::anyhow!("failed to open Myth III tags in {}: {e}", dir.display())
+                })?;
+                let entry = archive
+                    .find_tag_by_id(FourCC(*b"soun"), track)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Myth III menu music '{track}' not found in movies/ or tags of {}",
+                            dir.display()
+                        )
+                    })?;
+                let raw = archive.get_tag_data(entry)?;
+                let tag = mandrake_tag::SoundTag::from_bytes(&raw).map_err(|e| {
+                    anyhow::anyhow!("failed to parse Myth III sound '{track}': {e}")
+                })?;
+                decode_sound_tag_to_stereo(&tag, 0)?
+            };
+            ("Myth III", track, idx, stereo)
+        }
+    };
+
+    let frames = write_stereo_wav(output, CAPTURE_AUDIO_RATE, &stereo)?;
+    let duration_s = frames as f64 / f64::from(CAPTURE_AUDIO_RATE);
+    tracing::info!(
+        "{game_label} menu music export: track '{track_id}' (index {index_used}), {frames} frames ({duration_s:.2} s @ {CAPTURE_AUDIO_RATE} Hz stereo) -> {}",
+        output.display()
+    );
+    eprintln!(
+        "{game_label} menu music export: track '{track_id}' (index {index_used}), {frames} frames ({duration_s:.2} s @ {CAPTURE_AUDIO_RATE} Hz stereo) -> {}",
+        output.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +543,7 @@ mod tests {
             },
             fps: 60,
             output: PathBuf::from("out.mp4"),
+            audio_output: None,
         };
         assert_eq!(spec.sub_steps(), 2);
         assert_eq!(spec.total_frames(), 6);
@@ -325,6 +575,7 @@ mod tests {
             range: CaptureRange { start: 10, end: 11 },
             fps: 30,
             output: PathBuf::from("out.mp4"),
+            audio_output: None,
         };
         let f30: Vec<_> = (10..=11).flat_map(|t| spec30.frames_for_tick(t)).collect();
         assert_eq!(f30.len(), 2);
@@ -336,6 +587,7 @@ mod tests {
             range: CaptureRange { start: 0, end: 0 },
             fps: 120,
             output: PathBuf::from("out.mp4"),
+            audio_output: None,
         };
         let f120: Vec<_> = spec120.frames_for_tick(0).collect();
         assert_eq!(f120.len(), 4);
@@ -403,5 +655,123 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_args_parse_capture_audio_and_export_menu_music() {
+        let with_audio = Args::try_parse_from([
+            "mandrake",
+            "--capture-range",
+            "100:250",
+            "--capture-video",
+            "clip.mp4",
+            "--capture-audio",
+            "clip.wav",
+        ])
+        .unwrap();
+        let spec = with_audio.capture_spec().unwrap();
+        assert_eq!(spec.audio_output, Some(PathBuf::from("clip.wav")));
+        assert_eq!(spec.audio_preroll_start(), 0);
+
+        let late_spec = CaptureSpec {
+            range: CaptureRange {
+                start: 500,
+                end: 600,
+            },
+            fps: 60,
+            output: PathBuf::from("late.mp4"),
+            audio_output: Some(PathBuf::from("late.wav")),
+        };
+        assert_eq!(late_spec.audio_preroll_start(), 350);
+
+        assert!(Args::try_parse_from(["mandrake", "--capture-audio", "clip.wav"]).is_err());
+
+        let export_default =
+            Args::try_parse_from(["mandrake", "--export-menu-music", "theme.wav"]).unwrap();
+        assert_eq!(
+            export_default.export_menu_music,
+            Some(PathBuf::from("theme.wav"))
+        );
+        assert_eq!(export_default.music_index, 0);
+        assert!(export_default.is_headless());
+        assert!(!crate::args::wants_menu(&export_default));
+
+        let export_indexed = Args::try_parse_from([
+            "mandrake",
+            "--game",
+            "myth3",
+            "--export-menu-music",
+            "m3_theme.wav",
+            "--music-index",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(
+            export_indexed.export_menu_music,
+            Some(PathBuf::from("m3_theme.wav"))
+        );
+        assert_eq!(export_indexed.music_index, 2);
+        assert!(export_indexed.is_headless());
+        assert!(!crate::args::wants_menu(&export_indexed));
+    }
+
+    #[test]
+    fn wav_writer_produces_valid_header_clamps_samples_and_matches_streaming() {
+        let base =
+            std::env::temp_dir().join(format!("mandrake-wav-writer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let one_shot = base.join("nested").join("one_shot.wav");
+        let streamed = base.join("streamed.wav");
+
+        let samples = [-1.5_f32, 1.5, -1.0, 1.0, 0.0, 0.5, f32::NAN, f32::INFINITY];
+        let frames_written = write_stereo_wav(&one_shot, CAPTURE_AUDIO_RATE, &samples).unwrap();
+        assert_eq!(frames_written, 4);
+
+        let bytes = std::fs::read(&one_shot).unwrap();
+        let expected_data_bytes = (samples.len() * 2) as u32;
+        assert_eq!(bytes.len(), 44 + expected_data_bytes as usize);
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            36 + expected_data_bytes
+        );
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(bytes[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            CAPTURE_AUDIO_RATE
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            CAPTURE_AUDIO_RATE * 4
+        );
+        assert_eq!(u16::from_le_bytes(bytes[32..34].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()), 16);
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+            expected_data_bytes
+        );
+
+        let decoded: Vec<i16> = bytes[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect();
+        assert_eq!(decoded, vec![-32767, 32767, -32767, 32767, 0, 16384, 0, 0]);
+
+        let mut writer = WavWriter::create(&streamed, CAPTURE_AUDIO_RATE).unwrap();
+        writer.write_f32_samples(&samples[0..4]).unwrap();
+        writer.write_f32_samples(&samples[4..8]).unwrap();
+        assert!(writer.write_f32_samples(&[0.0]).is_err());
+        let streamed_frames = writer.finish().unwrap();
+        assert_eq!(streamed_frames, 4);
+        assert_eq!(std::fs::read(&streamed).unwrap(), bytes);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

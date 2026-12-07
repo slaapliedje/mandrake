@@ -932,11 +932,77 @@ pub mod tfl {
         }
     }
 
-    pub fn save_last_film(
+    pub trait FilmStore: Send + Sync {
+        fn write_replacing(&self, path: &Path, data: &[u8]) -> std::io::Result<()>;
+        fn remove_file(&self, path: &Path) -> std::io::Result<()>;
+        fn rename_header(
+            &self,
+            from: &Path,
+            to: &Path,
+            header_prefix: &[u8],
+            full_data: &[u8],
+        ) -> std::io::Result<()>;
+    }
+
+    struct NativeFilmStore;
+
+    impl FilmStore for NativeFilmStore {
+        fn write_replacing(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut tmp_name = path.as_os_str().to_owned();
+            tmp_name.push(".tmp");
+            let writing = PathBuf::from(tmp_name);
+            std::fs::write(&writing, data)?;
+            std::fs::rename(&writing, path)
+        }
+
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            std::fs::remove_file(path)
+        }
+
+        fn rename_header(
+            &self,
+            from: &Path,
+            to: &Path,
+            header_prefix: &[u8],
+            _full_data: &[u8],
+        ) -> std::io::Result<()> {
+            if from != to {
+                std::fs::rename(from, to)?;
+            }
+            let mut out = std::fs::OpenOptions::new().write(true).open(to)?;
+            std::io::Write::write_all(&mut out, header_prefix)
+        }
+    }
+
+    static FILM_STORE: std::sync::OnceLock<Box<dyn FilmStore>> = std::sync::OnceLock::new();
+
+    pub fn set_film_store(store: Box<dyn FilmStore>) -> Result<(), Box<dyn FilmStore>> {
+        FILM_STORE.set(store)
+    }
+
+    fn film_store() -> &'static dyn FilmStore {
+        FILM_STORE
+            .get_or_init(|| Box::new(NativeFilmStore))
+            .as_ref()
+    }
+
+    fn vfs_read_io(vfs: &dyn VirtualFileSystem, path: &Path) -> std::io::Result<Vec<u8>> {
+        vfs.read_file(&path.to_string_lossy()).map_err(|e| match e {
+            mandrake_common::M2Error::Io(io_err) => io_err,
+            other => std::io::Error::other(other.to_string()),
+        })
+    }
+
+    pub fn save_last_film_with(
         ours: &Path,
         last: &Path,
         name: &[u8],
         taken: &[FourCC],
+        vfs: &dyn VirtualFileSystem,
+        store: &dyn FilmStore,
     ) -> std::io::Result<Vec<u8>> {
         use std::io::ErrorKind;
         let (tag_name, file_name, _) = mandrake_rec::writer::save_names(name)
@@ -944,34 +1010,57 @@ pub mod tfl {
         if file_name.eq_ignore_ascii_case(LAST_RECORDING_FILE) {
             return Err(error(ErrorKind::InvalidInput, "the last recording's name"));
         }
-        let mut file = std::fs::read(last)?;
+        let mut file = vfs_read_io(vfs, last)?;
         if !TflFilmHeader::is_tfl_film(&file) {
             return Err(error(ErrorKind::InvalidData, "not a TFL film"));
         }
-        let same = films_in(ours)
+        let same = films_in_with(ours, vfs)
             .into_iter()
             .find(|f| f.name == tag_name)
             .map(|f| f.header.tag_id);
         let id = same.unwrap_or_else(|| mandrake_rec::writer::subgroup_for_name(&tag_name, taken));
         retag(&mut file, &tag_name, Some(id));
         file[0x2c..0x30].copy_from_slice(&mandrake_rec::tfl::TFL_FILM_TAG_FLAGS);
-        std::fs::create_dir_all(ours)?;
         let path = file_of(ours, &file_name)?;
-        let writing = file_of(ours, &[&file_name[..], b".tmp"].concat())?;
-        std::fs::write(&writing, &file)?;
-        std::fs::rename(&writing, &path)?;
+        store.write_replacing(&path, &file)?;
         Ok(file_name)
     }
 
-    pub fn delete_film(ours: &Path, file_name: &[u8]) -> std::io::Result<()> {
-        std::fs::remove_file(file_of(ours, file_name)?)
+    pub fn save_last_film(
+        ours: &Path,
+        last: &Path,
+        name: &[u8],
+        taken: &[FourCC],
+    ) -> std::io::Result<Vec<u8>> {
+        save_last_film_with(
+            ours,
+            last,
+            name,
+            taken,
+            mandrake_common::game_vfs(),
+            film_store(),
+        )
     }
 
-    pub fn rename_film(
+    pub fn delete_film_with(
+        ours: &Path,
+        file_name: &[u8],
+        store: &dyn FilmStore,
+    ) -> std::io::Result<()> {
+        store.remove_file(&file_of(ours, file_name)?)
+    }
+
+    pub fn delete_film(ours: &Path, file_name: &[u8]) -> std::io::Result<()> {
+        delete_film_with(ours, file_name, film_store())
+    }
+
+    pub fn rename_film_with(
         ours: &Path,
         file_name: &[u8],
         name: &[u8],
         file_names: &[Vec<u8>],
+        vfs: &dyn VirtualFileSystem,
+        store: &dyn FilmStore,
     ) -> std::io::Result<Vec<u8>> {
         use std::io::ErrorKind;
         let old = file_of(ours, file_name)?;
@@ -984,18 +1073,30 @@ pub mod tfl {
         {
             return Ok(file_name.to_vec());
         }
-        let mut file = std::fs::read(&old)?;
+        let mut file = vfs_read_io(vfs, &old)?;
         if !TflFilmHeader::is_tfl_film(&file) {
             return Err(error(ErrorKind::InvalidData, "not a TFL film"));
         }
         retag(&mut file, &tag_name, None);
         let path = file_of(ours, &new_file)?;
-        if !same {
-            std::fs::rename(&old, &path)?;
-        }
-        let mut out = std::fs::OpenOptions::new().write(true).open(&path)?;
-        std::io::Write::write_all(&mut out, &file[..NAME_FIELD])?;
+        store.rename_header(&old, &path, &file[..NAME_FIELD], &file)?;
         Ok(new_file)
+    }
+
+    pub fn rename_film(
+        ours: &Path,
+        file_name: &[u8],
+        name: &[u8],
+        file_names: &[Vec<u8>],
+    ) -> std::io::Result<Vec<u8>> {
+        rename_film_with(
+            ours,
+            file_name,
+            name,
+            file_names,
+            mandrake_common::game_vfs(),
+            film_store(),
+        )
     }
 }
 
@@ -1369,5 +1470,82 @@ mod tests {
         assert!(!is_direct_child(dir, &dir.join("sub/demo")));
         assert!(!is_direct_child(dir, &dir.join("a/../b")));
         assert!(!is_direct_child(dir, Path::new("/virtual/install/demo")));
+    }
+
+    struct MemoryFilmStore(mandrake_common::MemoryVfs);
+
+    impl tfl::FilmStore for MemoryFilmStore {
+        fn write_replacing(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            self.0.insert(path.to_string_lossy(), data.to_vec());
+            Ok(())
+        }
+
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.0
+                .remove(&path.to_string_lossy())
+                .map(|_| ())
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, path.display().to_string())
+                })
+        }
+
+        fn rename_header(
+            &self,
+            from: &Path,
+            to: &Path,
+            _header_prefix: &[u8],
+            full_data: &[u8],
+        ) -> std::io::Result<()> {
+            self.0.insert(to.to_string_lossy(), full_data.to_vec());
+            if from != to {
+                self.0.remove(&from.to_string_lossy());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tfl_films_save_rename_delete_work_through_memory_vfs_and_store() {
+        use mandrake_common::{MemoryVfs, VirtualFileSystem};
+
+        let vfs = MemoryVfs::new();
+        let store = MemoryFilmStore(vfs.clone());
+        let ours = Path::new("/config/tfl/RECO");
+        let last = ours.join("LAST RECORDING");
+        let raw = synthetic_tfl_film(b"Last Recording", FourCC(*b"ambu"), 32);
+        vfs.insert(last.to_string_lossy(), raw.clone());
+
+        let saved =
+            tfl::save_last_film_with(ours, &last, b"Browser Battle", &[], &vfs, &store).unwrap();
+        assert_eq!(saved, b"Browser Battle");
+        let saved_path = ours.join("Browser Battle");
+        assert!(vfs.is_file(&saved_path.to_string_lossy()));
+        let saved_bytes = vfs.read_file(&saved_path.to_string_lossy()).unwrap();
+        assert_eq!(&saved_bytes[..15], b"Browser Battle\0");
+        assert_eq!(&saved_bytes[0x30..], &raw[0x30..]);
+
+        let listed = tfl::films_in_with(ours, &vfs);
+        assert_eq!(listed.len(), 2);
+
+        let names: Vec<Vec<u8>> = listed.iter().map(|f| f.file_name.clone()).collect();
+        let renamed = tfl::rename_film_with(
+            ours,
+            b"Browser Battle",
+            b"Renamed Battle",
+            &names,
+            &vfs,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(renamed, b"Renamed Battle");
+        assert!(!vfs.is_file(&saved_path.to_string_lossy()));
+        let renamed_path = ours.join("Renamed Battle");
+        let renamed_bytes = vfs.read_file(&renamed_path.to_string_lossy()).unwrap();
+        assert_eq!(&renamed_bytes[..15], b"Renamed Battle\0");
+
+        assert!(tfl::delete_film_with(ours, b"../escape", &store).is_err());
+        tfl::delete_film_with(ours, b"Renamed Battle", &store).unwrap();
+        assert!(!vfs.is_file(&renamed_path.to_string_lossy()));
+        assert!(tfl::delete_film_with(ours, b"Renamed Battle", &store).is_err());
     }
 }

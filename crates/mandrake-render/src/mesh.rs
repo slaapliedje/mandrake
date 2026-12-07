@@ -131,11 +131,210 @@ pub enum OccluderRule {
     TflBuckets,
 }
 
+pub const TERRAIN_SHADOW_CHUNK_CELLS: f32 = 16.0;
+const MAX_SPATIAL_GRID_DIM: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainSpatialChunk {
+    pub index_start: u32,
+    pub index_count: u32,
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+}
+
+impl TerrainSpatialChunk {
+    #[inline]
+    pub fn intersects_xz_box(&self, min_x: f32, max_x: f32, min_z: f32, max_z: f32) -> bool {
+        self.max_x >= min_x && self.min_x <= max_x && self.max_z >= min_z && self.min_z <= max_z
+    }
+
+    #[inline]
+    pub fn intersects_light_xz(&self, origin: [f32; 3], radius: f32) -> bool {
+        self.intersects_xz_box(
+            origin[0] - radius,
+            origin[0] + radius,
+            origin[2] - radius,
+            origin[2] + radius,
+        )
+    }
+
+    #[inline]
+    pub fn intersects_point_shadow_face(
+        &self,
+        origin: [f32; 3],
+        face: usize,
+        z_near: f32,
+        z_far: f32,
+        tan_half_x: f32,
+    ) -> bool {
+        let ox = origin[0];
+        let oz = origin[2];
+        match face {
+            0 => {
+                if self.max_x < ox + z_near || self.min_x > ox + z_far {
+                    return false;
+                }
+                let max_fwd = (self.max_x - ox).min(z_far).max(0.0);
+                let max_lat = max_fwd * tan_half_x;
+                self.max_z >= oz - max_lat && self.min_z <= oz + max_lat
+            }
+            1 => {
+                if self.min_x > ox - z_near || self.max_x < ox - z_far {
+                    return false;
+                }
+                let max_fwd = (ox - self.min_x).min(z_far).max(0.0);
+                let max_lat = max_fwd * tan_half_x;
+                self.max_z >= oz - max_lat && self.min_z <= oz + max_lat
+            }
+            2 => {
+                if self.max_z < oz + z_near || self.min_z > oz + z_far {
+                    return false;
+                }
+                let max_fwd = (self.max_z - oz).min(z_far).max(0.0);
+                let max_lat = max_fwd * tan_half_x;
+                self.max_x >= ox - max_lat && self.min_x <= ox + max_lat
+            }
+            _ => {
+                if self.min_z > oz - z_near || self.max_z < oz - z_far {
+                    return false;
+                }
+                let max_fwd = (oz - self.min_z).min(z_far).max(0.0);
+                let max_lat = max_fwd * tan_half_x;
+                self.max_x >= ox - max_lat && self.min_x <= ox + max_lat
+            }
+        }
+    }
+}
+
+pub fn partition_terrain_spatial_chunks(
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+    chunk_size: f32,
+    pad_xz: [f32; 2],
+) -> (Vec<u32>, Vec<TerrainSpatialChunk>) {
+    let tri_count = indices.len() / 3;
+    if tri_count == 0 || vertices.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let tris = indices.as_chunks::<3>().0;
+    let mut mesh_min_x = f32::INFINITY;
+    let mut mesh_max_x = f32::NEG_INFINITY;
+    let mut mesh_min_z = f32::INFINITY;
+    let mut mesh_max_z = f32::NEG_INFINITY;
+    let vlen = vertices.len();
+    for &[i0, i1, i2] in tris {
+        for i in [i0 as usize, i1 as usize, i2 as usize] {
+            if i < vlen {
+                let p = vertices[i].position;
+                mesh_min_x = mesh_min_x.min(p[0]);
+                mesh_max_x = mesh_max_x.max(p[0]);
+                mesh_min_z = mesh_min_z.min(p[2]);
+                mesh_max_z = mesh_max_z.max(p[2]);
+            }
+        }
+    }
+    if !mesh_min_x.is_finite() || !mesh_min_z.is_finite() {
+        return (Vec::new(), Vec::new());
+    }
+    let base_step = chunk_size.max(1.0);
+    let span_x = (mesh_max_x - mesh_min_x).max(0.0);
+    let span_z = (mesh_max_z - mesh_min_z).max(0.0);
+    let step_x = (span_x / MAX_SPATIAL_GRID_DIM as f32).max(base_step);
+    let step_z = (span_z / MAX_SPATIAL_GRID_DIM as f32).max(base_step);
+    let grid_w = (((span_x / step_x).floor() as usize) + 1).clamp(1, MAX_SPATIAL_GRID_DIM);
+    let grid_h = (((span_z / step_z).floor() as usize) + 1).clamp(1, MAX_SPATIAL_GRID_DIM);
+    let cell_count = grid_w * grid_h;
+
+    if cell_count == 1 {
+        let out_indices = indices[..tri_count * 3].to_vec();
+        let chunk = TerrainSpatialChunk {
+            index_start: 0,
+            index_count: out_indices.len() as u32,
+            min_x: mesh_min_x - pad_xz[0],
+            max_x: mesh_max_x + pad_xz[0],
+            min_z: mesh_min_z - pad_xz[1],
+            max_z: mesh_max_z + pad_xz[1],
+        };
+        return (out_indices, vec![chunk]);
+    }
+
+    let inv_step_x = 1.0 / step_x;
+    let inv_step_z = 1.0 / step_z;
+    let mut counts = vec![0u32; cell_count];
+    let mut bounds = vec![
+        [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY
+        ];
+        cell_count
+    ];
+    let mut tri_cells = Vec::with_capacity(tri_count);
+
+    for &[i0, i1, i2] in tris {
+        let p0 = vertices
+            .get(i0 as usize)
+            .map_or([mesh_min_x, 0.0, mesh_min_z], |v| v.position);
+        let p1 = vertices.get(i1 as usize).map_or(p0, |v| v.position);
+        let p2 = vertices.get(i2 as usize).map_or(p0, |v| v.position);
+        let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
+        let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+        let gx = (((cx - mesh_min_x) * inv_step_x).floor().max(0.0) as usize).min(grid_w - 1);
+        let gz = (((cz - mesh_min_z) * inv_step_z).floor().max(0.0) as usize).min(grid_h - 1);
+        let cell = gz * grid_w + gx;
+        tri_cells.push(cell as u16);
+        counts[cell] += 1;
+        let b = &mut bounds[cell];
+        b[0] = b[0].min(p0[0]).min(p1[0]).min(p2[0]);
+        b[1] = b[1].max(p0[0]).max(p1[0]).max(p2[0]);
+        b[2] = b[2].min(p0[2]).min(p1[2]).min(p2[2]);
+        b[3] = b[3].max(p0[2]).max(p1[2]).max(p2[2]);
+    }
+
+    let mut offsets = vec![0usize; cell_count];
+    let mut chunks = Vec::new();
+    let mut cursor = 0usize;
+    for cell in 0..cell_count {
+        let count = counts[cell];
+        if count == 0 {
+            continue;
+        }
+        offsets[cell] = cursor;
+        let idx_count = count * 3;
+        let b = bounds[cell];
+        chunks.push(TerrainSpatialChunk {
+            index_start: cursor as u32,
+            index_count: idx_count,
+            min_x: b[0] - pad_xz[0],
+            max_x: b[1] + pad_xz[0],
+            min_z: b[2] - pad_xz[1],
+            max_z: b[3] + pad_xz[1],
+        });
+        cursor += idx_count as usize;
+    }
+
+    let mut out_indices = vec![0u32; tri_count * 3];
+    for (tri, &cell) in tris.iter().zip(&tri_cells) {
+        let dst = offsets[cell as usize];
+        out_indices[dst] = tri[0];
+        out_indices[dst + 1] = tri[1];
+        out_indices[dst + 2] = tri[2];
+        offsets[cell as usize] = dst + 3;
+    }
+
+    (out_indices, chunks)
+}
+
 pub struct TerrainMesh {
     pub occluder_rule: OccluderRule,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub num_indices: u32,
+    shadow_index_buffer: Option<wgpu::Buffer>,
+    shadow_chunks: Vec<TerrainSpatialChunk>,
     pub num_media_indices: u32,
     pub occluder_buffer: wgpu::Buffer,
     pub num_occluder_vertices: u32,
@@ -584,14 +783,16 @@ impl TerrainMesh {
             .iter()
             .map(|t| OccluderDepth::corners(*t))
             .collect();
-        Self::from_raw_with_occluder_depth(
+        let mut terrain = Self::from_raw_with_occluder_depth(
             device,
             label,
             vertices,
             indices,
             occluder_indices,
             depth,
-        )
+        );
+        terrain.init_shadow_chunks(device, indices, indices.len());
+        terrain
     }
 
     fn from_raw_with_occluder_depth(
@@ -648,6 +849,8 @@ impl TerrainMesh {
             vertex_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
+            shadow_index_buffer: None,
+            shadow_chunks: Vec::new(),
             num_media_indices: 0,
             occluder_buffer,
             num_occluder_vertices: occluders.len() as u32,
@@ -678,6 +881,103 @@ impl TerrainMesh {
             vertex_sources: None,
             media_time: None,
         }
+    }
+
+    pub fn shadow_index_buffer(&self) -> &wgpu::Buffer {
+        self.shadow_index_buffer
+            .as_ref()
+            .unwrap_or(&self.index_buffer)
+    }
+
+    pub fn shadow_chunks(&self) -> &[TerrainSpatialChunk] {
+        &self.shadow_chunks
+    }
+
+    fn shadow_chunk_size(&self) -> f32 {
+        TERRAIN_SHADOW_CHUNK_CELLS * self.cell_size.max(1.0)
+    }
+
+    fn shadow_wobble_pad_xz(&self) -> [f32; 2] {
+        let Some(media) = self.media else {
+            return [0.0, 0.0];
+        };
+        let [ax, ay, _] = media.wobble.amplitude;
+        let scale = self.cell_size.max(1.0) / 512.0;
+        [
+            f32::from(ax.unsigned_abs()) * scale,
+            f32::from(ay.unsigned_abs()) * scale,
+        ]
+    }
+
+    fn init_shadow_chunks(
+        &mut self,
+        device: &wgpu::Device,
+        indices: &[u32],
+        padded_capacity: usize,
+    ) {
+        let (mut chunked, chunks) = partition_terrain_spatial_chunks(
+            &self.vertices,
+            indices,
+            self.shadow_chunk_size(),
+            self.shadow_wobble_pad_xz(),
+        );
+        if chunks.len() <= 1 && padded_capacity <= indices.len() {
+            self.shadow_index_buffer = None;
+            self.shadow_chunks = chunks;
+            return;
+        }
+        let cap = padded_capacity.max(chunked.len());
+        if cap > chunked.len() {
+            chunked.resize(cap, 0);
+        }
+        self.shadow_index_buffer = Some(device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("Terrain Shadow Index Buffer"),
+                contents: bytemuck::cast_slice(&chunked),
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            },
+        ));
+        self.shadow_chunks = chunks;
+    }
+
+    pub(crate) fn rebuild_shadow_chunks(
+        &mut self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+    ) {
+        let Some(slots) = self.slots.as_ref() else {
+            return;
+        };
+        let (chunked, chunks) = partition_terrain_spatial_chunks(
+            &self.vertices,
+            &slots.indices,
+            self.shadow_chunk_size(),
+            self.shadow_wobble_pad_xz(),
+        );
+        let bytes = (chunked.len() * core::mem::size_of::<u32>()) as u64;
+        let needs_alloc = self
+            .shadow_index_buffer
+            .as_ref()
+            .is_none_or(|b| bytes > b.size());
+        if needs_alloc {
+            let Some(dev) = device else {
+                self.shadow_index_buffer = None;
+                self.shadow_chunks.clear();
+                return;
+            };
+            self.shadow_index_buffer = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Terrain Shadow Index Buffer"),
+                size: (ripple::index_capacity(chunked.len()) * core::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if !chunked.is_empty()
+            && let Some(buf) = self.shadow_index_buffer.as_ref()
+        {
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(&chunked));
+        }
+        self.shadow_chunks = chunks;
     }
 
     pub fn move_vertices(&mut self, queue: &wgpu::Queue, moved: &[(u32, [f32; 3])]) {
@@ -1163,12 +1463,19 @@ impl TerrainMesh {
             occluder_indices.len() + 3 * ripple::SPARE_TRIANGLES as usize,
             0,
         );
-        let mut terrain = Self::from_raw_with_occluders(
+        let depth = occluders_padded
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| OccluderDepth::corners(*t))
+            .collect();
+        let mut terrain = Self::from_raw_with_occluder_depth(
             device,
             "Terrain Grid from MeshTag",
             &vertices,
             &padded,
             &occluders_padded,
+            depth,
         );
         terrain.num_indices = indices.len() as u32;
         terrain.num_occluder_vertices = occluder_indices.len() as u32;
@@ -1195,6 +1502,7 @@ impl TerrainMesh {
             terrain.media_vertex_runs = plan.vertex_runs;
             terrain.media_occluder_runs = plan.occluder_runs;
         }
+        terrain.init_shadow_chunks(device, &indices, padded.len());
         terrain.install_slots(lod, indices, None);
         terrain
     }
@@ -1277,6 +1585,7 @@ impl TerrainMesh {
             terrain.media_occluder_runs = plan.0.occluder_runs;
             terrain.media_mids = plan.1;
         }
+        terrain.init_shadow_chunks(device, &indices, padded.len());
         let state = ripple::DetailState {
             table: detail.table.clone(),
             entry_layers: detail.entry_layers.clone(),
@@ -2621,5 +2930,134 @@ mod tests {
                 with_detail.is_some()
             );
         }
+    }
+
+    #[test]
+    fn spatial_chunks_cover_all_triangles_and_contain_every_vertex() {
+        let (vertices, indices) = TerrainMesh::generate_grid(48, 36, 1.0, |c, r| {
+            ((c as f32 * 0.2).sin() + (r as f32 * 0.15).cos()) * 2.0
+        });
+        let (chunked, chunks) = partition_terrain_spatial_chunks(
+            &vertices,
+            &indices,
+            TERRAIN_SHADOW_CHUNK_CELLS,
+            [0.0, 0.0],
+        );
+        assert_eq!(chunked.len(), indices.len());
+        assert!(
+            chunks.len() >= 6,
+            "expected multiple 16x16 chunks, got {}",
+            chunks.len()
+        );
+
+        let mut cursor = 0u32;
+        for chunk in &chunks {
+            assert_eq!(chunk.index_start, cursor);
+            assert!(chunk.index_count > 0 && chunk.index_count % 3 == 0);
+            cursor += chunk.index_count;
+            let start = chunk.index_start as usize;
+            let end = start + chunk.index_count as usize;
+            for tri in chunked[start..end].as_chunks::<3>().0 {
+                for &idx in tri {
+                    let p = vertices[idx as usize].position;
+                    assert!(p[0] >= chunk.min_x && p[0] <= chunk.max_x);
+                    assert!(p[2] >= chunk.min_z && p[2] <= chunk.max_z);
+                }
+            }
+        }
+        assert_eq!(cursor as usize, chunked.len());
+
+        let mut orig_tris: Vec<[u32; 3]> = indices.as_chunks::<3>().0.to_vec();
+        let mut chunked_tris: Vec<[u32; 3]> = chunked.as_chunks::<3>().0.to_vec();
+        orig_tris.sort_unstable();
+        chunked_tris.sort_unstable();
+        assert_eq!(chunked_tris, orig_tris);
+    }
+
+    #[test]
+    fn spatial_chunk_culling_matches_light_aabb_and_face_frustums() {
+        let (vertices, indices) = TerrainMesh::generate_grid(64, 64, 1.0, |_, _| 0.0);
+        let (chunked, chunks) = partition_terrain_spatial_chunks(
+            &vertices,
+            &indices,
+            TERRAIN_SHADOW_CHUNK_CELLS,
+            [0.0, 0.0],
+        );
+        assert_eq!(chunks.len(), 16);
+
+        let origin = [4.0f32, 1.5, -5.0];
+        let z_near = 0.42f32;
+        let z_far = 8.0f32;
+        let tan_half_x = 1.04f32;
+
+        let light_hits: Vec<&TerrainSpatialChunk> = chunks
+            .iter()
+            .filter(|c| c.intersects_light_xz(origin, z_far))
+            .collect();
+        assert!(
+            !light_hits.is_empty() && light_hits.len() < chunks.len(),
+            "light should hit a strict subset of chunks: {}/{}",
+            light_hits.len(),
+            chunks.len()
+        );
+
+        for chunk in &chunks {
+            let start = chunk.index_start as usize;
+            let end = start + chunk.index_count as usize;
+            let tri_hits_box = chunked[start..end].as_chunks::<3>().0.iter().any(|tri| {
+                let mut tmin_x = f32::INFINITY;
+                let mut tmax_x = f32::NEG_INFINITY;
+                let mut tmin_z = f32::INFINITY;
+                let mut tmax_z = f32::NEG_INFINITY;
+                for &idx in tri {
+                    let p = vertices[idx as usize].position;
+                    tmin_x = tmin_x.min(p[0]);
+                    tmax_x = tmax_x.max(p[0]);
+                    tmin_z = tmin_z.min(p[2]);
+                    tmax_z = tmax_z.max(p[2]);
+                }
+                tmax_x >= origin[0] - z_far
+                    && tmin_x <= origin[0] + z_far
+                    && tmax_z >= origin[2] - z_far
+                    && tmin_z <= origin[2] + z_far
+            });
+            if tri_hits_box {
+                assert!(chunk.intersects_light_xz(origin, z_far));
+            }
+        }
+
+        let mut total_face_hits = 0usize;
+        for face in 0..4usize {
+            let mut face_hits = 0usize;
+            for chunk in &chunks {
+                let hit =
+                    chunk.intersects_point_shadow_face(origin, face, z_near, z_far, tan_half_x);
+                if hit {
+                    face_hits += 1;
+                }
+                let start = chunk.index_start as usize;
+                let end = start + chunk.index_count as usize;
+                for tri in chunked[start..end].as_chunks::<3>().0 {
+                    let any_vertex_in_face = tri.iter().any(|&idx| {
+                        let p = vertices[idx as usize].position;
+                        let dx = p[0] - origin[0];
+                        let dz = p[2] - origin[2];
+                        let (fwd, lat) = match face {
+                            0 => (dx, dz),
+                            1 => (-dx, -dz),
+                            2 => (dz, -dx),
+                            _ => (-dz, dx),
+                        };
+                        fwd >= z_near && fwd <= z_far && lat.abs() <= fwd * tan_half_x
+                    });
+                    if any_vertex_in_face {
+                        assert!(hit, "face {face} falsely culled chunk {chunk:?}");
+                    }
+                }
+            }
+            assert!(face_hits > 0 && face_hits < chunks.len());
+            total_face_hits += face_hits;
+        }
+        assert!(total_face_hits < chunks.len() * 4);
     }
 }

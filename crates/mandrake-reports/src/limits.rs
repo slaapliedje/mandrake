@@ -121,6 +121,72 @@ impl RateLimiter {
         self.per_ip.len()
     }
 
+    pub fn check_and_record_ip(&mut self, ip: IpAddr, now_unix: u64) -> Result<(), u64> {
+        let key = self.hash_ip(ip);
+        let day_cutoff = now_unix.saturating_sub(ONE_DAY_SECS);
+
+        if let Some(entry) = self.per_ip.get_mut(&key) {
+            while entry.timestamps.front().is_some_and(|&t| t <= day_cutoff) {
+                entry.timestamps.pop_front();
+            }
+        }
+
+        if let Some(entry) = self.per_ip.get(&key) {
+            if let Some(retry) = check_window(
+                &entry.timestamps,
+                now_unix,
+                TEN_MINUTES_SECS,
+                self.ip_limit_10m,
+            ) {
+                return Err(retry);
+            }
+            if let Some(retry) =
+                check_window(&entry.timestamps, now_unix, ONE_DAY_SECS, self.ip_limit_24h)
+            {
+                return Err(retry);
+            }
+        } else if self.ip_limit_10m == 0 || self.ip_limit_24h == 0 {
+            return Err(60);
+        }
+
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+
+        if !self.per_ip.contains_key(&key) && self.per_ip.len() >= MAX_IP_LRU_ENTRIES {
+            self.evict_stale_or_lru(day_cutoff);
+        }
+
+        let entry = self.per_ip.entry(key).or_insert_with(|| IpWindow {
+            last_seq: seq,
+            timestamps: VecDeque::new(),
+        });
+        entry.last_seq = seq;
+        entry.timestamps.push_back(now_unix);
+        Ok(())
+    }
+
+    pub fn check_and_record_global(&mut self, now_unix: u64) -> Result<(), u64> {
+        let day_cutoff = now_unix.saturating_sub(ONE_DAY_SECS);
+
+        while self.global.front().is_some_and(|&t| t <= day_cutoff) {
+            self.global.pop_front();
+        }
+
+        if let Some(retry) =
+            check_window(&self.global, now_unix, ONE_HOUR_SECS, self.global_limit_1h)
+        {
+            return Err(retry);
+        }
+        if let Some(retry) =
+            check_window(&self.global, now_unix, ONE_DAY_SECS, self.global_limit_24h)
+        {
+            return Err(retry);
+        }
+
+        self.global.push_back(now_unix);
+        Ok(())
+    }
+
     pub fn check_and_record(&mut self, ip: IpAddr, now_unix: u64) -> Result<(), u64> {
         let key = self.hash_ip(ip);
         let day_cutoff = now_unix.saturating_sub(ONE_DAY_SECS);
@@ -349,5 +415,21 @@ mod tests {
         );
         assert_eq!(extract_client_ip(loopback, claimed, false), loopback);
         assert_eq!(extract_client_ip(public, claimed, true), public);
+    }
+
+    #[test]
+    fn ip_check_does_not_consume_global_quota() {
+        let mut rl = RateLimiter::new([11u8; 32], 2, 10, 2, 4);
+        let now = 1_700_000_000;
+        for i in 0u32..20 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0xc633_6400 + i));
+            assert!(rl.check_and_record_ip(ip, now).is_ok());
+            assert!(rl.check_and_record_ip(ip, now).is_ok());
+            assert!(rl.check_and_record_ip(ip, now).is_err());
+        }
+
+        assert!(rl.check_and_record_global(now).is_ok());
+        assert!(rl.check_and_record_global(now).is_ok());
+        assert!(rl.check_and_record_global(now).is_err());
     }
 }

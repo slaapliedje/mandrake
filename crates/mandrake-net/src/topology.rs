@@ -248,6 +248,7 @@ pub enum Denial {
     PasswordWrong,
     RecordSize,
     NotOnMetaserver,
+    MetaserverOnly,
     Midgame(Vec<u8>),
 }
 
@@ -271,6 +272,7 @@ impl Denial {
             Denial::PasswordMissing => b"This game requires a password.",
             Denial::PasswordWrong => b"The password is incorrect.",
             Denial::NotOnMetaserver => b"Game is not hosted on a metaserver.",
+            Denial::MetaserverOnly => b"Game only accepting players via metaserver",
             Denial::Midgame(reason) => reason,
         };
         let reason = code
@@ -296,18 +298,28 @@ pub struct HostTopology {
     max_players: usize,
     password: Vec<u8>,
     accepting: bool,
+    on_metaserver: bool,
 }
 
 pub type Outgoing = (u8, Message);
 
 impl HostTopology {
     pub fn new(max_players: usize, password: Vec<u8>) -> HostTopology {
+        Self::new_with_metaserver(max_players, password, false)
+    }
+
+    pub fn new_with_metaserver(
+        max_players: usize,
+        password: Vec<u8>,
+        on_metaserver: bool,
+    ) -> HostTopology {
         let mut t = HostTopology {
             players: BTreeMap::new(),
             next_id: 1,
             max_players: max_players.clamp(1, crate::game_description::MAX_PLAYERS),
             password,
             accepting: true,
+            on_metaserver,
         };
         t.players.insert(
             HOST_NET_ID,
@@ -317,6 +329,10 @@ impl HostTopology {
             },
         );
         t
+    }
+
+    pub fn on_metaserver(&self) -> bool {
+        self.on_metaserver
     }
 
     pub fn set_accepting(&mut self, accepting: bool) {
@@ -410,7 +426,11 @@ impl HostTopology {
         let Ok(data) = PlayerData::read(player_data) else {
             return deny(Denial::RecordSize);
         };
-        if data.metaserver != 0 {
+        if self.on_metaserver {
+            if data.metaserver == 0 {
+                return deny(Denial::MetaserverOnly);
+            }
+        } else if data.metaserver != 0 {
             return deny(Denial::NotOnMetaserver);
         }
         check(&data)?;

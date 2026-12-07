@@ -198,6 +198,21 @@ impl Resources {
         (self.source)(group, id)
     }
 
+    pub fn tag_beside(&self, group: FourCC, id: FourCC, near: (FourCC, FourCC)) -> Option<Vec<u8>> {
+        if let Some(beside) = &self.beside
+            && let Some(bytes) = beside(group, id, near)
+        {
+            return Some(bytes);
+        }
+        (self.source)(group, id)
+    }
+
+    pub fn string_list_beside(&mut self, id: FourCC, near: (FourCC, FourCC)) -> Vec<Vec<u8>> {
+        self.tag_beside(FourCC(*b"stli"), id, near)
+            .map(|d| mandrake_tag::mesh_links::string_list_lines(&d))
+            .unwrap_or_default()
+    }
+
     pub fn string_list(&mut self, id: FourCC) -> &[Vec<u8>] {
         let source = &self.source;
         self.strings

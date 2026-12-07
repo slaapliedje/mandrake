@@ -20,7 +20,9 @@ use mandrake_session::{
 };
 use mandrake_tag::TagLookup;
 use mandrake_tag::mesh_links::CampaignTags;
-use mandrake_tag::tag_files::{dialog_tag_files, engine_interface_tag_files_with_plugin};
+use mandrake_tag::tag_files::{
+    dialog_tag_files_with_metaserver, engine_interface_tag_files_with_options,
+};
 use mandrake_view::interface_picture::InterfaceFilter;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -41,17 +43,45 @@ pub(crate) fn run_menu(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) trait WindowFrontEnd: FrontEnd + DrawInterface {}
-impl<T: FrontEnd + DrawInterface> WindowFrontEnd for T {}
+pub(crate) trait WindowFrontEnd: FrontEnd + DrawInterface {
+    fn frame_with_metaserver(
+        &mut self,
+        screen: &Screen<'_>,
+        _metaserver: Option<&mandrake_session::MetaserverScreen<'_>>,
+        input: &FrameInput<'_>,
+    ) -> mandrake_dialogs::MetaserverFrameOutput {
+        let base = self.frame(screen, input);
+        mandrake_dialogs::MetaserverFrameOutput {
+            actions: base.actions,
+            metaserver_actions: Vec::new(),
+            sounds: base.sounds,
+            clicked_urls: Vec::new(),
+        }
+    }
 
-fn engine_front_end(
+    fn set_metaserver_settings(&mut self, _settings: Option<mandrake_session::MetaserverSettings>) {
+    }
+
+    fn set_metaserver_host_port(&mut self, _port: u16) {}
+
+    fn reload_metaserver_tags(
+        &mut self,
+        _game_dir: &Path,
+        _interface: Option<&str>,
+        _metaserver: Option<&str>,
+        _seed: u32,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_dialog_resources(
     game_dir: &Path,
-    config: InterfaceConfig,
-    ui_filter: Option<InterfaceFilter>,
+    mut interface: Option<&str>,
+    metaserver: Option<&str>,
     seed: u32,
-) -> anyhow::Result<Box<dyn WindowFrontEnd>> {
-    let mut interface = config.menu_art.plugin_name();
-    let mut files = dialog_tag_files(game_dir, interface);
+) -> anyhow::Result<mandrake_dialogs::resources::Resources> {
+    let mut files = dialog_tag_files_with_metaserver(game_dir, interface, metaserver);
     if !files.missing_plugins.is_empty() {
         warn!(
             "menus: {:?} isn't installed in {}: using the stock art",
@@ -59,31 +89,44 @@ fn engine_front_end(
             game_dir.display()
         );
         interface = None;
-        files = dialog_tag_files(game_dir, None);
+        files = dialog_tag_files_with_metaserver(game_dir, None, metaserver);
     }
     anyhow::ensure!(
         files.complete(),
         "menus: the tags of {} are incomplete: {files:?}",
         game_dir.display()
     );
-    let filter = ui_filter.unwrap_or_else(|| config.menu_filter.into());
     let game_dir = game_dir.to_path_buf();
     let interface_plugin = interface.map(str::to_owned);
+    let metaserver_plugin = metaserver.map(str::to_owned);
     let art_cache: std::cell::RefCell<Option<(Vec<String>, TagLookup)>> =
         std::cell::RefCell::new(None);
+    let mut res = mandrake_dialogs::resources::Resources::new(TagLookup::open(&files));
+    res.set_random_seed(seed);
+    res.set_campaign_art(Box::new(move |plugins, id| {
+        campaign_art(
+            &game_dir,
+            &art_cache,
+            interface_plugin.as_deref(),
+            metaserver_plugin.as_deref(),
+            plugins,
+            id,
+        )
+    }));
+    Ok(res)
+}
+
+fn engine_front_end(
+    game_dir: &Path,
+    config: InterfaceConfig,
+    ui_filter: Option<InterfaceFilter>,
+    metaserver: Option<&str>,
+    seed: u32,
+) -> anyhow::Result<Box<dyn WindowFrontEnd>> {
+    let res = build_dialog_resources(game_dir, config.menu_art.plugin_name(), metaserver, seed)?;
+    let filter = ui_filter.unwrap_or_else(|| config.menu_filter.into());
     Ok(Box::new(DialogsWindow::new(
-        EngineDialogs::new(TagLookup::open(&files))
-            .with_menu_filter(filter)
-            .with_random_seed(seed)
-            .with_campaign_art(Box::new(move |plugins, id| {
-                campaign_art(
-                    &game_dir,
-                    &art_cache,
-                    interface_plugin.as_deref(),
-                    plugins,
-                    id,
-                )
-            })),
+        EngineDialogs::with_resources(res).with_menu_filter(filter),
     )))
 }
 
@@ -122,10 +165,43 @@ impl DrawInterface for DialogsWindow {
     }
 }
 
+impl WindowFrontEnd for DialogsWindow {
+    fn frame_with_metaserver(
+        &mut self,
+        screen: &Screen<'_>,
+        metaserver: Option<&mandrake_session::MetaserverScreen<'_>>,
+        input: &FrameInput<'_>,
+    ) -> mandrake_dialogs::MetaserverFrameOutput {
+        self.dialogs
+            .frame_with_metaserver(screen, metaserver, input)
+    }
+
+    fn set_metaserver_settings(&mut self, settings: Option<mandrake_session::MetaserverSettings>) {
+        self.dialogs.set_metaserver_settings(settings);
+    }
+
+    fn set_metaserver_host_port(&mut self, port: u16) {
+        self.dialogs.set_metaserver_host_port(port);
+    }
+
+    fn reload_metaserver_tags(
+        &mut self,
+        game_dir: &Path,
+        interface: Option<&str>,
+        metaserver: Option<&str>,
+        seed: u32,
+    ) -> anyhow::Result<()> {
+        let res = build_dialog_resources(game_dir, interface, metaserver, seed)?;
+        self.dialogs.reload_resources(res);
+        Ok(())
+    }
+}
+
 fn campaign_art(
     game_dir: &Path,
     cache: &std::cell::RefCell<Option<(Vec<String>, TagLookup)>>,
     interface: Option<&str>,
+    metaserver: Option<&str>,
     plugins: &[String],
     id: FourCC,
 ) -> Option<Vec<u8>> {
@@ -137,12 +213,27 @@ fn campaign_art(
         let names: Vec<&str> = plugins.iter().map(String::as_str).collect();
         *cached = Some((
             plugins.to_vec(),
-            TagLookup::open(&engine_interface_tag_files_with_plugin(
-                game_dir, &names, interface,
+            TagLookup::open(&engine_interface_tag_files_with_options(
+                game_dir, &names, interface, metaserver,
             )),
         ));
     }
     cached.as_ref()?.1.get(FourCC(*b".256"), id)
+}
+
+fn build_menu_tags_and_catalog(
+    game_dir: &Path,
+    metaserver: Option<&str>,
+    disabled_plugins: &[String],
+) -> (CampaignTags, Catalog) {
+    let all_tags = CampaignTags::open_with_options(game_dir, metaserver, &[]);
+    let catalog = if disabled_plugins.is_empty() {
+        Catalog::from_tags(&all_tags)
+    } else {
+        let visible_tags = CampaignTags::open_with_options(game_dir, metaserver, disabled_plugins);
+        Catalog::from_tags(&visible_tags)
+    };
+    (all_tags, catalog)
 }
 
 fn answer_to_unbuilt_screen(screen: &Screen<'_>) -> Option<Action> {
@@ -409,6 +500,10 @@ pub(crate) struct Menu {
     fade: Option<mandrake_render::ScreenFade>,
     pub(super) config: InterfaceConfig,
     game_dir: PathBuf,
+    metaserver_plugin: Option<String>,
+    seed: u32,
+    disabled_plugins: Vec<String>,
+    pending_clicked_urls: Vec<mandrake_session::Text>,
     progress_path: Option<PathBuf>,
     script: VecDeque<ScriptStep>,
     pub(super) fail_next_load: bool,
@@ -440,10 +535,19 @@ impl Menu {
             .duration_since(crate::clock::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let ui_filter = args.ui_filter.map(Into::into);
-        let front_end = engine_front_end(&game_dir, config.clone(), ui_filter, seed)?;
+        let saved_metaserver = settings::user_settings_path()
+            .and_then(|p| settings::load_metaserver_settings(&p).ok())
+            .unwrap_or_default();
+        let resolved_metaserver = crate::metaserver::resolve_startup_plugin(
+            &game_dir,
+            args.metaserver_plugin.as_deref(),
+            &saved_metaserver,
+        );
+        let metaserver = resolved_metaserver.as_deref();
+        let front_end = engine_front_end(&game_dir, config.clone(), ui_filter, metaserver, seed)?;
         let start = Instant::now();
-        let tags = CampaignTags::open(&game_dir);
-        let mut catalog = Catalog::from_tags(&tags);
+        let (tags, mut catalog) =
+            build_menu_tags_and_catalog(&game_dir, metaserver, &args.disabled_plugins);
         if sound_preference_flags(&args.archive) & NO_MENU_MUSIC != 0 {
             catalog.menu_music.clear();
         }
@@ -455,10 +559,11 @@ impl Menu {
             start.elapsed().as_millis()
         );
         let mut menu = Self::with(front_end, catalog, progress);
-        menu.sound = MenuSound::new(
+        menu.sound = MenuSound::new_with_metaserver(
             audio.clone(),
             game_dir.clone(),
             config.menu_art.plugin_name().map(str::to_owned),
+            resolved_metaserver.clone(),
             seed,
         );
         menu.audio = audio;
@@ -467,9 +572,24 @@ impl Menu {
             .with_cutscene_filter(args.cutscene_filter)
             .with_cutscene_hd(args.cutscene_hd.map(|hd| hd == crate::args::CutsceneHd::On));
         menu.game_dir = game_dir;
+        menu.metaserver_plugin = resolved_metaserver;
+        menu.seed = seed;
+        menu.disabled_plugins = args.disabled_plugins.clone();
         menu.progress_path = path.filter(|_| can_save);
         menu.script = args.session_script.iter().copied().collect();
         menu.tags = Some(tags);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ms_config = crate::metaserver::discover_metaserver_config(
+                &menu.game_dir,
+                saved_metaserver,
+                menu.metaserver_plugin.clone(),
+                args.metaserver_host.as_deref(),
+            );
+            menu.session.set_metaserver_config(ms_config);
+            menu.front_end
+                .set_metaserver_settings(menu.session.metaserver_settings().cloned());
+        }
         menu.after_session();
         if let (true, Some(save)) = (args.session, &args.replay)
             && is_saved_game(save)
@@ -501,6 +621,10 @@ impl Menu {
             fade: None,
             config: InterfaceConfig::defaults(),
             game_dir: PathBuf::new(),
+            metaserver_plugin: None,
+            seed: 0,
+            disabled_plugins: Vec::new(),
+            pending_clicked_urls: Vec::new(),
             progress_path: None,
             script: VecDeque::new(),
             fail_next_load: false,
@@ -542,6 +666,72 @@ impl Menu {
 
     pub(super) fn game_dir(&self) -> &Path {
         &self.game_dir
+    }
+
+    pub(super) fn metaserver_plugin(&self) -> Option<&str> {
+        self.metaserver_plugin.as_deref()
+    }
+
+    pub(super) fn has_metaserver_screen(&self) -> bool {
+        self.session.metaserver_screen().is_some()
+    }
+
+    pub(super) fn active_game_is_metaserver(&self) -> bool {
+        self.session.active_game_is_metaserver()
+    }
+
+    pub(super) fn set_metaserver_host_port(&mut self, port: u16) {
+        self.front_end.set_metaserver_host_port(port);
+    }
+
+    pub(super) fn metaserver_event(
+        &mut self,
+        event: mandrake_session::MetaserverSessionEvent,
+    ) -> Vec<Request> {
+        self.front_end_dirty = true;
+        self.session.metaserver_event(event);
+        self.after_session();
+        self.session.take_requests()
+    }
+
+    pub(super) fn metaserver_tick(&mut self) {
+        let now_ms = self.clock.elapsed().as_millis() as u64;
+        self.session
+            .metaserver_action(mandrake_session::MetaserverAction::Tick { now_ms });
+    }
+
+    pub(super) fn drain_metaserver_requests(&mut self) -> Vec<mandrake_session::MetaserverRequest> {
+        self.session.drain_metaserver_requests()
+    }
+
+    pub(super) fn drain_clicked_urls(&mut self) -> Vec<mandrake_session::Text> {
+        std::mem::take(&mut self.pending_clicked_urls)
+    }
+
+    pub(super) fn reload_metaserver_plugin(
+        &mut self,
+        plugin: Option<String>,
+    ) -> anyhow::Result<()> {
+        let interface = self.config.menu_art.plugin_name();
+        self.front_end.reload_metaserver_tags(
+            &self.game_dir,
+            interface,
+            plugin.as_deref(),
+            self.seed,
+        )?;
+        let (tags, _catalog) =
+            build_menu_tags_and_catalog(&self.game_dir, plugin.as_deref(), &self.disabled_plugins);
+        self.tags = Some(tags);
+        self.sound = MenuSound::new_with_metaserver(
+            self.audio.clone(),
+            self.game_dir.clone(),
+            interface.map(str::to_owned),
+            plugin.clone(),
+            self.seed,
+        );
+        self.metaserver_plugin = plugin;
+        self.front_end_dirty = true;
+        Ok(())
     }
 
     pub(super) fn last_recording_name(&self) -> Vec<u8> {
@@ -682,7 +872,11 @@ impl Menu {
             None,
         )?;
         menu.progress_path = None;
-        let catalog = Catalog::from_tags(&CampaignTags::open(&menu.game_dir));
+        let catalog = Catalog::from_tags(&CampaignTags::open_with_options(
+            &menu.game_dir,
+            args.metaserver_plugin.as_deref(),
+            &args.disabled_plugins,
+        ));
         menu.session = Session::new(catalog, Progress::default());
         walk_to_level(&mut menu.session, mesh, args.difficulty)?;
         menu.session.act(Action::BriefingDone);
@@ -760,7 +954,7 @@ impl Menu {
     }
 
     pub(super) fn over_the_game(&self) -> bool {
-        matches!(self.session.screen(), Screen::Playing { .. })
+        !self.has_metaserver_screen() && matches!(self.session.screen(), Screen::Playing { .. })
     }
 
     pub(super) fn front_end(&mut self) -> &mut dyn mandrake_render::DrawInterface {
@@ -797,6 +991,13 @@ impl Menu {
         self.sound.stop();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn briefing_preload_game(&self) -> Option<mandrake_session::GameStart> {
+        (!self.fail_next_load)
+            .then(|| self.session.briefing_preload_game())
+            .flatten()
+    }
+
     pub(super) fn save_progress(&self, progress: &Progress) {
         let Some(path) = &self.progress_path else {
             return;
@@ -807,7 +1008,8 @@ impl Menu {
     }
 
     pub(super) fn has_input(&self) -> bool {
-        self.session.front_end_has_input() && !self.modeless_open()
+        self.has_metaserver_screen()
+            || (self.session.front_end_has_input() && !self.modeless_open())
     }
 
     pub(super) fn modeless_open(&self) -> bool {
@@ -863,12 +1065,23 @@ impl Menu {
             Screen::Postgame(postgame) => self.sound.set_plugins(&postgame.art_plugins),
             _ => {}
         }
-        let out = self.front_end.frame(&self.session.screen(), &input);
+        self.front_end
+            .set_metaserver_settings(self.session.metaserver_settings().cloned());
+        let out = self.front_end.frame_with_metaserver(
+            &self.session.screen(),
+            self.session.metaserver_screen().as_ref(),
+            &input,
+        );
         self.event_buf.clear();
         for action in out.actions {
             debug!("menu: {action:?}");
             self.session.act(action);
         }
+        for action in out.metaserver_actions {
+            debug!("menu: metaserver {action:?}");
+            self.session.metaserver_action(action);
+        }
+        self.pending_clicked_urls.extend(out.clicked_urls);
         for cue in out.sounds {
             self.sound.cue(cue, now_ms);
         }
@@ -1055,7 +1268,13 @@ impl OwnPauseDialog {
             .ok_or_else(|| anyhow::anyhow!("--archive {:?} has no game folder", args.archive))?;
         let ui_filter = args.ui_filter.map(Into::into);
         Ok(Self {
-            front_end: engine_front_end(game_dir, config, ui_filter, 0)?,
+            front_end: engine_front_end(
+                game_dir,
+                config,
+                ui_filter,
+                args.metaserver_plugin.as_deref(),
+                0,
+            )?,
             events: Vec::new(),
             event_buf: Vec::new(),
             wheel_notches: WheelNotches::default(),
@@ -1184,6 +1403,7 @@ pub(crate) mod tests {
             self.0.borrow_mut().calls.push(FrontEndCall::Draw);
         }
     }
+    impl WindowFrontEnd for Fake {}
 
     fn menu() -> (Menu, Rc<RefCell<Seen>>) {
         let seen = Rc::new(RefCell::new(Seen::default()));
@@ -1534,34 +1754,77 @@ pub(crate) mod tests {
         let plugins = vec!["Campaign Mod".to_owned()];
         let cache = RefCell::new(None);
         assert_eq!(
-            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, inge).as_deref(),
+            campaign_art(&dir, &cache, Some("Custom Interface"), None, &plugins, inge).as_deref(),
             Some(b"iface-inge".as_slice())
         );
         assert_eq!(
-            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, iface_only).as_deref(),
+            campaign_art(
+                &dir,
+                &cache,
+                Some("Custom Interface"),
+                None,
+                &plugins,
+                iface_only
+            )
+            .as_deref(),
             Some(b"iface-only".as_slice())
         );
         assert_eq!(
-            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, shared).as_deref(),
+            campaign_art(
+                &dir,
+                &cache,
+                Some("Custom Interface"),
+                None,
+                &plugins,
+                shared
+            )
+            .as_deref(),
             Some(b"campaign-shrd".as_slice())
         );
         assert_eq!(
-            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, mod_art).as_deref(),
+            campaign_art(
+                &dir,
+                &cache,
+                Some("Custom Interface"),
+                None,
+                &plugins,
+                mod_art
+            )
+            .as_deref(),
             Some(b"campaign-m0n".as_slice())
         );
 
         let no_iface_cache = RefCell::new(None);
         assert_eq!(
-            campaign_art(&dir, &no_iface_cache, None, &plugins, inge).as_deref(),
+            campaign_art(&dir, &no_iface_cache, None, None, &plugins, inge).as_deref(),
             Some(b"stock-inge".as_slice())
         );
         assert_eq!(
-            campaign_art(&dir, &no_iface_cache, None, &plugins, iface_only),
+            campaign_art(&dir, &no_iface_cache, None, None, &plugins, iface_only),
             None
         );
         assert_eq!(
-            campaign_art(&dir, &no_iface_cache, None, &plugins, mod_art).as_deref(),
+            campaign_art(&dir, &no_iface_cache, None, None, &plugins, mod_art).as_deref(),
             Some(b"campaign-m0n".as_slice())
+        );
+
+        write_synthetic_archive(
+            &dir.join("plugins/Custom Metaserver"),
+            mandrake_tag::tagset::TYPE_COMPONENT,
+            &[(art, inge, b"meta-inge".to_vec())],
+        );
+        let meta_cache = RefCell::new(None);
+        assert_eq!(
+            campaign_art(
+                &dir,
+                &meta_cache,
+                None,
+                Some("Custom Metaserver"),
+                &[],
+                inge
+            )
+            .as_deref(),
+            Some(b"meta-inge".as_slice())
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1636,6 +1899,7 @@ pub(crate) mod tests {
         impl DrawInterface for PostgameCue {
             fn draw(&mut self, _frame: &mut InterfaceFrame<'_>) {}
         }
+        impl WindowFrontEnd for PostgameCue {}
 
         let mesh = FourCC(*b"yewh");
         let catalog = Catalog {
@@ -1690,6 +1954,123 @@ pub(crate) mod tests {
         assert!(!menu.sound.busy());
         menu.step((800, 600), false, false, None);
         assert!(menu.sound.busy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_plugins_hide_menu_campaigns_and_mapsets_without_affecting_film_tags() {
+        let dir = std::env::temp_dir().join(format!(
+            "m2-disabled-plugins-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+
+        let write_map_archive =
+            |path: &Path, archive_type: i16, checksum: i32, mesh: FourCC, name: &str| {
+                let mut mesh_header = vec![0xffu8; mandrake_tag::mesh_links::MESH_HEADER_SIZE];
+                let flags: u32 = mandrake_session::rules::ENTRY_SOLO
+                    | mandrake_session::rules::ENTRY_LISTED
+                    | 0x0001;
+                mesh_header[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+                mesh_header[0x54..0x58].copy_from_slice(&2i32.to_be_bytes());
+                mesh_header[0x224..0x228].copy_from_slice(&0u32.to_be_bytes());
+
+                let header = mandrake_tag::SBMonoHeader {
+                    r#type: archive_type,
+                    version: 1,
+                    name: mandrake_tag::encode_c_string(name),
+                    description: [0; 64],
+                    entry_tag_count: 1,
+                    tag_list_count: 1,
+                    checksum: checksum.to_be_bytes(),
+                    flags: 1,
+                    size: 0,
+                    header_checksum: [0; 4],
+                    padding: [0; 4],
+                    signature: mandrake_tag::SBMonoHeader::SIG_DNG2,
+                };
+                let entry = mandrake_tag::SBEntryTag {
+                    tag_id: mesh,
+                    reserved1: [0; 12],
+                    internal_name: mandrake_tag::encode_c_string("01 level"),
+                    display_name: mandrake_tag::encode_c_string(name),
+                    description: [0; 32],
+                };
+                let tag = mandrake_tag::MonolithTag {
+                    header: mandrake_tag::SBTagHeader {
+                        identifier: 0,
+                        flags: 0,
+                        tag_type_idx: archive_type as i8,
+                        name: mandrake_tag::encode_c_string("mesh"),
+                        tag_type: FourCC(*b"mesh"),
+                        tag_id: mesh,
+                        tag_data_offset: 0,
+                        tag_data_size: 0,
+                        user_data: 0,
+                        version: 1,
+                        destination: 0,
+                        owner_index: 0,
+                        signature: mandrake_tag::SBTagHeader::SIGNATURE,
+                    },
+                    data: mesh_header,
+                };
+                let bytes = mandrake_tag::write_monolith(&header, &[entry], &[tag]).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            };
+
+        write_map_archive(
+            &dir.join("tags/small install"),
+            3,
+            1,
+            FourCC(*b"b001"),
+            "Base Level",
+        );
+        write_map_archive(
+            &dir.join("plugins/Hidden Campaign"),
+            mandrake_tag::tag_files::TYPE_PLUGIN,
+            10,
+            FourCC(*b"h001"),
+            "Hidden Campaign",
+        );
+        write_map_archive(
+            &dir.join("plugins/Visible Campaign"),
+            mandrake_tag::tag_files::TYPE_PLUGIN,
+            20,
+            FourCC(*b"v001"),
+            "Visible Campaign",
+        );
+
+        let (all_tags, catalog) =
+            build_menu_tags_and_catalog(&dir, None, &["hidden campaign".to_owned()]);
+
+        let campaign_names: Vec<String> = catalog
+            .campaigns
+            .iter()
+            .map(|c| c.name.to_plain_utf8())
+            .collect();
+        assert!(campaign_names.iter().any(|n| n == "Visible Campaign"));
+        assert!(!campaign_names.iter().any(|n| n == "Hidden Campaign"));
+
+        let net_names: Vec<String> = catalog
+            .net_mapsets
+            .iter()
+            .map(|c| c.name.to_plain_utf8())
+            .collect();
+        assert!(net_names.iter().any(|n| n == "Visible Campaign"));
+        assert!(!net_names.iter().any(|n| n == "Hidden Campaign"));
+
+        let all_tag_plugin_names: Vec<&str> =
+            all_tags.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            all_tag_plugin_names,
+            vec!["Hidden Campaign", "Visible Campaign"]
+        );
+        assert!(dir.join("plugins/Hidden Campaign").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -64,9 +64,13 @@ pub struct Session {
     autosave_next: bool,
     networking: Option<Box<crate::net::Networking>>,
     net: Option<net_flow::NetGame>,
+    metaserver: Option<crate::metaserver::MetaserverSession>,
     show_ping: bool,
     game_kind: crate::net::GameKind,
     tfl_data: crate::net::DataChecksums,
+    tfl_private_checksum: u32,
+    tfl_external_plugins: Vec<crate::net::TflExternalPlugin>,
+    m3_foundation_checksum: Option<u32>,
     tfl: Option<Box<crate::tfl::TflGame>>,
     m3: Option<Box<crate::m3::M3Game>>,
 }
@@ -199,9 +203,13 @@ impl Session {
             autosave_next: false,
             networking: None,
             net: None,
+            metaserver: None,
             show_ping: true,
             game_kind: crate::net::GameKind::Myth2,
             tfl_data: [0, mandrake_net::tfl::NO_PLUGIN],
+            tfl_private_checksum: mandrake_net::tfl::NO_PLUGIN,
+            tfl_external_plugins: Vec::new(),
+            m3_foundation_checksum: None,
             tfl: None,
             m3: None,
         }
@@ -210,10 +218,81 @@ impl Session {
     pub fn set_tfl(&mut self, data: crate::net::DataChecksums) {
         self.game_kind = crate::net::GameKind::Tfl;
         self.tfl_data = data;
+        self.tfl_private_checksum = data[1];
+    }
+
+    pub fn set_tfl_external_plugins(&mut self, plugins: Vec<crate::net::TflExternalPlugin>) {
+        self.tfl_external_plugins = plugins.clone();
+        if let Some(tfl) = self.tfl.as_mut() {
+            tfl.external_plugins = plugins;
+        }
+    }
+
+    pub fn tfl_external_plugins(&self) -> &[crate::net::TflExternalPlugin] {
+        &self.tfl_external_plugins
+    }
+
+    pub fn tfl_data(&self) -> crate::net::DataChecksums {
+        self.tfl_data
+    }
+
+    pub(super) fn tfl_plugin_entries(&self) -> Vec<crate::net::Plugin> {
+        if self.tfl_external_plugins.is_empty() {
+            return Vec::new();
+        }
+        let mut entries = Vec::with_capacity(self.tfl_external_plugins.len() + 1);
+        entries.push(crate::net::Plugin {
+            checksum: self.tfl_private_checksum,
+            name: crate::net::TFL_NO_PLUGIN_LABEL.to_vec(),
+            url: Vec::new(),
+        });
+        for plugin in &self.tfl_external_plugins {
+            entries.push(crate::net::Plugin {
+                checksum: plugin.checksum,
+                name: mandrake_common::mac_roman::encode(&plugin.name),
+                url: Vec::new(),
+            });
+        }
+        entries
+    }
+
+    pub fn set_m3_net(&mut self, foundation_checksum: u32) {
+        self.game_kind = crate::net::GameKind::Myth3;
+        self.m3_foundation_checksum = Some(foundation_checksum);
+    }
+
+    pub fn set_m3_net_catalog(
+        &mut self,
+        foundation_checksum: u32,
+        net_mapsets: Vec<crate::catalog::Campaign>,
+        net_max_teams: Vec<crate::catalog::MaxTeams>,
+    ) {
+        self.set_m3_net(foundation_checksum);
+        self.catalog.net_mapsets = net_mapsets;
+        self.catalog.net_max_teams = net_max_teams;
     }
 
     pub fn game_kind(&self) -> crate::net::GameKind {
         self.game_kind
+    }
+
+    pub fn briefing_preload_game(&self) -> Option<GameStart> {
+        if self.tfl.is_some()
+            || self.m3.is_some()
+            || self.net_load.is_some()
+            || self.game.net.is_some()
+            || self.game.film.is_some()
+        {
+            return None;
+        }
+        let pregame = match &self.state {
+            State::Briefing(_) | State::Cutscene(_, AfterFilm::Load) => true,
+            State::Cutscene(_, AfterFilm::Show(inner)) => {
+                matches!(inner.as_ref(), State::Briefing(_))
+            }
+            _ => false,
+        };
+        pregame.then(|| self.solo_game_start()).flatten()
     }
 
     pub fn screen(&self) -> Screen<'_> {
@@ -256,6 +335,11 @@ impl Session {
 
     pub fn act(&mut self, action: Action) {
         if self.m3.is_some() {
+            if self.m3_networked(Some(&action)) {
+                self.myth2_act(action);
+                self.m3_after_network();
+                return;
+            }
             self.m3_act(action);
             self.save_progress_if_changed();
             return;
@@ -394,12 +478,21 @@ impl Session {
     fn playing_act(&mut self, action: Action) {
         match (&mut self.state, action) {
             (State::Playing(overlay @ None), Action::OpenPause) => {
-                let tfl_net = self
+                let no_net_pause = self
                     .game
                     .net
                     .as_ref()
-                    .is_some_and(|n| n.kind == crate::net::GameKind::Tfl);
+                    .is_some_and(|n| n.kind.commands().pause.is_none());
+                let has_forced_end = self
+                    .game
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| n.kind.commands().forced_end.is_some());
                 let owner = self.net.as_ref().is_some_and(net_flow::NetGame::owner);
+                let meta_died = self
+                    .metaserver
+                    .as_ref()
+                    .is_some_and(crate::metaserver::MetaserverSession::connection_lost_in_game);
                 *overlay = Some(OpenOverlay::Paused(Paused {
                     can_save: self.game.can_save_game()
                         || (self.game.net.is_some()
@@ -416,12 +509,12 @@ impl Session {
                     network: self.game.net.as_ref().map(|net| crate::screen::NetPause {
                         originator: net.host || owner,
                         rehost_items: (net.host || owner)
-                            && !tfl_net
+                            && has_forced_end
                             && !self.net.as_ref().is_some_and(net_flow::NetGame::game_over),
-                        can_rehost: !tfl_net,
+                        can_rehost: has_forced_end && !meta_died,
                     }),
                 }));
-                if !tfl_net {
+                if !no_net_pause {
                     self.requests.push(Request::SetPaused(true));
                 }
             }
@@ -461,7 +554,7 @@ impl Session {
                     .game
                     .net
                     .as_ref()
-                    .is_some_and(|n| n.kind == crate::net::GameKind::Tfl)
+                    .is_some_and(|n| n.kind.commands().pause.is_none())
                 {
                     self.requests.push(Request::SetPaused(false));
                 }
@@ -692,6 +785,11 @@ impl Session {
 
     pub fn game_event(&mut self, event: GameEvent) {
         if self.m3.is_some() {
+            if matches!(event, GameEvent::Net(_)) || self.m3_networked(None) {
+                self.myth2_game_event(event);
+                self.m3_after_network();
+                return;
+            }
             self.m3_event(event);
             self.save_progress_if_changed();
             return;
@@ -1557,28 +1655,34 @@ impl Session {
         self.load_level();
     }
 
+    fn solo_game_start(&self) -> Option<GameStart> {
+        let mesh = self.game.mesh?;
+        Some(GameStart {
+            start: self.game.start,
+            mesh,
+            difficulty: self.game.difficulty,
+            plugins: self.game.plugins.clone(),
+            veterans: self.veterans.clone(),
+            reset_rankings: self.reset_rankings,
+            film: self.game.film.clone(),
+            restore: self.game.restore,
+            net: self.game.net.clone(),
+        })
+    }
+
     fn load_level(&mut self) {
         if let Some(start) = self.net_load.take() {
             self.requests.push(Request::LoadGame(start));
             self.state = State::Loading(Loading::default());
             return;
         }
-        let Some(mesh) = self.game.mesh else {
+        let Some(start) = self.solo_game_start() else {
             tracing::error!("session: no level to load");
             self.state = State::MainMenu;
             return;
         };
-        self.requests.push(Request::LoadGame(GameStart {
-            start: self.game.start,
-            mesh,
-            difficulty: self.game.difficulty,
-            plugins: self.game.plugins.clone(),
-            veterans: self.veterans.clone(),
-            reset_rankings: std::mem::take(&mut self.reset_rankings),
-            film: self.game.film.clone(),
-            restore: self.game.restore,
-            net: self.game.net.clone(),
-        }));
+        self.reset_rankings = false;
+        self.requests.push(Request::LoadGame(start));
         self.state = State::Loading(Loading::default());
     }
 

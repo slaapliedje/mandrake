@@ -1,0 +1,1184 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use mandrake_client::metaserver::{
+    MetaserverConnection, MetaserverRecordingStream, RECORDING_HEADER_CHUNK_SIZE,
+    extract_inms_room_names, metaserver_game_player_teams_from_sim, metaserver_game_score_from_sim,
+    parse_inms_host, validate_http_url,
+};
+use mandrake_client::settings::{
+    load_metaserver_settings, parse_metaserver_settings, save_metaserver_settings,
+    with_metaserver_settings,
+};
+use mandrake_common::FourCC;
+use mandrake_net::endpoint::{Endpoint, HostMode, HostOptions};
+use mandrake_net::game_description::{GameDescription, GameParameters, PluginList, new_game_data};
+use mandrake_net::metaserver::client::{LoginConfig, MetaserverEvent, RoomTarget};
+use mandrake_net::metaserver::crypto::{
+    AuthType, CHALLENGE_SALT_LEN, DhKeyPair, SESSION_KEY_LEN, password_challenge_response,
+};
+use mandrake_net::metaserver::wire::{
+    ChatPacket, DEFAULT_LOGIN_PORT, FrameSplitter, GameAuxData, GameListEntry, GamePlayerTeams,
+    GameScorePacket, MetaserverGameBlob, MetaserverPacket, MetaserverPlayerData, PlayerAuxData,
+    PlayerListEntry, ROOM_TOKEN_LEN, RoomInfo, message_code, player_mode, verb,
+};
+use mandrake_net::player_data::{APPEARANCE_SIZE, Appearance, JoinRequest, PlayerData};
+use mandrake_net::transport::Connection;
+use mandrake_rec::writer::{NewGameData, SoloNewGame, sync_command};
+use mandrake_rec::{CommandPacket, CommandType, Recording};
+use mandrake_session::Text;
+use mandrake_session::metaserver::{MetaserverRequest, MetaserverSessionEvent, MetaserverSettings};
+use mandrake_sim::Simulation;
+use mandrake_sim::players::{Player, Team};
+use mandrake_sim::statistics::{PlayerRanking, TeamRanking};
+
+#[derive(Default)]
+struct LoopbackCaptured {
+    room_chats: Vec<ChatPacket>,
+    keepalives_received: usize,
+    games_added: Vec<MetaserverGameBlob>,
+    game_removed: bool,
+    reset_scoring: bool,
+    player_lists: Vec<(u32, Vec<u32>)>,
+    player_teams: Vec<GamePlayerTeams>,
+    started_games: Vec<u32>,
+    scores: Vec<GameScorePacket>,
+    recording_header: Vec<u8>,
+    recording_commands: Vec<u8>,
+    recording_final_tick: Option<u32>,
+    logged_out: bool,
+}
+
+struct LoopbackMetaserver {
+    login_addr: SocketAddr,
+    room_addr: SocketAddr,
+    captured: Arc<Mutex<LoopbackCaptured>>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl LoopbackMetaserver {
+    fn start(expected_user: &str, expected_password: &str, send_keepalive: bool) -> Self {
+        Self::start_with_checksum(expected_user, expected_password, send_keepalive, 0)
+    }
+
+    fn start_with_checksum(
+        expected_user: &str,
+        expected_password: &str,
+        send_keepalive: bool,
+        game_foundation_checksum: u32,
+    ) -> Self {
+        let login_listener = TcpListener::bind("127.0.0.1:0").expect("bind login");
+        let room_listener = TcpListener::bind("127.0.0.1:0").expect("bind room");
+        login_listener
+            .set_nonblocking(true)
+            .expect("login nonblocking");
+        room_listener
+            .set_nonblocking(true)
+            .expect("room nonblocking");
+        let login_addr = login_listener.local_addr().expect("login addr");
+        let room_addr = room_listener.local_addr().expect("room addr");
+        let captured = Arc::new(Mutex::new(LoopbackCaptured::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let token = [0x5au8; ROOM_TOKEN_LEN];
+
+        let login_stop = stop.clone();
+        let user = expected_user.as_bytes().to_vec();
+        let password = expected_password.as_bytes().to_vec();
+        let room_port = room_addr.port();
+        let login_thread = thread::spawn(move || {
+            while !login_stop.load(Ordering::Relaxed) {
+                match login_listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = handle_login_conn(stream, &user, &password, token, room_port);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let room_stop = stop.clone();
+        let room_captured = captured.clone();
+        let room_thread = thread::spawn(move || {
+            while !room_stop.load(Ordering::Relaxed) {
+                match room_listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = handle_room_conn(
+                            stream,
+                            token,
+                            room_port,
+                            send_keepalive,
+                            game_foundation_checksum,
+                            &room_stop,
+                            &room_captured,
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            login_addr,
+            room_addr,
+            captured,
+            stop,
+            threads: vec![login_thread, room_thread],
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for LoopbackMetaserver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn read_next_packet(
+    stream: &mut TcpStream,
+    splitter: &mut FrameSplitter,
+    timeout: Duration,
+) -> Option<MetaserverPacket> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Ok(Some(raw)) = splitter.next_frame() {
+            return MetaserverPacket::decode_raw(&raw).ok();
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => splitter.push(&buf[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn send_packet(
+    stream: &mut TcpStream,
+    pkt: &MetaserverPacket,
+    key: Option<&[u8; SESSION_KEY_LEN]>,
+) -> bool {
+    let Ok(frame) = pkt.encode(key) else {
+        return false;
+    };
+    stream.write_all(&frame).is_ok()
+}
+
+fn sample_rooms(room_port: u16) -> Vec<RoomInfo> {
+    vec![
+        RoomInfo {
+            room_id: 0,
+            player_count: 2,
+            host_ip: 0,
+            port: room_port,
+            game_count: 1,
+            room_type: 1,
+            room_flags: 3,
+            unused: [0; 4],
+        },
+        RoomInfo {
+            room_id: 1,
+            player_count: 0,
+            host_ip: 0,
+            port: room_port,
+            game_count: 0,
+            room_type: 0,
+            room_flags: 0,
+            unused: [0; 4],
+        },
+    ]
+}
+
+fn handle_login_conn(
+    mut stream: TcpStream,
+    expected_user: &[u8],
+    expected_password: &[u8],
+    token: [u8; ROOM_TOKEN_LEN],
+    room_port: u16,
+) -> Option<()> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut splitter = FrameSplitter::new();
+
+    let dh = DhKeyPair::generate();
+    let MetaserverPacket::SessionKey(client_pub) =
+        read_next_packet(&mut stream, &mut splitter, Duration::from_secs(3))?
+    else {
+        return None;
+    };
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::SessionKey(dh.public_key),
+        None,
+    );
+    let key = dh.derive_session_key(&client_pub);
+    splitter.set_session_key(Some(key));
+
+    let MetaserverPacket::Login(login) =
+        read_next_packet(&mut stream, &mut splitter, Duration::from_secs(3))?
+    else {
+        return None;
+    };
+    let is_guest = login.user_id == -1;
+    if !is_guest {
+        let salt = [0x33u8; CHALLENGE_SALT_LEN];
+        send_packet(
+            &mut stream,
+            &MetaserverPacket::PasswordChallenge {
+                auth_type: AuthType::Md5 as u16,
+                salt,
+            },
+            Some(&key),
+        );
+        let MetaserverPacket::PasswordResponse(resp) =
+            read_next_packet(&mut stream, &mut splitter, Duration::from_secs(3))?
+        else {
+            return None;
+        };
+        let want = password_challenge_response(expected_password, &salt, AuthType::Md5);
+        let login_end = login
+            .login_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(login.login_name.len());
+        if &login.login_name[..login_end] != expected_user || resp != want {
+            send_packet(
+                &mut stream,
+                &MetaserverPacket::Message {
+                    code: message_code::BAD_PASSWORD,
+                    text: b"Invalid login or password.".to_vec(),
+                },
+                Some(&key),
+            );
+            return Some(());
+        }
+    }
+
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::VersionCheckRequest,
+        Some(&key),
+    );
+    let MetaserverPacket::VersionControl { .. } =
+        read_next_packet(&mut stream, &mut splitter, Duration::from_secs(3))?
+    else {
+        return None;
+    };
+
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::LoginSuccessful {
+            user_id: if is_guest { 9001 } else { 101 },
+            order_id: 7,
+            unused: 0,
+            token,
+        },
+        Some(&key),
+    );
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::RoomList(sample_rooms(room_port)),
+        Some(&key),
+    );
+    Some(())
+}
+
+fn handle_room_conn(
+    mut stream: TcpStream,
+    expected_token: [u8; ROOM_TOKEN_LEN],
+    room_port: u16,
+    send_keepalive: bool,
+    game_foundation_checksum: u32,
+    stop: &AtomicBool,
+    captured: &Arc<Mutex<LoopbackCaptured>>,
+) -> Option<()> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut splitter = FrameSplitter::new();
+
+    let dh = DhKeyPair::generate();
+    let MetaserverPacket::SessionKey(client_pub) =
+        read_next_packet(&mut stream, &mut splitter, Duration::from_secs(3))?
+    else {
+        return None;
+    };
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::SessionKey(dh.public_key),
+        None,
+    );
+    let key = dh.derive_session_key(&client_pub);
+    splitter.set_session_key(Some(key));
+
+    let MetaserverPacket::RoomLogin { token, .. } =
+        read_next_packet(&mut stream, &mut splitter, Duration::from_secs(3))?
+    else {
+        return None;
+    };
+    if token != expected_token {
+        return None;
+    }
+
+    let MetaserverPacket::SetPlayerData(raw_pd) =
+        read_next_packet(&mut stream, &mut splitter, Duration::from_secs(3))?
+    else {
+        return None;
+    };
+
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::RoomLoginSuccessful {
+            user_id: 101,
+            unused: 0,
+            max_players_per_room: 64,
+            extra: Vec::new(),
+        },
+        Some(&key),
+    );
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::Message {
+            code: message_code::ROOM_LOGIN_OK,
+            text: Vec::new(),
+        },
+        Some(&key),
+    );
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::MessageOfTheDay(b"Welcome to the local test metaserver!".to_vec()),
+        Some(&key),
+    );
+
+    let mut peer_pd =
+        MetaserverPlayerData::from_appearance(&Appearance::read(&[0u8; APPEARANCE_SIZE]), false);
+    peer_pd.name = b"Alric".to_vec();
+    peer_pd.team_name = b"Legion".to_vec();
+    peer_pd.caste_index = 9;
+    let peer_raw = peer_pd.to_bytes();
+
+    let players = vec![
+        PlayerListEntry {
+            aux: PlayerAuxData {
+                verb: verb::ADD,
+                flags: 0,
+                ranking: 1500,
+                player_id: 101,
+                room_id: 0,
+                caste_icon: 6,
+                player_data_length: raw_pd.len() as u16,
+                order_id: 7,
+                unused: 0,
+            },
+            raw_data: raw_pd,
+        },
+        PlayerListEntry {
+            aux: PlayerAuxData {
+                verb: verb::ADD,
+                flags: 0,
+                ranking: 1750,
+                player_id: 202,
+                room_id: 0,
+                caste_icon: 9,
+                player_data_length: peer_raw.len() as u16,
+                order_id: 7,
+                unused: 0,
+            },
+            raw_data: peer_raw,
+        },
+    ];
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::PlayerList(players),
+        Some(&key),
+    );
+
+    let sample_desc = sample_game_description(b"Gimble in the Wabe", game_foundation_checksum);
+    let sample_blob = MetaserverGameBlob::from_game_description(&sample_desc, 0);
+    let sample_raw = sample_blob.to_bytes();
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::GameList(vec![GameListEntry {
+            aux: GameAuxData {
+                game_id: 42,
+                host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+                port: 3453,
+                verb: verb::ADD as u8,
+                scoring: 1,
+                game_data_length: sample_raw.len() as u16,
+                seconds_remaining: 900,
+                ..GameAuxData::default()
+            },
+            raw_data: sample_raw,
+        }]),
+        Some(&key),
+    );
+    send_packet(
+        &mut stream,
+        &MetaserverPacket::RoomList(sample_rooms(room_port)),
+        Some(&key),
+    );
+
+    if send_keepalive {
+        send_packet(&mut stream, &MetaserverPacket::Keepalive, Some(&key));
+    }
+
+    let mut buf = [0u8; 4096];
+    let mut next_game_id = 500u32;
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => splitter.push(&buf[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+        while let Ok(Some(raw)) = splitter.next_frame() {
+            let Ok(pkt) = MetaserverPacket::decode_raw(&raw) else {
+                continue;
+            };
+            match pkt {
+                MetaserverPacket::Keepalive => {
+                    captured.lock().unwrap().keepalives_received += 1;
+                }
+                MetaserverPacket::RoomBroadcast(bytes) => {
+                    if let Ok(mut chat) = ChatPacket::read(&bytes) {
+                        chat.sender_id = 101;
+                        captured.lock().unwrap().room_chats.push(chat.clone());
+                        send_packet(
+                            &mut stream,
+                            &MetaserverPacket::RoomBroadcast(chat.to_bytes()),
+                            Some(&key),
+                        );
+                    }
+                }
+                MetaserverPacket::GameData {
+                    port, game_data, ..
+                } => {
+                    if let Ok(blob) = MetaserverGameBlob::read(&game_data) {
+                        captured.lock().unwrap().games_added.push(blob);
+                    }
+                    let gid = next_game_id;
+                    next_game_id += 1;
+                    send_packet(
+                        &mut stream,
+                        &MetaserverPacket::GameList(vec![GameListEntry {
+                            aux: GameAuxData {
+                                game_id: gid,
+                                host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+                                port,
+                                verb: verb::ADD as u8,
+                                scoring: 1,
+                                game_data_length: game_data.len() as u16,
+                                seconds_remaining: 900,
+                                ..GameAuxData::default()
+                            },
+                            raw_data: game_data,
+                        }]),
+                        Some(&key),
+                    );
+                }
+                MetaserverPacket::RemoveGame => {
+                    captured.lock().unwrap().game_removed = true;
+                }
+                MetaserverPacket::ResetGame => {
+                    captured.lock().unwrap().reset_scoring = true;
+                }
+                MetaserverPacket::GamePlayerList {
+                    game_id,
+                    player_ids,
+                } => {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .player_lists
+                        .push((game_id, player_ids));
+                }
+                MetaserverPacket::GamePlayerTeams(teams) => {
+                    captured.lock().unwrap().player_teams.push(teams);
+                }
+                MetaserverPacket::StartGame { game_id, .. } => {
+                    captured.lock().unwrap().started_games.push(game_id);
+                }
+                MetaserverPacket::GameScore(score) => {
+                    captured.lock().unwrap().scores.push(*score);
+                }
+                MetaserverPacket::RecordingStreamHeader(chunk) => {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .recording_header
+                        .extend_from_slice(&chunk);
+                }
+                MetaserverPacket::RecordingStreamCommand(chunk) => {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .recording_commands
+                        .extend_from_slice(&chunk);
+                }
+                MetaserverPacket::RecordingStreamEnd { final_tick } => {
+                    captured.lock().unwrap().recording_final_tick = Some(final_tick);
+                }
+                MetaserverPacket::Logout => {
+                    captured.lock().unwrap().logged_out = true;
+                    return Some(());
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(())
+}
+
+fn sample_game_description(name: &[u8], foundation_checksum: u32) -> GameDescription {
+    GameDescription {
+        parameters: GameParameters {
+            mode: 1,
+            game_type: 2,
+            options: 0,
+            time_limit: 15 * 1800,
+            mesh: *b"85gi",
+            difficulty: 2,
+            max_players: 8,
+            seed_low: 1,
+            field_16: 0,
+            seed: 0x1234_5678,
+            planning_time: 0,
+            flags: 0,
+            build: mandrake_net::player_data::BUILD_NUMBER,
+            version: u32::from(mandrake_net::player_data::GAMEPLAY_VERSION),
+            field_28: 0,
+            plugin_count: 0,
+        },
+        plugins: PluginList::default(),
+        foundation_checksum,
+        field_230: 0,
+        flags: 0,
+        player_count: 1,
+        game_name: name.to_vec(),
+        map_name: b"Gimble in the Wabe".to_vec(),
+    }
+}
+
+fn wait_for_event<F>(
+    conn: &mut MetaserverConnection,
+    timeout: Duration,
+    mut pred: F,
+) -> Vec<MetaserverSessionEvent>
+where
+    F: FnMut(&MetaserverSessionEvent) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut all = Vec::new();
+    while Instant::now() < deadline {
+        for ev in conn.poll() {
+            let matched = pred(&ev);
+            all.push(ev);
+            if matched {
+                return all;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for metaserver event; saw: {all:?}");
+}
+
+#[test]
+fn metaserver_settings_toml_round_trip_and_cli_override() {
+    let mut ms = MetaserverSettings {
+        plugin: "GateofStormsNet".to_owned(),
+        login: Text(b"Soul\xd5blighter".to_vec()),
+        encoded_password: Vec::new(),
+        save_password: true,
+        update_appearance: true,
+        last_room: Some(3),
+        host_override: Some("127.0.0.1:7777".to_owned()),
+        use_metaserver: true,
+    };
+    ms.set_password_plaintext(b"s3cr3t!");
+
+    let base = "# user comment\n[display]\nui_zoom = 150\n\n[net]\nname = \"Alric\"\n";
+    let written = with_metaserver_settings(base, &ms).expect("write [net.metaserver]");
+    assert!(written.contains("# user comment\n"));
+    assert!(written.contains("ui_zoom = 150\n"));
+    assert!(written.contains("name = \"Alric\"\n"));
+    assert!(
+        !written.contains("s3cr3t!"),
+        "plaintext password must never appear in mandrake.toml"
+    );
+
+    let parsed = parse_metaserver_settings(&written).expect("parse [net.metaserver]");
+    assert_eq!(parsed.plugin, "GateofStormsNet");
+    assert_eq!(parsed.login.0, b"Soul\xd5blighter");
+    assert!(parsed.save_password);
+    assert_eq!(parsed.password_plaintext(), b"s3cr3t!");
+    assert!(parsed.update_appearance);
+    assert_eq!(parsed.last_room, Some(3));
+    assert_eq!(parsed.host_override.as_deref(), Some("127.0.0.1:7777"));
+
+    let mut cleared = parsed.clone();
+    cleared.save_password = false;
+    cleared.clear_password();
+    cleared.last_room = None;
+    cleared.host_override = None;
+    let dir = std::env::temp_dir().join(format!("m2-ms-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("mandrake.toml");
+    save_metaserver_settings(&path, &cleared).expect("save file");
+    let reloaded = load_metaserver_settings(&path).expect("load file");
+    assert!(!reloaded.save_password);
+    assert!(reloaded.encoded_password.is_empty());
+    assert_eq!(reloaded.last_room, None);
+    assert_eq!(reloaded.host_override, None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let args = mandrake_client::parse_command_line(vec![
+        "mandrake".into(),
+        "--headless".into(),
+        "--metaserver-host".into(),
+        "127.0.0.1:6400".into(),
+    ])
+    .expect("parse --metaserver-host");
+    assert!(format!("{args:?}").contains("127.0.0.1:6400"));
+}
+
+#[test]
+fn inms_host_parser_room_names_and_url_safety() {
+    let mut lines = vec![Vec::new(); 43];
+    lines[11] = b"metaserver.example.org".to_vec();
+    lines[39] = b"Newbie Room".to_vec();
+    lines[40] = b"Ranked Arena".to_vec();
+    lines[42] = b"Tourney Hall".to_vec();
+
+    assert_eq!(
+        parse_inms_host(&lines),
+        Some(("metaserver.example.org".to_owned(), DEFAULT_LOGIN_PORT))
+    );
+    lines[11] = b"127.0.0.1:7123".to_vec();
+    assert_eq!(
+        parse_inms_host(&lines),
+        Some(("127.0.0.1".to_owned(), 7123))
+    );
+    lines[11] = b"   ".to_vec();
+    assert_eq!(parse_inms_host(&lines), None);
+
+    let rooms = extract_inms_room_names(&lines);
+    assert_eq!(
+        rooms.get(&0).map(|t| t.0.as_slice()),
+        Some(&b"Newbie Room"[..])
+    );
+    assert_eq!(
+        rooms.get(&1).map(|t| t.0.as_slice()),
+        Some(&b"Ranked Arena"[..])
+    );
+    assert_eq!(
+        rooms.get(&3).map(|t| t.0.as_slice()),
+        Some(&b"Tourney Hall"[..])
+    );
+    assert!(!rooms.contains_key(&2));
+
+    assert_eq!(
+        validate_http_url(&Text(b"https://example.org/profile".to_vec())).as_deref(),
+        Ok("https://example.org/profile")
+    );
+    assert_eq!(
+        validate_http_url(&Text(b"http://127.0.0.1/status".to_vec())).as_deref(),
+        Ok("http://127.0.0.1/status")
+    );
+    assert!(validate_http_url(&Text(b"file:///etc/passwd".to_vec())).is_err());
+    assert!(validate_http_url(&Text(b"not-a-url".to_vec())).is_err());
+}
+
+#[test]
+fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
+    let server = LoopbackMetaserver::start("Connacht", "balor123", true);
+    let mut conn = MetaserverConnection::new();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_counter = wake_count.clone();
+    conn.set_waker(Some(Arc::new(move || {
+        wake_counter.fetch_add(1, Ordering::Relaxed);
+    })));
+
+    let mut pd =
+        MetaserverPlayerData::from_appearance(&Appearance::read(&[0u8; APPEARANCE_SIZE]), false);
+    pd.name = b"Connacht".to_vec();
+    let login_cfg = LoginConfig {
+        login_host: "127.0.0.1".to_owned(),
+        login_port: server.login_addr.port(),
+        login: b"Connacht".to_vec(),
+        password: b"balor123".to_vec(),
+        guest: false,
+        update_appearance: false,
+        player_data: pd,
+        language: 0,
+    };
+
+    assert!(
+        conn.send_request(MetaserverRequest::ConnectLogin {
+            host: "127.0.0.1".to_owned(),
+            port: server.login_addr.port(),
+            config: login_cfg,
+        })
+        .is_none()
+    );
+
+    let login_events = wait_for_event(&mut conn, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            MetaserverSessionEvent::Wire(MetaserverEvent::RoomList(_))
+        )
+    });
+    assert!(login_events.iter().any(|ev| matches!(
+        ev,
+        MetaserverSessionEvent::Wire(MetaserverEvent::LoggedIn {
+            user_id: 101,
+            order_id: 7
+        })
+    )));
+    assert!(wake_count.load(Ordering::Relaxed) > 0);
+
+    thread::sleep(Duration::from_millis(50));
+    let spurious: Vec<_> = conn
+        .poll()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                MetaserverSessionEvent::Wire(MetaserverEvent::Disconnected)
+            )
+        })
+        .collect();
+    assert!(
+        spurious.is_empty(),
+        "login EOF must not disconnect before ConnectRoom"
+    );
+
+    let target = RoomTarget {
+        room_id: 0,
+        host: "127.0.0.1".to_owned(),
+        port: server.room_addr.port(),
+        room_type: 1,
+        room_flags: 3,
+    };
+    conn.send_request(MetaserverRequest::ConnectRoom(target));
+
+    let room_events = wait_for_event(&mut conn, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            MetaserverSessionEvent::Wire(MetaserverEvent::GameList(_))
+        )
+    });
+    assert!(room_events.iter().any(|ev| matches!(
+        ev,
+        MetaserverSessionEvent::Wire(MetaserverEvent::RoomEntered {
+            room_id: 0,
+            user_id: 101,
+            ..
+        })
+    )));
+    assert!(room_events.iter().any(|ev| matches!(
+        ev,
+        MetaserverSessionEvent::Wire(MetaserverEvent::PlayerList(players)) if players.len() == 2
+    )));
+
+    let chat = ChatPacket {
+        packet_type: 0,
+        flags: 0,
+        unused: 0,
+        color: [0xffff, 0xffff, 0xffff, 0],
+        sender_id: 101,
+        target_id: 0,
+        sender_name: b"Connacht".to_vec(),
+        message: b"Ready for Gimble!".to_vec(),
+    };
+    conn.send_request(MetaserverRequest::SendRoomChat(chat));
+    let chat_events = wait_for_event(&mut conn, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            MetaserverSessionEvent::Wire(MetaserverEvent::RoomChat(_))
+        )
+    });
+    assert!(chat_events.iter().any(|ev| matches!(
+        ev,
+        MetaserverSessionEvent::Wire(MetaserverEvent::RoomChat(c)) if c.message == b"Ready for Gimble!"
+    )));
+
+    let desc = sample_game_description(b"Test Match", 0x144a_14d3);
+    let blob = MetaserverGameBlob::from_game_description(&desc, 0);
+    conn.send_request(MetaserverRequest::SyncGameAdd {
+        port: 3453,
+        order_index: 0,
+        blob: Box::new(blob),
+    });
+    let host_events = wait_for_event(&mut conn, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            MetaserverSessionEvent::Wire(MetaserverEvent::GameList(list))
+                if list.iter().any(|g| g.aux.game_id == 500)
+        )
+    });
+    assert!(!host_events.is_empty());
+
+    conn.send_request(MetaserverRequest::SetPlayerMode(player_mode::DEAF));
+    conn.send_request(MetaserverRequest::ResetScoring);
+    conn.send_request(MetaserverRequest::SendGamePlayerList {
+        game_id: 500,
+        player_ids: vec![101, 202],
+    });
+    conn.send_request(MetaserverRequest::SendStartGame { game_id: 500 });
+
+    let mut sim = Simulation::new(0x1234);
+    sim.current_tick = 1800;
+    sim.engine.game_type = 2;
+    sim.engine.players.players = vec![
+        Player {
+            flags: 1,
+            field_09: 0,
+            team: 0,
+            field_0b: 0,
+            id: 0,
+        },
+        Player {
+            flags: 1 | 4,
+            field_09: 0,
+            team: 1,
+            field_0b: 1,
+            id: 1,
+        },
+        Player {
+            flags: 0,
+            field_09: 1,
+            team: 2,
+            field_0b: 2,
+            id: -1,
+        },
+    ];
+    sim.engine.players.teams = vec![
+        Team {
+            flags: 0,
+            players: 1,
+            player: 0,
+        },
+        Team {
+            flags: 1,
+            players: 1,
+            player: 1,
+        },
+    ];
+    sim.engine.statistics.team_rankings = vec![
+        TeamRanking {
+            team: 0,
+            rank: 0,
+            score: 12,
+            ..Default::default()
+        },
+        TeamRanking {
+            team: 1,
+            rank: 1,
+            score: 4,
+            ..Default::default()
+        },
+    ];
+    sim.engine.statistics.player_rankings = vec![
+        PlayerRanking {
+            player: 0,
+            parent: -1,
+            kills: 15,
+            losses: 3,
+            damage_dealt: 4200,
+            damage_taken: 1100,
+            ..Default::default()
+        },
+        PlayerRanking {
+            player: 1,
+            parent: -1,
+            kills: 3,
+            losses: 15,
+            damage_dealt: 1100,
+            damage_taken: 4200,
+            ..Default::default()
+        },
+    ];
+
+    let mut p0 = PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    p0.net_id = 0;
+    p0.metaserver = 1;
+    p0.metaserver_id = 101;
+    let mut p1 = PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    p1.net_id = 1;
+    p1.metaserver = 1;
+    p1.metaserver_id = 202;
+    let ngd = new_game_data(&desc, &[p0, p1], 0).expect("new_game_data");
+
+    let teams_pkt = metaserver_game_player_teams_from_sim(500, &sim, Some(&ngd));
+    assert_eq!(teams_pkt.teams.len(), 2);
+    assert_eq!(teams_pkt.teams[0].player_id, 101);
+    assert_eq!(teams_pkt.teams[0].team_index, 0);
+    assert_eq!(teams_pkt.teams[1].player_id, 202);
+    assert_eq!(teams_pkt.teams[1].team_index, 1);
+
+    let score_pkt = metaserver_game_score_from_sim(500, &sim, Some(&ngd), 101);
+    assert_eq!(score_pkt.game_id, 500);
+    assert_eq!(score_pkt.game_type, 2);
+    assert_eq!(score_pkt.elapsed_time, 1800);
+    assert_eq!(score_pkt.time_limit, 15 * 1800);
+    assert_eq!(score_pkt.host_player_id, 101);
+    assert_eq!(score_pkt.team_count, 2);
+    assert_eq!(score_pkt.teams[0].place, 0);
+    assert_eq!(score_pkt.teams[0].place_tie, 0);
+    assert_eq!(score_pkt.teams[0].eliminated, 0);
+    assert_eq!(score_pkt.teams[0].team_score, 12);
+    assert_eq!(score_pkt.teams[1].place, 1);
+    assert_eq!(score_pkt.teams[1].eliminated, 1);
+    assert_eq!(score_pkt.player_count, 2);
+    assert_eq!(score_pkt.players[0].metaserver_id, 101);
+    assert_eq!(score_pkt.players[0].dropped, 0);
+    assert_eq!(score_pkt.players[0].units_killed, 15);
+    assert_eq!(score_pkt.players[1].metaserver_id, 202);
+    assert_eq!(score_pkt.players[1].dropped, 1);
+    assert_eq!(score_pkt.players[1].units_lost, 15);
+
+    conn.send_request(MetaserverRequest::SendGamePlayerTeams(teams_pkt));
+    conn.send_request(MetaserverRequest::SetRecordingStream(true));
+
+    let mut streamer = MetaserverRecordingStream::new();
+    streamer.set_active(true);
+    let rec_game = NewGameData::solo(&SoloNewGame {
+        mesh: FourCC(*b"85gi"),
+        difficulty: 2,
+        seed: 0x1234,
+        options: 0,
+        plugins: Vec::new(),
+    });
+    let header_chunks = streamer.build_header_chunks(&rec_game, &[], b"Streamed Match");
+    assert!(!header_chunks.is_empty());
+    assert!(
+        header_chunks
+            .iter()
+            .all(|c| c.len() <= RECORDING_HEADER_CHUNK_SIZE)
+    );
+    for chunk in header_chunks {
+        conn.send_request(MetaserverRequest::SendRecordingHeader(chunk));
+    }
+
+    let commands = vec![
+        CommandPacket {
+            tick: 120,
+            player_index: 0,
+            command_type: CommandType::Sync,
+            payload: sync_command(0x1111, 120),
+            raw_payload: Vec::new(),
+        },
+        CommandPacket {
+            tick: 240,
+            player_index: 0,
+            command_type: CommandType::Sync,
+            payload: sync_command(0x2222, 240),
+            raw_payload: Vec::new(),
+        },
+    ];
+    let (cmd_chunks, end_tick) = streamer.finish(&commands, 300);
+    assert_eq!(end_tick, Some(300));
+    for chunk in cmd_chunks {
+        conn.send_request(MetaserverRequest::SendRecordingCommand(chunk));
+    }
+    conn.send_request(MetaserverRequest::SendRecordingEnd { final_tick: 300 });
+    conn.send_request(MetaserverRequest::SendGameScore(Box::new(score_pkt)));
+    conn.send_request(MetaserverRequest::SyncGameRemove);
+    conn.send_request(MetaserverRequest::Disconnect);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let cap = server.captured.lock().unwrap();
+        if cap.logged_out && cap.recording_final_tick == Some(300) && !cap.scores.is_empty() {
+            break;
+        }
+        drop(cap);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let cap = server.captured.lock().unwrap();
+    assert!(cap.logged_out);
+    assert!(
+        cap.keepalives_received >= 1,
+        "worker must echo server keepalives"
+    );
+    assert!(cap.reset_scoring);
+    assert!(cap.game_removed);
+    assert_eq!(cap.player_lists, vec![(500, vec![101, 202])]);
+    assert_eq!(cap.started_games, vec![500]);
+    assert_eq!(cap.player_teams.len(), 1);
+    assert_eq!(cap.scores.len(), 1);
+    assert_eq!(cap.recording_final_tick, Some(300));
+
+    let mut assembled = Vec::new();
+    assembled.extend_from_slice(&cap.recording_header);
+    assembled.extend_from_slice(&cap.recording_commands);
+    let data_offset = mandrake_rec::header::data_offset(&assembled);
+    assembled[data_offset + 8..data_offset + 12].copy_from_slice(&300u32.to_be_bytes());
+    let parsed = Recording::from_bytes(&assembled).expect("streamed .m2rec parses cleanly");
+    assert_eq!(parsed.header.end_tick, 300);
+    assert_eq!(parsed.header.mesh_tag_id, FourCC(*b"85gi"));
+    assert_eq!(parsed.total_command_count(), 2);
+    drop(cap);
+
+    server.shutdown();
+}
+
+#[test]
+fn metaserver_game_transport_no_greeting_and_reverse_connect() {
+    let foundation = 0x144a_14d3;
+    let desc = sample_game_description(b"Meta Direct", foundation);
+    let mut host_pd =
+        PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    host_pd.metaserver = 1;
+    host_pd.metaserver_id = 101;
+    let mut host = Endpoint::host_at_with_mode(
+        "127.0.0.1:0".parse().unwrap(),
+        HostOptions {
+            player: JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: host_pd,
+            },
+            password: Vec::new(),
+            description: desc,
+        },
+        HostMode::METASERVER,
+        0,
+    )
+    .expect("host metaserver endpoint");
+    let host_addr = host.listen_addr().expect("listen addr");
+
+    let mut joiner_pd =
+        PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    joiner_pd.metaserver = 1;
+    joiner_pd.metaserver_id = 202;
+    let mut joiner = Endpoint::join_metaserver(
+        host_addr,
+        JoinRequest {
+            name: b"Joiner".to_vec(),
+            password: Vec::new(),
+            player: joiner_pd,
+        },
+        None,
+        0,
+    )
+    .expect("join metaserver endpoint");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut joined = false;
+    while Instant::now() < deadline && !joined {
+        let _ = host.poll(10);
+        for ev in joiner.poll(10) {
+            if matches!(ev, mandrake_net::endpoint::Event::Joined { .. }) {
+                joined = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        joined,
+        "metaserver joiner must join host without UDP greeting"
+    );
+
+    let zero_cs_desc = sample_game_description(b"Real 1.8.5 Host", 0);
+    let mut host0_pd =
+        PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    host0_pd.metaserver = 1;
+    host0_pd.metaserver_id = 303;
+    let mut host0 = Endpoint::host_at_with_mode(
+        "127.0.0.1:0".parse().unwrap(),
+        HostOptions {
+            player: JoinRequest {
+                name: b"Host0".to_vec(),
+                password: Vec::new(),
+                player: host0_pd,
+            },
+            password: Vec::new(),
+            description: zero_cs_desc,
+        },
+        HostMode::METASERVER,
+        0,
+    )
+    .expect("host zero-checksum metaserver endpoint");
+    let host0_addr = host0.listen_addr().expect("host0 listen addr");
+    let mut joiner0_pd =
+        PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    joiner0_pd.metaserver = 1;
+    joiner0_pd.metaserver_id = 404;
+    let mut joiner0 = Endpoint::join_metaserver(
+        host0_addr,
+        JoinRequest {
+            name: b"Joiner0".to_vec(),
+            password: Vec::new(),
+            player: joiner0_pd,
+        },
+        None,
+        0,
+    )
+    .expect("join zero-checksum metaserver endpoint");
+    let deadline0 = Instant::now() + Duration::from_secs(3);
+    let mut saw_desc0 = false;
+    while Instant::now() < deadline0 && !saw_desc0 {
+        let _ = host0.poll(10);
+        for ev in joiner0.poll(10) {
+            if matches!(ev, mandrake_net::endpoint::Event::Description(_)) {
+                saw_desc0 = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        saw_desc0,
+        "metaserver TCP join must accept host GameDescription with foundation_checksum == 0"
+    );
+    joiner0.leave();
+    host0.leave();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let accept_thread = thread::spawn(move || proxy_listener.accept().expect("accept outbound"));
+    let outbound = Connection::connect_outbound_host_peer(proxy_addr, Duration::from_secs(2))
+        .expect("outbound host peer");
+    let peer_id = host
+        .accept_outbound_peer(outbound)
+        .expect("host accepts outbound peer");
+    assert!(peer_id > 0);
+    let (_peer_stream, _) = accept_thread.join().unwrap();
+
+    joiner.leave();
+    host.leave();
+}

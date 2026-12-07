@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Cursor;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, MemoryVfs};
 use mandrake_rec::Recording;
 use mandrake_rec::command::CommandPayload;
 use mandrake_sim::engine_rng::{DRAW_LOG, GameParameters};
@@ -10,6 +12,7 @@ use mandrake_sim::players::GameSetup;
 use mandrake_sim::{MapSource, Simulation};
 use mandrake_tag::tag_files::{TagFileHead, order_engine_tag_files};
 use mandrake_tag::{MeshTag, TagArchive};
+use mandrake_tfl_sim::{Stop as TflStop, TflSim};
 
 pub const DRAWS_TO: u32 = 60000;
 const SNAPSHOT_EVERY: u32 = 512;
@@ -112,43 +115,11 @@ pub struct ReplayReport {
 
 impl ReplayReport {
     pub fn tick_stats(&self) -> (f64, f64, f64, f64, f64, usize) {
-        let mut v = self.tick_ms.clone();
-        if v.is_empty() {
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0);
-        }
-        let total: f64 = v.iter().sum();
-        let slowest = self
-            .tick_ms
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(i, _)| i);
-        v.sort_by(f64::total_cmp);
-        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-        (
-            total / v.len() as f64,
-            q(0.5),
-            q(0.99),
-            v[v.len() - 1],
-            total,
-            slowest,
-        )
+        tick_stats_of(&self.tick_ms)
     }
 
     pub fn heaviest_window(&self, window: usize) -> (f64, usize) {
-        if self.tick_ms.len() < window || window == 0 {
-            return (0.0, 0);
-        }
-        let mut sum: f64 = self.tick_ms[..window].iter().sum();
-        let (mut best, mut at) = (sum, 0);
-        for i in window..self.tick_ms.len() {
-            sum += self.tick_ms[i] - self.tick_ms[i - window];
-            if sum > best {
-                best = sum;
-                at = i + 1 - window;
-            }
-        }
-        (best / window as f64, at)
+        heaviest_window_of(&self.tick_ms, window)
     }
 
     pub fn summary(&self) -> String {
@@ -402,6 +373,235 @@ impl Sha256 {
     }
 }
 
+fn tick_stats_of(tick_ms: &[f64]) -> (f64, f64, f64, f64, f64, usize) {
+    let mut v = tick_ms.to_vec();
+    if v.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0);
+    }
+    let total: f64 = v.iter().sum();
+    let slowest = tick_ms
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| i);
+    v.sort_by(f64::total_cmp);
+    let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    (
+        total / v.len() as f64,
+        q(0.5),
+        q(0.99),
+        v[v.len() - 1],
+        total,
+        slowest,
+    )
+}
+
+fn heaviest_window_of(tick_ms: &[f64], window: usize) -> (f64, usize) {
+    if tick_ms.len() < window || window == 0 {
+        return (0.0, 0);
+    }
+    let mut sum: f64 = tick_ms[..window].iter().sum();
+    let (mut best, mut at) = (sum, 0);
+    for i in window..tick_ms.len() {
+        sum += tick_ms[i] - tick_ms[i - window];
+        if sum > best {
+            best = sum;
+            at = i + 1 - window;
+        }
+    }
+    (best / window as f64, at)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TflReplayReport {
+    pub setup: String,
+    pub ticks: u32,
+    pub end_tick: u32,
+    pub draws: u64,
+    pub draws_hash: String,
+    pub state_hash: String,
+    pub stop_site: String,
+    pub stop: String,
+    pub map_load_ms: f64,
+    pub tick_ms: Vec<f64>,
+}
+
+impl TflReplayReport {
+    pub fn tick_stats(&self) -> (f64, f64, f64, f64, f64, usize) {
+        tick_stats_of(&self.tick_ms)
+    }
+
+    pub fn heaviest_window(&self, window: usize) -> (f64, usize) {
+        heaviest_window_of(&self.tick_ms, window)
+    }
+
+    pub fn summary(&self) -> String {
+        let (mean, p50, p99, max, total, slowest) = self.tick_stats();
+        let (heavy, heavy_at) = self.heaviest_window(512);
+        format!(
+            "setup={} ticks={} end_tick={} draws={} draws_hash={} state_hash={} stop_site={} \
+             map_load_ms={:.1} tick_mean_ms={mean:.4} tick_p50_ms={p50:.4} tick_p99_ms={p99:.4} \
+             tick_max_ms={max:.3} slowest_tick={slowest} heaviest512_mean_ms={heavy:.4} \
+             heaviest512_from={heavy_at} ticks_total_ms={total:.0} stop=\"{}\"",
+            self.setup,
+            self.ticks,
+            self.end_tick,
+            self.draws,
+            self.draws_hash,
+            self.state_hash,
+            self.stop_site,
+            self.map_load_ms,
+            self.stop,
+        )
+    }
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 = (self.0 ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn i32(&mut self, v: i32) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn i16(&mut self, v: i16) {
+        self.bytes(&v.to_le_bytes());
+    }
+}
+
+fn tfl_draws_hash(sim: &TflSim) -> u64 {
+    let mut h = Fnv64::new();
+    for d in &sim.rng.log {
+        h.u32(d.site);
+        h.u32(d.state);
+    }
+    h.0
+}
+
+fn tfl_state_hash(sim: &TflSim) -> u64 {
+    let mut h = Fnv64::new();
+    h.u32(sim.tick);
+    h.u32(sim.rng.state());
+    h.i16(sim.winning_team);
+    h.u32(sim.monsters.len() as u32);
+    for m in &sim.monsters {
+        h.i16(m.identifier);
+        h.bytes(&m.definition.0);
+        h.u32(m.object as u32);
+        h.i16(m.team);
+        h.u32(m.flags);
+        h.bytes(&[m.action, m.substate]);
+        h.bytes(&m.facing.to_le_bytes());
+    }
+    h.u32(sim.objects.len() as u32);
+    for o in &sim.objects {
+        h.i32(o.x);
+        h.i32(o.y);
+        h.i32(o.z);
+        h.u32(o.flags);
+        h.bytes(&o.facing.to_le_bytes());
+        h.i16(o.sequence);
+    }
+    h.0
+}
+
+fn set_up_tfl(dir: &Path, film: &[u8]) -> Result<(TflSim, Option<TflStop>, &'static str), TflStop> {
+    match TflSim::new_recording(dir, film) {
+        Ok(sim) => Ok((sim, None, "new")),
+        Err(new_stop) => match TflSim::set_up_recording(dir, film) {
+            Ok(sim) => Ok((sim, None, "set_up")),
+            Err(b) => match *b {
+                (Some(sim), s) => Ok((sim, Some(s), "set_up")),
+                (None, s) => Err(if s.site == 0 { s } else { new_stop }),
+            },
+        },
+    }
+}
+
+struct MountGuard {
+    vfs: &'static MemoryVfs,
+    keys: Vec<String>,
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        for key in &self.keys {
+            self.vfs.remove(key);
+        }
+    }
+}
+
+pub fn tfl_replay(
+    film: &[u8],
+    files: Vec<(String, Vec<u8>)>,
+    now: &dyn Fn() -> f64,
+) -> Result<TflReplayReport, String> {
+    static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
+    let (vfs, installed) = crate::memory_vfs();
+    if !installed {
+        return Err("game VFS is already set to another backend".to_owned());
+    }
+    let id = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
+    let prefix = format!("/tfl-bench-{id}");
+    let mut keys = Vec::with_capacity(files.len());
+    for (rel, bytes) in files {
+        let rel = rel.replace('\\', "/");
+        let rel = rel.trim_start_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        let full = format!("{prefix}/{rel}");
+        vfs.insert(full.clone(), bytes);
+        keys.push(full);
+    }
+    let _guard = MountGuard { vfs, keys };
+
+    let t0 = now();
+    let (mut sim, mut stop, how) =
+        set_up_tfl(Path::new(&prefix), film).map_err(|s| format!("{:#x}: {}", s.site, s.reason))?;
+    let map_load_ms = now() - t0;
+
+    let end = sim.data.film.header.end_tick;
+    let mut tick_ms = Vec::with_capacity(end as usize);
+    while stop.is_none() && sim.tick < end {
+        let a = now();
+        stop = sim.step().err();
+        tick_ms.push(now() - a);
+    }
+    let (stop_site, stop_reason) = match &stop {
+        Some(s) => (
+            format!("{:#x}", s.site),
+            s.reason.replace(['\t', '\n', '\r'], " "),
+        ),
+        None => ("-".to_owned(), format!("end at tick {}", sim.tick)),
+    };
+    Ok(TflReplayReport {
+        setup: how.to_owned(),
+        ticks: sim.tick,
+        end_tick: end,
+        draws: sim.rng.log.len() as u64,
+        draws_hash: format!("{:016x}", tfl_draws_hash(&sim)),
+        state_hash: format!("{:016x}", tfl_state_hash(&sim)),
+        stop_site,
+        stop: stop_reason,
+        map_load_ms,
+        tick_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +641,11 @@ mod tests {
     fn replay_reports_unreadable_archive() {
         let err = replay(&[], vec![b"not a tag archive".to_vec()], &|| 0.0).unwrap_err();
         assert!(err.contains("failed to parse archive 0"), "got: {err}");
+    }
+
+    #[test]
+    fn tfl_replay_reports_missing_tags_and_cleans_vfs() {
+        let err = tfl_replay(b"not a film", Vec::new(), &|| 0.0).unwrap_err();
+        assert!(err.contains("no .gor"), "got: {err}");
     }
 }

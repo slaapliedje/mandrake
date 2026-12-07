@@ -14,6 +14,7 @@ const MAX_SHOT_WIDTH = 1920;
 const MAX_SHOT_HEIGHT = 1080;
 const PAGE_LOG_LIMIT = 16 * 1024;
 const TFL_LAST_REC_KEY = '/config/myth2-sourceport/tfl/RECO/LAST RECORDING';
+export const MAX_CLIENT_POW_DIFFICULTY = 24;
 
 const VALID_KINDS = new Set([
   'panic', 'fatal_error', 'abnormal_exit', 'hang', 'sim_stop', 'manual',
@@ -92,20 +93,39 @@ function hasLeadingZeroBits(digestBytes, bits) {
   return (digestBytes[fullBytes] >> (8 - remBits)) === 0;
 }
 
-export async function solvePowWebCrypto(nonce, difficulty) {
-  const diff = Number(difficulty) || 0;
-  if (diff <= 0) return 0;
+export async function solvePowWebCrypto(nonce, difficulty, options = {}) {
+  const diff = typeof difficulty === 'number' ? difficulty : Number(difficulty);
+  if (difficulty === null || difficulty === '' || !Number.isInteger(diff) || diff < 0) {
+    throw new Error(`Invalid proof-of-work difficulty: ${difficulty}`);
+  }
+  if (diff > MAX_CLIENT_POW_DIFFICULTY) {
+    throw new Error(
+      `Server requested proof-of-work difficulty ${diff}, which exceeds the client limit (${MAX_CLIENT_POW_DIFFICULTY}).`,
+    );
+  }
+  if (diff === 0) return 0;
   if (!globalThis.crypto?.subtle?.digest) {
     throw new Error('Web Crypto SHA-256 is unavailable in this browser context');
   }
+  const maxIterations = Number.isInteger(options.maxIterations) && options.maxIterations > 0
+    ? options.maxIterations
+    : Math.max(65536, (1 << diff) * 16);
+  const signal = options.signal || null;
   const prefix = `${nonce}:`;
   const batchSize = 64;
   const yieldEvery = diff > 16 ? 1 : 8;
   let solution = 0;
   let round = 0;
   for (;;) {
-    const jobs = new Array(batchSize);
-    for (let i = 0; i < batchSize; i += 1) {
+    if (signal?.aborted) {
+      throw new Error('Proof-of-work cancelled.');
+    }
+    if (solution >= maxIterations) {
+      throw new Error(`Proof-of-work exceeded ${maxIterations} iterations.`);
+    }
+    const count = Math.min(batchSize, maxIterations - solution);
+    const jobs = new Array(count);
+    for (let i = 0; i < count; i += 1) {
       const candidate = solution + i;
       const input = encoder.encode(prefix + candidate);
       jobs[i] = crypto.subtle.digest('SHA-256', input).then((buf) => ({
@@ -114,12 +134,15 @@ export async function solvePowWebCrypto(nonce, difficulty) {
       }));
     }
     const results = await Promise.all(jobs);
+    if (signal?.aborted) {
+      throw new Error('Proof-of-work cancelled.');
+    }
     for (const r of results) {
       if (hasLeadingZeroBits(r.bytes, diff)) {
         return r.candidate;
       }
     }
-    solution += batchSize;
+    solution += count;
     round += 1;
     if (round % yieldEvery === 0) {
       await new Promise((r) => setTimeout(r, 0));

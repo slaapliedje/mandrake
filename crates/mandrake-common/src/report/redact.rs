@@ -92,42 +92,62 @@ pub fn redact_text(input: &str, ctx: &RedactionContext) -> String {
     redact_ips(&text)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetFlagKind {
+    HostOrIp,
+    Password,
+    PlayerName,
+}
+
+impl NetFlagKind {
+    fn redact_value(self, raw: &str) -> Option<&'static str> {
+        match self {
+            Self::HostOrIp => (!is_preserved_host_or_endpoint(raw)).then_some("<IP>"),
+            Self::Password => Some("<REDACTED>"),
+            Self::PlayerName => Some("<PLAYER>"),
+        }
+    }
+}
+
+const NET_CLI_FLAGS: &[(&str, NetFlagKind)] = &[
+    ("--net-join", NetFlagKind::HostOrIp),
+    ("--net-host", NetFlagKind::HostOrIp),
+    ("--metaserver-host", NetFlagKind::HostOrIp),
+    ("--net-password", NetFlagKind::Password),
+    ("--net-name", NetFlagKind::PlayerName),
+];
+
 pub fn redact_cli_args(args: &[String], ctx: &RedactionContext) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
-    let mut redact_next_addr = false;
+    let mut pending_flag: Option<NetFlagKind> = None;
 
     for arg in args {
-        if redact_next_addr {
-            redact_next_addr = false;
-            if is_preserved_host_or_endpoint(arg) {
-                out.push(arg.clone());
-            } else {
-                out.push("<IP>".to_owned());
+        if let Some(kind) = pending_flag.take() {
+            match kind.redact_value(arg) {
+                Some(placeholder) => out.push(placeholder.to_owned()),
+                None => out.push(arg.clone()),
             }
             continue;
         }
 
-        if arg == "--net-join" || arg == "--net-host" {
-            redact_next_addr = true;
+        if let Some(&(_, kind)) = NET_CLI_FLAGS.iter().find(|&&(flag, _)| arg == flag) {
+            pending_flag = Some(kind);
             out.push(arg.clone());
             continue;
         }
 
-        if let Some(rest) = arg.strip_prefix("--net-join=") {
-            if is_preserved_host_or_endpoint(rest) {
-                out.push(arg.clone());
-            } else {
-                out.push("--net-join=<IP>".to_owned());
+        let mut handled_eq = false;
+        for &(flag, kind) in NET_CLI_FLAGS {
+            if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+                match kind.redact_value(rest) {
+                    Some(placeholder) => out.push(format!("{flag}={placeholder}")),
+                    None => out.push(arg.clone()),
+                }
+                handled_eq = true;
+                break;
             }
-            continue;
         }
-
-        if let Some(rest) = arg.strip_prefix("--net-host=") {
-            if is_preserved_host_or_endpoint(rest) {
-                out.push(arg.clone());
-            } else {
-                out.push("--net-host=<IP>".to_owned());
-            }
+        if handled_eq {
             continue;
         }
 
@@ -148,16 +168,21 @@ pub fn redact_config_toml(toml_text: &str, ctx: &RedactionContext) -> String {
         };
         let trimmed = line.trim();
 
-        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            if let Some(end) = trimmed.find(']') {
-                current_section = trimmed[1..end].trim().to_ascii_lowercase();
+        if trimmed.starts_with('[') {
+            if let Some(inner) = trimmed
+                .strip_prefix("[[")
+                .and_then(|s| s.split("]]").next())
+            {
+                current_section = normalize_toml_key(inner);
+            } else if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.split(']').next())
+            {
+                current_section = normalize_toml_key(inner);
             }
             lines.push(restore_cr(line, had_cr));
             continue;
         }
 
-        let in_net_section = current_section == "net" || current_section == "net.tfl";
-        if let Some(redacted) = redact_player_name_line(line, in_net_section) {
+        if let Some(redacted) = redact_sensitive_toml_line(line, &current_section) {
             lines.push(restore_cr(&redacted, had_cr));
         } else {
             lines.push(restore_cr(line, had_cr));
@@ -175,26 +200,101 @@ fn restore_cr(line: &str, had_cr: bool) -> String {
     }
 }
 
-fn redact_player_name_line(line: &str, in_net_section: bool) -> Option<String> {
+fn normalize_toml_key(raw: &str) -> String {
+    raw.split('.')
+        .map(|part| {
+            part.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase()
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+#[derive(Clone, Copy)]
+enum TomlRedaction {
+    Literal(&'static str),
+    HostOrIp,
+}
+
+fn classify_toml_key(full_key: &str) -> Option<TomlRedaction> {
+    if let Some(leaf) = full_key.strip_prefix("net.metaserver.") {
+        return match leaf {
+            "login" => Some(TomlRedaction::Literal("<LOGIN>")),
+            "password" => Some(TomlRedaction::Literal("<REDACTED>")),
+            "host_override" => Some(TomlRedaction::HostOrIp),
+            _ => None,
+        };
+    }
+    let rest = full_key.strip_prefix("net.")?;
+    let leaf = rest
+        .strip_prefix("tfl.")
+        .or_else(|| rest.strip_prefix("m3."))
+        .unwrap_or(rest);
+    match leaf {
+        "name" | "player_name" => Some(TomlRedaction::Literal("<PLAYER>")),
+        "team" => Some(TomlRedaction::Literal("<TEAM>")),
+        "address" => Some(TomlRedaction::HostOrIp),
+        _ => None,
+    }
+}
+
+fn extract_toml_string_value(value_without_comment: &str) -> Option<&str> {
+    let trimmed = value_without_comment.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return Some(inner);
+    }
+    None
+}
+
+fn redact_sensitive_toml_line(line: &str, current_section: &str) -> Option<String> {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
         return None;
     }
     let eq_idx = line.find('=')?;
     let key_part = &line[..eq_idx];
-    let key = key_part.trim();
-    let matches_key = (in_net_section && key == "player_name")
-        || key == "net.player_name"
-        || key == "net.tfl.player_name";
-    if !matches_key {
+    let normalized_key = normalize_toml_key(key_part);
+    if normalized_key.is_empty() {
         return None;
     }
+    let full_key = if current_section.is_empty() {
+        normalized_key
+    } else {
+        format!("{current_section}.{normalized_key}")
+    };
+    let kind = classify_toml_key(&full_key)?;
 
     let after_eq = &line[eq_idx + 1..];
     let comment = find_toml_comment(after_eq);
+    let value_only = match comment {
+        Some(c) => &after_eq[..after_eq.len() - c.len()],
+        None => after_eq,
+    };
+
+    let placeholder = match kind {
+        TomlRedaction::Literal(p) => p,
+        TomlRedaction::HostOrIp => {
+            if let Some(val) = extract_toml_string_value(value_only)
+                && (val.trim().is_empty() || is_preserved_host_or_endpoint(val))
+            {
+                return None;
+            }
+            "<IP>"
+        }
+    };
+
     match comment {
-        Some(c) => Some(format!("{key_part}= \"<PLAYER>\" {c}")),
-        None => Some(format!("{key_part}= \"<PLAYER>\"")),
+        Some(c) => Some(format!("{key_part}= \"{placeholder}\" {c}")),
+        None => Some(format!("{key_part}= \"{placeholder}\"")),
     }
 }
 
@@ -554,14 +654,12 @@ fn redact_net_flags_in_text(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        let flag_len =
-            if bytes[i..].starts_with(b"--net-join") || bytes[i..].starts_with(b"--net-host") {
-                Some(10)
-            } else {
-                None
-            };
+        let matched_flag = NET_CLI_FLAGS
+            .iter()
+            .find(|&&(flag, _)| bytes[i..].starts_with(flag.as_bytes()))
+            .map(|&(flag, kind)| (flag.len(), kind));
 
-        if let Some(flen) = flag_len {
+        if let Some((flen, kind)) = matched_flag {
             let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
             let after_flag = i + flen;
             if before_ok && after_flag < bytes.len() {
@@ -608,10 +706,12 @@ fn redact_net_flags_in_text(input: &str) -> String {
                     }
 
                     let val = &input[inner_start..inner_end];
-                    if val.is_empty() || is_preserved_host_or_endpoint(val) {
+                    if val.is_empty() {
                         out.push_str(val);
+                    } else if let Some(placeholder) = kind.redact_value(val) {
+                        out.push_str(placeholder);
                     } else {
-                        out.push_str("<IP>");
+                        out.push_str(val);
                     }
                     i = inner_end;
                     if let Some(q) = quote

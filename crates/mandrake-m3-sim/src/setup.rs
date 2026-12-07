@@ -166,6 +166,8 @@ pub struct M3Monster {
     pub monster_tag: FourCC,
     pub object_index: usize,
     pub team: i16,
+    pub owner_player: i16,
+    pub marker_index: Option<usize>,
     pub flags: u32,
     pub flags2: u32,
     pub desired_facing: u16,
@@ -1006,6 +1008,7 @@ pub struct SetupResult {
     pub initializers: Vec<InitializerSlot>,
     pub particle_clock: Option<ParticleClockState>,
     pub datum_ids: DatumIds,
+    pub mp_state: crate::scoring::M3MultiplayerState,
 }
 
 pub(crate) const MAX_OBJECTS: usize = 32_768;
@@ -1620,10 +1623,11 @@ pub(crate) fn clear_scenery_impassable(
     let y0 = (y.saturating_sub(radius) >> 9).clamp(0, h - 1);
     let y1 = (y.saturating_add(radius) >> 9).clamp(0, h - 1);
     let stride = w as usize;
+    let cells = data.mesh_cells_mut();
     for cy in y0..=y1 {
         for cx in x0..=x1 {
             let idx = (cy as usize) * stride + (cx as usize);
-            if let Some(cell) = data.mesh.mesh.cells.get_mut(idx)
+            if let Some(cell) = cells.get_mut(idx)
                 && (cell.flags & 0x4000) == 0
             {
                 cell.flags = (cell.flags & 0xff00) | 0x0066;
@@ -1905,6 +1909,8 @@ pub(crate) fn spawn_monster_from_marker(
         monster_tag: unit.monster_tag,
         object_index,
         team,
+        owner_player: if team == 0 { 0 } else { -1 },
+        marker_index: None,
         flags,
         flags2,
         desired_facing: 0,
@@ -2121,11 +2127,21 @@ pub(crate) fn spawn_monster_by_marker_id_with_inits(
 }
 
 pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
+    let is_network = data.film.header.mode == 1;
+    let mut mp_state = if is_network {
+        crate::scoring::M3MultiplayerState::new_for_map(data, rng)
+    } else {
+        crate::scoring::M3MultiplayerState::disabled()
+    };
+
     let particle_clock = data
         .particle_clock_def
         .map(|def| ParticleClockState::init(def, rng));
 
     let difficulty = data.film.header.difficulty;
+    let cooperative =
+        (data.film.header.game_options_flags & mandrake_common::game_options::COOPERATIVE) != 0;
+    let game_type = data.film.header.game_type;
     let mut objects = Vec::new();
     let mut monsters = Vec::new();
     let mut projectiles = Vec::new();
@@ -2142,7 +2158,7 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
 
     let mut impassable_scenery: Vec<(i32, i32, i32)> = Vec::new();
     let mut next_zero_scenery_id: i16 = 1000;
-    for marker in &data.mesh.mesh.markers {
+    for (marker_idx, marker) in data.mesh.mesh.markers.iter().enumerate() {
         if marker.marker_type != MARKER_TYPE_SCENERY {
             continue;
         }
@@ -2164,6 +2180,18 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
         ) else {
             continue;
         };
+        let netgame_flag = if is_network {
+            data.scenery_netgame_flag.get(&pal.tag_id).copied()
+        } else {
+            None
+        };
+        if let Some((flag_type, _)) = netgame_flag {
+            let pal_team = pal.team_index();
+            let team_ok = pal_team < 0 || mp_state.team_is_occupied(pal_team);
+            if flag_type != game_type || !team_ok {
+                continue;
+            }
+        }
         if let Some((obj, impassable)) = spawn_scenery_object(
             data,
             rng,
@@ -2180,13 +2208,26 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
             }
             let obj_idx = datum_ids.alloc_object_slot_fast(&mut objects, obj);
             datum_ids.set_object_identifier_fast(&mut objects, obj_idx, shifted_id);
+            if let Some((_, flag_number)) = netgame_flag {
+                let proj_tag = data.scenery_projectile.get(&pal.tag_id).copied();
+                mp_state.flags.register_flag(
+                    obj_idx,
+                    proj_tag,
+                    pal.team_index(),
+                    flag_number,
+                    marker_idx,
+                    marker.flags,
+                    marker.x,
+                    marker.y,
+                );
+            }
         }
     }
     for (x, y, r) in impassable_scenery {
         mark_cells_for_scenery(&mut data.mesh.mesh, x, y, r);
     }
 
-    for marker in &data.mesh.mesh.markers {
+    for (marker_idx, marker) in data.mesh.mesh.markers.iter().enumerate() {
         if marker.marker_type != MARKER_TYPE_UNIT {
             continue;
         }
@@ -2213,6 +2254,22 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
             .unit_defs
             .get(&pal.tag_id)
             .map_or(FourCC([0; 4]), |u| u.monster_tag);
+        let is_ambient = data
+            .monster_defs
+            .get(&pal_mons_tag)
+            .is_some_and(crate::data::MonsterDef::is_ambient);
+        let is_hunting_prey = (pal.flags & 0x20) != 0;
+
+        if is_network && !cooperative {
+            if is_hunting_prey {
+                if game_type != 12 {
+                    continue;
+                }
+            } else if !is_ambient && !mp_state.team_is_occupied(eff_team) {
+                continue;
+            }
+        }
+
         let needs_init = (pal.flags & 4 != 0) || (pal.flags & 8 != 0 && marker.flags & 1 != 0);
         let init = if needs_init {
             let found =
@@ -2225,7 +2282,7 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
             None
         };
 
-        let _ = spawn_monster_from_marker(
+        if let Some(mi) = spawn_monster_from_marker(
             data,
             rng,
             marker,
@@ -2236,7 +2293,20 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
             &mut projectiles,
             &mut mons_counters,
             &mut datum_ids,
-        );
+        ) {
+            monsters[mi].marker_index = Some(marker_idx);
+            if is_network {
+                if mp_state.team_is_occupied(eff_team) && !is_ambient && !is_hunting_prey {
+                    let captain = mp_state.team_captain(eff_team);
+                    monsters[mi].owner_player = captain;
+                    monsters[mi].controllable =
+                        captain >= 0 && (pal.flags & 0x1) == 0 && !is_ambient;
+                } else {
+                    monsters[mi].owner_player = -1;
+                    monsters[mi].controllable = false;
+                }
+            }
+        }
     }
 
     for marker in &data.mesh.mesh.markers {
@@ -2298,6 +2368,11 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
         &objects,
     );
 
+    if is_network {
+        mp_state.init_objective_tracking(&monsters);
+        mp_state.init_unit_trading(data);
+    }
+
     SetupResult {
         objects,
         monsters,
@@ -2306,6 +2381,7 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
         initializers,
         particle_clock,
         datum_ids,
+        mp_state,
     }
 }
 

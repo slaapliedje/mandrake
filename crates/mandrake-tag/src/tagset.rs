@@ -139,6 +139,14 @@ pub fn foundation_checksum(game_dir: &Path, metaserver: &str) -> io::Result<Opti
     Ok(foundation_checksum_of(&foundations, &plugins, metaserver))
 }
 
+pub fn foundation_checksum_with_metaserver(
+    game_dir: &Path,
+    metaserver: Option<&str>,
+) -> io::Result<Option<u32>> {
+    let chosen = resolve_metaserver(game_dir, metaserver);
+    foundation_checksum(game_dir, &chosen)
+}
+
 pub fn foundation_checksum_of(
     foundations: &[Option<u32>; 5],
     plugins: &[PluginEntry],
@@ -165,6 +173,11 @@ pub fn foundation_checksum_of(
     if let Some(p) = plugins
         .iter()
         .find(|p| p.kind == TYPE_COMPONENT && p.name == metaserver.as_bytes())
+        .or_else(|| {
+            plugins.iter().find(|p| {
+                p.kind == TYPE_COMPONENT && p.name.eq_ignore_ascii_case(metaserver.as_bytes())
+            })
+        })
     {
         sum ^= p.checksum;
     }
@@ -184,9 +197,76 @@ pub fn chosen_metaserver(game_dir: &Path) -> String {
     metaserver_named(bytes.as_deref())
 }
 
+pub fn resolve_metaserver(game_dir: &Path, override_name: Option<&str>) -> String {
+    match override_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => chosen_metaserver(game_dir),
+    }
+}
+
 pub fn metaserver_named(preference: Option<&[u8]>) -> String {
     preference
         .map(|b| String::from_utf8_lossy(crate::parse::until_nul(b)).into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_METASERVER.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foundation_checksum_with_metaserver_override_selects_component() {
+        let dir = std::env::temp_dir().join(format!("m2-tagset-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tags_dir = dir.join("tags");
+        let plugins_dir = dir.join("plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let write_head = |path: &Path, kind: i16, version: u16, checksum: u32| {
+            let mut buf = [0u8; crate::header::SBMonoHeader::SIZE];
+            buf[0..2].copy_from_slice(&kind.to_be_bytes());
+            buf[2..4].copy_from_slice(&version.to_be_bytes());
+            buf[104..108].copy_from_slice(&checksum.to_be_bytes());
+            buf[124..128].copy_from_slice(&crate::header::SBMonoHeader::SIG_DNG2.0);
+            std::fs::write(path, buf).unwrap();
+        };
+
+        for (i, name) in FOUNDATION_NAMES.iter().enumerate() {
+            write_head(
+                &tags_dir.join(name),
+                TYPE_FOUNDATION,
+                0,
+                (i as u32 + 1) * 0x11,
+            );
+        }
+        write_head(
+            &plugins_dir.join(DEFAULT_METASERVER),
+            TYPE_COMPONENT,
+            1,
+            0x1111_0000,
+        );
+        write_head(
+            &plugins_dir.join("GateofStormsNet"),
+            TYPE_COMPONENT,
+            1,
+            0x2222_0000,
+        );
+
+        let default_sum = foundation_checksum_with_metaserver(&dir, None)
+            .unwrap()
+            .unwrap();
+        let gos_sum = foundation_checksum_with_metaserver(&dir, Some("gateofstormsnet"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(default_sum, gos_sum);
+        assert_eq!(default_sum ^ gos_sum, 0x1111_0000 ^ 0x2222_0000);
+        assert_eq!(
+            foundation_checksum_with_metaserver(&dir, Some("   ")).unwrap(),
+            Some(default_sum)
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

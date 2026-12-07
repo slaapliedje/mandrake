@@ -98,6 +98,8 @@ fn make_monster(id: i16, obj_idx: usize, team: i16) -> M3Monster {
         monster_tag: FourCC(*b"test"),
         object_index: obj_idx,
         team,
+        owner_player: if team == 0 { 0 } else { -1 },
+        marker_index: None,
         flags: 0,
         flags2: 0,
         desired_facing: 0,

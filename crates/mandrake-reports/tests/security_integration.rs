@@ -725,7 +725,10 @@ fn path_traversal_payloads_never_escape_server_generated_directory() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     top_entries.sort();
-    assert_eq!(top_entries, vec![".tmp", "2026-12-05", "index.jsonl"]);
+    assert_eq!(
+        top_entries,
+        vec![".index.lock", ".tmp", "2026-12-05", "index.jsonl"]
+    );
 
     server.shutdown();
 }
@@ -1479,4 +1482,250 @@ fn restart_restores_volume_count_and_dedup_state() {
     assert_eq!(r4_full.status, 507);
 
     server2.shutdown();
+}
+
+#[test]
+fn invalid_or_missing_pow_from_many_ips_never_exhausts_global_quota() {
+    let dir = TempDir::new("pow-quota");
+    let clock = FakeClock::new(1_796_474_101);
+    let mut cfg = base_test_config(dir.path());
+    cfg.pow_difficulty = 8;
+    cfg.ip_limit_10m = 5;
+    cfg.ip_limit_24h = 10;
+    cfg.global_limit_1h = 2;
+    cfg.global_limit_24h = 2;
+
+    let server = ReportsServer::spawn_with_hooks(
+        cfg,
+        ServerHooks {
+            disk_probe: FakeDiskProbe::new(10 * 1024 * 1024 * 1024),
+            clock,
+            log_sink: CapturingLogSink::new(),
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr();
+
+    for i in 1u8..=8 {
+        let ip = format!("198.51.100.{i}");
+        let mut sub = sample_submission(&format!("nopow-{i}"));
+        if i % 2 == 0 {
+            sub.attachments = Some(ReportAttachments {
+                film: None,
+                screenshot: Some(ScreenshotAttachment {
+                    format: "png".to_owned(),
+                    width: 640,
+                    height: 480,
+                    encoding: "base64".to_owned(),
+                    data: "not-valid-base64!!!".to_owned(),
+                }),
+            });
+        }
+        let resp = send_raw(
+            addr,
+            &build_http_request(
+                "POST",
+                "/api/v1/reports",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("CF-Connecting-IP", &ip),
+                ],
+                Some(&serde_json::to_vec(&sub).unwrap()),
+            ),
+        );
+        assert_eq!(
+            resp.status, 403,
+            "missing PoW from {ip} must fail with 403 before attachment validation"
+        );
+    }
+
+    let fetch_solved = |addr: SocketAddr| {
+        let ch_resp = send_raw(
+            addr,
+            &build_http_request("GET", "/api/v1/reports/challenge", &[], None),
+        );
+        assert_eq!(ch_resp.status, 200);
+        let challenge: PowChallenge = serde_json::from_slice(&ch_resp.body).unwrap();
+        challenge.solve()
+    };
+
+    let solved1 = fetch_solved(addr);
+    let mut bad_mac_sub = sample_submission("bad-mac-quota");
+    let mut bad_mac = solved1.clone();
+    bad_mac.mac = "00".repeat(32);
+    bad_mac_sub.challenge = Some(bad_mac);
+    let r_bad_mac = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[
+                ("Content-Type", "application/json"),
+                ("CF-Connecting-IP", "198.51.100.50"),
+            ],
+            Some(&serde_json::to_vec(&bad_mac_sub).unwrap()),
+        ),
+    );
+    assert_eq!(r_bad_mac.status, 403);
+
+    let mut good1 = sample_submission("good-1");
+    good1.challenge = Some(solved1.clone());
+    let r_good1 = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[
+                ("Content-Type", "application/json"),
+                ("CF-Connecting-IP", "198.51.100.100"),
+            ],
+            Some(&serde_json::to_vec(&good1).unwrap()),
+        ),
+    );
+    assert_eq!(r_good1.status, 201);
+
+    let r_replay = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[
+                ("Content-Type", "application/json"),
+                ("CF-Connecting-IP", "198.51.100.101"),
+            ],
+            Some(&serde_json::to_vec(&good1).unwrap()),
+        ),
+    );
+    assert_eq!(r_replay.status, 403);
+
+    let mut good2 = sample_submission("good-2");
+    good2.challenge = Some(fetch_solved(addr));
+    let r_good2 = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[
+                ("Content-Type", "application/json"),
+                ("CF-Connecting-IP", "198.51.100.102"),
+            ],
+            Some(&serde_json::to_vec(&good2).unwrap()),
+        ),
+    );
+    assert_eq!(r_good2.status, 201);
+
+    let mut good3 = sample_submission("good-3");
+    good3.challenge = Some(fetch_solved(addr));
+    let r_global_full = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[
+                ("Content-Type", "application/json"),
+                ("CF-Connecting-IP", "198.51.100.103"),
+            ],
+            Some(&serde_json::to_vec(&good3).unwrap()),
+        ),
+    );
+    assert_eq!(r_global_full.status, 429);
+    assert!(r_global_full.header("retry-after").is_some());
+
+    server.shutdown();
+}
+
+#[test]
+fn duplicate_security_sensitive_headers_return_400() {
+    let dir = TempDir::new("dup-headers");
+    let server = spawn_server(base_test_config(dir.path())).unwrap();
+    let addr = server.local_addr();
+    let body = serde_json::to_vec(&sample_submission("dup-hdr")).unwrap();
+
+    for headers in [
+        vec![
+            ("Content-Type", "application/json"),
+            ("CF-Connecting-IP", "198.51.100.1"),
+            ("CF-Connecting-IP", "198.51.100.2"),
+        ],
+        vec![
+            ("Content-Type", "application/json"),
+            ("Origin", "https://app.example"),
+            ("Origin", "https://evil.example"),
+        ],
+        vec![
+            ("Content-Type", "application/json"),
+            ("Content-Type", "text/plain"),
+        ],
+        vec![
+            ("Content-Type", "application/json"),
+            ("Content-Encoding", "identity"),
+            ("Content-Encoding", "gzip"),
+        ],
+    ] {
+        let resp = send_raw(
+            addr,
+            &build_http_request("POST", "/api/v1/reports", &headers, Some(&body)),
+        );
+        assert_eq!(resp.status, 400, "expected 400 for headers {headers:?}");
+        assert_security_headers(&resp);
+    }
+
+    server.shutdown();
+}
+
+#[test]
+fn external_delete_allows_new_submissions_after_507_without_restart() {
+    let dir = TempDir::new("live-prune");
+    let clock = FakeClock::new(1_796_474_101);
+    let mut cfg = base_test_config(dir.path());
+    cfg.max_reports = 1;
+
+    let server = ReportsServer::spawn_with_hooks(
+        cfg,
+        ServerHooks {
+            disk_probe: FakeDiskProbe::new(10 * 1024 * 1024 * 1024),
+            clock,
+            log_sink: CapturingLogSink::new(),
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr();
+
+    let r1 = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[("Content-Type", "application/json")],
+            Some(&serde_json::to_vec(&sample_submission("live-1")).unwrap()),
+        ),
+    );
+    assert_eq!(r1.status, 201);
+    let id1 = r1.json()["report_id"].as_str().unwrap().to_owned();
+
+    let r2_full = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[("Content-Type", "application/json")],
+            Some(&serde_json::to_vec(&sample_submission("live-2")).unwrap()),
+        ),
+    );
+    assert_eq!(r2_full.status, 507);
+
+    fs::remove_dir_all(dir.path().join("2026-12-05").join(&id1)).unwrap();
+
+    let r3_ok = send_raw(
+        addr,
+        &build_http_request(
+            "POST",
+            "/api/v1/reports",
+            &[("Content-Type", "application/json")],
+            Some(&serde_json::to_vec(&sample_submission("live-3")).unwrap()),
+        ),
+    );
+    assert_eq!(r3_ok.status, 201);
+
+    server.shutdown();
 }

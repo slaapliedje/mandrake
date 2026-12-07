@@ -8,7 +8,12 @@ const SOLO_OPTIONS: u32 = 0xe08c;
 const DEFAULT_WORD_12: u16 = 0x10;
 const DEFAULT_WORD_16: u16 = 0xffff;
 pub(crate) const SOLO_GAME: u16 = 2;
-pub(crate) const CHECKSUMS: [u32; 2] = [0x1841_8fcf, 0x22cb_50e1];
+const FALLBACK_CHECKSUMS: [u32; 2] = [0x1841_8fcf, 0x22cb_50e1];
+
+pub(crate) fn checksums(game_dir: &std::path::Path, active_plugin: Option<u32>) -> [u32; 2] {
+    mandrake_tag::tag_files::tfl_data_checksums(game_dir, active_plugin)
+        .unwrap_or(FALLBACK_CHECKSUMS)
+}
 
 struct Team {
     name: &'static [u8],
@@ -100,8 +105,9 @@ pub(crate) fn solo_new_game(game: &SoloGame, veterans: bool) -> TflNewGame {
     }
 }
 
-pub(crate) fn solo_film(
+pub(crate) fn solo_film_with_checksums(
     game: &SoloGame,
+    checksums: [u32; 2],
     name: &[u8],
     id: FourCC,
     end_tick: u32,
@@ -110,7 +116,7 @@ pub(crate) fn solo_film(
 ) -> Vec<u8> {
     mandrake_rec::tfl::tfl_film(
         &solo_new_game(game, !veterans.is_empty()),
-        CHECKSUMS,
+        checksums,
         name,
         id,
         end_tick,

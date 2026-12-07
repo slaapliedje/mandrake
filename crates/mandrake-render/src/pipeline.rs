@@ -102,6 +102,7 @@ struct TerrainPipelines {
     uniform_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     default_texture_bind_group: wgpu::BindGroup,
+    default_point_shadows: crate::point_shadow::DefaultPointShadowBindings,
     detail_pipeline: SharedDetailPipeline,
 }
 
@@ -123,6 +124,7 @@ pub struct TerrainRenderer {
     pub uniform_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub default_texture_bind_group: wgpu::BindGroup,
+    default_point_shadows: crate::point_shadow::DefaultPointShadowBindings,
     pub config: RenderPipelineConfig,
     detail_pipeline: SharedDetailPipeline,
     pub detail_textures: Option<crate::detail::DetailTextures>,
@@ -144,19 +146,7 @@ impl TerrainRenderer {
 
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, config: &RenderPipelineConfig) -> Self {
         let uniform_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Scene Uniform Bind Group Layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+            crate::point_shadow::scene_uniform_bind_group_layout(device);
 
         let texture_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -313,6 +303,9 @@ impl TerrainRenderer {
             ],
         });
 
+        let default_point_shadows =
+            crate::point_shadow::DefaultPointShadowBindings::new(device, queue);
+
         Self::with_pipelines(
             device,
             queue,
@@ -324,6 +317,7 @@ impl TerrainRenderer {
                 uniform_bind_group_layout,
                 texture_bind_group_layout,
                 default_texture_bind_group,
+                default_point_shadows,
                 detail_pipeline: SharedDetailPipeline::default(),
             },
         )
@@ -512,6 +506,7 @@ impl TerrainRenderer {
                 uniform_bind_group_layout: self.uniform_bind_group_layout.clone(),
                 texture_bind_group_layout: self.texture_bind_group_layout.clone(),
                 default_texture_bind_group: self.default_texture_bind_group.clone(),
+                default_point_shadows: self.default_point_shadows.clone(),
                 detail_pipeline: self.detail_pipeline.clone(),
             },
         )
@@ -530,6 +525,7 @@ impl TerrainRenderer {
             uniform_bind_group_layout,
             texture_bind_group_layout,
             default_texture_bind_group,
+            default_point_shadows,
             detail_pipeline,
         } = pipelines;
         let default_uniforms = SceneUniforms::default();
@@ -540,14 +536,14 @@ impl TerrainRenderer {
             mapped_at_creation: false,
         });
 
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Scene Uniform Bind Group"),
-            layout: &uniform_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
+        let uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
+            device,
+            &uniform_bind_group_layout,
+            &uniform_buffer,
+            &default_point_shadows.uniform_buffer,
+            &default_point_shadows.depth_view,
+            &default_point_shadows.comparison_sampler,
+        );
 
         let renderer = Self {
             terrain_pipeline,
@@ -558,6 +554,7 @@ impl TerrainRenderer {
             uniform_bind_group_layout,
             texture_bind_group_layout,
             default_texture_bind_group,
+            default_point_shadows,
             config: config.clone(),
             detail_pipeline,
             detail_textures: None,
@@ -571,6 +568,33 @@ impl TerrainRenderer {
         );
 
         renderer
+    }
+
+    pub fn attach_point_shadow_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        atlas: &crate::point_shadow::PointLightShadowAtlas,
+    ) {
+        atlas.ensure_allocated(device);
+        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
+            device,
+            &self.uniform_bind_group_layout,
+            &self.uniform_buffer,
+            atlas.uniform_buffer(),
+            atlas.depth_view(),
+            atlas.comparison_sampler(),
+        );
+    }
+
+    pub fn detach_point_shadow_atlas(&mut self, device: &wgpu::Device) {
+        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
+            device,
+            &self.uniform_bind_group_layout,
+            &self.uniform_buffer,
+            &self.default_point_shadows.uniform_buffer,
+            &self.default_point_shadows.depth_view,
+            &self.default_point_shadows.comparison_sampler,
+        );
     }
 
     pub fn create_texture_bind_group(

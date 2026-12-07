@@ -21,6 +21,18 @@ pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<Pa
     mandrake_common::desktop::pick_open_image_file(prompt, start_dir)
 }
 
+pub fn pick_open_files(
+    prompt: &str,
+    start_dir: Option<&Path>,
+    filter_name: &str,
+    exts: &[&str],
+) -> Vec<PathBuf> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    mandrake_common::desktop::pick_open_files(prompt, start_dir, filter_name, exts)
+}
+
 pub fn pick_save_file(
     prompt: &str,
     start_dir: Option<&Path>,

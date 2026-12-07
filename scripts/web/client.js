@@ -2,7 +2,7 @@ const V = new URL(import.meta.url).search;
 const codeUrl = (path) => new URL(path + V, import.meta.url).href;
 const { installReporter } = await import(codeUrl('./js/mandrake-report.js'));
 const params = new URLSearchParams(location.search);
-const autoplay = ['autoplay', 'film', 'play', 'menu'].some((k) => params.has(k));
+const autoplay = ['autoplay', 'film', 'play', 'mesh', 'menu'].some((k) => params.has(k));
 const tfl = params.get('game') === 'tfl';
 let engineStarted = false;
 const reporter = installReporter({
@@ -24,14 +24,22 @@ const { M2WebAudio } = await import(codeUrl('./js/mandrake-web-audio.js'));
 const { installNet } = await import(codeUrl('./js/mandrake-net-ws.js'));
 
 const DIRS = ['tags', 'plugins', 'recordings', 'preferences'];
+const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+const isOsJunkFile = (name) => {
+  const lower = name.toLowerCase();
+  return OS_JUNK_FILES.has(lower) || lower.startsWith('._');
+};
+const isOsJunkDir = (name) => (name.startsWith('.') && name !== '.256') || name === '__MACOSX';
 const HEAD = 128;
 const film = params.get('film') ?? 'salvation_vic_new';
 const play = params.get('play');
+const mesh = params.get('mesh');
 let menu = params.has('menu');
 const extra = (params.get('args') ?? '').split(' ').filter(Boolean);
 const devGame = params.has('dev-game');
-const SERVED = tfl ? { list: '/game/tfl/list', url: '/game/tfl/', opfs: 'served-tfl', vfs: '/tfl/' }
-  : { list: '/game/list', url: '/game/', opfs: 'served', vfs: '/game/' };
+const SERVED = tfl
+  ? { list: '/game/tfl/list', url: '/game/tfl/', opfs: 'served-tfl', ownOpfs: 'game-tfl', vfs: '/tfl/' }
+  : { list: '/game/list', url: '/game/', opfs: 'served', ownOpfs: 'game', vfs: '/game/' };
 const netPlayer = tfl
   ? { name: tfl_net_player_name, colors: tfl_net_player_colors, set: set_tfl_net_player }
   : { name: net_player_name, colors: net_player_colors, set: set_net_player };
@@ -204,13 +212,39 @@ async function fetchBytes(url, size, onBytes) {
 
 async function fromHandle(root) {
   const files = new Map();
-  for (const d of DIRS) {
-    let dir;
-    try { dir = await root.getDirectoryHandle(d); } catch { continue; }
-    for await (const [name, h] of dir.entries()) {
-      if (h.kind !== 'file') continue;
-      const f = await h.getFile();
-      files.set(d + '/' + name, { size: f.size, file: async () => h.getFile() });
+  const includeReco = params.has('film');
+  for await (const [topName, dirHandle] of root.entries()) {
+    if (dirHandle.kind !== 'directory') continue;
+    const top = DIRS.find((d) => d === topName.toLowerCase());
+    if (!top) continue;
+    for await (const [name, h] of dirHandle.entries()) {
+      if (h.kind === 'file') {
+        if (isOsJunkFile(name)) continue;
+        const f = await h.getFile();
+        files.set(top + '/' + name, { size: f.size, file: async () => h.getFile() });
+      } else if (top === 'tags' && h.kind === 'directory') {
+        const sub = name.toLowerCase();
+        if (sub === 'plugins') {
+          for await (const [pName, pHandle] of h.entries()) {
+            if (pHandle.kind !== 'file' || pName.startsWith('.') || isOsJunkFile(pName)) continue;
+            const f = await pHandle.getFile();
+            files.set('tags/plugins/' + pName, { size: f.size, file: async () => pHandle.getFile() });
+          }
+        } else if (sub === 'local') {
+          for await (const [groupName, groupHandle] of h.entries()) {
+            if (groupHandle.kind !== 'directory' || isOsJunkDir(groupName)) continue;
+            if (groupName.toLowerCase() === 'reco' && !includeReco) continue;
+            for await (const [itemName, itemHandle] of groupHandle.entries()) {
+              if (itemHandle.kind !== 'file' || isOsJunkFile(itemName)) continue;
+              const f = await itemHandle.getFile();
+              files.set('tags/Local/' + groupName + '/' + itemName, {
+                size: f.size,
+                file: async () => itemHandle.getFile(),
+              });
+            }
+          }
+        }
+      }
     }
   }
   return files;
@@ -218,10 +252,25 @@ async function fromHandle(root) {
 
 function fromInput(list) {
   const files = new Map();
+  const includeReco = params.has('film');
   for (const f of list) {
     const parts = f.webkitRelativePath.split('/').slice(1);
-    if (parts.length === 2 && DIRS.includes(parts[0])) {
-      files.set(parts.join('/'), { size: f.size, file: async () => f });
+    if (parts.length < 2) continue;
+    const top = DIRS.find((d) => d === parts[0].toLowerCase());
+    if (!top) continue;
+    const leaf = parts[parts.length - 1];
+    if (isOsJunkFile(leaf)) continue;
+    if (parts.length === 2) {
+      files.set(top + '/' + leaf, { size: f.size, file: async () => f });
+    } else if (top === 'tags' && parts.length === 3 && parts[1].toLowerCase() === 'plugins') {
+      if (!leaf.startsWith('.')) {
+        files.set('tags/plugins/' + leaf, { size: f.size, file: async () => f });
+      }
+    } else if (top === 'tags' && parts.length === 4 && parts[1].toLowerCase() === 'local') {
+      const group = parts[2];
+      if (isOsJunkDir(group)) continue;
+      if (group.toLowerCase() === 'reco' && !includeReco) continue;
+      files.set('tags/Local/' + group + '/' + leaf, { size: f.size, file: async () => f });
     }
   }
   return files;
@@ -323,7 +372,7 @@ async function servedList(url = SERVED.list) {
 
 async function opfsGame(create) {
   const root = await navigator.storage.getDirectory();
-  return root.getDirectoryHandle('game', { create });
+  return root.getDirectoryHandle(SERVED.ownOpfs, { create });
 }
 
 async function fromOpfs() {
@@ -333,16 +382,40 @@ async function fromOpfs() {
   } catch { return null; }
 }
 
+function resolveTflFilmPath(files, name) {
+  const lower = name.toLowerCase();
+  for (const p of files.keys()) {
+    if (/^tags\/local\/reco\//i.test(p) && p.slice(p.lastIndexOf('/') + 1).toLowerCase() === lower) {
+      return p;
+    }
+  }
+  for (const p of files.keys()) {
+    if (p.startsWith('recordings/') && p.slice('recordings/'.length).toLowerCase() === lower) {
+      return p;
+    }
+  }
+  return null;
+}
+
 async function needed(files) {
   const names = (dir) => [...files.keys()].filter((p) => p.startsWith(dir + '/'))
     .map((p) => p.slice(dir.length + 1)).sort();
-  if (tfl) return [...files.keys()].sort();
+  if (tfl) {
+    const isReco = (p) => /^tags\/local\/reco\//i.test(p);
+    const base = [...files.keys()].filter((p) => !isReco(p) && !p.startsWith('recordings/'));
+    if (!play && !mesh && params.has('film')) {
+      const found = resolveTflFilmPath(files, film);
+      if (!found) throw new Error('no TFL film ' + film + ' in the folder');
+      base.push(found);
+    }
+    return base.sort();
+  }
   if (menu) {
     return [...files.keys()].filter((p) => !p.startsWith('recordings/')).sort();
   }
   const filmPath = 'recordings/' + film + '.m2rec';
   let filmPlugins = [];
-  if (!play) {
+  if (!play && !mesh) {
     if (!files.has(filmPath)) throw new Error('no ' + filmPath + ' in the folder');
     const bytes = new Uint8Array(await (await files.get(filmPath).file()).arrayBuffer());
     filmPlugins = film_plugin_names(bytes);
@@ -360,18 +433,24 @@ async function needed(files) {
   const unity = plugins.filter((n) => /^Patch 1\.[45] Unity$/.test(n)).map((n) => 'plugins/' + n);
   const want = new Set([...order, ...unity, ...names('tags').map((n) => 'tags/' + n),
     ...names('preferences').map((n) => 'preferences/' + n)]);
-  if (!play) want.add(filmPath);
+  if (!play && !mesh) want.add(filmPath);
   return [...want].filter((p) => files.has(p));
 }
 
 async function keep(files, paths) {
-  const game = await opfsGame(true);
+  const root = await navigator.storage.getDirectory();
+  try {
+    await root.removeEntry(SERVED.ownOpfs, { recursive: true });
+  } catch {  }
+  const game = await root.getDirectoryHandle(SERVED.ownOpfs, { create: true });
+  for await (const [entryName] of game.entries()) {
+    await game.removeEntry(entryName, { recursive: true });
+  }
   const total = paths.reduce((n, p) => n + files.get(p).size, 0);
   let done = 0;
   for (const p of paths) {
     progress('Keeping your folder in this browser', done, total);
-    const [d, name] = p.split('/');
-    const dir = await game.getDirectoryHandle(d, { create: true });
+    const { dir, name } = await servedDir(game, p, true);
     const out = await (await dir.getFileHandle(name, { create: true })).createWritable();
     await out.write(await files.get(p).file());
     await out.close();
@@ -403,7 +482,15 @@ async function run(files, picked, words0) {
   status(`read in ${((performance.now() - t1) / 1000).toFixed(1)} s`);
   const words = tfl ? ['--game', 'tfl', '--tfl-data', '/tfl']
     : ['--archive', '/game/tags/small install'];
-  if (tfl) {  } else if (play) words.push('--play', play);
+  if (tfl) {
+    if (play) words.push('--play', play);
+    else if (mesh) words.push('--mesh', mesh);
+    else if (params.has('film')) {
+      const found = resolveTflFilmPath(files, film);
+      words.push('--replay', SERVED.vfs + (found ?? ('tags/Local/RECO/' + film)));
+    }
+  } else if (play) words.push('--play', play);
+  else if (mesh) words.push('--mesh', mesh);
   else if (!menu) words.push('--replay', '/game/recordings/' + film + '.m2rec');
   words.push(...words0, ...extra);
   status('start: ' + words.join(' '));
@@ -441,7 +528,7 @@ async function startAudio() {
 
 globalThis.m2Quit = () => {
   const q = new URLSearchParams(location.search);
-  for (const k of ['autoplay', 'film', 'play', 'menu', 'args']) q.delete(k);
+  for (const k of ['autoplay', 'film', 'play', 'mesh', 'menu', 'args']) q.delete(k);
   const s = q.toString().replace(/=(&|$)/g, '$1');
   setTimeout(() => location.replace(location.pathname + (s ? '?' + s : '')), 50);
 };
@@ -481,8 +568,7 @@ function showGames(choices, tflServed) {
   for (const r of document.querySelectorAll('input[name="game"]')) {
     r.checked = r.value === (tfl ? 'tfl' : 'myth2');
     if (r.value === 'tfl' && !tflServed) {
-      r.disabled = true;
-      $('tfl-note').textContent = 'This site serves no Fallen Lords data.';
+      $('tfl-note').textContent = 'The 1.5 game: choose your own Fallen Lords folder.';
     }
     r.onchange = () => {
       readChoices(choices);
@@ -580,16 +666,11 @@ try {
   if (tfl) {
     document.title = 'Myth: The Fallen Lords';
     document.querySelector('#landing h1').textContent = 'Myth: The Fallen Lords';
+    $('link-own-anchor').href = '?game=tfl&own';
+    $('link-own-anchor').textContent = 'Use your own Myth: The Fallen Lords folder instead.';
+    $('own-folder-label').innerHTML = 'Myth: The Fallen Lords folder (the one with <code>tags</code>)';
   }
   const list = devGame || params.has('own') ? null : await servedList();
-  if (tfl && !list && !autoplay) {
-    const q = new URLSearchParams(location.search);
-    q.delete('game');
-    const s = q.toString();
-    location.replace(location.pathname + (s ? '?' + s : ''));
-    throw null;
-  }
-  if (tfl && !list) throw new Error('this server has no TFL data (its tfl_dir)');
   const stored = devGame || list ? null : await fromOpfs();
   const source = devGame ? fromDevServer
     : list ? () => fromServer(list)
@@ -601,12 +682,12 @@ try {
     if (stored) $('forget').hidden = false;
   }
   $('forget').onclick = async () => {
-    try { await (await navigator.storage.getDirectory()).removeEntry('game', { recursive: true }); } catch {  }
+    try { await (await navigator.storage.getDirectory()).removeEntry(SERVED.ownOpfs, { recursive: true }); } catch {  }
     location.reload();
   };
 
   if (autoplay) {
-    if (list && !play && !params.has('film')) menu = true;
+    if (list && !play && !mesh && !params.has('film')) menu = true;
     if (devGame) status('dev game');
     if (!source) throw new Error('no game data: open the page without ?autoplay to choose a folder');
     await run(await source(), false, []);

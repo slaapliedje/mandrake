@@ -13,6 +13,7 @@ use mandrake_view::{
     billboard::{AtlasFrame, SpriteFrames},
     selection,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tracing::info;
@@ -163,6 +164,25 @@ impl<T> std::hash::Hash for ArcSliceKey<T> {
     }
 }
 
+fn normalized_hd_target_colors(
+    target_colors: &[[u16; 4]],
+    hue_change_count: usize,
+) -> Arc<[[u16; 4]]> {
+    let limit = target_colors.len().min(hue_change_count).min(8);
+    let mut out = Vec::with_capacity(limit);
+    for &c in &target_colors[..limit] {
+        if c[3] & 4 != 0 {
+            out.push([0, 0, 0, 4]);
+        } else {
+            out.push([c[0], c[1], c[2], c[3] & 1]);
+        }
+    }
+    while matches!(out.last(), Some(&[0, 0, 0, 4])) {
+        out.pop();
+    }
+    Arc::from(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BitmapPixelKey {
     pub coll_id: FourCC,
@@ -283,7 +303,7 @@ pub enum PaletteImageKey {
     Hd {
         coll_id: FourCC,
         bitmap: usize,
-        palette: Arc<[[u8; 4]]>,
+        target_colors: Arc<[[u16; 4]]>,
     },
 }
 
@@ -304,12 +324,12 @@ impl std::hash::Hash for PaletteImageKey {
             Self::Hd {
                 coll_id,
                 bitmap,
-                palette,
+                target_colors,
             } => {
                 state.write_u8(2);
                 coll_id.hash(state);
                 bitmap.hash(state);
-                state.write(palette.as_flattened());
+                target_colors.hash(state);
             }
         }
     }
@@ -401,6 +421,7 @@ impl SpriteAtlasBuilder {
         Some(atlas_idx)
     }
 
+    #[cfg(test)]
     fn decode_paletted(
         &mut self,
         coll_id: FourCC,
@@ -410,80 +431,324 @@ impl SpriteAtlasBuilder {
         palette: &[[u8; 4]],
         target_colors: &[[u16; 4]],
     ) -> Vec<(usize, usize)> {
-        let has_active_hue = target_colors.iter().any(|c| c[3] & 4 == 0);
-        if palette == coll.palette.as_slice() && !(detail.is_some() && has_active_hue) {
-            return Vec::new();
-        }
-        let base_diff = palette_diff_mask(palette, coll.palette());
-        let palette_key: Arc<[[u8; 4]]> = Arc::from(palette);
-        let mut out = Vec::with_capacity(bitmaps.len());
-        for &(bitmap, base) in bitmaps {
-            let Some(f) = coll
-                .frame(bitmap)
-                .filter(|f| f.flags & mandrake_tag::BITMAP_FLAG_RAW_COLOR_TABLE == 0)
-            else {
+        let group = PalettedGroup {
+            tag: (),
+            coll_id,
+            coll,
+            detail,
+            bitmaps,
+            palette: Cow::Borrowed(palette),
+            target_colors: Cow::Borrowed(target_colors),
+        };
+        self.decode_paletted_groups(&[group])
+            .into_iter()
+            .map(|((), base, frame_idx)| (base, frame_idx))
+            .collect()
+    }
+
+    fn decode_paletted_groups<Tag: Copy>(
+        &mut self,
+        groups: &[PalettedGroup<'_, Tag>],
+    ) -> Vec<(Tag, usize, usize)> {
+        let mut pending_jobs: FastMap<PaletteImageKey, usize> = FastMap::default();
+        let mut jobs: Vec<PalettedDecodeJob<'_>> = Vec::new();
+        let mut steps: Vec<PalettedPlanStep<'_, Tag>> = Vec::new();
+
+        for group in groups {
+            let palette = group.palette.as_ref();
+            let target_colors = group.target_colors.as_ref();
+            let has_active_hue = target_colors.iter().any(|c| c[3] & 4 == 0);
+            if palette == group.coll.palette.as_slice()
+                && !(group.detail.is_some() && has_active_hue)
+            {
                 continue;
-            };
-            let hd_detail = detail.filter(|d| d.has_bitmap(bitmap));
-            let (image_index, offset) = if let Some(d) = hd_detail {
-                let key = PaletteImageKey::Hd {
-                    coll_id,
-                    bitmap,
-                    palette: Arc::clone(&palette_key),
+            }
+            let base_diff = palette_diff_mask(palette, group.coll.palette());
+            let palette_key: Arc<[[u8; 4]]> = Arc::from(palette);
+            let hd_target_colors = group
+                .detail
+                .map(|_| normalized_hd_target_colors(target_colors, group.coll.hue_changes.len()));
+
+            for &(bitmap, base) in group.bitmaps {
+                let Some(f) = group
+                    .coll
+                    .frame(bitmap)
+                    .filter(|f| f.flags & mandrake_tag::BITMAP_FLAG_RAW_COLOR_TABLE == 0)
+                else {
+                    continue;
+                };
+                let hd_detail = group.detail.filter(|d| d.has_bitmap(bitmap));
+                if let (Some(d), Some(hd_colors)) = (hd_detail, hd_target_colors.as_ref()) {
+                    let key = PaletteImageKey::Hd {
+                        coll_id: group.coll_id,
+                        bitmap,
+                        target_colors: Arc::clone(hd_colors),
+                    };
+                    if let Some(&img_idx) = self.palette_images.get(&key) {
+                        let img = &self.images[img_idx];
+                        let offset = hd_registration_offset(
+                            d,
+                            bitmap,
+                            f,
+                            img.width() as u16,
+                            img.height() as u16,
+                        );
+                        steps.push(PalettedPlanStep::Cached {
+                            tag: group.tag,
+                            base,
+                            image_index: img_idx,
+                            offset,
+                        });
+                    } else {
+                        let job_index = match pending_jobs.get(&key) {
+                            Some(&idx) => idx,
+                            None => {
+                                let idx = jobs.len();
+                                pending_jobs.insert(key.clone(), idx);
+                                jobs.push(PalettedDecodeJob::Hd {
+                                    key,
+                                    detail: d,
+                                    coll: group.coll,
+                                    bitmap,
+                                    target_colors,
+                                });
+                                idx
+                            }
+                        };
+                        steps.push(PalettedPlanStep::HdJob {
+                            tag: group.tag,
+                            base,
+                            job_index,
+                            coll_id: group.coll_id,
+                            coll: group.coll,
+                            detail: d,
+                            bitmap,
+                            frame: f,
+                            palette,
+                            palette_key: Arc::clone(&palette_key),
+                            base_diff,
+                        });
+                    }
+                    continue;
+                }
+
+                let pixel_key = BitmapPixelKey::of(group.coll_id, f);
+                if !f.wide_pixels.is_empty() {
+                    let key = PaletteImageKey::Wide {
+                        pixel: pixel_key,
+                        palette: Arc::clone(&palette_key),
+                    };
+                    if let Some(&img_idx) = self.palette_images.get(&key) {
+                        steps.push(PalettedPlanStep::Cached {
+                            tag: group.tag,
+                            base,
+                            image_index: img_idx,
+                            offset: (f.offset_x, f.offset_y),
+                        });
+                    } else {
+                        let job_index = match pending_jobs.get(&key) {
+                            Some(&idx) => idx,
+                            None => {
+                                let idx = jobs.len();
+                                pending_jobs.insert(key.clone(), idx);
+                                jobs.push(PalettedDecodeJob::Standard {
+                                    key,
+                                    frame: f,
+                                    palette,
+                                    color_table: &group.coll.color_table,
+                                });
+                                idx
+                            }
+                        };
+                        steps.push(PalettedPlanStep::StandardJob {
+                            tag: group.tag,
+                            base,
+                            job_index,
+                            offset: (f.offset_x, f.offset_y),
+                        });
+                    }
+                    continue;
+                }
+
+                let used_mask = self.used_mask_for(&pixel_key, f);
+                if masks_disjoint(used_mask, base_diff) {
+                    if let Some(&img_idx) = self.base_pixel_images.get(&pixel_key) {
+                        steps.push(PalettedPlanStep::Cached {
+                            tag: group.tag,
+                            base,
+                            image_index: img_idx,
+                            offset: (f.offset_x, f.offset_y),
+                        });
+                    }
+                    continue;
+                }
+
+                let key = PaletteImageKey::Indexed {
+                    pixel: pixel_key,
+                    colors: effective_palette_colors(palette, used_mask),
                 };
                 if let Some(&img_idx) = self.palette_images.get(&key) {
-                    let img = &self.images[img_idx];
-                    let off = hd_registration_offset(
-                        d,
-                        bitmap,
-                        f,
-                        img.width() as u16,
-                        img.height() as u16,
-                    );
-                    (img_idx, off)
-                } else if let Some(hd) =
-                    d.decode_for_bitmap(bitmap, &coll.hue_changes, Some(target_colors))
-                {
-                    let Some(img) = image::RgbaImage::from_raw(
-                        u32::from(hd.width),
-                        u32::from(hd.height),
-                        hd.rgba,
-                    ) else {
-                        continue;
-                    };
-                    let off = hd_registration_offset(d, bitmap, f, hd.width, hd.height);
-                    let img_idx = self.images.len();
-                    self.images.push(img);
-                    self.palette_images.insert(key, img_idx);
-                    (img_idx, off)
+                    steps.push(PalettedPlanStep::Cached {
+                        tag: group.tag,
+                        base,
+                        image_index: img_idx,
+                        offset: (f.offset_x, f.offset_y),
+                    });
                 } else {
-                    let Some(img_idx) = self.decode_standard_paletted_image(
+                    let job_index = match pending_jobs.get(&key) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = jobs.len();
+                            pending_jobs.insert(key.clone(), idx);
+                            jobs.push(PalettedDecodeJob::Standard {
+                                key,
+                                frame: f,
+                                palette,
+                                color_table: &group.coll.color_table,
+                            });
+                            idx
+                        }
+                    };
+                    steps.push(PalettedPlanStep::StandardJob {
+                        tag: group.tag,
+                        base,
+                        job_index,
+                        offset: (f.offset_x, f.offset_y),
+                    });
+                }
+            }
+        }
+
+        let mut decoded = map_decode_jobs(&jobs, 8, PARALLEL_DECODE_MIN_ITEMS, |job| match job {
+            PalettedDecodeJob::Hd {
+                detail,
+                coll,
+                bitmap,
+                target_colors,
+                ..
+            } => detail
+                .decode_for_bitmap(*bitmap, &coll.hue_changes, Some(*target_colors))
+                .and_then(|hd| {
+                    image::RgbaImage::from_raw(u32::from(hd.width), u32::from(hd.height), hd.rgba)
+                }),
+            PalettedDecodeJob::Standard {
+                frame,
+                palette,
+                color_table,
+                ..
+            } => image::RgbaImage::from_raw(
+                frame.width.max(1) as u32,
+                frame.height.max(1) as u32,
+                sprite_texels(frame, palette, color_table),
+            ),
+        });
+        let mut job_keys: Vec<Option<PaletteImageKey>> = jobs
+            .into_iter()
+            .map(|job| match job {
+                PalettedDecodeJob::Hd { key, .. } | PalettedDecodeJob::Standard { key, .. } => {
+                    Some(key)
+                }
+            })
+            .collect();
+        let mut committed_job_image: Vec<Option<usize>> = vec![None; decoded.len()];
+
+        let mut out = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                PalettedPlanStep::Cached {
+                    tag,
+                    base,
+                    image_index,
+                    offset,
+                } => {
+                    let frame_idx = self.intern_frame(image_index, offset.0, offset.1);
+                    out.push((tag, base, frame_idx));
+                }
+                PalettedPlanStep::HdJob {
+                    tag,
+                    base,
+                    job_index,
+                    coll_id,
+                    coll,
+                    detail,
+                    bitmap,
+                    frame,
+                    palette,
+                    palette_key,
+                    base_diff,
+                } => {
+                    if let Some(img_idx) = committed_job_image[job_index] {
+                        let img = &self.images[img_idx];
+                        let off = hd_registration_offset(
+                            detail,
+                            bitmap,
+                            frame,
+                            img.width() as u16,
+                            img.height() as u16,
+                        );
+                        let frame_idx = self.intern_frame(img_idx, off.0, off.1);
+                        out.push((tag, base, frame_idx));
+                    } else if let Some(img) = decoded[job_index].take() {
+                        let off = hd_registration_offset(
+                            detail,
+                            bitmap,
+                            frame,
+                            img.width() as u16,
+                            img.height() as u16,
+                        );
+                        let img_idx = self.images.len();
+                        self.images.push(img);
+                        if let Some(key) = job_keys[job_index].take() {
+                            self.palette_images.insert(key, img_idx);
+                        }
+                        committed_job_image[job_index] = Some(img_idx);
+                        let frame_idx = self.intern_frame(img_idx, off.0, off.1);
+                        out.push((tag, base, frame_idx));
+                    } else if let Some(img_idx) = self.decode_standard_paletted_image(
                         coll_id,
                         coll,
-                        f,
+                        frame,
                         palette,
                         &palette_key,
                         base_diff,
-                    ) else {
+                    ) {
+                        let frame_idx = self.intern_frame(img_idx, frame.offset_x, frame.offset_y);
+                        out.push((tag, base, frame_idx));
+                    }
+                }
+                PalettedPlanStep::StandardJob {
+                    tag,
+                    base,
+                    job_index,
+                    offset,
+                } => {
+                    let img_idx = if let Some(idx) = committed_job_image[job_index] {
+                        idx
+                    } else if let Some(img) = decoded[job_index].take() {
+                        let key = job_keys[job_index].take();
+                        let existing = key
+                            .as_ref()
+                            .and_then(|k| self.palette_images.get(k).copied());
+                        let idx = match existing {
+                            Some(idx) => idx,
+                            None => {
+                                let idx = self.images.len();
+                                self.images.push(img);
+                                if let Some(k) = key {
+                                    self.palette_images.insert(k, idx);
+                                }
+                                idx
+                            }
+                        };
+                        committed_job_image[job_index] = Some(idx);
+                        idx
+                    } else {
                         continue;
                     };
-                    (img_idx, (f.offset_x, f.offset_y))
+                    let frame_idx = self.intern_frame(img_idx, offset.0, offset.1);
+                    out.push((tag, base, frame_idx));
                 }
-            } else {
-                let Some(img_idx) = self.decode_standard_paletted_image(
-                    coll_id,
-                    coll,
-                    f,
-                    palette,
-                    &palette_key,
-                    base_diff,
-                ) else {
-                    continue;
-                };
-                (img_idx, (f.offset_x, f.offset_y))
-            };
-            let frame_idx = self.intern_frame(image_index, offset.0, offset.1);
-            out.push((base, frame_idx));
+            }
         }
         out
     }
@@ -564,6 +829,133 @@ impl SpriteAtlasBuilder {
     }
 }
 
+const PARALLEL_DECODE_MIN_ITEMS: usize = 16;
+
+fn map_decode_jobs<T, R, F>(items: &[T], batch_size: usize, min_parallel: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    // The Apollo V4 build is single-threaded (see AGENTS.md): sequential there, as in the browser.
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "m68k")))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        if threads > 1 && items.len() >= min_parallel.max(2) {
+            let workers = threads.min(items.len());
+            let step = batch_size.max(1);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+            let buckets: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers - 1);
+                for _ in 1..workers {
+                    let next = &next;
+                    let f = &f;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let start = next.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                            if start >= items.len() {
+                                break;
+                            }
+                            let end = (start + step).min(items.len());
+                            for (idx, item) in items[start..end].iter().enumerate() {
+                                local.push((start + idx, f(item)));
+                            }
+                        }
+                        local
+                    }));
+                }
+                let mut local = Vec::new();
+                loop {
+                    let start = next.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                    if start >= items.len() {
+                        break;
+                    }
+                    let end = (start + step).min(items.len());
+                    for (idx, item) in items[start..end].iter().enumerate() {
+                        local.push((start + idx, f(item)));
+                    }
+                }
+                let mut all = Vec::with_capacity(workers);
+                all.push(local);
+                for h in handles {
+                    all.push(h.join().expect("sprite decode worker panicked"));
+                }
+                all
+            });
+            for bucket in buckets {
+                for (idx, val) in bucket {
+                    slots[idx] = Some(val);
+                }
+            }
+            return slots
+                .into_iter()
+                .map(|v| v.expect("every decode job produces an output"))
+                .collect();
+        }
+    }
+    let _ = (batch_size, min_parallel);
+    items.iter().map(f).collect()
+}
+
+struct PalettedGroup<'a, Tag> {
+    tag: Tag,
+    coll_id: FourCC,
+    coll: &'a CollectionTag,
+    detail: Option<&'a BoundDetailCollection>,
+    bitmaps: &'a [(usize, usize)],
+    palette: Cow<'a, [[u8; 4]]>,
+    target_colors: Cow<'a, [[u16; 4]]>,
+}
+
+enum PalettedDecodeJob<'a> {
+    Hd {
+        key: PaletteImageKey,
+        detail: &'a BoundDetailCollection,
+        coll: &'a CollectionTag,
+        bitmap: usize,
+        target_colors: &'a [[u16; 4]],
+    },
+    Standard {
+        key: PaletteImageKey,
+        frame: &'a mandrake_tag::BitmapFrame,
+        palette: &'a [[u8; 4]],
+        color_table: &'a [[u16; 4]],
+    },
+}
+
+enum PalettedPlanStep<'a, Tag> {
+    Cached {
+        tag: Tag,
+        base: usize,
+        image_index: usize,
+        offset: (i16, i16),
+    },
+    HdJob {
+        tag: Tag,
+        base: usize,
+        job_index: usize,
+        coll_id: FourCC,
+        coll: &'a CollectionTag,
+        detail: &'a BoundDetailCollection,
+        bitmap: usize,
+        frame: &'a mandrake_tag::BitmapFrame,
+        palette: &'a [[u8; 4]],
+        palette_key: Arc<[[u8; 4]]>,
+        base_diff: PaletteMask,
+    },
+    StandardJob {
+        tag: Tag,
+        base: usize,
+        job_index: usize,
+        offset: (i16, i16),
+    },
+}
+
 pub fn substitute_hd_sprites(
     small_archive: &TagArchive,
     large_archive: Option<&TagArchive>,
@@ -576,21 +968,59 @@ pub fn substitute_hd_sprites(
 ) {
     let coll_ids: std::collections::BTreeSet<FourCC> =
         atlas.atlas_of.keys().map(|&(coll_id, _)| coll_id).collect();
+    let colls: BTreeMap<FourCC, Arc<CollectionTag>> = coll_ids
+        .into_iter()
+        .filter_map(|coll_id| Some((coll_id, get_collection(coll_id)?)))
+        .collect();
+    let coll_list: Vec<(FourCC, &CollectionTag)> = colls
+        .iter()
+        .map(|(&coll_id, coll)| (coll_id, coll.as_ref()))
+        .collect();
+    let bound_results = map_decode_jobs(&coll_list, 1, 2, |&(coll_id, coll)| {
+        find_detail_collection(small_archive, large_archive, hd_sprite_packs, coll_id, coll)
+    });
     let mut detail_of = BTreeMap::new();
-    for coll_id in coll_ids {
-        let Some(coll) = get_collection(coll_id) else {
-            continue;
-        };
-        if let Some(bound) = find_detail_collection(
-            small_archive,
-            large_archive,
-            hd_sprite_packs,
-            coll_id,
-            &coll,
-        ) {
-            detail_of.insert(coll_id, bound);
+    for ((coll_id, _), bound) in coll_list.iter().zip(bound_results) {
+        if let Some(bound) = bound {
+            detail_of.insert(*coll_id, bound);
         }
     }
+
+    struct HdSubJob<'a> {
+        coll_id: FourCC,
+        bitmap_idx: usize,
+        atlas_idx: usize,
+        bound: &'a BoundDetailCollection,
+        coll: &'a CollectionTag,
+        frame: &'a mandrake_tag::BitmapFrame,
+    }
+
+    let jobs: Vec<HdSubJob<'_>> = atlas
+        .atlas_of
+        .iter()
+        .filter_map(|(&(coll_id, bitmap_idx), &atlas_idx)| {
+            let bound = detail_of.get(&coll_id)?.as_ref();
+            let coll = colls.get(&coll_id)?.as_ref();
+            let frame = coll.frame(bitmap_idx)?;
+            Some(HdSubJob {
+                coll_id,
+                bitmap_idx,
+                atlas_idx,
+                bound,
+                coll,
+                frame,
+            })
+        })
+        .collect();
+
+    let decoded = map_decode_jobs(&jobs, 8, PARALLEL_DECODE_MIN_ITEMS, |job| {
+        let hd = job
+            .bound
+            .decode_for_bitmap(job.bitmap_idx, &job.coll.hue_changes, None)?;
+        let img = image::RgbaImage::from_raw(u32::from(hd.width), u32::from(hd.height), hd.rgba)?;
+        Some((img, hd.width, hd.height))
+    });
+
     let mut ref_counts = vec![0u32; atlas.images.len()];
     for fref in &atlas.frame_refs {
         ref_counts[fref.image_index] += 1;
@@ -598,49 +1028,34 @@ pub fn substitute_hd_sprites(
     let mut replaced = 0usize;
     let mut per_coll: BTreeMap<FourCC, usize> = BTreeMap::new();
     let mut size_ratios: BTreeMap<usize, [f32; 2]> = BTreeMap::new();
-    let entries: Vec<((FourCC, usize), usize)> =
-        atlas.atlas_of.iter().map(|(&k, &v)| (k, v)).collect();
-    for ((coll_id, bitmap_idx), atlas_idx) in entries {
-        let Some(bound) = detail_of.get(&coll_id) else {
+    for (job, result) in jobs.iter().zip(decoded) {
+        let Some((img, hd_w, hd_h)) = result else {
             continue;
         };
-        let Some(coll) = get_collection(coll_id) else {
-            continue;
-        };
-        let Some(f) = coll.frame(bitmap_idx) else {
-            continue;
-        };
-        let Some(hd) = bound.decode_for_bitmap(bitmap_idx, &coll.hue_changes, None) else {
-            continue;
-        };
-        if let Some(img) =
-            image::RgbaImage::from_raw(u32::from(hd.width), u32::from(hd.height), hd.rgba)
-        {
-            let old_img_idx = atlas.frame_refs[atlas_idx].image_index;
-            let (ox, oy) = hd_registration_offset(bound, bitmap_idx, f, hd.width, hd.height);
-            if ref_counts[old_img_idx] == 1 {
-                atlas.images[old_img_idx] = img;
-                atlas
-                    .base_pixel_images
-                    .remove(&BitmapPixelKey::of(coll_id, f));
-            } else {
-                ref_counts[old_img_idx] -= 1;
-                let new_img_idx = atlas.images.len();
-                atlas.images.push(img);
-                ref_counts.push(1);
-                atlas.frame_refs[atlas_idx].image_index = new_img_idx;
-            }
-            atlas.frame_refs[atlas_idx].offset_x = ox;
-            atlas.frame_refs[atlas_idx].offset_y = oy;
-            if let Some(bref) = bound.bitmap_ref(bitmap_idx) {
-                let ratio = bref.world_size_ratio(f.width, f.height, hd.width, hd.height);
-                if ratio != [1.0, 1.0] {
-                    size_ratios.insert(atlas_idx, ratio);
-                }
-            }
-            replaced += 1;
-            *per_coll.entry(coll_id).or_default() += 1;
+        let old_img_idx = atlas.frame_refs[job.atlas_idx].image_index;
+        let (ox, oy) = hd_registration_offset(job.bound, job.bitmap_idx, job.frame, hd_w, hd_h);
+        if ref_counts[old_img_idx] == 1 {
+            atlas.images[old_img_idx] = img;
+            atlas
+                .base_pixel_images
+                .remove(&BitmapPixelKey::of(job.coll_id, job.frame));
+        } else {
+            ref_counts[old_img_idx] -= 1;
+            let new_img_idx = atlas.images.len();
+            atlas.images.push(img);
+            ref_counts.push(1);
+            atlas.frame_refs[job.atlas_idx].image_index = new_img_idx;
         }
+        atlas.frame_refs[job.atlas_idx].offset_x = ox;
+        atlas.frame_refs[job.atlas_idx].offset_y = oy;
+        if let Some(bref) = job.bound.bitmap_ref(job.bitmap_idx) {
+            let ratio = bref.world_size_ratio(job.frame.width, job.frame.height, hd_w, hd_h);
+            if ratio != [1.0, 1.0] {
+                size_ratios.insert(job.atlas_idx, ratio);
+            }
+        }
+        replaced += 1;
+        *per_coll.entry(job.coll_id).or_default() += 1;
     }
     let summary: Vec<String> = per_coll.iter().map(|(id, n)| format!("{id}:{n}")).collect();
     info!(
@@ -673,6 +1088,8 @@ pub fn decode_permuted_sprites_into(
     for list in bitmaps_of.values_mut() {
         list.sort_unstable();
     }
+    let mut colls: BTreeMap<FourCC, Arc<CollectionTag>> = BTreeMap::new();
+    let mut resolved_sources: Vec<(FourCC, FourCC, CorePermutations)> = Vec::new();
     for (core_id, coll_id) in sources {
         let Some(core) = core_archives.iter().rev().find_map(|a| {
             let e = a.find_tag_by_id(FourCC::new(*b"core"), core_id)?;
@@ -683,20 +1100,34 @@ pub fn decode_permuted_sprites_into(
         let Some(coll) = get_collection(coll_id).filter(|c| c.has_hue_changes()) else {
             continue;
         };
-        let Some(bitmaps) = bitmaps_of.get(&coll_id) else {
+        if !bitmaps_of.contains_key(&coll_id) {
             continue;
-        };
-        let detail = detail_of.get(&coll_id).map(Arc::as_ref);
-        for p in (0..core.len()).filter(|&p| drawn(core_id, p)) {
+        }
+        colls.entry(coll_id).or_insert(coll);
+        resolved_sources.push((core_id, coll_id, core));
+    }
+    let mut groups: Vec<PalettedGroup<'_, (FourCC, usize)>> = Vec::new();
+    for (core_id, coll_id, core) in &resolved_sources {
+        let coll = colls[coll_id].as_ref();
+        let bitmaps = bitmaps_of[coll_id].as_slice();
+        let detail = detail_of.get(coll_id).map(Arc::as_ref);
+        for p in (0..core.len()).filter(|&p| drawn(*core_id, p)) {
             let colors = core.colors(p, coll.hue_changes.len());
             let palette = coll.palette_of_colors(&colors);
-            for (base, index) in
-                atlas.decode_paletted(coll_id, &coll, detail, bitmaps, &palette, &colors)
-            {
-                if index != base {
-                    permuted.insert((core_id, base, p), index);
-                }
-            }
+            groups.push(PalettedGroup {
+                tag: (*core_id, p),
+                coll_id: *coll_id,
+                coll,
+                detail,
+                bitmaps,
+                palette: Cow::Owned(palette),
+                target_colors: Cow::Owned(colors),
+            });
+        }
+    }
+    for ((core_id, p), base, index) in atlas.decode_paletted_groups(&groups) {
+        if index != base {
+            permuted.insert((core_id, base, p), index);
         }
     }
     info!(
@@ -735,16 +1166,25 @@ pub fn decode_flag_tables(
     let base = core.colors(0, coll.hue_changes.len());
     let detail = detail_of.get(&coll_id).map(Arc::as_ref);
     let images_before = atlas.images.len();
+    let mut groups: Vec<PalettedGroup<'_, i16>> = Vec::new();
     for (team, colours) in tables.teams.iter().enumerate() {
         let Some((primary, secondary)) = *colours else {
             continue;
         };
         let colors = coll.team_colors(&base, primary, secondary);
         let palette = coll.palette_of_colors(&colors);
-        for (b, index) in atlas.decode_paletted(coll_id, &coll, detail, &bitmaps, &palette, &colors)
-        {
-            out.insert((b, team as i16), index);
-        }
+        groups.push(PalettedGroup {
+            tag: team as i16,
+            coll_id,
+            coll: &coll,
+            detail,
+            bitmaps: &bitmaps,
+            palette: Cow::Owned(palette),
+            target_colors: Cow::Owned(colors),
+        });
+    }
+    for (team, b, index) in atlas.decode_paletted_groups(&groups) {
+        out.insert((b, team), index);
     }
     info!(
         "Flag tables: {} unique sprite images for {} teams of collection '{coll_id}'",
@@ -818,6 +1258,7 @@ pub fn decode_team_rows(
     atlas: &mut SpriteAtlasBuilder,
 ) -> BTreeMap<(FourCC, i16, usize), usize> {
     let mut out = BTreeMap::new();
+    let mut groups: Vec<PalettedGroup<'_, (FourCC, i16)>> = Vec::new();
     for (unit, player) in rows {
         let (Some(row), Some(src)) = (team.rows.get(&(unit, player)), sources.get(&unit)) else {
             continue;
@@ -825,16 +1266,18 @@ pub fn decode_team_rows(
         let base = src.core.colors(row.base, src.coll.hue_changes.len());
         let colors = src.coll.team_colors(&base, row.primary, row.secondary);
         let palette = src.coll.palette_of_colors(&colors);
-        for (base, index) in atlas.decode_paletted(
-            src.coll_id,
-            &src.coll,
-            src.detail.as_deref(),
-            &src.bitmaps,
-            &palette,
-            &colors,
-        ) {
-            out.insert((unit, player, base), index);
-        }
+        groups.push(PalettedGroup {
+            tag: (unit, player),
+            coll_id: src.coll_id,
+            coll: &src.coll,
+            detail: src.detail.as_deref(),
+            bitmaps: &src.bitmaps,
+            palette: Cow::Owned(palette),
+            target_colors: Cow::Owned(colors),
+        });
+    }
+    for ((unit, player), base, index) in atlas.decode_paletted_groups(&groups) {
+        out.insert((unit, player, base), index);
     }
     out
 }
@@ -1675,5 +2118,215 @@ mod tests {
             &non_scenery_only_cores,
         );
         assert!(fallback.is_empty());
+    }
+
+    #[test]
+    fn parallel_paletted_group_decode_is_deterministic_and_matches_single_item_order() {
+        let mut frames = Vec::new();
+        for i in 0..24usize {
+            let pixels: Arc<[u8]> = Arc::from([
+                0u8,
+                1,
+                if i % 3 == 0 { 2 } else { 3 },
+                if i % 2 == 0 { 1 } else { 2 },
+            ]);
+            frames.push(mandrake_tag::BitmapFrame {
+                index: i,
+                name: format!("f{i}"),
+                width: 2,
+                height: 2,
+                offset_x: (i as i16) * 2,
+                offset_y: -(i as i16),
+                flags: 0x0002,
+                pixel_data_offset: 0,
+                pixel_data_size: pixels.len(),
+                pixels,
+                wide_pixels: Arc::default(),
+            });
+        }
+        let coll = make_test_hue_collection(frames);
+        let coll_id = FourCC(*b"pdet");
+
+        let mut par_builder = SpriteAtlasBuilder::default();
+        let mut seq_builder = SpriteAtlasBuilder::default();
+        sequence_frame_visuals_into(
+            coll_id,
+            &coll,
+            &coll.sequences[0],
+            selection::OBJECT_SCALE_ONE as u16,
+            &mut par_builder,
+        );
+        sequence_frame_visuals_into(
+            coll_id,
+            &coll,
+            &coll.sequences[0],
+            selection::OBJECT_SCALE_ONE as u16,
+            &mut seq_builder,
+        );
+        let bitmaps: Vec<(usize, usize)> = par_builder
+            .atlas_of
+            .iter()
+            .map(|(&(_, b), &a)| (b, a))
+            .collect();
+
+        let color_sets = [
+            [[0x2000u16, 0xe000, 0x2000, 0], [0xe000, 0x2000, 0x2000, 0]],
+            [[0x2000u16, 0x2000, 0xe000, 0], [0xe000, 0xe000, 0x2000, 0]],
+            [[0x2000u16, 0xe000, 0x2000, 0], [0x2000, 0xe000, 0xe000, 0]],
+        ];
+        let groups: Vec<PalettedGroup<'_, usize>> = color_sets
+            .iter()
+            .enumerate()
+            .map(|(p, colors)| PalettedGroup {
+                tag: p,
+                coll_id,
+                coll: &coll,
+                detail: None,
+                bitmaps: &bitmaps,
+                palette: Cow::Owned(coll.palette_of_colors(colors)),
+                target_colors: Cow::Owned(colors.to_vec()),
+            })
+            .collect();
+        let par_out = par_builder.decode_paletted_groups(&groups);
+
+        let mut seq_out = Vec::new();
+        for (p, colors) in color_sets.iter().enumerate() {
+            let palette = coll.palette_of_colors(colors);
+            for &entry in &bitmaps {
+                for (base, idx) in seq_builder.decode_paletted(
+                    coll_id,
+                    &coll,
+                    None,
+                    std::slice::from_ref(&entry),
+                    &palette,
+                    colors,
+                ) {
+                    seq_out.push((p, base, idx));
+                }
+            }
+        }
+
+        assert_eq!(par_out, seq_out);
+        assert_eq!(par_builder.frame_refs, seq_builder.frame_refs);
+        assert_eq!(par_builder.images.len(), seq_builder.images.len());
+        for (idx, (a, b)) in par_builder
+            .images
+            .iter()
+            .zip(&seq_builder.images)
+            .enumerate()
+        {
+            assert_eq!(a.dimensions(), b.dimensions(), "image {idx} dims");
+            assert_eq!(a.as_raw(), b.as_raw(), "image {idx} pixels");
+        }
+    }
+
+    #[test]
+    fn hd_palette_cache_keys_on_normalized_target_colors_not_8bit_palette() {
+        let orig_pixels = [1u8, 1, 1, 1];
+        let orig_w = 2u16;
+        let orig_h = 2u16;
+        let orig_dims = (u32::from(orig_w) << 16) | u32::from(orig_h);
+        let orig_crc = mandrake_tag::detail_collection::myth_crc32(&orig_pixels);
+
+        let mut coll_bytes = vec![0u8; 0x140 + 0x80 + 0x34 + orig_pixels.len()];
+        coll_bytes[0x60..0x64].copy_from_slice(&1i32.to_be_bytes());
+        coll_bytes[0x64..0x68].copy_from_slice(&0i32.to_be_bytes());
+        let ro = 0x140;
+        coll_bytes[ro + 0x40..ro + 0x44].copy_from_slice(&0x80i32.to_be_bytes());
+        coll_bytes[ro + 0x44..ro + 0x48]
+            .copy_from_slice(&((0x34 + orig_pixels.len()) as i32).to_be_bytes());
+        coll_bytes[ro + 0x4c..ro + 0x50].copy_from_slice(&orig_dims.to_be_bytes());
+        let bo = 0x140 + 0x80;
+        coll_bytes[bo..bo + 2].copy_from_slice(&(orig_w as i16).to_be_bytes());
+        coll_bytes[bo + 2..bo + 4].copy_from_slice(&(orig_h as i16).to_be_bytes());
+        coll_bytes[bo + 6..bo + 8].copy_from_slice(&0x0020u16.to_be_bytes());
+        coll_bytes[bo + 0x34..bo + 0x34 + orig_pixels.len()].copy_from_slice(&orig_pixels);
+
+        let hd_payload = [0x00u8, 0x3e, 0xfe, 0xff, 0x00];
+        let mut d256 = vec![0u8; 0x40 + 0x80 + 0x34 + hd_payload.len()];
+        d256[0x08..0x0c].copy_from_slice(&1i32.to_be_bytes());
+        d256[0x0c..0x10].copy_from_slice(&0i32.to_be_bytes());
+        d256[0x10..0x14].copy_from_slice(&0x80i32.to_be_bytes());
+        let dro = 0x40;
+        d256[dro + 0x40..dro + 0x44].copy_from_slice(&0x80u32.to_be_bytes());
+        d256[dro + 0x44..dro + 0x48]
+            .copy_from_slice(&((0x34 + hd_payload.len()) as u32).to_be_bytes());
+        d256[dro + 0x50..dro + 0x52].copy_from_slice(&1u16.to_be_bytes());
+        d256[dro + 0x52..dro + 0x54].copy_from_slice(&1u16.to_be_bytes());
+        d256[dro + 0x54..dro + 0x58].copy_from_slice(&orig_crc.to_be_bytes());
+        d256[dro + 0x64..dro + 0x68].copy_from_slice(&orig_dims.to_be_bytes());
+        let dbo = 0x40 + 0x80;
+        d256[dbo..dbo + 2].copy_from_slice(&1i16.to_be_bytes());
+        d256[dbo + 2..dbo + 4].copy_from_slice(&1i16.to_be_bytes());
+        d256[dbo + 6..dbo + 8].copy_from_slice(&0x0020u16.to_be_bytes());
+        d256[dbo + 0x10..dbo + 0x12].copy_from_slice(&14u16.to_be_bytes());
+        d256[dbo + 0x34..dbo + 0x34 + hd_payload.len()].copy_from_slice(&hd_payload);
+
+        let coll = make_test_hue_collection(vec![mandrake_tag::BitmapFrame {
+            index: 0,
+            name: "f0".to_string(),
+            width: orig_w,
+            height: orig_h,
+            offset_x: 0,
+            offset_y: 0,
+            flags: 0x0002,
+            pixel_data_offset: 0,
+            pixel_data_size: orig_pixels.len(),
+            pixels: Arc::from(orig_pixels.as_slice()),
+            wide_pixels: Arc::default(),
+        }]);
+        let detail = DetailCollection::from_bytes(&d256).expect("synthetic d256 parses");
+        let bound = detail
+            .bind_to_collection(&coll, &coll_bytes)
+            .expect("synthetic d256 binds");
+
+        let coll_id = FourCC(*b"thdc");
+        let mut builder = SpriteAtlasBuilder::default();
+        let bitmaps = [(0usize, 0usize)];
+        let shared_palette = coll.palette.clone();
+
+        let green_a = [[0x1000u16, 0xf000, 0x1000, 0], [0xaaaa, 0xbbbb, 0xcccc, 4]];
+        let green_b = [[0x1000u16, 0xf000, 0x1000, 0], [0x1111, 0x2222, 0x3333, 6]];
+        let blue = [[0x1000u16, 0x1000, 0xf000, 0], [0xaaaa, 0xbbbb, 0xcccc, 4]];
+
+        let out_green_a = builder.decode_paletted(
+            coll_id,
+            &coll,
+            Some(&bound),
+            &bitmaps,
+            &shared_palette,
+            &green_a,
+        );
+        let out_blue = builder.decode_paletted(
+            coll_id,
+            &coll,
+            Some(&bound),
+            &bitmaps,
+            &shared_palette,
+            &blue,
+        );
+        let out_green_b = builder.decode_paletted(
+            coll_id,
+            &coll,
+            Some(&bound),
+            &bitmaps,
+            &shared_palette,
+            &green_b,
+        );
+
+        assert_eq!(out_green_a.len(), 1);
+        assert_eq!(out_blue.len(), 1);
+        assert_eq!(out_green_b.len(), 1);
+        let img_green_a = builder.frame_refs[out_green_a[0].1].image_index;
+        let img_blue = builder.frame_refs[out_blue[0].1].image_index;
+        let img_green_b = builder.frame_refs[out_green_b[0].1].image_index;
+
+        assert_ne!(img_green_a, img_blue);
+        assert_ne!(
+            builder.images[img_green_a].as_raw(),
+            builder.images[img_blue].as_raw(),
+        );
+        assert_eq!(img_green_a, img_green_b);
+        assert_eq!(builder.images.len(), 2);
     }
 }

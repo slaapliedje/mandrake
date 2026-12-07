@@ -2412,19 +2412,69 @@ impl WorldHooks<'_, '_> {
         Ok(())
     }
 
-    fn retarget(&mut self, j: usize) -> Result<(), Unmodelled> {
-        let jid = self.world.monsters[j].identifier;
-        let Some(own) = self
+    fn temp_mover(&self, j: usize) -> EngineMover {
+        let m = &self.world.monsters[j];
+        let def = &self.world.monster_definitions[m.definition];
+        let headers = self
             .world
-            .movers
-            .get(j)
-            .and_then(Option::as_deref)
-            .map(crate::attack_ai::Own::of)
-        else {
-            return Err(Unmodelled::new(
-                draw_site::RETARGET_NO_MOVER,
-                format!("sub_518b80: monster {jid} without its mover"),
-            ));
+            .collections
+            .get(&m.object.collection)
+            .map_or(&[][..], Vec::as_slice);
+        let movement = crate::engine_move::MovementDefinition::from_tags(
+            def.tag,
+            &def.ai.raw,
+            headers,
+            self.world.formation_globals.gameplay_version,
+        )
+        .unwrap_or(crate::engine_move::MovementDefinition {
+            tag: def.tag,
+            per_tick: false,
+            speed: m.speed,
+            turn_rate: 0,
+            terrain_speed: [0; 16],
+            impassable: m.impassable,
+            flags: def.flags,
+            slide_without_nudge: false,
+            walk_half_width: 0,
+            walking_sequence: def.walk_sequence,
+            turning_sequence: def.turn_sequence,
+            walk_ticks_per_frame: 1,
+            turn_ticks_per_frame: 1,
+            field_198_clear: true,
+            run_sequence: def.sequence_22,
+            run_bonus: 0,
+            field_198_bit4: false,
+            field_198_bit8: false,
+            pathfinding_radius: 0,
+            field_82: 0,
+            field_1b5: def.ai.byte_1b5,
+            class: def.ai.class,
+        });
+        let mut mv = EngineMover::new(movement, m.position.0, m.position.1, m.facing);
+        mv.speed = m.speed;
+        mv.monster_index = Some(j);
+        mv.mode = MoveMode::from_byte(m.mode).unwrap_or(MoveMode::Idle);
+        mv.animation_state = m.anim_state;
+        mv.velocity = m.object.velocity;
+        mv.frame_tick = m.object.tick;
+        mv.ticks_per_frame = m.object.ticks_per_frame;
+        mv.passability.neighbours = m.neighbours;
+        mv
+    }
+
+    fn retarget(&mut self, j: usize) -> Result<(), Unmodelled> {
+        let own = match self.world.movers.get(j).and_then(Option::as_deref) {
+            Some(mv) => crate::attack_ai::Own::of(mv),
+            None => {
+                let m = &self.world.monsters[j];
+                crate::attack_ai::Own {
+                    position: m.position,
+                    timer: 0,
+                    speed: m.speed,
+                    facing: m.facing,
+                    desired_facing: 0,
+                }
+            }
         };
         let mut t = self.world.find_target(j, 1, &own)?;
         if t == -1 {
@@ -2468,17 +2518,26 @@ impl WorldHooks<'_, '_> {
         }
         let mode = self.world.monsters[j].mode;
         if mode > 16 || (1u32 << mode) & 0x1_fd00 == 0 {
-            let Some(mut mv) = self.world.movers.get_mut(j).and_then(Option::take) else {
-                return Err(Unmodelled::new(
-                    draw_site::RETARGET_MODE_1_NO_MOVER,
-                    "sub_518b80: mode 1 without a mover",
-                ));
+            let (mut mv, was_lent) = match self.world.movers.get_mut(j).and_then(Option::take) {
+                Some(mv) => (mv, true),
+                None => (Box::new(self.temp_mover(j)), false),
             };
             let r = {
                 let mut h = self.for_monster(j);
                 mv.set_mode(MoveMode::Idle, ModeState::Zero, &mut h)
             };
-            self.world.movers[j] = Some(mv);
+            if was_lent {
+                self.world.movers[j] = Some(mv);
+            } else if r.is_ok() {
+                let m = &mut self.world.monsters[j];
+                m.mode = mv.mode.byte();
+                m.position = (mv.x, mv.y);
+                m.speed = mv.speed;
+                m.facing = mv.facing;
+                m.object.velocity = mv.velocity;
+                m.object.tick = mv.frame_tick;
+                m.object.ticks_per_frame = mv.ticks_per_frame;
+            }
             r?;
         }
         let m = &mut self.world.monsters[j];

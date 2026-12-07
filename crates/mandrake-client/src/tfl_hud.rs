@@ -929,7 +929,7 @@ impl TflHud {
         Some((band, bmp))
     }
 
-    fn prompt_tags(&self) -> Option<crate::command_bar::PromptTags> {
+    pub(crate) fn prompt_tags(&self) -> Option<crate::command_bar::PromptTags> {
         let family = self.res.font(table::FONT)?;
         let c = self.interface_color(table::TEXT_COLOR);
         Some(crate::command_bar::PromptTags {
@@ -939,6 +939,13 @@ impl TflHud {
             selection_strings: None,
             formation_names: None,
         })
+    }
+
+    pub(crate) fn clear_speed_popup(&mut self) {
+        if self.speed_popup.take().is_some() {
+            self.speed_popup_fade = None;
+            self.speed_popup_revision += 1;
+        }
     }
 
     pub(crate) fn show_speed_popup(&mut self, index: i16, now: i32) {

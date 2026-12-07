@@ -11,7 +11,7 @@ use mandrake_tag::{
 use crate::draw_site;
 use crate::engine_move::{EngineMover, ModeHooks, ModeState, MoveMode};
 use crate::map_actions::{AmbientData, MapActionContext, MapActions, MovementOrder};
-use crate::passability::MeshCells;
+use crate::passability::{MeshCells, SharedMeshCells, SharedVec};
 
 mod hooks;
 mod map_load;
@@ -408,7 +408,7 @@ pub struct EngineWorld {
     pub difficulty: i16,
     pub game_type: i16,
     pub mesh_cells: (i32, i32),
-    pub cells: MeshCells,
+    pub cells: SharedMeshCells,
     pub models: Vec<crate::models::WorldModel>,
     pub model_datums: u16,
     pub model_effects: crate::model_effects::ModelEffects,
@@ -449,12 +449,13 @@ pub struct EngineWorld {
     pub local_selection: Vec<i16>,
     pub replay: Option<ReplayGame>,
     pub mons_postprocess: crate::mons_postprocess::MonsPostprocess,
-    pub heights: Vec<(i16, i16)>,
+    pub heights: SharedVec<(i16, i16)>,
     pub media: mandrake_tag::mesh::MediaCoverage,
     pub mesh_flags: u32,
     pub mesh_ceiling: i16,
     pub media_splash: Option<Option<FourCC>>,
     pub catalog: crate::projectile_groups::ProjectileCatalog,
+    pub extra_projectile_definitions: Vec<FourCC>,
     pub mesh_effects: Vec<Option<crate::mesh_effects::MeshEffectDatum>>,
     pub projectile_records:
         crate::record_list::RecordList<Box<crate::projectiles::FlightProjectile>>,
@@ -483,6 +484,117 @@ pub struct EngineWorld {
 }
 
 impl EngineWorld {
+    pub fn clone_for_checkpoint(&self) -> Self {
+        Self {
+            path_log: self.path_log.clone(),
+            game_options: self.game_options,
+            game: self.game.clone(),
+            alliances: self.alliances,
+            alliance_changes: self.alliance_changes.clone(),
+            statistics: self.statistics.clone(),
+            monster_initializers: self.monster_initializers.clone(),
+            statistics_stop: self.statistics_stop.clone(),
+            setup_options: self.setup_options,
+            flag_data: self.flag_data.clone(),
+            collections: Default::default(),
+            key_points: Default::default(),
+            equalized: self.equalized.clone(),
+            collection_table0_cores: self.collection_table0_cores.clone(),
+            collection_table0_raw: self.collection_table0_raw.clone(),
+            monster_definitions: self.monster_definitions.clone(),
+            monsters: self.monsters.clone(),
+            scenery: self.scenery.clone(),
+            scenery_index: self.scenery_index.clone(),
+            monster_index: self.monster_index.clone(),
+            projectiles: self.projectiles.clone(),
+            difficulty: self.difficulty,
+            game_type: self.game_type,
+            mesh_cells: self.mesh_cells,
+            cells: self.cells.clone(),
+            models: self.models.clone(),
+            model_datums: self.model_datums,
+            model_effects: self.model_effects.clone(),
+            geometry_surfaces: self.geometry_surfaces.clone(),
+            model_animations: self.model_animations.clone(),
+            cells_changed: self.cells_changed,
+            connectors: self.connectors.clone(),
+            impassability_updates: self.impassability_updates.clone(),
+            map_actions: self.map_actions.clone(),
+            monster_map_actions: self.monster_map_actions.clone(),
+            pending_map_actions: self.pending_map_actions.clone(),
+            pending_orders: self.pending_orders.clone(),
+            attack_queue: self.attack_queue.clone(),
+            pending_attacks: self.pending_attacks.clone(),
+            target_log: self.target_log.clone(),
+            fire_timer: self.fire_timer,
+            fire: self.fire.clone(),
+            wind: self.wind.clone(),
+            particles: self.particles.clone(),
+            monster_draws: self.monster_draws.clone(),
+            next_object: self.next_object,
+            monster_datums: self.monster_datums,
+            object_datums: self.object_datums,
+            cell_links: self.cell_links,
+            copy_links: self.copy_links,
+            formation_counter: self.formation_counter,
+            formation_definition: self.formation_definition,
+            player_formations: self.player_formations.clone(),
+            formation_globals: self.formation_globals,
+            spatial_groups: self.spatial_groups.clone(),
+            players: self.players.clone(),
+            unit_rows: self.unit_rows.clone(),
+            artifact_units: self.artifact_units.clone(),
+            morphed_units: self.morphed_units.clone(),
+            ambient_local_groups: self.ambient_local_groups.clone(),
+            local_player: self.local_player,
+            mode: self.mode,
+            local_selection: self.local_selection.clone(),
+            replay: self.replay,
+            mons_postprocess: self.mons_postprocess,
+            heights: self.heights.clone(),
+            media: Default::default(),
+            mesh_flags: self.mesh_flags,
+            mesh_ceiling: self.mesh_ceiling,
+            media_splash: self.media_splash,
+            catalog: Default::default(),
+            extra_projectile_definitions: self.extra_projectile_definitions.clone(),
+            mesh_effects: self.mesh_effects.clone(),
+            projectile_records: self.projectile_records.clone(),
+            dormant_objects: self.dormant_objects.clone(),
+            solid_elsewhere: self.solid_elsewhere.clone(),
+            fade_records: self.fade_records.clone(),
+            lightning: self.lightning.clone(),
+            reserved_records: self.reserved_records.clone(),
+            unit_markers: self.unit_markers.clone(),
+            sound_sources: self.sound_sources.clone(),
+            launched_groups: self.launched_groups.clone(),
+            scenery_taken: self.scenery_taken.clone(),
+            group_events: self.group_events.clone(),
+            free_objects: self.free_objects.clone(),
+            object_history: self.object_history.clone(),
+            combat: self.combat.clone(),
+            movers: self.movers.clone(),
+            marker_creation: self.marker_creation.clone(),
+            monster_def_index: self.monster_def_index.clone(),
+            shown_monsters: self.shown_monsters.clone(),
+            marker_unplaced: self.marker_unplaced.clone(),
+            marker_owners: self.marker_owners.clone(),
+            marker_places: self.marker_places.clone(),
+            renamed_monsters: self.renamed_monsters.clone(),
+            ingame_fade: self.ingame_fade,
+        }
+    }
+
+    pub fn register_projectile_definition(&mut self, tag: FourCC) -> i16 {
+        let existing = self.projectile_definition_index(tag);
+        if existing >= 0 {
+            return existing;
+        }
+        let idx = self.catalog.projectile_order.len() + self.extra_projectile_definitions.len();
+        self.extra_projectile_definitions.push(tag);
+        i16::try_from(idx).unwrap_or(-1)
+    }
+
     pub(crate) fn record_collection_table0_core(&mut self, collection: FourCC, core: FourCC) {
         if !self.collection_table0_raw.contains(&collection) {
             self.collection_table0_cores

@@ -26,6 +26,16 @@ pub(crate) struct Myth2Scene {
     pub(super) connecting: Option<crate::web::Connecting>,
     pub(super) net_clock: Instant,
     pub(super) net_announced: bool,
+    pub(super) metaserver: crate::metaserver::MetaserverConnection,
+    pub(super) metaserver_waker_set: bool,
+    pub(super) recording_stream: crate::metaserver::MetaserverRecordingStream,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_proxy_peers: Vec<crate::net_game::PendingProxyPeer>,
+    pub(super) foundation_checksum: u32,
+    pub(super) active_metaserver_game_id: u32,
+    pub(super) metaserver_user_id: u32,
+    pub(super) disk_host_override: Option<String>,
+    pub(super) last_net_settings: Option<mandrake_session::net::NetSettings>,
     #[cfg(target_arch = "wasm32")]
     web_frames: u64,
     pub(crate) app: Option<ClientApp>,
@@ -51,6 +61,16 @@ impl Myth2Scene {
             connecting: None,
             net_clock: Instant::now(),
             net_announced: false,
+            metaserver: crate::metaserver::MetaserverConnection::new(),
+            metaserver_waker_set: false,
+            recording_stream: crate::metaserver::MetaserverRecordingStream::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_proxy_peers: Vec::new(),
+            foundation_checksum: 0,
+            active_metaserver_game_id: 0,
+            metaserver_user_id: 0,
+            disk_host_override: None,
+            last_net_settings: None,
             #[cfg(target_arch = "wasm32")]
             web_frames: 0,
             app: None,
@@ -74,6 +94,7 @@ impl Myth2Scene {
         if host.window().is_none() {
             host.fullscreen_setting = start.interface.fullscreen;
         }
+        let film_plugin_names = start.film_plugin_names.clone();
         let mut app = ClientApp::for_map(host, &host.args, start, run);
         if let Some(net) = self.pending_net.take() {
             app.net_strings = crate::net_game::networking_strings(&host.args.archive);
@@ -86,12 +107,21 @@ impl Myth2Scene {
             let game_dir = file.game_dir().to_path_buf();
             app.start_recording(&host.args, &game_dir, Some(file));
         }
+        app.report_enter_map(&host.args, &film_plugin_names);
         self.app = Some(app);
     }
 
     pub(crate) fn start_menu(&mut self, host: &mut ShellHost) -> anyhow::Result<()> {
         let link = host.audio.as_ref().map(AudioOutput::link);
+        self.disk_host_override = crate::settings::user_settings_path()
+            .and_then(|p| crate::settings::load_metaserver_settings(&p).ok())
+            .and_then(|s| s.host_override);
         let menu = Menu::new(&host.args, link)?;
+        if host.args.metaserver_plugin.is_none()
+            && let Some(plugin) = menu.metaserver_plugin()
+        {
+            host.args.metaserver_plugin = Some(plugin.to_owned());
+        }
         if host.window().is_none() {
             host.fullscreen_setting = menu.config.fullscreen;
         }
@@ -105,6 +135,7 @@ impl Myth2Scene {
         else {
             return;
         };
+        app.sync_map_reverb();
         app.attach_window(window.clone(), host.window_facts);
         set_window_title(window, &app.title());
         gpu.top_up_bar();
@@ -297,8 +328,8 @@ impl GameScene for Myth2Scene {
 
     fn release_gpu(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.bg_load = None;
+        if let Some(mut bg) = self.bg_load.take() {
+            bg.cancel_and_join();
         }
         if let Some(app) = self.app.as_mut() {
             app.release_window();
@@ -319,5 +350,58 @@ mod tests {
         assert!(scene.release_gpu());
         assert!(scene.menu.is_none());
         assert!(scene.budget_dialog.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn release_gpu_cancels_and_joins_in_flight_background_load() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut scene = Myth2Scene::new();
+        let progress = Arc::new(crate::startup::LoadProgress::default());
+        let worker_progress = progress.clone();
+        let gpu_sentinel = Arc::new(());
+        let worker_gpu = gpu_sentinel.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_w = entered.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _held_gpu = worker_gpu;
+            entered_w.store(true, Ordering::Release);
+            while !worker_progress.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = tx;
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let target = mandrake_session::GameStart {
+            start: mandrake_session::LevelStart::NewGame,
+            mesh: mandrake_common::FourCC(*b"le3e"),
+            difficulty: 2,
+            plugins: Vec::new(),
+            veterans: Vec::new(),
+            reset_rankings: false,
+            film: None,
+            restore: false,
+            net: None,
+        };
+        scene.bg_load = Some(crate::app::shell_game::BackgroundLoad::with_handle(
+            target,
+            true,
+            progress.clone(),
+            rx,
+            Some(handle),
+        ));
+        assert_eq!(Arc::strong_count(&gpu_sentinel), 2);
+        assert!(scene.release_gpu());
+        assert!(progress.is_cancelled());
+        assert!(scene.bg_load.is_none());
+        assert_eq!(
+            Arc::strong_count(&gpu_sentinel),
+            1,
+            "worker holding GPU resources must exit before release_gpu returns"
+        );
     }
 }

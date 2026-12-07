@@ -257,9 +257,10 @@
     <div id="error" hidden></div>
     <div class="links" id="links">
       <span id="link-own" hidden>The game data comes from this server once and stays in this
-        browser. <a href="?own">Use your own Myth II folder instead.</a></span>
-      <span id="link-own-folder" hidden>The game data is yours: Play asks for your Myth II folder
-        (the one with <code>tags</code> and <code>plugins</code>); it stays in this browser.
+        browser. <a id="link-own-anchor" href="?own">Use your own Myth II folder instead.</a></span>
+      <span id="link-own-folder" hidden>The game data is yours: Play asks for your
+        <span id="own-folder-label">Myth II folder (the one with <code>tags</code> and
+        <code>plugins</code>)</span>; it stays in this browser.
         <button type="button" class="link" id="forget" hidden>Forget the stored folder</button></span>
       <input id="pick-input" type="file" webkitdirectory hidden>
     </div>

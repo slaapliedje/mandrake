@@ -59,7 +59,8 @@ fn tfl_session(game: TflGame, progress: Option<PathBuf>) -> (Session, Option<Pro
         }
         None => (None, None),
     };
-    let session = Session::new_tfl(game, progress, crate::tfl_live::film::CHECKSUMS);
+    let checksums = crate::tfl_live::film::checksums(&game.game_dir, None);
+    let session = Session::new_tfl(game, progress, checksums);
     (session, file)
 }
 
@@ -206,15 +207,9 @@ fn delete_save(saves: Option<&Path>, file_name: &[u8]) {
         tracing::error!("TFL menus: no folder for saved games");
         return;
     };
-    let name = String::from_utf8_lossy(file_name);
-    if name.contains(['/', '\\']) || name == ".." {
-        tracing::error!("TFL menus: not a save's name: {name:?}");
-        return;
-    }
-    let path = dir.join(name.as_ref());
-    match std::fs::remove_file(&path) {
-        Ok(()) => println!("TFL menus: deleted the save {}", path.display()),
-        Err(e) => tracing::error!("TFL menus: {} wasn't deleted: {e}", path.display()),
+    match crate::tfl_live::save::delete_save(dir, file_name) {
+        Ok(path) => println!("TFL menus: deleted the save {}", path.display()),
+        Err(e) => tracing::error!("TFL menus: save wasn't deleted: {e}"),
     }
 }
 

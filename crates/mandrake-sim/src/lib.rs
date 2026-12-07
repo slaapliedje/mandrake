@@ -440,6 +440,250 @@ impl Simulation {
     pub const TICKS_PER_SECOND: u32 = 30;
 }
 
+#[derive(Debug, Clone)]
+struct FlightStateCheckpoint {
+    replace_depth: i32,
+    replace_overflow: bool,
+    flights: record_list::RecordList<Box<FlightProjectile>>,
+    reports: Vec<(u32, engine_rng::Unmodelled)>,
+    scenery: Vec<projectiles::CollisionObject>,
+    detonating: Option<explosions::ExplosionInfo>,
+    detonating_records: Vec<explosions::ExplosionSource>,
+    detonate_at: Option<([i32; 3], i32)>,
+    area_scans: u32,
+    relinked: Vec<(i32, u64)>,
+    scenery_damage: std::collections::BTreeMap<i32, explosions::SceneryDamage>,
+    dormant: Vec<flight::DormantObject>,
+    stains: Vec<flight::Stain>,
+}
+
+#[derive(Debug, Clone)]
+struct CombatStateCheckpoint {
+    events: Vec<CombatEvent>,
+    sequence_sounds: Vec<combat::SequenceSound>,
+    monster_sound_places: Vec<combat::MonsterSoundPlace>,
+    flight: FlightStateCheckpoint,
+    explosions: Vec<explosions::Explosion>,
+    next_projectile_id: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SimulationCheckpoint {
+    current_tick: u32,
+    rng: BungieRng,
+    commands_by_tick: std::collections::BTreeMap<u32, Vec<CommandPacket>>,
+    total_dispatched_commands: usize,
+    state_checksum: u64,
+    units: entities::UnitMap,
+    next_unit_id: u32,
+    next_projectile_id: u32,
+    combat: CombatStateCheckpoint,
+    engine: engine_rng::EngineWorld,
+    engine_stop: Option<engine_rng::Unmodelled>,
+    engine_sites: engine_rng::SiteCounts,
+    has_engine_terrain: bool,
+    engine_attack_launch: bool,
+    engine_hit: Option<(i32, Option<map_actions::MapActions>)>,
+    local_commands: Vec<QueuedCommand>,
+    pre_game: bool,
+    late_commands: Vec<(u32, u32)>,
+    local_waypoints: Vec<(i32, i32)>,
+    attack_click: attack_ai::AttackClick,
+    recorded_commands: Option<Vec<CommandPacket>>,
+    recording_ended: bool,
+    save_loaded_observer: Option<save_restore::SaveLoaded>,
+    sync_snapshot: (u32, u32),
+    sync_timer: i32,
+    out_of_sync: Vec<net_game::OutOfSync>,
+    first_body: bool,
+    local_formation_definition: Option<formations::FormationDefinition>,
+}
+
+impl SimulationCheckpoint {
+    pub fn tick(&self) -> u32 {
+        self.current_tick
+    }
+}
+
+fn resync_flight_terrain(
+    terrain: projectiles::FlightTerrain,
+    world: &engine_rng::EngineWorld,
+) -> projectiles::FlightTerrain {
+    let mut terrain = terrain
+        .with_models(models::ModelGrid::new(&world.cells, &world.models))
+        .with_cell_flags(&world.cells.flags)
+        .with_heights(&world.heights);
+    let w = terrain.width;
+    let h = terrain.height;
+    if w > 0 && h > 0 && world.heights.len() == world.cells.flags.len() {
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                let Some(&flags) = world.cells.flags.get(idx) else {
+                    continue;
+                };
+                if flags & 0x1800 != 0 {
+                    let target_media = world.heights[idx].1;
+                    let cur_media = terrain.cell_media_height(x << 9, y << 9) as i16;
+                    let delta = target_media.wrapping_sub(cur_media);
+                    if delta != 0 {
+                        terrain.update_cell_height(x, y, delta);
+                    }
+                }
+            }
+        }
+    }
+    terrain
+}
+
+impl Simulation {
+    pub fn checkpoint(&self) -> SimulationCheckpoint {
+        let engine = self.engine.clone_for_checkpoint();
+        SimulationCheckpoint {
+            current_tick: self.current_tick,
+            rng: self.rng,
+            commands_by_tick: self.commands_by_tick.clone(),
+            total_dispatched_commands: self.total_dispatched_commands,
+            state_checksum: self.state_checksum,
+            units: self.units.clone(),
+            next_unit_id: self.next_unit_id,
+            next_projectile_id: self.next_projectile_id,
+            combat: CombatStateCheckpoint {
+                events: self.combat.events.clone(),
+                sequence_sounds: self.combat.sequence_sounds.clone(),
+                monster_sound_places: self.combat.monster_sound_places.clone(),
+                flight: FlightStateCheckpoint {
+                    replace_depth: self.combat.flight.replace_depth,
+                    replace_overflow: self.combat.flight.replace_overflow,
+                    flights: self.combat.flight.flights.clone(),
+                    reports: self.combat.flight.reports.clone(),
+                    scenery: self.combat.flight.scenery.clone(),
+                    detonating: self.combat.flight.detonating,
+                    detonating_records: self.combat.flight.detonating_records.clone(),
+                    detonate_at: self.combat.flight.detonate_at,
+                    area_scans: self.combat.flight.area_scans,
+                    relinked: self.combat.flight.relinked.clone(),
+                    scenery_damage: self.combat.flight.scenery_damage.clone(),
+                    dormant: self.combat.flight.dormant.clone(),
+                    stains: self.combat.flight.stains.clone(),
+                },
+                explosions: self.combat.explosions.clone(),
+                next_projectile_id: self.combat.next_projectile_id,
+            },
+            engine,
+            engine_stop: self.engine_stop.clone(),
+            engine_sites: self.engine_sites.clone(),
+            has_engine_terrain: self.engine_terrain.is_some(),
+            engine_attack_launch: self.engine_attack_launch,
+            engine_hit: self.engine_hit.clone(),
+            local_commands: self.local_commands.clone(),
+            pre_game: self.pre_game,
+            late_commands: self.late_commands.clone(),
+            local_waypoints: self.local_waypoints.clone(),
+            attack_click: self.attack_click,
+            recorded_commands: self.recorded_commands.clone(),
+            recording_ended: self.recording_ended,
+            save_loaded_observer: self.save_loaded_observer,
+            sync_snapshot: self.sync_snapshot,
+            sync_timer: self.sync_timer,
+            out_of_sync: self.out_of_sync.clone(),
+            first_body: self.first_body,
+            local_formation_definition: self.local_formation_definition,
+        }
+    }
+
+    pub fn restore_checkpoint(&mut self, cp: &SimulationCheckpoint) {
+        let catalog = std::mem::take(&mut self.engine.catalog);
+        let media = std::mem::take(&mut self.engine.media);
+        let collections = std::mem::take(&mut self.engine.collections);
+        let key_points = std::mem::take(&mut self.engine.key_points);
+
+        self.current_tick = cp.current_tick;
+        self.rng = cp.rng;
+        self.commands_by_tick = cp.commands_by_tick.clone();
+        self.total_dispatched_commands = cp.total_dispatched_commands;
+        self.state_checksum = cp.state_checksum;
+        self.units = cp.units.clone();
+        self.next_unit_id = cp.next_unit_id;
+        self.next_projectile_id = cp.next_projectile_id;
+
+        self.combat.events = cp.combat.events.clone();
+        self.combat.sequence_sounds = cp.combat.sequence_sounds.clone();
+        self.combat.monster_sound_places = cp.combat.monster_sound_places.clone();
+        self.combat.explosions = cp.combat.explosions.clone();
+        self.combat.next_projectile_id = cp.combat.next_projectile_id;
+
+        self.combat.flight.replace_depth = cp.combat.flight.replace_depth;
+        self.combat.flight.replace_overflow = cp.combat.flight.replace_overflow;
+        self.combat.flight.flights = cp.combat.flight.flights.clone();
+        self.combat.flight.reports = cp.combat.flight.reports.clone();
+        self.combat.flight.scenery = cp.combat.flight.scenery.clone();
+        self.combat.flight.detonating = cp.combat.flight.detonating;
+        self.combat.flight.detonating_records = cp.combat.flight.detonating_records.clone();
+        self.combat.flight.detonate_at = cp.combat.flight.detonate_at;
+        self.combat.flight.area_scans = cp.combat.flight.area_scans;
+        self.combat.flight.relinked = cp.combat.flight.relinked.clone();
+        self.combat.flight.scenery_damage = cp.combat.flight.scenery_damage.clone();
+        self.combat.flight.dormant = cp.combat.flight.dormant.clone();
+        self.combat.flight.stains = cp.combat.flight.stains.clone();
+
+        let mut engine = cp.engine.clone();
+        engine.catalog = catalog;
+        engine.media = media;
+        engine.collections = collections;
+        engine.key_points = key_points;
+        self.engine = engine;
+
+        self.engine_stop = cp.engine_stop.clone();
+        self.engine_sites = cp.engine_sites.clone();
+        self.engine_terrain = if cp.has_engine_terrain {
+            Some((*self.engine.cells).clone())
+        } else {
+            None
+        };
+        if let Some(grid) = self.mesh_grid.as_mut() {
+            for (cell, (&(phys, media_h), &flags)) in grid
+                .cells
+                .iter_mut()
+                .zip(self.engine.heights.iter().zip(&self.engine.cells.flags))
+            {
+                cell.elevation = Fixed16::from_raw(i32::from(phys) * 128);
+                cell.media_elevation = Fixed16::from_raw(i32::from(media_h) * 128);
+                cell.mesh_flags = flags;
+            }
+        }
+        self.combat.flight.terrain = self
+            .combat
+            .flight
+            .terrain
+            .take()
+            .map(|t| resync_flight_terrain(t, &self.engine));
+        self.combat.flight.ground = self
+            .combat
+            .flight
+            .ground
+            .take()
+            .map(|t| resync_flight_terrain(t, &self.engine));
+
+        self.engine_attack_launch = cp.engine_attack_launch;
+        self.engine_hit = cp.engine_hit.clone();
+        self.local_commands = cp.local_commands.clone();
+        self.pre_game = cp.pre_game;
+        self.late_commands = cp.late_commands.clone();
+        self.local_waypoints = cp.local_waypoints.clone();
+        self.attack_click = cp.attack_click;
+        self.recorded_commands = cp.recorded_commands.clone();
+        self.recording_ended = cp.recording_ended;
+        self.save_loaded_observer = cp.save_loaded_observer;
+        self.sync_snapshot = cp.sync_snapshot;
+        self.sync_timer = cp.sync_timer;
+        self.out_of_sync = cp.out_of_sync.clone();
+        self.first_body = cp.first_body;
+        self.local_formation_definition = cp.local_formation_definition;
+        self.collision_cache = Default::default();
+    }
+}
+
 impl Simulation {
     #[allow(clippy::too_many_arguments)]
     fn in_monster_stage<R>(

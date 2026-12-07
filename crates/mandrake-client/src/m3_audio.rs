@@ -74,6 +74,34 @@ fn scan_m3_movies_dir(game_dir: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
+pub(crate) fn resolve_m3_movie_mp3(game_dir: &Path, id: FourCC) -> Option<PathBuf> {
+    let movies_dir = game_dir.join("movies");
+    let target_lower = mp3_filename_lower(id)?;
+
+    let direct = if id == M3_EPILOGUE_MUSIC {
+        movies_dir.join("Epilogue.mp3")
+    } else {
+        movies_dir.join(format!("{}.mp3", id.as_str()))
+    };
+    if direct.is_file() {
+        return Some(direct);
+    }
+
+    let entries = std::fs::read_dir(&movies_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.to_ascii_lowercase() == target_lower
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
 pub(crate) fn decode_m3_mp3(path: &Path, target_rate: u32) -> Option<SoundBuffer> {
     let decoded = mandrake_audio::decode_mp3_file(path).ok()?;
     let buffer = decoded.into_sound_buffer();

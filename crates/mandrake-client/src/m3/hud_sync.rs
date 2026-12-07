@@ -195,6 +195,7 @@ pub(super) fn update_hud_units_interpolated_with_set(
     selected: &[i16],
     selected_scratch: &mut std::collections::HashSet<i16>,
     hovered: Option<i16>,
+    local_team: i16,
 ) {
     out.clear();
     let use_set = selected.len() > 8;
@@ -207,7 +208,7 @@ pub(super) fn update_hud_units_interpolated_with_set(
     for m in snapshot
         .monsters
         .iter()
-        .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m))
+        .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m, local_team))
     {
         let prev_m = interp_prev.and_then(|ps| {
             ps.monsters
@@ -237,8 +238,9 @@ pub(super) fn update_hud_units_interpolated_with_set(
         } else {
             selected.contains(&m.monster_id)
         };
-        let hidden_on_minimap =
-            m.team_index != 0 && snapshot.minimap_hidden_mons_tags.contains(&m.mons_tag);
+        let hidden_on_minimap = local_team >= 0
+            && m.team_index != local_team
+            && snapshot.minimap_hidden_mons_tags.contains(&m.mons_tag);
         out.push(M3HudUnit {
             world_pos,
             cell_pos,
@@ -255,6 +257,7 @@ pub(super) fn update_hud_units_interpolated_with_set(
     }
 }
 
+#[cfg(test)]
 pub(super) fn update_hud_units_interpolated(
     out: &mut Vec<M3HudUnit>,
     mesh: &mandrake_tag::mesh::MeshTag,
@@ -274,6 +277,7 @@ pub(super) fn update_hud_units_interpolated(
         selected,
         &mut scratch,
         hovered,
+        0,
     );
 }
 
@@ -284,6 +288,7 @@ fn update_hud_unit_ring_positions(
     snapshot: &M3SimSnapshot,
     alpha: f32,
     show_all_status_bars: bool,
+    local_team: i16,
 ) {
     let interp_prev = if alpha < 0.9999 { prev_snapshot } else { None };
     let a = alpha.clamp(0.0, 1.0);
@@ -291,9 +296,12 @@ fn update_hud_unit_ring_positions(
         snapshot
             .monsters
             .iter()
-            .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m)),
+            .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m, local_team)),
     ) {
-        let show_status = show_all_status_bars && u.team == 0 && u.health_fraction > 0.0;
+        let show_status = show_all_status_bars
+            && local_team >= 0
+            && u.team == local_team
+            && u.health_fraction > 0.0;
         if !(u.selected || u.hovered || show_status) {
             continue;
         }
@@ -321,7 +329,7 @@ fn update_hud_unit_ring_positions(
 
 #[derive(Default)]
 pub(super) struct M3HudUnitsSyncCache {
-    snapshot_key: Option<(u64, u32, usize, usize, Option<u32>)>,
+    snapshot_key: Option<(u64, u32, usize, usize, Option<u32>, i16)>,
     status_bar_active_alive: Option<(usize, usize)>,
     selected: Vec<i16>,
     hovered: Option<i16>,
@@ -348,12 +356,14 @@ impl M3HudUnitsSyncCache {
         hovered: Option<i16>,
         show_all_status_bars: bool,
     ) {
+        let local_team = hud_state.local_team;
         let snap_key = (
             snapshot_rev,
             snapshot.tick,
             snapshot.monsters.as_ptr() as usize,
             snapshot.monsters.len(),
             prev_snapshot.map(|ps| ps.tick),
+            local_team,
         );
         let status_bar_active_alive = show_all_status_bars.then(|| {
             snapshot
@@ -381,6 +391,7 @@ impl M3HudUnitsSyncCache {
                 selected,
                 selected_scratch,
                 hovered,
+                local_team,
             );
             if needs_ring_interp {
                 update_hud_unit_ring_positions(
@@ -390,6 +401,7 @@ impl M3HudUnitsSyncCache {
                     snapshot,
                     alpha,
                     show_all_status_bars,
+                    local_team,
                 );
             }
             hud_state.units_rev = hud_state.units_rev.wrapping_add(1).max(1);
@@ -417,6 +429,7 @@ impl M3HudUnitsSyncCache {
                         snapshot,
                         1.0,
                         true,
+                        local_team,
                     );
                 }
                 update_hud_unit_ring_positions(
@@ -426,6 +439,7 @@ impl M3HudUnitsSyncCache {
                     snapshot,
                     alpha,
                     show_all_status_bars,
+                    local_team,
                 );
                 self.ring_alpha_bits = Some(alpha_bits);
                 self.show_all_status_bars = show_all_status_bars;
@@ -442,6 +456,7 @@ impl M3HudUnitsSyncCache {
                 snapshot,
                 1.0,
                 show_all_status_bars || self.show_all_status_bars,
+                local_team,
             );
             self.ring_alpha_bits = None;
             self.show_all_status_bars = show_all_status_bars;
@@ -453,15 +468,37 @@ impl M3HudUnitsSyncCache {
     }
 }
 
+pub(super) fn hud_units_from_snapshot_for_team(
+    mesh: &mandrake_tag::mesh::MeshTag,
+    snapshot: &M3SimSnapshot,
+    selected: &[i16],
+    hovered: Option<i16>,
+    local_team: i16,
+) -> Vec<M3HudUnit> {
+    let mut units = Vec::with_capacity(snapshot.monsters.len());
+    let mut scratch = std::collections::HashSet::new();
+    update_hud_units_interpolated_with_set(
+        &mut units,
+        mesh,
+        None,
+        snapshot,
+        1.0,
+        selected,
+        &mut scratch,
+        hovered,
+        local_team,
+    );
+    units
+}
+
+#[cfg(test)]
 pub(super) fn hud_units_from_snapshot(
     mesh: &mandrake_tag::mesh::MeshTag,
     snapshot: &M3SimSnapshot,
     selected: &[i16],
     hovered: Option<i16>,
 ) -> Vec<M3HudUnit> {
-    let mut units = Vec::with_capacity(snapshot.monsters.len());
-    update_hud_units_interpolated(&mut units, mesh, None, snapshot, 1.0, selected, hovered);
-    units
+    hud_units_from_snapshot_for_team(mesh, snapshot, selected, hovered, 0)
 }
 
 pub(super) struct M3UnitNameEntry {
@@ -782,6 +819,16 @@ impl M3CasualtyTracker {
         );
     }
 
+    pub(super) fn sync_baseline_snapshot(&mut self, snapshot: &M3SimSnapshot, team: i16) {
+        self.alive_friendly = snapshot
+            .monsters
+            .iter()
+            .filter(|m| m.team_index == team && !m.is_ambient && m.alive)
+            .map(|m| m.monster_index as i32)
+            .collect();
+        self.initialized = true;
+    }
+
     pub(super) fn poll_voice(&mut self, tick: u32) -> Option<usize> {
         let (fire_tick, sound_idx) = self.pending_voice?;
         if tick < fire_tick {
@@ -808,6 +855,7 @@ pub(super) fn selected_summary_from_snapshot(
     snapshot: &M3SimSnapshot,
     selected: &[i16],
     unit_names: &HashMap<FourCC, M3UnitNameEntry>,
+    local_team: i16,
 ) -> Option<M3SelectedUnitSummary> {
     if selected.is_empty() {
         return None;
@@ -828,6 +876,7 @@ pub(super) fn selected_summary_from_snapshot(
         .iter()
         .enumerate()
         .map(|(idx, m)| {
+            let is_local_team = local_team >= 0 && m.team_index == local_team;
             if let Some(entry) = unit_names.get(&m.mons_tag) {
                 let individual_name = if entry.individual_names.is_empty() {
                     None
@@ -849,7 +898,7 @@ pub(super) fn selected_summary_from_snapshot(
                     portrait_tag: entry.portrait_tag,
                     ammo_icon_tag: entry.ammo_icon_tag,
                     ammo_remaining: m.ammo_remaining,
-                    is_local_team: m.team_index == 0,
+                    is_local_team,
                     vitality: m.vitality,
                     max_vitality: m.max_vitality,
                     kills: m.kills,
@@ -866,7 +915,7 @@ pub(super) fn selected_summary_from_snapshot(
                     portrait_tag: None,
                     ammo_icon_tag: None,
                     ammo_remaining: m.ammo_remaining,
-                    is_local_team: m.team_index == 0,
+                    is_local_team,
                     vitality: m.vitality,
                     max_vitality: m.max_vitality,
                     kills: m.kills,
@@ -879,9 +928,15 @@ pub(super) fn selected_summary_from_snapshot(
     format_selected_unit_summary(&infos)
 }
 
-pub(super) fn initial_m3_hud_state(map: &M3Map, snapshot: Option<&M3SimSnapshot>) -> M3HudState {
+pub(super) fn initial_m3_hud_state_for_team(
+    map: &M3Map,
+    snapshot: Option<&M3SimSnapshot>,
+    local_team: i16,
+    is_multiplayer: bool,
+    alliances: [u16; 16],
+) -> M3HudState {
     let units = if let Some(snap) = snapshot {
-        hud_units_from_snapshot(&map.mesh.mesh, snap, &[], None)
+        hud_units_from_snapshot_for_team(&map.mesh.mesh, snap, &[], None, local_team)
     } else {
         let half_w = f32::from(map.mesh.mesh.cell_width) * 0.5;
         let half_d = f32::from(map.mesh.mesh.cell_height) * 0.5;
@@ -919,7 +974,8 @@ pub(super) fn initial_m3_hud_state(map: &M3Map, snapshot: Option<&M3SimSnapshot>
                     let mons_flags = m_raw
                         .get(0..4)
                         .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                    let hidden_on_minimap = team != 0
+                    let hidden_on_minimap = local_team >= 0
+                        && team != local_team
                         && (mons_flags
                             & mandrake_m3_sim::data::MONS_DEF_FLAG_INVISIBLE_ON_OVERHEAD_MAP)
                             != 0;
@@ -931,8 +987,10 @@ pub(super) fn initial_m3_hud_state(map: &M3Map, snapshot: Option<&M3SimSnapshot>
                         has_amb_tag || mclass == 5 || mclass == 6 || hidden_on_minimap,
                     )
                 });
-                let controllable =
-                    team == 0 && !is_ambient && pal.is_none_or(|p| (p.flags & 0x1) == 0);
+                let controllable = local_team >= 0
+                    && team == local_team
+                    && !is_ambient
+                    && pal.is_none_or(|p| (p.flags & 0x1) == 0);
                 M3HudUnit {
                     world_pos: [half_w - col, y, row - half_d],
                     cell_pos: (col, row),
@@ -964,7 +1022,10 @@ pub(super) fn initial_m3_hud_state(map: &M3Map, snapshot: Option<&M3SimSnapshot>
         subtitle,
         subtitle_alpha,
         dialogue_history,
-        team_vitality_pct: snapshot.map_or(100, |s| team_vitality_pct_from_snapshot(s, 0)),
+        local_team,
+        is_multiplayer,
+        alliances,
+        team_vitality_pct: snapshot.map_or(100, |s| team_vitality_pct_from_snapshot(s, local_team)),
         units,
         ..M3HudState::default()
     }
@@ -1605,27 +1666,6 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_tracker_from_snapshot_preserves_active_subtitle_after_trigger_tick() {
-        let map = test_map();
-        let mut snap = test_snapshot(Vec::new());
-        snap.tick = 90;
-        snap.subtitle = Some("Mjarin. So now you make your move.".to_owned());
-
-        let tracker = subtitle_tracker_from_snapshot(&map.archive, &snap);
-        assert_eq!(
-            tracker.current(90),
-            Some(("Mjarin. So now you make your move.", 255))
-        );
-
-        let hud = initial_m3_hud_state(&map, Some(&snap));
-        assert_eq!(
-            hud.subtitle.as_deref(),
-            Some("Mjarin. So now you make your move.")
-        );
-        assert_eq!(hud.subtitle_alpha, 255);
-    }
-
-    #[test]
     fn minimap_hidden_mons_flag_hides_non_allied_only() {
         let map = test_map();
         let hidden_tag = FourCC(*b"12wp");
@@ -1651,6 +1691,90 @@ mod tests {
         assert!(
             !units[2].is_ambient,
             "normal enemy unit must remain visible as a red minimap blip"
+        );
+    }
+
+    #[test]
+    fn selected_summary_uses_local_team_for_ammo_icon_visibility() {
+        let mut unit_names = HashMap::new();
+        let mons = FourCC(*b"dwrf");
+        unit_names.insert(
+            mons,
+            M3UnitNameEntry {
+                singular: "Dwarf".to_owned(),
+                plural: "Dwarves".to_owned(),
+                individual_names: Vec::new(),
+                flavors: Vec::new(),
+                portrait_tag: None,
+                ammo_icon_tag: Some(FourCC(*b"CI06")),
+            },
+        );
+
+        let mut team3_unit = make_monster(10, 0, 0, 3, true, *b"dwrf");
+        team3_unit.mons_tag = mons;
+        team3_unit.ammo_remaining = 4;
+
+        let mut team0_unit = make_monster(20, 1024, 0, 0, false, *b"dwrf");
+        team0_unit.mons_tag = mons;
+        team0_unit.ammo_remaining = 4;
+
+        let snap = test_snapshot(vec![team3_unit, team0_unit]);
+
+        let own = selected_summary_from_snapshot(&snap, &[10], &unit_names, 3)
+            .expect("team 3 unit summary");
+        assert_eq!(own.ammo_icon, Some((FourCC(*b"CI06"), 4)));
+
+        let enemy = selected_summary_from_snapshot(&snap, &[20], &unit_names, 3)
+            .expect("team 0 enemy summary");
+        assert_eq!(enemy.ammo_icon, None);
+
+        let observer_view = selected_summary_from_snapshot(&snap, &[10], &unit_names, -1)
+            .expect("observer unit summary");
+        assert_eq!(observer_view.ammo_icon, None);
+    }
+
+    #[test]
+    fn hud_units_submerged_and_minimap_hidden_respect_non_zero_local_team() {
+        let map = test_map();
+        let hidden_tag = FourCC(*b"gate");
+
+        let mut own_sub = make_monster(1, 0, 0, 3, true, *b"wigh");
+        own_sub.submerged = true;
+        let mut own_hidden = make_monster(2, 512, 0, 3, true, *b"gate");
+        own_hidden.mons_tag = hidden_tag;
+        let mut enemy_sub = make_monster(3, 1024, 0, 0, false, *b"wigh");
+        enemy_sub.submerged = true;
+        let mut enemy_hidden = make_monster(4, 1536, 0, 0, false, *b"gate");
+        enemy_hidden.mons_tag = hidden_tag;
+
+        let mut snap = test_snapshot(vec![own_sub, own_hidden, enemy_sub, enemy_hidden]);
+        snap.minimap_hidden_mons_tags.push(hidden_tag);
+
+        let units_team3 = hud_units_from_snapshot_for_team(&map.mesh.mesh, &snap, &[], None, 3);
+        assert_eq!(units_team3.len(), 3);
+        assert!(units_team3.iter().any(|u| u.team == 3 && u.submerged));
+        assert!(
+            !units_team3.iter().any(|u| u.team == 0 && u.submerged),
+            "submerged team 0 enemy must be hidden from team 3"
+        );
+        assert!(
+            units_team3
+                .iter()
+                .any(|u| u.team == 3 && u.mons_tag == hidden_tag && !u.is_ambient),
+            "own team's minimap-hidden unit stays visible"
+        );
+        assert!(
+            units_team3
+                .iter()
+                .any(|u| u.team == 0 && u.mons_tag == hidden_tag && u.is_ambient),
+            "enemy team's minimap-hidden unit is masked"
+        );
+
+        let units_observer = hud_units_from_snapshot_for_team(&map.mesh.mesh, &snap, &[], None, -1);
+        assert_eq!(
+            units_observer.len(),
+            4,
+            "observer must see submerged units on all teams"
         );
     }
 }

@@ -327,7 +327,7 @@ impl Simulation {
         }
         let cells = if self.engine.cells.width > 0 {
             out.cells_from_map_load = true;
-            self.engine.cells.clone()
+            (*self.engine.cells).clone()
         } else {
             passability::MeshCells::from_mesh(mesh)
         };
@@ -587,7 +587,7 @@ impl Simulation {
         if !std::mem::take(&mut world.cells_changed) {
             return;
         }
-        self.engine_terrain = Some(world.cells.clone());
+        self.engine_terrain = Some((*world.cells).clone());
         let grid = |t: projectiles::FlightTerrain| {
             t.with_models(models::ModelGrid::new(&world.cells, &world.models))
                 .with_cell_flags(&world.cells.flags)

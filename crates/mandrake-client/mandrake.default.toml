@@ -325,6 +325,9 @@ toggle_scores = "Shift+F7"
 # TFL 1.5's fixed key: every key binding, while F8 is held.
 show_key_bindings = "F8"  # held
 
+# Opt-in Film Theater overlay during replays (hidden by default).
+toggle_replay_hud = "F10"
+
 [controls.options]
 right_click = "gesture_move"        # ignored | gesture_move | attack_ground | deselect_units
 mouse_wheel = "zoom"                # ignored | move | zoom | cycle_presets | cycle_inventory
@@ -855,6 +858,7 @@ toggle_control_bar = "Shift+F6"
 show_scores = "F7"        # held
 toggle_scores = "Shift+F7"
 show_key_bindings = "F8"  # held
+toggle_replay_hud = "F10"
 display_chat = "Up Arrow" # held: the chat back log, as Myth II's
 
 [tfl.controls.options]

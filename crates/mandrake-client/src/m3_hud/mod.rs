@@ -324,6 +324,9 @@ pub struct M3HudState {
     pub minimap_strokes: Vec<Vec<(f32, f32)>>,
     pub minimap_strokes_rev: u64,
     pub status_bar_visible: bool,
+    pub local_team: i16,
+    pub is_multiplayer: bool,
+    pub alliances: [u16; 16],
     pub team_name: String,
     pub team_vitality_pct: u8,
     pub active_unit_set: Option<usize>,
@@ -360,6 +363,9 @@ impl Default for M3HudState {
             minimap_strokes: Vec::new(),
             minimap_strokes_rev: 0,
             status_bar_visible: true,
+            local_team: 0,
+            is_multiplayer: false,
+            alliances: [0; 16],
             team_name: "Light".to_owned(),
             team_vitality_pct: 100,
             active_unit_set: None,
@@ -377,6 +383,22 @@ impl Default for M3HudState {
 }
 
 impl M3HudState {
+    pub fn is_allied_with_local(&self, team: i16) -> bool {
+        if self.local_team < 0 {
+            return false;
+        }
+        if team == self.local_team {
+            return true;
+        }
+        if let (Ok(ai), Ok(bi)) = (usize::try_from(self.local_team), usize::try_from(team))
+            && ai < 16
+            && bi < 16
+        {
+            return (self.alliances[ai] & (1u16 << bi)) != 0;
+        }
+        false
+    }
+
     pub fn begin_minimap_stroke(&mut self, cell_x: f32, cell_y: f32) {
         self.minimap_strokes.push(vec![(cell_x, cell_y)]);
         self.trim_minimap_strokes();

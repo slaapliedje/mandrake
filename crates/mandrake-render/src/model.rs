@@ -173,6 +173,34 @@ pub struct ModelMesh {
     pub texture_words: Vec<u32>,
     pub depth_keys: Option<wgpu::Buffer>,
     pub animated_submeshes: Option<std::sync::Arc<Vec<AnimatedSubmeshFrames>>>,
+    pub local_bounds: ([f32; 3], f32),
+}
+
+fn compute_local_bounds(vertices: &[ModelVertex]) -> ([f32; 3], f32) {
+    if vertices.is_empty() {
+        return ([0.0; 3], 0.0);
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for v in vertices {
+        for k in 0..3 {
+            min[k] = min[k].min(v.position[k]);
+            max[k] = max[k].max(v.position[k]);
+        }
+    }
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    let mut max_r2 = 0.0f32;
+    for v in vertices {
+        let dx = v.position[0] - center[0];
+        let dy = v.position[1] - center[1];
+        let dz = v.position[2] - center[2];
+        max_r2 = max_r2.max(dx * dx + dy * dy + dz * dz);
+    }
+    (center, max_r2.sqrt())
 }
 
 const DEPTH_KEY_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -223,6 +251,7 @@ impl ModelMesh {
         });
 
         let translucent_triangles = TranslucentTriangle::collect(vertices, indices, &submeshes);
+        let local_bounds = compute_local_bounds(vertices);
 
         Self {
             id: next_model_mesh_id(),
@@ -237,7 +266,35 @@ impl ModelMesh {
             texture_words: Vec::new(),
             depth_keys: None,
             animated_submeshes: None,
+            local_bounds,
         }
+    }
+
+    pub fn world_bounding_sphere(&self, model_matrix: &[[f32; 4]; 4]) -> ([f32; 3], f32) {
+        let (c, r) = self.local_bounds;
+        let cx = model_matrix[0][0] * c[0]
+            + model_matrix[1][0] * c[1]
+            + model_matrix[2][0] * c[2]
+            + model_matrix[3][0];
+        let cy = model_matrix[0][1] * c[0]
+            + model_matrix[1][1] * c[1]
+            + model_matrix[2][1] * c[2]
+            + model_matrix[3][1];
+        let cz = model_matrix[0][2] * c[0]
+            + model_matrix[1][2] * c[1]
+            + model_matrix[2][2] * c[2]
+            + model_matrix[3][2];
+        let sx2 = model_matrix[0][0] * model_matrix[0][0]
+            + model_matrix[0][1] * model_matrix[0][1]
+            + model_matrix[0][2] * model_matrix[0][2];
+        let sy2 = model_matrix[1][0] * model_matrix[1][0]
+            + model_matrix[1][1] * model_matrix[1][1]
+            + model_matrix[1][2] * model_matrix[1][2];
+        let sz2 = model_matrix[2][0] * model_matrix[2][0]
+            + model_matrix[2][1] * model_matrix[2][1]
+            + model_matrix[2][2] * model_matrix[2][2];
+        let max_scale = sx2.max(sy2).max(sz2).sqrt();
+        ([cx, cy, cz], r * max_scale)
     }
 
     pub fn with_depth_keys(mut self, device: &wgpu::Device) -> Self {
@@ -600,6 +657,7 @@ impl ModelMesh {
             texture_words: self.texture_words.clone(),
             depth_keys: self.depth_keys.clone(),
             animated_submeshes: self.animated_submeshes.clone(),
+            local_bounds: self.local_bounds,
         }
     }
 
@@ -1169,6 +1227,22 @@ impl ModelRenderer {
         )
     }
 
+    pub(crate) fn create_model_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Model Uniform Bind Group Layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        })
+    }
+
     pub fn with_reflection_format(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1176,19 +1250,7 @@ impl ModelRenderer {
         reflection_format: wgpu::TextureFormat,
     ) -> Self {
         let uniform_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Model Scene Uniform Bind Group Layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+            crate::point_shadow::scene_uniform_bind_group_layout(device);
 
         let texture_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1213,20 +1275,7 @@ impl ModelRenderer {
                 ],
             });
 
-        let model_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Model Uniform Bind Group Layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let model_bind_group_layout = Self::create_model_bind_group_layout(device);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Model Pipeline Layout"),

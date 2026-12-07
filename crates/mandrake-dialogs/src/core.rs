@@ -62,6 +62,7 @@ pub struct Dialog {
     dirty: bool,
     bitmap: Bitmap32,
     newest_item_first: bool,
+    double_clicked_item: Option<i16>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,6 +108,7 @@ impl Dialog {
             dirty: true,
             bitmap: Bitmap32::new(w, h, 0xff00_0000),
             newest_item_first: false,
+            double_clicked_item: None,
         };
         dialog.handle_tab(true);
         dialog
@@ -152,6 +154,10 @@ impl Dialog {
 
     pub fn control_mut(&mut self, id: i16) -> Option<&mut Control> {
         self.items.iter_mut().find(|c| c.item.id == id)
+    }
+
+    pub fn take_double_clicked_item(&mut self) -> Option<i16> {
+        self.double_clicked_item.take()
     }
 
     pub fn focus(&self) -> i16 {
@@ -340,6 +346,9 @@ impl Dialog {
             if let Some((item, popup)) = c.icon_popup_mut() {
                 popup.close(item);
             }
+            if let Some((item, popup)) = c.room_popup_mut() {
+                popup.close(item);
+            }
         } else {
             c.item.flags &= !flag;
         }
@@ -511,8 +520,14 @@ impl Dialog {
         if wants_focus {
             self.set_focus(id);
         }
-        if let Some(other) = presses {
-            self.press_item(other, false);
+        if click.double {
+            self.double_clicked_item = Some(id);
+        }
+        if let Some(other) = presses
+            && self.control(other).is_some_and(|c| c.item.live())
+        {
+            self.press_item(other, click.shift);
+            return;
         }
         if !whole {
             return;

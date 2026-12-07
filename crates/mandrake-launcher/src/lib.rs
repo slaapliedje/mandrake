@@ -4,18 +4,38 @@ pub mod controls;
 pub mod folders;
 pub mod launch;
 pub mod launcher_state;
+pub mod mod_install;
 pub mod os_integration;
 pub mod per_map;
+pub mod plugins_tab;
 pub mod png_out;
 pub mod presets;
+pub mod tfl_sprite_cache;
 pub mod theme;
 pub mod toml_patch;
 pub mod user_dirs;
+pub mod zip_extract;
 
 use std::path::PathBuf;
 
 use crate::app::LauncherApp;
 use crate::theme::LauncherTheme;
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LauncherCli {

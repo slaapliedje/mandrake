@@ -22,6 +22,7 @@ pub const VERSION_RANGE: std::ops::RangeInclusive<u32> =
 pub enum InvalidGame {
     Version(u32),
     OtherGame(GameKind),
+    FoundationChecksum { expected: u32, actual: u32 },
 }
 
 pub fn check(description: &GameDescription) -> Result<(), InvalidGame> {
@@ -34,14 +35,31 @@ pub fn check(description: &GameDescription) -> Result<(), InvalidGame> {
 }
 
 pub fn check_as(kind: GameKind, description: &GameDescription) -> Result<(), InvalidGame> {
+    check_as_with_checksum(kind, description, None)
+}
+
+pub fn check_as_with_checksum(
+    kind: GameKind,
+    description: &GameDescription,
+    expected_foundation_checksum: Option<u32>,
+) -> Result<(), InvalidGame> {
     let theirs = GameKind::of(description);
     if theirs != kind {
         return Err(InvalidGame::OtherGame(theirs));
     }
     match kind {
-        GameKind::Myth2 => check(description),
-        GameKind::Tfl => Ok(()),
+        GameKind::Myth2 => check(description)?,
+        GameKind::Tfl | GameKind::Myth3 => {}
     }
+    if let Some(expected) = expected_foundation_checksum
+        && description.foundation_checksum != expected
+    {
+        return Err(InvalidGame::FoundationChecksum {
+            expected,
+            actual: description.foundation_checksum,
+        });
+    }
+    Ok(())
 }
 
 pub fn configuration_request(local_id: u8, code: u16, value: u32) -> Message {
@@ -373,6 +391,23 @@ impl Lobby {
             .collect();
         Some(crate::tfl::new_game(d, &records, i32::from(local_id)))
     }
+
+    pub fn m3_new_game(
+        &self,
+        players: &[Player],
+        local_id: u8,
+    ) -> Option<Result<mandrake_rec::m3::M3RecordingHeader, NewGameError>> {
+        let d = self.description.as_ref()?;
+        let records: Vec<_> = players
+            .iter()
+            .map(|p| {
+                let mut r = record(p);
+                r.ready = 1;
+                r
+            })
+            .collect();
+        Some(crate::m3::new_game(d, &records, i32::from(local_id)))
+    }
 }
 
 pub use mandrake_common::game_options::CARRY_VETERANS as OPTION_VETS;
@@ -395,13 +430,27 @@ pub struct HostLobby {
     arrived: std::collections::BTreeSet<u8>,
     barriers: u32,
     kind: GameKind,
+    tfl_wire: crate::tfl::TflWireMode,
     lobby_plugins: Option<crate::game_description::PluginList>,
 }
 
 impl HostLobby {
     pub fn new(description: GameDescription) -> HostLobby {
+        let kind = GameKind::of(&description);
+        Self::new_as(kind, crate::tfl::TflWireMode::Mandrake, description)
+    }
+
+    pub fn new_as(
+        kind: GameKind,
+        tfl_wire: crate::tfl::TflWireMode,
+        mut description: GameDescription,
+    ) -> HostLobby {
+        if kind == GameKind::Tfl {
+            description.parameters.version = tfl_wire.version_word();
+        }
         HostLobby {
-            kind: GameKind::of(&description),
+            kind,
+            tfl_wire,
             description,
             vets: None,
             kept_vets: None,
@@ -419,6 +468,10 @@ impl HostLobby {
 
     pub fn kind(&self) -> GameKind {
         self.kind
+    }
+
+    pub fn tfl_wire(&self) -> crate::tfl::TflWireMode {
+        self.tfl_wire
     }
 
     pub fn started(&self) -> bool {
@@ -441,7 +494,10 @@ impl HostLobby {
         Message::new(TO_ALL, HOST_NET_ID, self.description.to_body())
     }
 
-    pub fn set_description(&mut self, description: GameDescription) {
+    pub fn set_description(&mut self, mut description: GameDescription) {
+        if self.kind == GameKind::Tfl {
+            description.parameters.version = self.tfl_wire.version_word();
+        }
         self.description = description;
     }
 
@@ -459,7 +515,7 @@ impl HostLobby {
             return None;
         }
         let p = &mut self.description.parameters;
-        let wanted = p.version >= VETS_MIN_VERSION
+        let wanted = (self.kind == GameKind::Myth3 || p.version >= VETS_MIN_VERSION)
             && p.options & game_options::VETERANS != 0
             && p.options & game_options::CARRY_VETERANS != 0;
         self.kept_vets = None;
@@ -478,7 +534,7 @@ impl HostLobby {
     pub fn start(&mut self, machine_ticks: u32) -> [Message; 2] {
         let d = &mut self.description;
         match self.kind {
-            GameKind::Myth2 => d.parameters.reset_seeds(machine_ticks),
+            GameKind::Myth2 | GameKind::Myth3 => d.parameters.reset_seeds(machine_ticks),
             GameKind::Tfl => d.parameters.seed = machine_ticks,
         }
         self.lobby_plugins = Some(d.plugins.clone());

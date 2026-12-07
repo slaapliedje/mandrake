@@ -6,19 +6,10 @@
 //! storage (OPFS), and the canvas `#myth2` the game draws into.
 
 use mandrake_common::MemoryVfs;
-use std::sync::OnceLock;
 use wasm_bindgen::prelude::*;
 
-/// The game folder's files, as the page handed them in; the process's game VFS once the first is
-/// in ([`mandrake_common::set_game_vfs`]).
 fn game_files() -> &'static MemoryVfs {
-    static FILES: OnceLock<MemoryVfs> = OnceLock::new();
-    FILES.get_or_init(|| {
-        let files = MemoryVfs::new();
-        // Only fails if the game VFS was set already, and only this sets it.
-        let _ = mandrake_common::set_game_vfs(Box::new(files.clone()));
-        files
-    })
+    crate::memory_vfs().0
 }
 
 /// One file of the game folder, at `path` (as the command line will name it, e.g.

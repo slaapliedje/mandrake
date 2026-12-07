@@ -243,14 +243,22 @@ impl TflSim {
     }
 
     pub fn set_up(game_dir: &Path, film: &[u8]) -> Result<Self, Box<(Option<Self>, Stop)>> {
-        Self::set_up_with_options(game_dir, film, 0, false)
+        Self::set_up_with_options(game_dir, None, film, 0, false)
+    }
+
+    pub fn set_up_with_plugin(
+        game_dir: &Path,
+        plugin_path: Option<&Path>,
+        film: &[u8],
+    ) -> Result<Self, Box<(Option<Self>, Stop)>> {
+        Self::set_up_with_options(game_dir, plugin_path, film, 0, false)
     }
 
     pub fn set_up_recording(
         game_dir: &Path,
         film: &[u8],
     ) -> Result<Self, Box<(Option<Self>, Stop)>> {
-        Self::set_up_with_options(game_dir, film, 0, true)
+        Self::set_up_with_options(game_dir, None, film, 0, true)
     }
 
     pub fn set_up_as(
@@ -258,7 +266,16 @@ impl TflSim {
         film: &[u8],
         game_mode: i16,
     ) -> Result<Self, Box<(Option<Self>, Stop)>> {
-        Self::set_up_with_options(game_dir, film, game_mode, false)
+        Self::set_up_with_options(game_dir, None, film, game_mode, false)
+    }
+
+    pub fn set_up_as_with_plugin(
+        game_dir: &Path,
+        plugin_path: Option<&Path>,
+        film: &[u8],
+        game_mode: i16,
+    ) -> Result<Self, Box<(Option<Self>, Stop)>> {
+        Self::set_up_with_options(game_dir, plugin_path, film, game_mode, false)
     }
 
     pub fn set_up_as_recording(
@@ -266,17 +283,18 @@ impl TflSim {
         film: &[u8],
         game_mode: i16,
     ) -> Result<Self, Box<(Option<Self>, Stop)>> {
-        Self::set_up_with_options(game_dir, film, game_mode, true)
+        Self::set_up_with_options(game_dir, None, film, game_mode, true)
     }
 
     fn set_up_with_options(
         game_dir: &Path,
+        plugin_path: Option<&Path>,
         film: &[u8],
         game_mode: i16,
         record_draws: bool,
     ) -> Result<Self, Box<(Option<Self>, Stop)>> {
         let fail = |s: Stop| Box::new((None, s));
-        let data = crate::TflData::load(game_dir, film).map_err(fail)?;
+        let data = crate::TflData::load_with_plugin(game_dir, plugin_path, film).map_err(fail)?;
         let rng = crate::TflRng::with_recording(data.film.header.initial_seed, record_draws);
         let difficulty = crate::film_difficulty(film).map_err(fail)?;
         let game_options = crate::film_game_options(film).map_err(fail)?;
@@ -302,8 +320,8 @@ impl TflSim {
             legions: std::collections::HashMap::new(),
             suicides: std::collections::HashMap::new(),
             game_mode,
-            cells: Vec::new(),
-            cell_heads: Vec::new(),
+            cells: crate::SharedVec::default(),
+            cell_heads: crate::SharedVec::default(),
             winning_team: -1,
             game_options,
             paths: crate::paths::PathPool::default(),
@@ -344,8 +362,8 @@ impl TflSim {
             player_table: None,
             interface_commands: Vec::new(),
         };
-        sim.cell_heads = vec![-1; sim.data.mesh.cells.len()];
-        sim.cells = sim.data.mesh.cells.clone();
+        sim.cell_heads = vec![-1; sim.data.mesh.cells.len()].into();
+        sim.cells = sim.data.mesh.cells.clone().into();
         sim.sight = crate::sight::SightMaps::new(
             sim.data.mesh.cell_width as i32,
             sim.data.mesh.cell_height as i32,

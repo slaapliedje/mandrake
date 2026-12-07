@@ -376,6 +376,14 @@ fn direct_m3_dependencies(
                 push_fourcc_at(&mut deps, data, 0x1ec, b"proj");
                 push_fourcc_at(&mut deps, data, 0x208, b"lpgr");
                 push_fourcc_at(&mut deps, data, 0x21c, b".256");
+                if data.len() >= 0x22c {
+                    push_first_present(
+                        archive,
+                        &mut deps,
+                        optional_fourcc(data, 0x228),
+                        &[b"txst", b"spri", b".256"],
+                    );
+                }
             }
         }
         b"scen" => {
@@ -434,6 +442,7 @@ fn direct_m3_dependencies(
             }
             if let Ok(prgr) = ProjectileGroupDefinition::from_bytes(id, data) {
                 for part in &prgr.parts {
+                    push_opt(&mut deps, b"proj", part.projectile);
                     push_opt(&mut deps, b"proj", part.projectile_18);
                 }
             }
@@ -629,6 +638,66 @@ mod tests {
         assert!(
             local_root.join("text").join("2e2e2f2e").is_file(),
             "dots-only fallback must use hex tag id"
+        );
+    }
+
+    #[test]
+    fn direct_m3_dependencies_includes_prgr_primary_projectile_and_mons_ammo_icon() {
+        let mut prgr = crate::m3::M3EditableProjectileGroupTag::default();
+        let part = crate::m3::M3EditableProjectileGroupPart {
+            projectile_tag: Some(FourCC(*b"p001")),
+            alt_projectile_tag: Some(FourCC(*b"p018")),
+            ..Default::default()
+        };
+        prgr.parts.push(part);
+        let prgr_bytes = prgr.to_bytes();
+
+        let mons = crate::m3::M3EditableMonsterTag {
+            ammo_icon_tag: Some(FourCC(*b"ico1")),
+            ..Default::default()
+        };
+        let mons_bytes = mons.to_bytes();
+
+        let tags = vec![
+            MonolithTag {
+                header: header_with(*b"prgr", *b"pg01", "pg"),
+                data: prgr_bytes,
+            },
+            MonolithTag {
+                header: header_with(*b"proj", *b"p001", "p001"),
+                data: vec![0u8; 256],
+            },
+            MonolithTag {
+                header: header_with(*b"proj", *b"p018", "p018"),
+                data: vec![0u8; 256],
+            },
+            MonolithTag {
+                header: header_with(*b"mons", *b"mn01", "mn"),
+                data: mons_bytes,
+            },
+            MonolithTag {
+                header: header_with(*b"txst", *b"ico1", "ico1"),
+                data: vec![0u8; 8],
+            },
+        ];
+        let plugin = build_m3_plugin("dep_test", "", &tags, &[]).expect("build plugin");
+
+        let archive = TagArchive::from_bytes(plugin).expect("parse archive");
+
+        let prgr_deps = collect_m3_dependencies(&archive, &[(FourCC(*b"prgr"), FourCC(*b"pg01"))]);
+        assert!(
+            prgr_deps.contains(&(FourCC(*b"proj"), FourCC(*b"p001"))),
+            "missing primary prgr part projectile at 0x00: {prgr_deps:?}"
+        );
+        assert!(
+            prgr_deps.contains(&(FourCC(*b"proj"), FourCC(*b"p018"))),
+            "missing alt prgr part projectile at 0x18: {prgr_deps:?}"
+        );
+
+        let mons_deps = collect_m3_dependencies(&archive, &[(FourCC(*b"mons"), FourCC(*b"mn01"))]);
+        assert!(
+            mons_deps.contains(&(FourCC(*b"txst"), FourCC(*b"ico1"))),
+            "missing mons ammo icon at 0x228: {mons_deps:?}"
         );
     }
 }

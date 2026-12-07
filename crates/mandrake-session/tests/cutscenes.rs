@@ -327,3 +327,81 @@ fn the_intro_still_ends_at_the_menu() {
     s.game_event(GameEvent::CutsceneOver);
     assert!(matches!(s.screen(), Screen::MainMenu(_)));
 }
+
+#[test]
+fn briefing_preload_game_covers_pregame_cutscenes_only() {
+    let mut s = session(films_catalog());
+    s.game_event(GameEvent::IntroFound(true));
+    s.act(Action::ReplayIntro);
+    take(&mut s);
+    assert_eq!(s.briefing_preload_game(), None);
+
+    let mut cat = films_catalog();
+    cat.levels
+        .iter_mut()
+        .find(|l| l.mesh == WILLOW)
+        .unwrap()
+        .flags |= MESH_FILM_BEFORE_BRIEFING;
+    let mut s = start(cat, WILLOW);
+    assert!(matches!(s.screen(), Screen::Cutscene(_)));
+    let preload_during_cutscene = s
+        .briefing_preload_game()
+        .expect("pregame cutscene before briefing should preload");
+    s.game_event(GameEvent::CutsceneOver);
+    assert!(matches!(s.screen(), Screen::Briefing(_)));
+    assert_eq!(
+        s.briefing_preload_game(),
+        Some(preload_during_cutscene.clone())
+    );
+    s.act(Action::BriefingDone);
+    let emitted = take(&mut s)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::LoadGame(start) => Some(start),
+            _ => None,
+        })
+        .expect("expected LoadGame after briefing");
+    assert_eq!(preload_during_cutscene, emitted);
+
+    let mut s = start(films_catalog(), WILLOW);
+    assert!(matches!(s.screen(), Screen::Briefing(_)));
+    let preload_in_briefing = s
+        .briefing_preload_game()
+        .expect("briefing should preload before post-briefing cutscene");
+    s.act(Action::BriefingDone);
+    assert!(matches!(s.screen(), Screen::Cutscene(_)));
+    assert_eq!(s.briefing_preload_game(), Some(preload_in_briefing.clone()));
+    s.game_event(GameEvent::CutsceneOver);
+    let emitted = take(&mut s)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::LoadGame(start) => Some(start),
+            _ => None,
+        })
+        .expect("expected LoadGame after pregame cutscene");
+    assert_eq!(preload_in_briefing, emitted);
+
+    let mut s = start(films_catalog(), BROKEN_PATH);
+    play(&mut s);
+    map_over(&mut s, ALTERNATE);
+    s.act(Action::NextLevel);
+    assert!(matches!(s.screen(), Screen::Cutscene(_)));
+    let preload_no_briefing = s
+        .briefing_preload_game()
+        .expect("pregame cutscene with no briefing should preload");
+    s.game_event(GameEvent::CutsceneOver);
+    let emitted = take(&mut s)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::LoadGame(start) => Some(start),
+            _ => None,
+        })
+        .expect("expected LoadGame after pregame cutscene");
+    assert_eq!(preload_no_briefing, emitted);
+
+    let mut s = start(films_catalog(), BROKEN_PATH);
+    play(&mut s);
+    map_over(&mut s, LOSS);
+    assert!(matches!(s.screen(), Screen::Cutscene(_)));
+    assert_eq!(s.briefing_preload_game(), None);
+}

@@ -9,7 +9,8 @@ use mandrake_tag::TagArchive;
 use mandrake_view::billboard::BillboardInstance;
 
 use super::super::enhanced_fire::{
-    DocoContrailPoint, DocoProjectileTip, EnhancedFireSink, collect_doco_contrail_enhanced,
+    ContrailScratch, DocoContrailPoint, DocoProjectileTip, EnhancedFireSink,
+    collect_doco_contrail_enhanced,
 };
 use super::super::map::{M3Map, tag_data};
 use super::super::skmd::{interpolate_projectile_transform, m3_fixed_to_world};
@@ -179,6 +180,8 @@ pub(in crate::m3) struct M3ProjectileSprites {
     pub(in crate::m3) instances_buf: DynamicBillboardBuffer,
     pub(in crate::m3) scratch_pending: Vec<ProjectilePendingSpri>,
     pub(in crate::m3) scratch_instances: Vec<BillboardInstance>,
+    scratch_doco_points: Vec<DocoContrailPoint>,
+    scratch_doco_tips: Vec<DocoProjectileTip>,
     cached_fire_volumes: Vec<FireVolumeInstance>,
     last_update_key: Option<ProjectileSpritesDirtyKey>,
     #[cfg(test)]
@@ -198,6 +201,8 @@ impl M3ProjectileSprites {
             instances_buf: DynamicBillboardBuffer::default(),
             scratch_pending: Vec::new(),
             scratch_instances: Vec::new(),
+            scratch_doco_points: Vec::new(),
+            scratch_doco_tips: Vec::new(),
             cached_fire_volumes: Vec::new(),
             last_update_key: None,
             #[cfg(test)]
@@ -345,6 +350,7 @@ impl M3ProjectileSprites {
         self.spri_entries.get(&spri_id).and_then(Option::as_ref)
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::m3) fn update(
         &mut self,
@@ -361,6 +367,43 @@ impl M3ProjectileSprites {
         cull_radius_sq: f32,
         camera_frustum: Option<&super::super::scene::Frustum>,
         enhanced_fire: Option<EnhancedFireSink<'_>>,
+    ) {
+        let mut scratch = ContrailScratch::default();
+        self.update_with_contrail_scratch(
+            device,
+            queue,
+            billboard_renderer,
+            map,
+            snapshot,
+            prev_snapshot,
+            prev_proj_lookup,
+            alpha,
+            camera_eye,
+            camera_target,
+            cull_radius_sq,
+            camera_frustum,
+            enhanced_fire,
+            &mut scratch,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::m3) fn update_with_contrail_scratch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        billboard_renderer: &mut BillboardRenderer,
+        map: &M3Map,
+        snapshot: &M3SimSnapshot,
+        prev_snapshot: Option<&M3SimSnapshot>,
+        prev_proj_lookup: &HashMap<usize, usize>,
+        alpha: f32,
+        camera_eye: [f32; 3],
+        camera_target: [f32; 3],
+        cull_radius_sq: f32,
+        camera_frustum: Option<&super::super::scene::Frustum>,
+        enhanced_fire: Option<EnhancedFireSink<'_>>,
+        contrail_scratch: &mut ContrailScratch,
     ) {
         let sim_tick = snapshot.tick;
         let alpha_clamped = alpha.clamp(0.0, 1.0);
@@ -401,8 +444,10 @@ impl M3ProjectileSprites {
         let tick_changed = self.last_tick != Some(sim_tick);
         self.last_tick = Some(sim_tick);
 
-        let mut doco_points: Vec<DocoContrailPoint> = Vec::new();
-        let mut doco_tips: Vec<DocoProjectileTip> = Vec::new();
+        let mut doco_points = std::mem::take(&mut self.scratch_doco_points);
+        doco_points.clear();
+        let mut doco_tips = std::mem::take(&mut self.scratch_doco_tips);
+        doco_tips.clear();
         let mut last_tag_max_age: Option<(FourCC, u32)> = None;
         for ev in &snapshot.sprite_contrails {
             let age = sim_tick.saturating_sub(ev.tick);
@@ -647,10 +692,17 @@ impl M3ProjectileSprites {
             && (!doco_points.is_empty() || !doco_tips.is_empty())
         {
             let vols_start = sink.volumes.len();
-            collect_doco_contrail_enhanced(&doco_points, &doco_tips, sink.volumes);
+            collect_doco_contrail_enhanced(
+                &doco_points,
+                &doco_tips,
+                contrail_scratch,
+                sink.volumes,
+            );
             self.cached_fire_volumes
                 .extend_from_slice(&sink.volumes[vols_start..]);
         }
+        self.scratch_doco_points = doco_points;
+        self.scratch_doco_tips = doco_tips;
 
         self.flush_atlas(device, queue, billboard_renderer);
         let Some(atlas) = self.atlas.as_ref() else {

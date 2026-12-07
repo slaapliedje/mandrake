@@ -130,8 +130,27 @@ fn header(path: &Path) -> Option<SBMonoHeader> {
     (h.signature == SBMonoHeader::SIG_DNG2 || h.signature == SBMonoHeader::SIG_MTH2).then_some(h)
 }
 
+fn resolve_metaserver<'a>(
+    game_dir: &Path,
+    metaserver: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    match metaserver.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => std::borrow::Cow::Borrowed(name),
+        None => std::borrow::Cow::Owned(crate::tagset::chosen_metaserver(game_dir)),
+    }
+}
+
 pub fn engine_tag_files(game_dir: &Path, plugins: &[&str]) -> EngineTagFiles {
+    engine_tag_files_with_metaserver(game_dir, plugins, None)
+}
+
+pub fn engine_tag_files_with_metaserver(
+    game_dir: &Path,
+    plugins: &[&str],
+    metaserver: Option<&str>,
+) -> EngineTagFiles {
     let tags = game_dir.join("tags");
+    let chosen = resolve_metaserver(game_dir, metaserver);
     order_engine_tag_files(
         &|name| {
             let p = tags.join(name);
@@ -139,7 +158,7 @@ pub fn engine_tag_files(game_dir: &Path, plugins: &[&str]) -> EngineTagFiles {
         },
         &installed_files(game_dir),
         plugins,
-        &crate::tagset::chosen_metaserver(game_dir),
+        &chosen,
     )
 }
 
@@ -179,7 +198,12 @@ fn order_tag_files_inner(
                 .map(|f| f.path.clone()),
         );
     }
-    if let Some(f) = find(metaserver, crate::tagset::TYPE_COMPONENT) {
+    if let Some(f) = find(metaserver, crate::tagset::TYPE_COMPONENT).or_else(|| {
+        installed.iter().find(|f| {
+            f.header.r#type == crate::tagset::TYPE_COMPONENT
+                && f.name.eq_ignore_ascii_case(metaserver)
+        })
+    }) {
         out.paths.push(f.path.clone());
     }
     if let Some(f) = find("Patch 1.8 Interface", TYPE_PATCH) {
@@ -265,6 +289,26 @@ pub fn interface_plugins(game_dir: &Path) -> Vec<String> {
     names
 }
 
+pub fn metaserver_plugins(game_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = list_dir(&game_dir.join("plugins"))
+        .into_iter()
+        .filter(|p| is_file(p))
+        .filter_map(|path| {
+            let h = header(&path)?;
+            (h.r#type == crate::tagset::TYPE_COMPONENT
+                && u32::from_be_bytes(h.checksum) != u32::MAX)
+                .then(|| plugin_name(&path))?
+        })
+        .collect();
+    names.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
 pub fn order_addon_tag_files(installed: &[TagFileHead]) -> Vec<PathBuf> {
     let mut addons: Vec<&TagFileHead> = installed
         .iter()
@@ -329,7 +373,17 @@ pub fn engine_interface_tag_files_with_plugin(
     plugins: &[&str],
     interface: Option<&str>,
 ) -> EngineTagFiles {
+    engine_interface_tag_files_with_options(game_dir, plugins, interface, None)
+}
+
+pub fn engine_interface_tag_files_with_options(
+    game_dir: &Path,
+    plugins: &[&str],
+    interface: Option<&str>,
+    metaserver: Option<&str>,
+) -> EngineTagFiles {
     let tags = game_dir.join("tags");
+    let chosen = resolve_metaserver(game_dir, metaserver);
     order_tag_files_inner(
         &|name| {
             let p = tags.join(name);
@@ -337,25 +391,33 @@ pub fn engine_interface_tag_files_with_plugin(
         },
         &installed_files(game_dir),
         plugins,
-        &crate::tagset::chosen_metaserver(game_dir),
+        &chosen,
         interface,
     )
     .with_international(game_dir)
 }
 
 pub fn dialog_tag_files(game_dir: &Path, interface: Option<&str>) -> EngineTagFiles {
-    let mut out = engine_tag_files(game_dir, &[]);
-    let Some(name) = interface else {
-        return out;
-    };
-    let found = installed_files(game_dir)
-        .into_iter()
-        .find(|f| f.header.r#type == TYPE_INTERFACE && f.name.eq_ignore_ascii_case(name));
-    match found {
-        Some(f) => out.paths.push(f.path),
-        None => out.missing_plugins.push(name.to_string()),
-    }
-    out
+    dialog_tag_files_with_metaserver(game_dir, interface, None)
+}
+
+pub fn dialog_tag_files_with_metaserver(
+    game_dir: &Path,
+    interface: Option<&str>,
+    metaserver: Option<&str>,
+) -> EngineTagFiles {
+    let tags = game_dir.join("tags");
+    let chosen = resolve_metaserver(game_dir, metaserver);
+    order_tag_files_inner(
+        &|name| {
+            let p = tags.join(name);
+            is_file(&p).then_some(p)
+        },
+        &installed_files(game_dir),
+        &[],
+        &chosen,
+        interface,
+    )
 }
 
 pub struct TagLookup {
@@ -420,9 +482,241 @@ impl TagLookup {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TflExternalPlugin {
+    pub path: PathBuf,
+    pub name: String,
+    pub checksum: u32,
+    pub tag_count: usize,
+}
+
+fn resolve_child_dir(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    parent: &Path,
+    name: &str,
+) -> Option<PathBuf> {
+    let direct = parent.join(name);
+    let direct_s = direct.to_string_lossy();
+    if vfs.exists(&direct_s) && !vfs.is_file(&direct_s) {
+        return Some(direct);
+    }
+    let mut matches: Vec<PathBuf> = vfs
+        .list_dir(&parent.to_string_lossy())
+        .into_iter()
+        .filter(|entry| !vfs.is_file(entry))
+        .map(PathBuf::from)
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn resolve_child_file(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    parent: &Path,
+    name: &str,
+) -> Option<PathBuf> {
+    let direct = parent.join(name);
+    if vfs.is_file(&direct.to_string_lossy()) {
+        return Some(direct);
+    }
+    let mut matches: Vec<PathBuf> = vfs
+        .list_dir(&parent.to_string_lossy())
+        .into_iter()
+        .filter(|entry| vfs.is_file(entry))
+        .map(PathBuf::from)
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn tfl_plugin_fallback_name(path: &Path) -> String {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gor"))
+        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && !stem.is_empty()
+    {
+        return stem.to_owned();
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub fn tfl_external_plugins(game_dir: &Path) -> Vec<TflExternalPlugin> {
+    tfl_external_plugins_in_vfs(mandrake_common::game_vfs(), game_dir)
+}
+
+pub fn tfl_external_plugins_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+) -> Vec<TflExternalPlugin> {
+    let Some(tags_dir) = resolve_child_dir(vfs, game_dir, "tags") else {
+        return Vec::new();
+    };
+    let Some(plugins_dir) = resolve_child_dir(vfs, &tags_dir, "plugins") else {
+        return Vec::new();
+    };
+    let mut plugins = Vec::new();
+    for entry in vfs.list_dir(&plugins_dir.to_string_lossy()) {
+        if !vfs.is_file(&entry) || is_os_metadata_file(&entry) {
+            continue;
+        }
+        let path = PathBuf::from(&entry);
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+        {
+            continue;
+        }
+        let Ok(mut reader) = vfs.open_reader(&entry) else {
+            continue;
+        };
+        let Ok(Some((header, file_len))) = crate::tfl::gor::read_gor_header(&mut reader) else {
+            continue;
+        };
+        if !header.is_valid_external_plugin(file_len) {
+            continue;
+        }
+        let Ok(Some((header, tags))) = crate::tfl::gor::read_gor_directory(&mut reader) else {
+            continue;
+        };
+        if !header.holds_its_data(&tags) {
+            continue;
+        }
+        let header_name = header.name.trim();
+        let name = if !header_name.is_empty() {
+            header_name.to_owned()
+        } else {
+            tfl_plugin_fallback_name(&path)
+        };
+        plugins.push(TflExternalPlugin {
+            path,
+            name,
+            checksum: header.checksum,
+            tag_count: tags.len(),
+        });
+    }
+    plugins.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    plugins
+}
+
+pub fn find_tfl_external_plugin_by_checksum(
+    game_dir: &Path,
+    checksum: u32,
+) -> Option<TflExternalPlugin> {
+    find_tfl_external_plugin_by_checksum_in_vfs(mandrake_common::game_vfs(), game_dir, checksum)
+}
+
+pub fn find_tfl_external_plugin_by_checksum_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    checksum: u32,
+) -> Option<TflExternalPlugin> {
+    tfl_external_plugins_in_vfs(vfs, game_dir)
+        .into_iter()
+        .find(|plugin| plugin.checksum == checksum)
+}
+
+fn read_tfl_gor_checksum(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    tags_dir: &Path,
+    filename: &str,
+) -> Result<u32, mandrake_common::M2Error> {
+    let path = resolve_child_file(vfs, tags_dir, filename).ok_or_else(|| {
+        mandrake_common::M2Error::TagParse(format!(
+            "missing {} in {}",
+            filename,
+            tags_dir.display()
+        ))
+    })?;
+    let mut reader = vfs.open_reader(&path.to_string_lossy())?;
+    let (header, _) = crate::tfl::gor::read_gor_header(&mut reader)?.ok_or_else(|| {
+        mandrake_common::M2Error::TagParse(format!("invalid .gor header in {}", path.display()))
+    })?;
+    Ok(header.checksum)
+}
+
+pub fn tfl_private_checksum(game_dir: &Path) -> Result<u32, mandrake_common::M2Error> {
+    tfl_private_checksum_in_vfs(mandrake_common::game_vfs(), game_dir)
+}
+
+pub fn tfl_private_checksum_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+) -> Result<u32, mandrake_common::M2Error> {
+    let tags_dir = resolve_child_dir(vfs, game_dir, "tags").ok_or_else(|| {
+        mandrake_common::M2Error::TagParse(format!(
+            "missing tags directory in {}",
+            game_dir.display()
+        ))
+    })?;
+    read_tfl_gor_checksum(vfs, &tags_dir, "PRIVATE.GOR")
+}
+
+pub fn tfl_data_checksums(
+    game_dir: &Path,
+    active_plugin_checksum: Option<u32>,
+) -> Result<[u32; 2], mandrake_common::M2Error> {
+    tfl_data_checksums_in_vfs(
+        mandrake_common::game_vfs(),
+        game_dir,
+        active_plugin_checksum,
+    )
+}
+
+pub fn tfl_data_checksums_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    active_plugin_checksum: Option<u32>,
+) -> Result<[u32; 2], mandrake_common::M2Error> {
+    let tags_dir = resolve_child_dir(vfs, game_dir, "tags").ok_or_else(|| {
+        mandrake_common::M2Error::TagParse(format!(
+            "missing tags directory in {}",
+            game_dir.display()
+        ))
+    })?;
+    let artsound = read_tfl_gor_checksum(vfs, &tags_dir, "ARTSOUND.GOR")?;
+    let tags = read_tfl_gor_checksum(vfs, &tags_dir, "TAGS.GOR")?;
+    let plugin = match active_plugin_checksum {
+        Some(checksum) => checksum,
+        None => read_tfl_gor_checksum(vfs, &tags_dir, "PRIVATE.GOR")?,
+    };
+    Ok([artsound ^ tags, plugin])
+}
+
 pub fn tfl_tag_files(game_dir: &Path) -> Vec<PathBuf> {
-    let vfs = mandrake_common::game_vfs();
-    let dir = game_dir.join("tags");
+    tfl_tag_files_with_plugin(game_dir, None)
+}
+
+pub fn tfl_tag_files_with_plugin(game_dir: &Path, plugin_path: Option<&Path>) -> Vec<PathBuf> {
+    tfl_tag_files_with_plugin_in_vfs(mandrake_common::game_vfs(), game_dir, plugin_path)
+}
+
+pub fn tfl_tag_files_with_plugin_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    plugin_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let dir = resolve_child_dir(vfs, game_dir, "tags").unwrap_or_else(|| game_dir.join("tags"));
     let mut gors: Vec<PathBuf> = vfs
         .list_dir(&dir.to_string_lossy())
         .into_iter()
@@ -439,6 +733,11 @@ pub fn tfl_tag_files(game_dir: &Path) -> Vec<PathBuf> {
         })
         .collect();
     gors.sort_by_key(|p| p.file_name().map(|n| n.to_ascii_lowercase()));
+    if !gors.is_empty()
+        && let Some(plugin) = plugin_path
+    {
+        gors.push(plugin.to_path_buf());
+    }
     gors
 }
 
@@ -460,7 +759,13 @@ fn is_os_metadata_dir(path: &str) -> bool {
 }
 
 pub(crate) fn collect_loose_tag_files(dir: &Path) -> Vec<String> {
-    let vfs = mandrake_common::game_vfs();
+    collect_loose_tag_files_in_vfs(mandrake_common::game_vfs(), dir)
+}
+
+pub(crate) fn collect_loose_tag_files_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    dir: &Path,
+) -> Vec<String> {
     let is_dir = |p: &str| vfs.exists(p) && !vfs.is_file(p);
     let mut files = Vec::new();
     let dir_str = dir.to_string_lossy();
@@ -480,16 +785,32 @@ pub(crate) fn collect_loose_tag_files(dir: &Path) -> Vec<String> {
 }
 
 pub fn open_tfl_tags(game_dir: &Path) -> Result<crate::TagArchive, mandrake_common::M2Error> {
-    let mut files = tfl_tag_files(game_dir).into_iter();
+    open_tfl_tags_with_plugin(game_dir, None)
+}
+
+pub fn open_tfl_tags_with_plugin(
+    game_dir: &Path,
+    plugin_path: Option<&Path>,
+) -> Result<crate::TagArchive, mandrake_common::M2Error> {
+    open_tfl_tags_with_plugin_in_vfs(mandrake_common::game_vfs(), game_dir, plugin_path)
+}
+
+pub fn open_tfl_tags_with_plugin_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    plugin_path: Option<&Path>,
+) -> Result<crate::TagArchive, mandrake_common::M2Error> {
+    let mut files = tfl_tag_files_with_plugin_in_vfs(vfs, game_dir, plugin_path).into_iter();
     let first = files.next().ok_or_else(|| {
         mandrake_common::M2Error::TagParse(format!("no .gor in {}", game_dir.display()))
     })?;
-    let open =
-        |p: &Path| crate::TagArchive::open(mandrake_common::game_vfs(), &p.to_string_lossy());
+    let open = |p: &Path| crate::TagArchive::open(vfs, &p.to_string_lossy());
     let mut over = files.map(|p| open(&p)).collect::<Result<Vec<_>, _>>()?;
-    over.push(crate::tfl::loose::loose_archive(
-        &game_dir.join("tags").join("Local"),
-    )?);
+    let tags_dir =
+        resolve_child_dir(vfs, game_dir, "tags").unwrap_or_else(|| game_dir.join("tags"));
+    let local_dir =
+        resolve_child_dir(vfs, &tags_dir, "Local").unwrap_or_else(|| tags_dir.join("Local"));
+    over.push(crate::tfl::loose::loose_archive_in_vfs(vfs, &local_dir)?);
     Ok(open(&first)?.with_overrides(over))
 }
 
@@ -608,6 +929,101 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn metaserver_plugins_and_override_ordering() {
+        let dir =
+            std::env::temp_dir().join(format!("mandrake-tag-metaserver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::write(dir.join("tags/small install"), b"").unwrap();
+        for (name, version) in [
+            ("Patch 1.2", 2),
+            ("Patch 1.3", 3),
+            ("Patch 1.4", 4),
+            ("Patch 1.5", 5),
+            ("Patch 1.8 Interface", 8),
+        ] {
+            write_header(&dir.join("plugins").join(name), TYPE_PATCH, version);
+        }
+        write_header(
+            &dir.join("plugins/bagrada metaserver"),
+            crate::tagset::TYPE_COMPONENT,
+            0,
+        );
+        write_header(
+            &dir.join("plugins/GateofStormsNet"),
+            crate::tagset::TYPE_COMPONENT,
+            0,
+        );
+        write_header(
+            &dir.join("plugins/Alpha Meta"),
+            crate::tagset::TYPE_COMPONENT,
+            0,
+        );
+        let mut corrupt_meta = vec![0u8; SBMonoHeader::SIZE];
+        corrupt_meta[0..2].copy_from_slice(&crate::tagset::TYPE_COMPONENT.to_be_bytes());
+        corrupt_meta[104..108].copy_from_slice(&[0xff; 4]);
+        corrupt_meta[124..128].copy_from_slice(b"mth2");
+        std::fs::write(dir.join("plugins/Corrupt Meta"), corrupt_meta).unwrap();
+        write_header(&dir.join("plugins/Game Mod"), TYPE_PLUGIN, 1);
+        write_header(&dir.join("plugins/Custom UI"), TYPE_INTERFACE, 0);
+
+        assert_eq!(
+            metaserver_plugins(&dir),
+            vec!["Alpha Meta", "bagrada metaserver", "GateofStormsNet"]
+        );
+
+        let names = |f: &EngineTagFiles| -> Vec<String> {
+            f.paths
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let default_eng = engine_tag_files_with_metaserver(&dir, &["Game Mod"], None);
+        assert_eq!(
+            names(&default_eng),
+            names(&engine_tag_files(&dir, &["Game Mod"]))
+        );
+        assert!(names(&default_eng).contains(&"bagrada metaserver".to_owned()));
+        assert!(!names(&default_eng).contains(&"GateofStormsNet".to_owned()));
+
+        let override_eng =
+            engine_tag_files_with_metaserver(&dir, &["Game Mod"], Some("gateofstormsnet"));
+        let eng_names = names(&override_eng);
+        let p15 = eng_names.iter().position(|n| n == "Patch 1.5").unwrap();
+        let meta = eng_names
+            .iter()
+            .position(|n| n == "GateofStormsNet")
+            .unwrap();
+        let p18 = eng_names
+            .iter()
+            .position(|n| n == "Patch 1.8 Interface")
+            .unwrap();
+        let game_mod = eng_names.iter().position(|n| n == "Game Mod").unwrap();
+        assert_eq!(meta, p15 + 1);
+        assert_eq!(p18, meta + 1);
+        assert_eq!(game_mod, p18 + 1);
+        assert!(!eng_names.contains(&"bagrada metaserver".to_owned()));
+
+        let override_dlg =
+            dialog_tag_files_with_metaserver(&dir, Some("Custom UI"), Some("Alpha Meta"));
+        let dlg_names = names(&override_dlg);
+        let dlg_p15 = dlg_names.iter().position(|n| n == "Patch 1.5").unwrap();
+        let dlg_meta = dlg_names.iter().position(|n| n == "Alpha Meta").unwrap();
+        let dlg_p18 = dlg_names
+            .iter()
+            .position(|n| n == "Patch 1.8 Interface")
+            .unwrap();
+        let dlg_ui = dlg_names.iter().position(|n| n == "Custom UI").unwrap();
+        assert_eq!(dlg_meta, dlg_p15 + 1);
+        assert_eq!(dlg_p18, dlg_meta + 1);
+        assert_eq!(dlg_ui, dlg_p18 + 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

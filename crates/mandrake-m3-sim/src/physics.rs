@@ -1226,7 +1226,7 @@ pub(crate) fn update_mesh_effects_with_grid(
                 }
                 let cell_idx = (y as usize) * (w as usize) + (x as usize);
                 let cell_flags = {
-                    let Some(cell) = data.mesh.mesh.cells.get_mut(cell_idx) else {
+                    let Some(cell) = data.mesh_cells_mut().get_mut(cell_idx) else {
                         continue;
                     };
                     if (cell.flags & 0x1800) == 0 {

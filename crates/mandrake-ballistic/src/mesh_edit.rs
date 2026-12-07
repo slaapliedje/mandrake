@@ -161,16 +161,18 @@ pub enum MeshEditTool {
     TerrainType,
     WaterMedia,
     BandMarkers,
+    ColormapPaint,
 }
 
 impl MeshEditTool {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::PullGrid,
         Self::SmoothGrid,
         Self::BandGrid,
         Self::TerrainType,
         Self::WaterMedia,
         Self::BandMarkers,
+        Self::ColormapPaint,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -181,6 +183,7 @@ impl MeshEditTool {
             Self::TerrainType => "Terrain Type",
             Self::WaterMedia => "Water / Media",
             Self::BandMarkers => "Band Markers",
+            Self::ColormapPaint => "Colormap Paint",
         }
     }
 
@@ -191,14 +194,19 @@ impl MeshEditTool {
             Self::BandGrid => Self::TerrainType,
             Self::TerrainType => Self::WaterMedia,
             Self::WaterMedia => Self::BandMarkers,
-            Self::BandMarkers => Self::PullGrid,
+            Self::BandMarkers => Self::ColormapPaint,
+            Self::ColormapPaint => Self::PullGrid,
         }
     }
 
     pub const fn uses_brush_cursor(self) -> bool {
         matches!(
             self,
-            Self::PullGrid | Self::SmoothGrid | Self::TerrainType | Self::WaterMedia
+            Self::PullGrid
+                | Self::SmoothGrid
+                | Self::TerrainType
+                | Self::WaterMedia
+                | Self::ColormapPaint
         )
     }
 }

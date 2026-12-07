@@ -55,6 +55,15 @@ impl GorHeader {
                 && t.offset as u64 + t.size as u64 <= self.directory_offset as u64
         })
     }
+
+    pub fn is_valid_external_plugin(&self, file_len: u64) -> bool {
+        (0..=1).contains(&self.r#type)
+            && self.tag_count > 0
+            && self.entry_size as usize == GorTagHeader::SIZE
+            && self.directory_offset >= Self::DATA_START
+            && (self.directory_offset as u64) < file_len
+            && self.matches_length(file_len)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -108,9 +117,9 @@ impl GorTagHeader {
     }
 }
 
-pub fn read_gor_directory<R: Read + Seek>(
+pub fn read_gor_header<R: Read + Seek>(
     reader: &mut R,
-) -> Result<Option<(GorHeader, Vec<GorTagHeader>)>, M2Error> {
+) -> Result<Option<(GorHeader, u64)>, M2Error> {
     let len = reader.seek(SeekFrom::End(0))?;
     if len < GorHeader::SIZE as u64 {
         return Ok(None);
@@ -122,6 +131,15 @@ pub fn read_gor_directory<R: Read + Seek>(
     if !header.matches_length(len) {
         return Ok(None);
     }
+    Ok(Some((header, len)))
+}
+
+pub fn read_gor_directory<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<Option<(GorHeader, Vec<GorTagHeader>)>, M2Error> {
+    let Some((header, _)) = read_gor_header(reader)? else {
+        return Ok(None);
+    };
     reader.seek(SeekFrom::Start(header.directory_offset as u64))?;
     let mut dir = vec![0u8; header.tag_count as usize * GorTagHeader::SIZE];
     reader.read_exact(&mut dir)?;

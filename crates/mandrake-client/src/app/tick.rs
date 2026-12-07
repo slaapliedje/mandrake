@@ -141,16 +141,26 @@ impl ClientApp {
     }
 
     pub(super) fn game_tick(&mut self) {
+        self.game_tick_core(false);
+    }
+
+    pub(super) fn game_tick_for_seek(&mut self) {
+        self.game_tick_core(true);
+    }
+
+    fn game_tick_core(&mut self, seeking: bool) {
         self.apply_force_end();
         self.inject_test_stop();
-        if let Some(mm) = self.minimap.as_mut() {
-            mm.before_tick(
-                self.sim.current_tick,
-                crate::world_view::myth2::minimap_view(&self.sim).as_ref(),
-            );
-        }
-        if let Some(local) = self.local_projectiles.as_mut() {
-            local.record_history();
+        if !seeking {
+            if let Some(mm) = self.minimap.as_mut() {
+                mm.before_tick(
+                    self.sim.current_tick,
+                    crate::world_view::myth2::minimap_view(&self.sim).as_ref(),
+                );
+            }
+            if let Some(local) = self.local_projectiles.as_mut() {
+                local.record_history();
+            }
         }
         self.set_overhead_map_state();
         let detach = super::detach::detach_this_tick(&self.sim);
@@ -165,6 +175,14 @@ impl ClientApp {
         self.follow_renamed_units();
         self.log_finished_orders();
         self.play_combat_events();
+        if !seeking {
+            self.sync_visuals_after_tick(false);
+        }
+        self.take_status_bar_flags();
+        self.maybe_capture_replay_checkpoint();
+    }
+
+    pub(super) fn sync_visuals_after_tick(&mut self, force_landscape_sync: bool) {
         if let Some(gpu) = self.gpu_state.as_ref() {
             self.unit_animator
                 .tick_units(self.sim.units.values(), &gpu.rig.sprite_mgr.unit_visuals);
@@ -183,7 +201,7 @@ impl ClientApp {
                 &self.archive,
                 self.large_archive.as_ref(),
                 self.landscape_detail.as_deref(),
-                update.landscape_changed,
+                force_landscape_sync || update.landscape_changed,
                 true,
             );
             rig.scenery_animator.tick(&rig.sprite_mgr.scenery_visuals);
@@ -191,6 +209,7 @@ impl ClientApp {
                 .sprite_mgr
                 .scenery_objects
                 .follow(crate::world_view::myth2::scenery_view(&self.sim.engine))
+                || force_landscape_sync
             {
                 refresh_static_scenery(
                     rig,
@@ -201,8 +220,9 @@ impl ClientApp {
                     self.render_camera.eye_position(),
                 );
             }
+        } else {
+            let _ = self.sim.take_model_animation_sounds();
         }
-        self.take_status_bar_flags();
     }
 
     pub(super) fn take_status_bar_flags(&mut self) {
@@ -212,6 +232,7 @@ impl ClientApp {
         let selected = unit_info::selected_monsters(&self.sim.engine, &self.selected_unit_ids);
         if self.sim.engine.take_selection_flags(&selected) {
             self.hud_selection = None;
+            self.inventory_cache.invalidate();
         }
     }
 
@@ -228,7 +249,7 @@ impl ClientApp {
             ));
     }
 
-    fn after_ticks(&mut self, game_ticks: i32) {
+    pub(super) fn after_ticks(&mut self, game_ticks: i32) {
         if game_ticks > 0 {
             self.checkpoint_recording();
         }
@@ -521,12 +542,21 @@ impl ClientApp {
         self.physics_accumulator += dt;
 
         let polls = self.poll_input_steps(TICK_INTERVAL);
-        let game_ticks = self.run_tick_bodies(polls);
-        self.after_ticks(game_ticks);
-        self.play_local_projectile_sounds();
+        let was_seeking = self.is_replay_seeking();
+        let game_ticks = if was_seeking {
+            self.step_replay_seek_budgeted();
+            0
+        } else {
+            let ticks = self.run_tick_bodies(polls);
+            self.after_ticks(ticks);
+            self.play_local_projectile_sounds();
+            ticks
+        };
         self.update_frame_effects(game_ticks);
         self.update_render_camera(TICK_INTERVAL);
-        self.update_frame_sound(polls);
+        if !was_seeking && !self.is_replay_seeking() {
+            self.update_frame_sound(polls);
+        }
         self.update_map_end_and_stop_line();
 
         let frame = self.camera_frame();

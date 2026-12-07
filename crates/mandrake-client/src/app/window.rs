@@ -10,7 +10,9 @@ use crate::carnage_report::{self, EndStage, MapEnd};
 use crate::clock::Instant;
 use crate::effects::{load_local_projectiles, load_particle_field};
 use crate::game_speed::{GameMode, GameSpeed};
-use crate::interface_setup::{layout_interface, load_hud, load_minimap};
+use crate::interface_setup::{
+    layout_interface, load_hud_with_metaserver, load_minimap_with_metaserver,
+};
 use crate::render_passes::create_depth_view;
 use crate::start_camera::load_observer_physics_constants_with_addons;
 use crate::startup::Startup;
@@ -115,10 +117,15 @@ impl ClientApp {
             sim,
         } = start;
         let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
+        let explicit_pack_names = args.explicit_enhancement_pack_names();
         let explicit_addons =
-            crate::map_load::explicit_addon_names(&args.enhancement_packs, &args.plugin);
-        let observer_constants =
-            load_observer_physics_constants_with_addons(&args.archive, &explicit_addons, &archive);
+            crate::map_load::explicit_addon_names(&explicit_pack_names, &args.plugin);
+        let observer_constants = load_observer_physics_constants_with_addons(
+            &args.archive,
+            &explicit_addons,
+            &args.camera_addon,
+            &archive,
+        );
         info!("Starting interactive desktop window with tactical camera & unit orders...");
         info!(
             "Camera: W/S move, Z/X move left/right, A/D turn, Q/E orbit, C/V zoom (Shift: presets), \
@@ -156,6 +163,10 @@ impl ClientApp {
             restore.is_some(),
         );
         app.restore = restore;
+        if app.restore.is_some() {
+            app.replay_theater = None;
+            app.replay_tracker.alive_monsters.clear();
+        }
         let mode = if app.replay.is_some() {
             GameMode::Film
         } else if app.sim.is_network_game() {
@@ -165,6 +176,7 @@ impl ClientApp {
         };
         app.game_speed =
             GameSpeed::for_map(mode, app.mesh_tag.mesh_id, &mesh_data, args.game_speed);
+        app.sync_replay_theater_playback();
         info!("Game speed: {}/256", app.game_speed.speed());
         let observer = app
             .camera_control
@@ -215,9 +227,11 @@ impl ClientApp {
         app.interface_collection = interface_collection;
         let (logical_w, logical_h) = app.ui.logical;
         let interface_plugin = interface.menu_art.plugin_name().map(str::to_owned);
-        app.hud = load_hud(
+        let metaserver = args.metaserver_plugin.as_deref();
+        app.hud = load_hud_with_metaserver(
             &args.archive,
             &film_plugins,
+            metaserver,
             Some(&mesh_data),
             &app.mesh_tag,
             &app.sim,
@@ -228,10 +242,11 @@ impl ClientApp {
             &mesh_data,
             (app.mesh_tag.cell_width, app.mesh_tag.cell_height),
         );
-        app.minimap = load_minimap(
+        app.minimap = load_minimap_with_metaserver(
             &args.archive,
             &film_plugins,
             interface_plugin.as_deref(),
+            metaserver,
             Some(&mesh_data),
             &app.mesh_tag,
             &app.sim,
@@ -264,11 +279,24 @@ impl ClientApp {
             app.force_end = args.force_end;
         }
         if run != MapRun::Rebuild && args.film_report.is_none() && args.frame_budget.is_none() {
-            let mut map_end = MapEnd::new(carnage_report::has_alternative_next_level(&mesh_data));
-            if let Some(game_dir) = args.archive.parent().and_then(std::path::Path::parent) {
-                map_end = map_end.with_tag_files(game_dir.to_path_buf(), film_plugin_names.clone());
-            }
-            app.map_end = Some(map_end);
+            let alternative_next_level = carnage_report::has_alternative_next_level(&mesh_data);
+            let tag_files =
+                args.archive
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .map(|game_dir| {
+                        (
+                            game_dir.to_path_buf(),
+                            film_plugin_names.clone(),
+                            args.metaserver_plugin.clone(),
+                        )
+                    });
+            let init = crate::app::replay_theater::MapEndInit {
+                alternative_next_level,
+                tag_files,
+            };
+            app.map_end = Some(init.build());
+            app.replay_tracker.map_end_init = Some(init);
         }
         app.audio = ctx.audio;
         let sound_start = Instant::now();
@@ -277,11 +305,15 @@ impl ClientApp {
         if run != MapRun::Rebuild {
             play_debug_sound(&app, args);
         }
-        let telemetry_mode = if app.replay.is_some() {
+        app
+    }
+
+    pub(crate) fn report_enter_map(&self, args: &Args, active_plugins: &[String]) {
+        let telemetry_mode = if self.replay.is_some() {
             "film_replay"
         } else if args.net_host.is_some() {
             "multiplayer_host"
-        } else if app.sim.is_network_game() || args.net_join.is_some() {
+        } else if self.sim.is_network_game() || args.net_join.is_some() {
             "multiplayer_join"
         } else {
             "solo"
@@ -289,14 +321,13 @@ impl ClientApp {
         crate::crash_report::enter_map(
             "myth2",
             telemetry_mode,
-            &app.mesh_name,
-            app.mesh_tag.mesh_id.as_str(),
-            Some(app.sim.engine.difficulty),
-            Some(f32::from(app.game_speed.speed()) / 256.0),
-            app.sim_paused,
-            &film_plugin_names,
+            &self.mesh_name,
+            self.mesh_tag.mesh_id.as_str(),
+            Some(self.sim.engine.difficulty),
+            Some(f32::from(self.game_speed.speed()) / 256.0),
+            self.sim_paused,
+            active_plugins,
         );
-        app
     }
 
     pub(crate) fn begin_play(&mut self) {

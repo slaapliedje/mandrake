@@ -4,7 +4,7 @@ use mandrake_audio::sound_manager::{FULL_VOLUME, device_gain};
 use mandrake_common::{FourCC, LocalRandom};
 use mandrake_session::SoundCue;
 use mandrake_tag::sound::PermutationHistory;
-use mandrake_tag::tag_files::engine_interface_tag_files_with_plugin;
+use mandrake_tag::tag_files::engine_interface_tag_files_with_options;
 use mandrake_tag::{AmbientSoundTag, SoundTag, TagArchive, TagLookup};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -81,11 +81,22 @@ impl MenuSound {
         interface_plugin: Option<String>,
         seed: u32,
     ) -> Self {
+        Self::new_with_metaserver(link, game_dir, interface_plugin, None, seed)
+    }
+
+    pub(super) fn new_with_metaserver(
+        link: Option<AudioLink>,
+        game_dir: PathBuf,
+        interface_plugin: Option<String>,
+        metaserver_plugin: Option<String>,
+        seed: u32,
+    ) -> Self {
         Self::with_source(
             link,
             Box::new(GameSounds {
                 game_dir,
                 interface_plugin,
+                metaserver_plugin,
                 lookup: None,
                 draw: Draw::new(seed),
             }),
@@ -247,6 +258,7 @@ impl MenuSound {
 struct GameSounds {
     game_dir: PathBuf,
     interface_plugin: Option<String>,
+    metaserver_plugin: Option<String>,
     lookup: Option<(Vec<String>, TagLookup)>,
     draw: Draw,
 }
@@ -307,10 +319,11 @@ impl GameSounds {
             let names: Vec<&str> = plugins.iter().map(String::as_str).collect();
             self.lookup = Some((
                 plugins.to_vec(),
-                TagLookup::open(&engine_interface_tag_files_with_plugin(
+                TagLookup::open(&engine_interface_tag_files_with_options(
                     &self.game_dir,
                     &names,
                     self.interface_plugin.as_deref(),
+                    self.metaserver_plugin.as_deref(),
                 )),
             ));
         }

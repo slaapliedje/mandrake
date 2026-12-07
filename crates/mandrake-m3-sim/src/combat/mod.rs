@@ -79,7 +79,7 @@ pub fn are_hostile(data: &M3Data, monsters: &[M3Monster], mi: usize, other_mi: u
     if (a.flags2 & 0x4000) != 0 || (b.flags2 & 0x4000) != 0 {
         return true;
     }
-    a.team != b.team
+    !data.teams_are_allied(a.team, b.team)
 }
 
 pub fn are_allies(data: &M3Data, monsters: &[M3Monster], mi: usize, other_mi: usize) -> bool {
@@ -99,7 +99,7 @@ pub fn are_allies(data: &M3Data, monsters: &[M3Monster], mi: usize, other_mi: us
     if (a.flags2 & 0x4000) != 0 || (b.flags2 & 0x4000) != 0 {
         return false;
     }
-    a.team == b.team
+    data.teams_are_allied(a.team, b.team)
 }
 
 pub(crate) fn decloak_monster(objects: &mut [M3Object], monsters: &mut [M3Monster], mi: usize) {

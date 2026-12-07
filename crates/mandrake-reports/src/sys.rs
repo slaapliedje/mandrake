@@ -44,6 +44,25 @@ impl LogSink for StdoutLogSink {
     }
 }
 
+pub struct FileLock {
+    _file: std::fs::File,
+}
+
+impl FileLock {
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
+        file.lock()?;
+        Ok(Self { _file: file })
+    }
+}
+
 #[cfg(unix)]
 pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
     use std::fs::File;
@@ -53,38 +72,50 @@ pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
     f.read_exact(buf)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher as _, Hasher as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Instant;
+    use std::ffi::c_void;
 
-    use mandrake_common::report::Sha256;
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
 
-    let mut offset = 0;
-    while offset < buf.len() {
-        let mut h = Sha256::new();
-        let rs1 = RandomState::new();
-        let rs2 = RandomState::new();
-        h.update(&rs1.build_hasher().finish().to_le_bytes());
-        h.update(&rs2.build_hasher().finish().to_le_bytes());
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        h.update(&nanos.to_le_bytes());
-        let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
-        h.update(&tick.to_le_bytes());
-        h.update(&(Instant::now().elapsed().as_nanos()).to_le_bytes());
-        let digest = h.finalize();
-        let take = (buf.len() - offset).min(digest.len());
-        buf[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
+    for chunk in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `chunk.as_mut_ptr()` is valid for `chunk.len()` writable bytes,
+        // `chunk.len() <= u32::MAX`, and passing NULL with `BCRYPT_USE_SYSTEM_PREFERRED_RNG`
+        // selects the OS CSPRNG without an algorithm handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+                status as u32
+            )));
+        }
     }
     Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn fill_random(_buf: &mut [u8]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "OS CSPRNG unavailable on this target",
+    ))
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -136,7 +167,7 @@ fn os_free_bytes(path: &Path) -> io::Result<u64> {
     use std::os::unix::ffi::OsStrExt as _;
 
     #[repr(C)]
-    struct StatVfs64 {
+    struct StatVfs {
         f_bsize: c_ulong,
         f_frsize: c_ulong,
         f_blocks: u64,
@@ -153,18 +184,20 @@ fn os_free_bytes(path: &Path) -> io::Result<u64> {
     }
 
     unsafe extern "C" {
-        fn statvfs64(path: *const c_char, buf: *mut StatVfs64) -> c_int;
+        // musl 1.2+ exposes 64-bit fields on `statvfs` directly and omits `statvfs64`.
+        #[cfg_attr(not(target_env = "musl"), link_name = "statvfs64")]
+        fn statvfs(path: *const c_char, buf: *mut StatVfs) -> c_int;
     }
 
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))?;
-    let mut stat = std::mem::MaybeUninit::<StatVfs64>::zeroed();
-    // SAFETY: `c_path` is NUL-terminated and `stat` points to a valid `StatVfs64` buffer.
-    let rc = unsafe { statvfs64(c_path.as_ptr(), stat.as_mut_ptr()) };
+    let mut stat = std::mem::MaybeUninit::<StatVfs>::zeroed();
+    // SAFETY: `c_path` is NUL-terminated and `stat` points to a valid `StatVfs` buffer.
+    let rc = unsafe { statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `statvfs64` succeeded and initialized `stat`.
+    // SAFETY: `statvfs` succeeded and initialized `stat`.
     let stat = unsafe { stat.assume_init() };
     let unit = if stat.f_frsize > 0 {
         stat.f_frsize as u64
@@ -218,9 +251,47 @@ fn os_free_bytes(path: &Path) -> io::Result<u64> {
     Ok((stat.f_bavail as u64).saturating_mul(unit))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn os_free_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains interior NUL",
+        ));
+    }
+    wide.push(0);
+
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and all three output pointers reference
+    // aligned, writable `u64` locals matching `ULARGE_INTEGER`.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut total_free) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(avail)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn os_free_bytes(_path: &Path) -> io::Result<u64> {
-    Ok(u64::MAX)
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "disk space query unavailable on this target",
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,5 +383,26 @@ mod tests {
 
         let free = OsDiskSpaceProbe.free_bytes(Path::new(".")).unwrap();
         assert!(free > 0);
+    }
+
+    #[test]
+    fn file_lock_blocks_concurrent_try_lock_until_dropped() {
+        let lock_path = std::env::temp_dir().join(format!(
+            "mandrake-reports-sys-lock-{}.lock",
+            std::process::id()
+        ));
+        let guard = FileLock::acquire(&lock_path).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        other.try_lock().unwrap();
+        let _ = std::fs::remove_file(&lock_path);
     }
 }

@@ -4,13 +4,13 @@ use mandrake_common::FourCC;
 
 use crate::archive::{TagArchive, TagEntry};
 use crate::header::SBEntryTag;
-use crate::tag_files::{TYPE_PLUGIN, engine_tag_files, plugin_name};
+use crate::tag_files::{TYPE_PLUGIN, engine_tag_files_with_metaserver, plugin_name};
 
 pub const MESH_HEADER_SIZE: usize = 0x400;
 
 const TYPE_FOUNDATION: i16 = 3;
-const PLUGIN_FLAG_NAMES_REQUIRED: u16 = 4;
-const REQUIRED_PLUGINS: [(&str, &str); 5] = [
+pub(crate) const PLUGIN_FLAG_NAMES_REQUIRED: u16 = 4;
+pub const REQUIRED_PLUGINS: [(&str, &str); 5] = [
     ("TSG Level-Pack v1.4", "TSG Tagset v1.4"),
     ("JINN Mappack v.1", "JINN Tagset v.1"),
     ("Blue & Grey Levelpack", "Blue & Grey Tagset"),
@@ -186,11 +186,34 @@ pub struct CampaignTags {
     pub plugins: Vec<PluginTags>,
 }
 
+fn is_disabled_plugin(
+    disabled: &[String],
+    file_name: Option<&str>,
+    plugin_name: &str,
+    header_name: &str,
+) -> bool {
+    disabled.iter().any(|entry| {
+        let wanted = entry.trim();
+        !wanted.is_empty()
+            && (plugin_name.eq_ignore_ascii_case(wanted)
+                || file_name.is_some_and(|f| f.eq_ignore_ascii_case(wanted))
+                || (!header_name.is_empty() && header_name.eq_ignore_ascii_case(wanted)))
+    })
+}
+
 impl CampaignTags {
     pub fn open(game_dir: &Path) -> Self {
+        Self::open_with_options(game_dir, None, &[])
+    }
+
+    pub fn open_with_options(
+        game_dir: &Path,
+        metaserver: Option<&str>,
+        disabled_plugins: &[String],
+    ) -> Self {
         let vfs = mandrake_common::game_vfs();
         let open = |path: &Path| TagArchive::open_lazy(vfs, &path.to_string_lossy()).ok();
-        let base = engine_tag_files(game_dir, &[])
+        let base = engine_tag_files_with_metaserver(game_dir, &[], metaserver)
             .paths
             .iter()
             .filter_map(|path| open(path))
@@ -205,7 +228,19 @@ impl CampaignTags {
         plugin_paths.sort();
         let plugins = plugin_paths
             .iter()
-            .filter_map(|path| Some((plugin_name(path)?, open(path)?)))
+            .filter_map(|path| {
+                let name = plugin_name(path)?;
+                let file_name = path.file_name().and_then(|n| n.to_str());
+                if is_disabled_plugin(disabled_plugins, file_name, &name, "") {
+                    return None;
+                }
+                let archive = open(path)?;
+                let header_name = archive.header().name_as_str();
+                if is_disabled_plugin(disabled_plugins, file_name, &name, &header_name) {
+                    return None;
+                }
+                Some((name, archive))
+            })
             .collect();
         Self::from_files(base, plugins)
     }
@@ -832,6 +867,120 @@ mod tests {
         for path in [&small_path, &plugin_path] {
             set_mode(path, 0o644);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_with_options_filters_disabled_plugins_and_applies_metaserver() {
+        let dir =
+            std::env::temp_dir().join(format!("m2-mesh-links-opts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tags_dir = dir.join("tags");
+        let plugins_dir = dir.join("plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            tags_dir.join("small install"),
+            monolith(
+                3,
+                0,
+                "small install",
+                "",
+                5,
+                &[(b"l1  ", "01 village", "Willow Creek")],
+                &[(b"mesh", b"l1  ", mesh_header(0x11_0000, 0))],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("Alpha Campaign"),
+            monolith(
+                1,
+                0,
+                "Alpha Internal Name",
+                "",
+                11,
+                &[(b"al01", "01 alpha", "Alpha One")],
+                &[(b"mesh", b"al01", mesh_header(0x11_0000, 0))],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("Beta Campaign"),
+            monolith(
+                1,
+                0,
+                "Beta Campaign",
+                "",
+                12,
+                &[(b"be01", "01 beta", "Beta One")],
+                &[(b"mesh", b"be01", mesh_header(0x11_0000, 0))],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("bagrada metaserver"),
+            monolith(
+                7,
+                0,
+                "bagrada metaserver",
+                "",
+                21,
+                &[],
+                &[(b"stli", b"inms", b"bagrada\0".to_vec())],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("GateofStormsNet"),
+            monolith(
+                7,
+                0,
+                "GateofStormsNet",
+                "",
+                22,
+                &[],
+                &[(b"stli", b"inms", b"gos\0".to_vec())],
+            ),
+        )
+        .unwrap();
+
+        let all = CampaignTags::open_with_options(&dir, None, &[]);
+        let all_names: Vec<&str> = all.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(all_names, vec!["Alpha Campaign", "Beta Campaign"]);
+        assert_eq!(
+            all.base_search().get(tag(b"stli"), tag(b"inms")),
+            Some(b"bagrada\0".to_vec())
+        );
+
+        let filtered_by_filename = CampaignTags::open_with_options(
+            &dir,
+            Some("gateofstormsnet"),
+            &["alpha campaign".to_owned()],
+        );
+        let remaining: Vec<&str> = filtered_by_filename
+            .plugins
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["Beta Campaign"]);
+        assert_eq!(
+            filtered_by_filename
+                .base_search()
+                .get(tag(b"stli"), tag(b"inms")),
+            Some(b"gos\0".to_vec())
+        );
+
+        let filtered_by_header =
+            CampaignTags::open_with_options(&dir, None, &["ALPHA INTERNAL NAME".to_owned()]);
+        let remaining_header: Vec<&str> = filtered_by_header
+            .plugins
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(remaining_header, vec!["Beta Campaign"]);
+
+        assert!(plugins_dir.join("Alpha Campaign").is_file());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

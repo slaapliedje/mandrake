@@ -117,12 +117,16 @@ impl Session {
             }
             None => game.imported_progress(),
         };
+        let (net_mapsets, net_max_teams) = game.net_mapsets();
         let catalog = Catalog {
+            net_mapsets,
+            net_max_teams,
             difficulties: game.difficulties(),
             campaign_end: game.campaign_end(),
             ..Catalog::default()
         };
         let mut s = Self::new(catalog, progress);
+        s.game_kind = crate::net::GameKind::Myth3;
         s.m3 = Some(Box::new(game));
         s.m3_main_menu();
         s
@@ -272,6 +276,22 @@ impl Session {
         self.save_progress_if_changed();
     }
 
+    pub(super) fn m3_networked(&self, action: Option<&Action>) -> bool {
+        self.net.is_some()
+            || matches!(self.state, State::Net(_))
+            || (matches!(self.state, State::MainMenu)
+                && matches!(
+                    action,
+                    Some(Action::Multiplayer | Action::JoinByAddress { .. })
+                ))
+    }
+
+    pub(super) fn m3_after_network(&mut self) {
+        if self.net.is_none() && matches!(self.state, State::MainMenu) {
+            self.solo_back_to_menu::<M3Flow>();
+        }
+    }
+
     pub(super) fn m3_act(&mut self, action: Action) {
         info!("Myth III menus: {action:?}");
         match (&mut self.state, action) {
@@ -410,7 +430,7 @@ impl Session {
             films,
             intro: false,
             saved_games: has_m3_saves,
-            multiplayer: false,
+            multiplayer: self.networking.is_some(),
             preferences: false,
             music: self.catalog.menu_music.clone(),
         };

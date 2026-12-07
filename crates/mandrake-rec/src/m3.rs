@@ -8,19 +8,31 @@ use crate::binary::{
     put_u16, put_u32,
 };
 use crate::command::{
-    AttackLocationCommand, CommandPacket, CommandPayload, CommandType, GeneralCommand,
-    MovementCommand, PickUpCommand, RenameCommand, SyncCommand, TargetCommand, TickCommands,
-    read_command_stream,
+    AllyCommand, AttackLocationCommand, CommandPacket, CommandPayload, CommandType, GeneralCommand,
+    MovementCommand, PickUpCommand, PresetSelectionCommand, RenameCommand, SyncCommand,
+    TargetCommand, TickCommands, read_command_stream,
 };
 use crate::header::PluginInfo;
 use crate::writer::tag_header;
+
+fn default_captain() -> i32 {
+    -1
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct M3PlayerInfo {
     pub slot: usize,
     pub team: i16,
     pub field_02: i16,
+    #[serde(default)]
+    pub flags: u16,
+    #[serde(default = "default_captain")]
+    pub captain: i32,
+    #[serde(default)]
+    pub net_id: i32,
     pub name: String,
+    #[serde(default)]
+    pub team_name: String,
     #[serde(default)]
     pub primary_color: [u16; 3],
     #[serde(default)]
@@ -29,17 +41,37 @@ pub struct M3PlayerInfo {
 
 impl M3PlayerInfo {
     pub const SIZE: usize = 0xb0;
+    pub const FLAGS_OFFSET: usize = 0x04;
+    pub const CAPTAIN_OFFSET: usize = 0x08;
+    pub const NET_ID_OFFSET: usize = 0x0c;
     pub const NAME_OFFSET: usize = 0x30;
     pub const NAME_MAX: usize = 64;
+    pub const TEAM_NAME_OFFSET: usize = 0x70;
+    pub const TEAM_NAME_MAX: usize = 32;
     pub const PRIMARY_COLOR_OFFSET: usize = 0x94;
     pub const SECONDARY_COLOR_OFFSET: usize = 0x9c;
+    pub const OBSERVER_FLAG: u16 = 0x40;
+
+    pub fn is_observer(&self) -> bool {
+        self.flags & Self::OBSERVER_FLAG != 0
+    }
+
+    pub fn is_computer(&self) -> bool {
+        self.field_02 != 0
+    }
 
     fn parse(slot: usize, data: &[u8]) -> Self {
         Self {
             slot,
             team: be_i16(data, 0),
             field_02: be_i16(data, 2),
+            flags: be_u16(data, Self::FLAGS_OFFSET),
+            captain: be_i32(data, Self::CAPTAIN_OFFSET),
+            net_id: be_i32(data, Self::NET_ID_OFFSET),
             name: c_string_trimmed(&data[Self::NAME_OFFSET..Self::NAME_OFFSET + Self::NAME_MAX]),
+            team_name: c_string_trimmed(
+                &data[Self::TEAM_NAME_OFFSET..Self::TEAM_NAME_OFFSET + Self::TEAM_NAME_MAX],
+            ),
             primary_color: [
                 be_u16(data, Self::PRIMARY_COLOR_OFFSET),
                 be_u16(data, Self::PRIMARY_COLOR_OFFSET + 2),
@@ -57,10 +89,16 @@ impl M3PlayerInfo {
         let mut out = [0u8; Self::SIZE];
         put_u16(&mut out, 0, self.team as u16);
         put_u16(&mut out, 2, self.field_02 as u16);
-        put_u32(&mut out, 8, u32::MAX);
+        put_u16(&mut out, Self::FLAGS_OFFSET, self.flags);
+        put_u32(&mut out, Self::CAPTAIN_OFFSET, self.captain as u32);
+        put_u32(&mut out, Self::NET_ID_OFFSET, self.net_id as u32);
         let name = crate::mac_roman::encode(&self.name);
         let len = name.len().min(Self::NAME_MAX - 1);
         out[Self::NAME_OFFSET..Self::NAME_OFFSET + len].copy_from_slice(&name[..len]);
+        let team_name = crate::mac_roman::encode(&self.team_name);
+        let tlen = team_name.len().min(Self::TEAM_NAME_MAX - 1);
+        out[Self::TEAM_NAME_OFFSET..Self::TEAM_NAME_OFFSET + tlen]
+            .copy_from_slice(&team_name[..tlen]);
         for i in 0..3 {
             put_u16(
                 &mut out,
@@ -75,6 +113,33 @@ impl M3PlayerInfo {
         }
         out
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3NetworkGameParams {
+    pub name: String,
+    pub mesh_tag_id: FourCC,
+    pub game_type: i16,
+    pub game_options_flags: u32,
+    pub time_limit: u32,
+    pub difficulty: i16,
+    pub max_players: i16,
+    pub team_size: i16,
+    pub initial_seed: u32,
+    pub planning_time: u32,
+    pub active_plugins: Vec<PluginInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3NetworkPlayer {
+    pub net_id: i32,
+    pub captain: i32,
+    pub flags: u16,
+    pub rank: i16,
+    pub name: String,
+    pub team_name: String,
+    pub primary_color: [u16; 3],
+    pub secondary_color: [u16; 3],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -421,8 +486,143 @@ impl M3RecordingHeader {
             commands_start,
         ))
     }
+    pub fn new_network(
+        params: &M3NetworkGameParams,
+        players: &[M3NetworkPlayer],
+        local_net_id: i32,
+    ) -> Self {
+        let cooperative =
+            params.game_options_flags & mandrake_common::game_options::COOPERATIVE != 0;
+        let mut game_options_flags = params.game_options_flags;
+        let mut time_limit = params.time_limit;
+        let mut team_size = params.team_size;
+        if cooperative {
+            time_limit = 0;
+            team_size = -1;
+            game_options_flags |= mandrake_common::game_options::VETERANS;
+        }
+
+        let sorted = sort_m3_network_players(players);
+        let mut out_players = Vec::with_capacity(
+            (sorted.len() + if cooperative { 2 } else { 0 }).min(Self::PLAYER_SLOTS),
+        );
+        let mut local_player = 0i16;
+        for (slot, p) in sorted.into_iter().take(Self::PLAYER_SLOTS).enumerate() {
+            let observer = p.flags & M3PlayerInfo::OBSERVER_FLAG != 0;
+            if p.net_id == local_net_id {
+                local_player = slot as i16;
+            }
+            out_players.push(M3PlayerInfo {
+                slot,
+                team: if cooperative && !observer { 0 } else { -1 },
+                field_02: 0,
+                flags: p.flags,
+                captain: p.captain,
+                net_id: p.net_id,
+                name: p.name,
+                team_name: p.team_name,
+                primary_color: p.primary_color,
+                secondary_color: p.secondary_color,
+            });
+        }
+        if cooperative {
+            for (team, name, color) in [
+                (1i16, "Dark", [0x4000u16, 0x4000, 0x4000]),
+                (2i16, "Neutral", [0x4000u16, 0, 0]),
+            ] {
+                if out_players.len() >= Self::PLAYER_SLOTS {
+                    break;
+                }
+                let slot = out_players.len();
+                out_players.push(M3PlayerInfo {
+                    slot,
+                    team,
+                    field_02: 1,
+                    flags: 0,
+                    captain: -1,
+                    net_id: -1,
+                    name: name.to_owned(),
+                    team_name: String::new(),
+                    primary_color: color,
+                    secondary_color: color,
+                });
+            }
+        }
+
+        Self {
+            name: if params.name.is_empty() {
+                "Last Recording".to_owned()
+            } else {
+                params.name.clone()
+            },
+            tag_type: Self::TAG_TYPE,
+            tag_id: params.mesh_tag_id,
+            version: 3,
+            sub_version: 0,
+            commands_offset: Self::FIXED_HEADER_SIZE as u32,
+            end_tick: 0,
+            mode: 1,
+            game_type: params.game_type,
+            game_options_flags,
+            time_limit,
+            mesh_tag_id: params.mesh_tag_id,
+            difficulty: params.difficulty,
+            max_players: params.max_players,
+            team_size,
+            initial_seed: params.initial_seed,
+            planning_time: params.planning_time,
+            local_player,
+            timestamp: String::new(),
+            active_plugins: params.active_plugins.clone(),
+            players: out_players,
+            thumbnail: None,
+            monster_initializers: Vec::new(),
+        }
+    }
+
     pub fn saved_observer(&self) -> Option<M3SavedObserver> {
         self.thumbnail.as_ref().and_then(|t| t.observer)
+    }
+}
+
+fn sort_m3_network_players(players: &[M3NetworkPlayer]) -> Vec<M3NetworkPlayer> {
+    const FLAG_OWN_TEAM: u16 = 0x20;
+    let mut input = players.to_vec();
+    input.sort_by(|a, b| b.rank.cmp(&a.rank).then(a.net_id.cmp(&b.net_id)));
+    for p in &mut input {
+        p.flags &= !FLAG_OWN_TEAM;
+    }
+    loop {
+        let mut out = Vec::with_capacity(input.len());
+        let mut placed = vec![false; input.len()];
+        for i in 0..input.len() {
+            let p = &input[i];
+            if placed[i]
+                || !(p.net_id == p.captain || p.captain == -1 || p.flags & FLAG_OWN_TEAM != 0)
+            {
+                continue;
+            }
+            out.push(p.clone());
+            placed[i] = true;
+            let captain = p.net_id;
+            for j in 0..input.len() {
+                if !placed[j] && input[j].captain == captain {
+                    out.push(input[j].clone());
+                    placed[j] = true;
+                }
+            }
+        }
+        let mut done = true;
+        for (i, p) in input.iter_mut().enumerate() {
+            if !placed[i] {
+                p.flags |= FLAG_OWN_TEAM;
+                p.captain = -1;
+                done = false;
+            }
+        }
+        if done {
+            return out;
+        }
     }
 }
 
@@ -741,6 +941,7 @@ impl M3Recording {
     }
 }
 
+pub const M3_WIRE_NULL: u8 = 0;
 pub const M3_WIRE_SYNC: u8 = 1;
 pub const M3_WIRE_GENERAL: u8 = 2;
 pub const M3_WIRE_MOVEMENT: u8 = 3;
@@ -750,7 +951,16 @@ pub const M3_WIRE_PICK_UP: u8 = 6;
 pub const M3_WIRE_OBJECT_ACTIVATION: u8 = 7;
 pub const M3_WIRE_RENAME: u8 = 8;
 pub const M3_WIRE_ROTATION: u8 = 9;
+pub const M3_WIRE_DROP_PLAYER: u8 = 10;
+pub const M3_WIRE_CHAT: u8 = 11;
+pub const M3_WIRE_DETACH: u8 = 12;
+pub const M3_WIRE_UNIT_ADJUSTMENT: u8 = 13;
+pub const M3_WIRE_PRESET_SELECTION: u8 = 14;
+pub const M3_WIRE_ALLY: u8 = 15;
+pub const M3_WIRE_SKETCH: u8 = 16;
 pub const M3_WIRE_SYNC_FORMATION: u8 = 17;
+
+pub const M3_CHAT_MAX_LEN: usize = 0xc0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct M3ObjectActivationCommand {
@@ -770,6 +980,211 @@ pub struct M3RotationCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3ChatCommand {
+    pub flags: u16,
+    pub message: String,
+}
+
+impl M3ChatCommand {
+    pub fn team_only(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub fn encode_payload(&self) -> Vec<u8> {
+        encode_m3_chat_payload(self.flags, &self.message)
+    }
+
+    pub fn to_packet(&self, tick: u32, player_index: u8) -> CommandPacket {
+        CommandPacket::parse(tick, player_index, M3_WIRE_CHAT, &self.encode_payload())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3DetachCommand {
+    pub flags: u16,
+    pub target_player: i16,
+    pub unit_ids: Vec<u16>,
+}
+
+impl M3DetachCommand {
+    pub fn encode_payload(&self) -> Vec<u8> {
+        encode_m3_detach_payload(self.flags, self.target_player, &self.unit_ids)
+    }
+
+    pub fn to_packet(&self, tick: u32, player_index: u8) -> CommandPacket {
+        CommandPacket::parse(tick, player_index, M3_WIRE_DETACH, &self.encode_payload())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3UnitAdjustmentCommand {
+    pub flags: u16,
+    pub counts: Vec<i16>,
+}
+
+impl M3UnitAdjustmentCommand {
+    pub fn encode_payload(&self) -> Vec<u8> {
+        encode_m3_unit_adjustment_payload(self.flags, &self.counts)
+    }
+
+    pub fn to_packet(&self, tick: u32, player_index: u8) -> CommandPacket {
+        CommandPacket::parse(
+            tick,
+            player_index,
+            M3_WIRE_UNIT_ADJUSTMENT,
+            &self.encode_payload(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3SketchCommand {
+    pub flags: u16,
+    pub points: Vec<u16>,
+}
+
+impl M3SketchCommand {
+    pub fn encode_payload(&self) -> Vec<u8> {
+        encode_m3_sketch_payload(self.flags, &self.points)
+    }
+
+    pub fn to_packet(&self, tick: u32, player_index: u8) -> CommandPacket {
+        CommandPacket::parse(tick, player_index, M3_WIRE_SKETCH, &self.encode_payload())
+    }
+}
+
+pub fn encode_m3_drop_player(tick: u32, dropped_player: u8) -> CommandPacket {
+    CommandPacket::parse(tick, dropped_player, M3_WIRE_DROP_PLAYER, &[])
+}
+
+pub fn encode_m3_chat_payload(flags: u16, message: &str) -> Vec<u8> {
+    let encoded = crate::mac_roman::encode(message);
+    let end = encoded
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(encoded.len())
+        .min(M3_CHAT_MAX_LEN);
+    let mut out = Vec::with_capacity(2 + end + 1);
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&encoded[..end]);
+    out.push(0);
+    out
+}
+
+pub fn encode_m3_chat(
+    tick: u32,
+    player_index: u8,
+    team_only: bool,
+    message: &str,
+) -> CommandPacket {
+    let payload = encode_m3_chat_payload(u16::from(team_only), message);
+    CommandPacket::parse(tick, player_index, M3_WIRE_CHAT, &payload)
+}
+
+pub fn encode_m3_detach_payload(flags: u16, target_player: i16, unit_ids: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + unit_ids.len() * 2);
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&target_player.to_be_bytes());
+    out.extend_from_slice(&(unit_ids.len() as i16).to_be_bytes());
+    for &id in unit_ids {
+        out.extend_from_slice(&id.to_be_bytes());
+    }
+    out
+}
+
+pub fn encode_m3_detach(
+    tick: u32,
+    player_index: u8,
+    flags: u16,
+    target_player: i16,
+    unit_ids: &[u16],
+) -> CommandPacket {
+    let payload = encode_m3_detach_payload(flags, target_player, unit_ids);
+    CommandPacket::parse(tick, player_index, M3_WIRE_DETACH, &payload)
+}
+
+pub fn encode_m3_unit_adjustment_payload(flags: u16, counts: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + counts.len() * 2);
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&(counts.len() as i16).to_be_bytes());
+    for &count in counts {
+        out.extend_from_slice(&count.to_be_bytes());
+    }
+    out
+}
+
+pub fn encode_m3_unit_adjustment(
+    tick: u32,
+    player_index: u8,
+    flags: u16,
+    counts: &[i16],
+) -> CommandPacket {
+    let payload = encode_m3_unit_adjustment_payload(flags, counts);
+    CommandPacket::parse(tick, player_index, M3_WIRE_UNIT_ADJUSTMENT, &payload)
+}
+
+pub fn encode_m3_preset_selection_payload(preset_index: u16, unit_ids: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + unit_ids.len() * 2);
+    out.extend_from_slice(&preset_index.to_be_bytes());
+    out.extend_from_slice(&(unit_ids.len() as i16).to_be_bytes());
+    for &id in unit_ids {
+        out.extend_from_slice(&id.to_be_bytes());
+    }
+    out
+}
+
+pub fn encode_m3_preset_selection(
+    tick: u32,
+    player_index: u8,
+    preset_index: u16,
+    unit_ids: &[u16],
+) -> CommandPacket {
+    let payload = encode_m3_preset_selection_payload(preset_index, unit_ids);
+    CommandPacket::parse(tick, player_index, M3_WIRE_PRESET_SELECTION, &payload)
+}
+
+pub fn encode_m3_ally_payload(team: i16, other_team: i16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&team.to_be_bytes());
+    out.extend_from_slice(&other_team.to_be_bytes());
+    out
+}
+
+pub fn encode_m3_ally(tick: u32, player_index: u8, team: i16, other_team: i16) -> CommandPacket {
+    let payload = encode_m3_ally_payload(team, other_team);
+    CommandPacket::parse(tick, player_index, M3_WIRE_ALLY, &payload)
+}
+
+pub fn encode_m3_sketch_payload(flags: u16, points: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + points.len() * 2);
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&(points.len() as i16).to_be_bytes());
+    for &pt in points {
+        out.extend_from_slice(&pt.to_be_bytes());
+    }
+    out
+}
+
+pub fn encode_m3_sketch(tick: u32, player_index: u8, flags: u16, points: &[u16]) -> CommandPacket {
+    let payload = encode_m3_sketch_payload(flags, points);
+    CommandPacket::parse(tick, player_index, M3_WIRE_SKETCH, &payload)
+}
+
+pub fn encode_m3_sync_formation_payload(fields: &[i16; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    for &v in fields {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+pub fn encode_m3_sync_formation(tick: u32, player_index: u8, fields: &[i16; 20]) -> CommandPacket {
+    let payload = encode_m3_sync_formation_payload(fields);
+    CommandPacket::parse(tick, player_index, M3_WIRE_SYNC_FORMATION, &payload)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum M3Command<'a> {
     Sync(&'a SyncCommand),
     General(&'a GeneralCommand),
@@ -780,8 +1195,40 @@ pub enum M3Command<'a> {
     ObjectActivation(M3ObjectActivationCommand),
     Rename(RenameCommand),
     Rotation(M3RotationCommand),
+    DropPlayer(u8),
+    Chat(M3ChatCommand),
+    Detach(M3DetachCommand),
+    UnitAdjustment(M3UnitAdjustmentCommand),
+    PresetSelection(PresetSelectionCommand),
+    Ally(AllyCommand),
+    Sketch(M3SketchCommand),
     SyncFormation([i16; 20]),
     Other(u8),
+}
+
+impl M3Command<'_> {
+    pub fn wire_id(&self) -> u8 {
+        match self {
+            Self::Sync(_) => M3_WIRE_SYNC,
+            Self::General(_) => M3_WIRE_GENERAL,
+            Self::Movement(_) => M3_WIRE_MOVEMENT,
+            Self::Target(_) => M3_WIRE_TARGET,
+            Self::AttackLocation(_) => M3_WIRE_ATTACK_LOCATION,
+            Self::PickUp(_) => M3_WIRE_PICK_UP,
+            Self::ObjectActivation(_) => M3_WIRE_OBJECT_ACTIVATION,
+            Self::Rename(_) => M3_WIRE_RENAME,
+            Self::Rotation(_) => M3_WIRE_ROTATION,
+            Self::DropPlayer(_) => M3_WIRE_DROP_PLAYER,
+            Self::Chat(_) => M3_WIRE_CHAT,
+            Self::Detach(_) => M3_WIRE_DETACH,
+            Self::UnitAdjustment(_) => M3_WIRE_UNIT_ADJUSTMENT,
+            Self::PresetSelection(_) => M3_WIRE_PRESET_SELECTION,
+            Self::Ally(_) => M3_WIRE_ALLY,
+            Self::Sketch(_) => M3_WIRE_SKETCH,
+            Self::SyncFormation(_) => M3_WIRE_SYNC_FORMATION,
+            Self::Other(wire) => *wire,
+        }
+    }
 }
 
 pub fn decode_m3_command(cmd: &CommandPacket) -> Option<M3Command<'_>> {
@@ -845,6 +1292,68 @@ pub fn decode_m3_command(cmd: &CommandPacket) -> Option<M3Command<'_>> {
                 pivot_x,
                 pivot_y,
                 unit_ids: r.u16_vec(count),
+            }))
+        }
+        M3_WIRE_DROP_PLAYER => Some(M3Command::DropPlayer(cmd.player_index)),
+        M3_WIRE_CHAT => {
+            let mut r = SliceReader::new(&cmd.raw_payload);
+            let flags = r.u16()?;
+            let rest = &cmd.raw_payload[2..];
+            let end = rest
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(rest.len())
+                .min(M3_CHAT_MAX_LEN);
+            let message = crate::mac_roman::decode(&rest[..end]);
+            Some(M3Command::Chat(M3ChatCommand { flags, message }))
+        }
+        M3_WIRE_DETACH => {
+            let mut r = SliceReader::new(&cmd.raw_payload);
+            let flags = r.u16()?;
+            let target_player = r.i16()?;
+            let count = r.i16()?;
+            Some(M3Command::Detach(M3DetachCommand {
+                flags,
+                target_player,
+                unit_ids: r.u16_vec(count),
+            }))
+        }
+        M3_WIRE_UNIT_ADJUSTMENT => {
+            let mut r = SliceReader::new(&cmd.raw_payload);
+            let flags = r.u16()?;
+            let count = r.bounded_count(2)?;
+            let mut counts = Vec::with_capacity(count);
+            for _ in 0..count {
+                counts.push(r.i16()?);
+            }
+            Some(M3Command::UnitAdjustment(M3UnitAdjustmentCommand {
+                flags,
+                counts,
+            }))
+        }
+        M3_WIRE_PRESET_SELECTION => {
+            let mut r = SliceReader::new(&cmd.raw_payload);
+            let preset_index = r.u16()?;
+            let count = r.i16()?;
+            Some(M3Command::PresetSelection(PresetSelectionCommand {
+                preset_index,
+                unit_ids: r.u16_vec(count),
+            }))
+        }
+        M3_WIRE_ALLY => {
+            let mut r = SliceReader::new(&cmd.raw_payload);
+            r.skip(4)?;
+            let team = r.i16()?;
+            let other_team = r.i16()?;
+            Some(M3Command::Ally(AllyCommand { team, other_team }))
+        }
+        M3_WIRE_SKETCH => {
+            let mut r = SliceReader::new(&cmd.raw_payload);
+            let flags = r.u16()?;
+            let count = r.i16()?;
+            Some(M3Command::Sketch(M3SketchCommand {
+                flags,
+                points: r.u16_vec(count),
             }))
         }
         M3_WIRE_SYNC_FORMATION => {
@@ -938,7 +1447,11 @@ mod tests {
                     slot: 0,
                     team: 0,
                     field_02: 0,
+                    flags: 0,
+                    captain: -1,
+                    net_id: 0,
                     name: "Light".to_owned(),
+                    team_name: String::new(),
                     primary_color: [0xffff, 0xffff, 0xffff],
                     secondary_color: [0xffff, 0xffff, 0xffff],
                 },
@@ -946,7 +1459,11 @@ mod tests {
                     slot: 1,
                     team: 1,
                     field_02: 1,
+                    flags: 0,
+                    captain: -1,
+                    net_id: 0,
                     name: "Dark".to_owned(),
+                    team_name: String::new(),
                     primary_color: [0x4000, 0x4000, 0x4000],
                     secondary_color: [0x4000, 0x4000, 0x4000],
                 },
@@ -1293,5 +1810,339 @@ mod tests {
         .expect("serialize M3 save with zero observer");
         let parsed_zero = M3Recording::from_bytes(&zero_bytes).expect("parse zero observer save");
         assert_eq!(parsed_zero.header.saved_observer(), Some(zero_obs));
+    }
+
+    #[test]
+    fn m3_mp_commands_encode_decode_and_recording_round_trip() {
+        let drop_pkt = encode_m3_drop_player(100, 2);
+        assert_eq!(drop_pkt.command_type.to_u8(), M3_WIRE_DROP_PLAYER);
+        assert_eq!(drop_pkt.player_index, 2);
+        assert_eq!(decode_m3_command(&drop_pkt), Some(M3Command::DropPlayer(2)));
+
+        let chat_all = encode_m3_chat(101, 1, false, "gl hf");
+        assert_eq!(chat_all.command_type.to_u8(), M3_WIRE_CHAT);
+        assert_eq!(
+            decode_m3_command(&chat_all),
+            Some(M3Command::Chat(M3ChatCommand {
+                flags: 0,
+                message: "gl hf".to_owned(),
+            }))
+        );
+        let chat_team = encode_m3_chat(101, 1, true, "push left\0ignored");
+        let Some(M3Command::Chat(decoded_team)) = decode_m3_command(&chat_team) else {
+            panic!("expected M3Command::Chat");
+        };
+        assert!(decoded_team.team_only());
+        assert_eq!(decoded_team.message, "push left");
+
+        let detach_pkt = encode_m3_detach(102, 0, 0, 3, &[1001, 1002]);
+        assert_eq!(detach_pkt.command_type.to_u8(), M3_WIRE_DETACH);
+        assert_eq!(
+            decode_m3_command(&detach_pkt),
+            Some(M3Command::Detach(M3DetachCommand {
+                flags: 0,
+                target_player: 3,
+                unit_ids: vec![1001, 1002],
+            }))
+        );
+
+        let adjust_pkt = encode_m3_unit_adjustment(103, 0, 0, &[4, 2, 0, 6]);
+        assert_eq!(adjust_pkt.command_type.to_u8(), M3_WIRE_UNIT_ADJUSTMENT);
+        assert_eq!(
+            decode_m3_command(&adjust_pkt),
+            Some(M3Command::UnitAdjustment(M3UnitAdjustmentCommand {
+                flags: 0,
+                counts: vec![4, 2, 0, 6],
+            }))
+        );
+
+        let preset_pkt = encode_m3_preset_selection(104, 1, 2, &[50, 51, 52]);
+        assert_eq!(preset_pkt.command_type.to_u8(), M3_WIRE_PRESET_SELECTION);
+        assert_eq!(
+            decode_m3_command(&preset_pkt),
+            Some(M3Command::PresetSelection(PresetSelectionCommand {
+                preset_index: 2,
+                unit_ids: vec![50, 51, 52],
+            }))
+        );
+
+        let ally_pkt = encode_m3_ally(105, 0, 0, 2);
+        assert_eq!(ally_pkt.command_type.to_u8(), M3_WIRE_ALLY);
+        assert_eq!(
+            decode_m3_command(&ally_pkt),
+            Some(M3Command::Ally(AllyCommand {
+                team: 0,
+                other_team: 2,
+            }))
+        );
+
+        let sketch_pkt = encode_m3_sketch(106, 1, 1, &[0x1405, 0x2208, 0]);
+        assert_eq!(sketch_pkt.command_type.to_u8(), M3_WIRE_SKETCH);
+        assert_eq!(
+            decode_m3_command(&sketch_pkt),
+            Some(M3Command::Sketch(M3SketchCommand {
+                flags: 1,
+                points: vec![0x1405, 0x2208, 0],
+            }))
+        );
+
+        let form_fields = [
+            4, 0x280, 8, 0x280, 4, 0x400, 4, 0x400, 0x280, 0x300, 0x180, 0x600, 0x300, 0x4000,
+            0x5555, 0x100, 0x200, 0x200, 0x300, 0,
+        ];
+        let form_pkt = encode_m3_sync_formation(107, 0, &form_fields);
+        assert_eq!(form_pkt.command_type.to_u8(), M3_WIRE_SYNC_FORMATION);
+        assert_eq!(
+            decode_m3_command(&form_pkt),
+            Some(M3Command::SyncFormation(form_fields))
+        );
+
+        assert_eq!(
+            decode_m3_command(&CommandPacket::parse(1, 0, M3_WIRE_CHAT, &[0])),
+            None
+        );
+        assert_eq!(
+            decode_m3_command(&CommandPacket::parse(1, 0, M3_WIRE_DETACH, &[0; 4])),
+            None
+        );
+        assert_eq!(
+            decode_m3_command(&CommandPacket::parse(
+                1,
+                0,
+                M3_WIRE_UNIT_ADJUSTMENT,
+                &[0; 2]
+            )),
+            None
+        );
+        assert_eq!(
+            decode_m3_command(&CommandPacket::parse(
+                1,
+                0,
+                M3_WIRE_PRESET_SELECTION,
+                &[0; 2]
+            )),
+            None
+        );
+        assert_eq!(
+            decode_m3_command(&CommandPacket::parse(1, 0, M3_WIRE_ALLY, &[0; 6])),
+            None
+        );
+        assert_eq!(
+            decode_m3_command(&CommandPacket::parse(1, 0, M3_WIRE_SKETCH, &[0; 2])),
+            None
+        );
+
+        let params = M3NetworkGameParams {
+            name: "MP Film".to_owned(),
+            mesh_tag_id: FourCC(*b"20ca"),
+            game_type: 0,
+            game_options_flags: 0x0010,
+            time_limit: 18_000,
+            difficulty: 2,
+            max_players: 8,
+            team_size: 2,
+            initial_seed: 0x1122_3344,
+            planning_time: 1_800,
+            active_plugins: vec![],
+        };
+        let header = M3RecordingHeader::new_network(
+            &params,
+            &[M3NetworkPlayer {
+                net_id: 0,
+                captain: -1,
+                flags: 0,
+                rank: 0,
+                name: "Host".to_owned(),
+                team_name: "Red".to_owned(),
+                primary_color: [0xffff, 0, 0],
+                secondary_color: [0, 0, 0xffff],
+            }],
+            0,
+        );
+        let packets = vec![
+            drop_pkt, chat_all, chat_team, detach_pkt, adjust_pkt, preset_pkt, ally_pkt,
+            sketch_pkt, form_pkt,
+        ];
+        let rec = M3Recording {
+            header,
+            tick_commands: TickCommands::group(&packets),
+        };
+        let bytes = rec.to_bytes().expect("serialize MP recording");
+        let parsed = M3Recording::from_bytes(&bytes).expect("parse MP recording");
+        let orig_decoded: Vec<_> = rec.iter_commands().map(decode_m3_command).collect();
+        let parsed_decoded: Vec<_> = parsed.iter_commands().map(decode_m3_command).collect();
+        assert_eq!(parsed_decoded, orig_decoded);
+    }
+
+    #[test]
+    fn new_network_header_sorts_players_and_round_trips_v3() {
+        let params = M3NetworkGameParams {
+            name: "Two v Two".to_owned(),
+            mesh_tag_id: FourCC(*b"20ca"),
+            game_type: 0,
+            game_options_flags: 0x10012,
+            time_limit: 18_000,
+            difficulty: 2,
+            max_players: 8,
+            team_size: 2,
+            initial_seed: 0xdead_beef,
+            planning_time: 900,
+            active_plugins: vec![PluginInfo {
+                name: "MapPack".to_owned(),
+                url: "https://example.invalid/mappack".to_owned(),
+                checksum: 0xfeed_face,
+            }],
+        };
+        let players = vec![
+            M3NetworkPlayer {
+                net_id: 0,
+                captain: -1,
+                flags: M3PlayerInfo::OBSERVER_FLAG,
+                rank: -1,
+                name: "Server".to_owned(),
+                team_name: "Obs".to_owned(),
+                primary_color: [0x1000, 0x2000, 0x3000],
+                secondary_color: [0x4000, 0x5000, 0x6000],
+            },
+            M3NetworkPlayer {
+                net_id: 1,
+                captain: 2,
+                flags: 0,
+                rank: 10,
+                name: "Follower".to_owned(),
+                team_name: "Blue".to_owned(),
+                primary_color: [0, 0, 0xffff],
+                secondary_color: [0xffff, 0xffff, 0xffff],
+            },
+            M3NetworkPlayer {
+                net_id: 2,
+                captain: 2,
+                flags: 0,
+                rank: 5,
+                name: "Captain".to_owned(),
+                team_name: "Blue".to_owned(),
+                primary_color: [0, 0x8000, 0xffff],
+                secondary_color: [0xffff, 0, 0],
+            },
+            M3NetworkPlayer {
+                net_id: 3,
+                captain: 99,
+                flags: 0,
+                rank: 7,
+                name: "Orphan".to_owned(),
+                team_name: "Solo".to_owned(),
+                primary_color: [0, 0xffff, 0],
+                secondary_color: [0, 0x4000, 0],
+            },
+        ];
+
+        let header = M3RecordingHeader::new_network(&params, &players, 1);
+        assert_eq!(header.mode, 1);
+        assert_eq!(header.version, 3);
+        assert_eq!(header.team_size, 2);
+        assert_eq!(header.planning_time, 900);
+        assert_eq!(header.initial_seed, 0xdead_beef);
+        assert_eq!(header.active_plugins, params.active_plugins);
+        let order: Vec<(i32, i32, bool)> = header
+            .players
+            .iter()
+            .map(|p| (p.net_id, p.captain, p.is_observer()))
+            .collect();
+        // Captain (rank 5) precedes Follower (captain=2); Orphan (missing captain 99) gets captain=-1
+        // and ranks 7, so on the second pass Orphan sorts before Captain, followed by Server (rank -1).
+        assert_eq!(
+            order,
+            vec![(3, -1, false), (2, 2, false), (1, 2, false), (0, -1, true)]
+        );
+        assert_eq!(header.local_player, 2);
+
+        let rec = M3Recording {
+            header: header.clone(),
+            tick_commands: Vec::new(),
+        };
+        let bytes = rec.to_bytes().expect("serialize network header");
+        assert!(M3RecordingHeader::is_m3_film(&bytes));
+        let parsed = M3Recording::from_bytes(&bytes).expect("parse network header");
+        assert_eq!(parsed.header.mode, 1);
+        assert_eq!(parsed.header.team_size, 2);
+        assert_eq!(parsed.header.planning_time, 900);
+        assert_eq!(parsed.header.initial_seed, 0xdead_beef);
+        assert_eq!(parsed.header.local_player, 2);
+        assert_eq!(parsed.header.active_plugins, header.active_plugins);
+        assert_eq!(parsed.header.players, header.players);
+    }
+
+    #[test]
+    fn new_network_cooperative_adds_ai_players_and_sets_veterans() {
+        let params = M3NetworkGameParams {
+            name: "Coop".to_owned(),
+            mesh_tag_id: FourCC(*b"01yu"),
+            game_type: 13,
+            game_options_flags: mandrake_common::game_options::COOPERATIVE,
+            time_limit: 18_000,
+            difficulty: 2,
+            max_players: 4,
+            team_size: 2,
+            initial_seed: 0x42,
+            planning_time: 0,
+            active_plugins: Vec::new(),
+        };
+        let players = vec![
+            M3NetworkPlayer {
+                net_id: 0,
+                captain: -1,
+                flags: M3PlayerInfo::OBSERVER_FLAG,
+                rank: 0,
+                name: "Observer".to_owned(),
+                team_name: String::new(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+            M3NetworkPlayer {
+                net_id: 1,
+                captain: -1,
+                flags: 0,
+                rank: 0,
+                name: "Hero".to_owned(),
+                team_name: String::new(),
+                primary_color: [0xffff; 3],
+                secondary_color: [0xffff; 3],
+            },
+        ];
+        let header = M3RecordingHeader::new_network(&params, &players, 1);
+        assert_eq!(header.time_limit, 0);
+        assert_eq!(header.team_size, -1);
+        assert_ne!(
+            header.game_options_flags & mandrake_common::game_options::VETERANS,
+            0
+        );
+        assert_eq!(header.players.len(), 4);
+        assert_eq!(
+            (header.players[0].team, header.players[0].is_observer()),
+            (-1, true)
+        );
+        assert_eq!(
+            (header.players[1].team, header.players[1].is_computer()),
+            (0, false)
+        );
+        assert_eq!(
+            (
+                header.players[2].name.as_str(),
+                header.players[2].team,
+                header.players[2].is_computer(),
+                header.players[2].net_id
+            ),
+            ("Dark", 1, true, -1)
+        );
+        assert_eq!(
+            (
+                header.players[3].name.as_str(),
+                header.players[3].team,
+                header.players[3].is_computer(),
+                header.players[3].net_id
+            ),
+            ("Neutral", 2, true, -1)
+        );
+        assert_eq!(header.local_player, 1);
     }
 }

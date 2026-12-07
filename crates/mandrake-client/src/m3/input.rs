@@ -331,6 +331,15 @@ pub(super) enum M3RightOrbitDrag {
 
 impl M3WindowApp {
     pub(super) fn sync_console_prompt(&mut self) {
+        if let Some((team_only, text)) = self.chat_input.as_ref() {
+            let heading = if *team_only {
+                "Team Chat".to_owned()
+            } else {
+                "Chat".to_owned()
+            };
+            self.hud_state.console_prompt = Some((heading, format!("{text}_")));
+            return;
+        }
         if self.is_replay || self.end_game.is_some() || self.commandable_selection().is_empty() {
             self.hud_state.console_prompt = None;
             return;
@@ -344,6 +353,50 @@ impl M3WindowApp {
             SELECTION_MODE_SPECIAL => Some(self.selection_prompts.special_ability_prompts()),
             _ => None,
         };
+    }
+
+    pub(super) fn handle_chat_key(
+        &mut self,
+        code: Option<KeyCode>,
+        state: ElementState,
+        text: Option<&str>,
+    ) {
+        if state != ElementState::Pressed {
+            return;
+        }
+        match code {
+            Some(KeyCode::Escape) => {
+                self.chat_input = None;
+                self.sync_console_prompt();
+            }
+            Some(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                if let Some((team_only, msg)) = self.chat_input.take() {
+                    let trimmed = msg.trim();
+                    if !trimmed.is_empty()
+                        && let Some(net) = self.net.as_mut()
+                    {
+                        net.play.net.queue_chat(team_only, trimmed);
+                    }
+                }
+                self.sync_console_prompt();
+            }
+            Some(KeyCode::Backspace) => {
+                if let Some((_, buf)) = self.chat_input.as_mut() {
+                    buf.pop();
+                }
+                self.sync_console_prompt();
+            }
+            _ => {
+                if let (Some((_, buf)), Some(text)) = (self.chat_input.as_mut(), text) {
+                    for ch in text.chars() {
+                        if !ch.is_control() && buf.len() < mandrake_rec::m3::M3_CHAT_MAX_LEN {
+                            buf.push(ch);
+                        }
+                    }
+                    self.sync_console_prompt();
+                }
+            }
+        }
     }
 
     pub(super) fn exit_formation_mode(&mut self) {
@@ -886,6 +939,7 @@ impl M3WindowApp {
                         .notification_strings
                         .pause_notification(self.hud_state.paused);
                     self.show_popup(title, value, M3_POPUP_ACTION_HOLD_TICKS);
+                    self.sync_replay_theater_playback();
                 }
             }
             M3HudAction::ToggleHints => {
@@ -1094,7 +1148,14 @@ impl M3WindowApp {
             handled = true;
             match action {
                 ControlAction::PauseGame => {
-                    self.apply_hud_action(M3HudAction::TogglePause);
+                    if !self.is_network_game() {
+                        self.apply_hud_action(M3HudAction::TogglePause);
+                    }
+                }
+                ControlAction::ChatMessage if self.is_network_game() && self.end_game.is_none() => {
+                    let team_only = self.keys.modifiers().shift;
+                    self.chat_input = Some((team_only, String::new()));
+                    self.sync_console_prompt();
                 }
                 ControlAction::OverheadMap => {
                     self.apply_hud_action(M3HudAction::ToggleOverheadMap);
@@ -1105,12 +1166,17 @@ impl M3WindowApp {
                 ControlAction::ToggleFpsDisplay => {
                     self.toggle_fps_display();
                 }
+                ControlAction::ToggleReplayHud => {
+                    self.toggle_replay_hud();
+                }
                 ControlAction::DisplayChat => {}
-                ControlAction::Quicksave if self.managed_by_menus && !self.is_replay => {
+                ControlAction::Quicksave
+                    if self.managed_by_menus && !self.is_replay && !self.is_network_game() =>
+                {
                     self.pending_menu_overlay = Some(M3OverlayRequest::Quicksave);
                 }
-                ControlAction::GameSpeedDown => self.adjust_speed(-1),
-                ControlAction::GameSpeedUp => self.adjust_speed(1),
+                ControlAction::GameSpeedDown if !self.is_network_game() => self.adjust_speed(-1),
+                ControlAction::GameSpeedUp if !self.is_network_game() => self.adjust_speed(1),
                 ControlAction::ClearSelection => {
                     let allowed =
                         if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
@@ -1223,11 +1289,14 @@ impl M3WindowApp {
                     self.exit = true;
                 }
                 ControlAction::SelectAll if !self.is_replay => {
-                    if let Some(snap) = self.latest_snapshot.as_ref() {
+                    let local_team = self.local_team_index();
+                    if local_team >= 0
+                        && let Some(snap) = self.latest_snapshot.as_ref()
+                    {
                         self.selected_unit_ids = snap
                             .monsters
                             .iter()
-                            .filter(|m| m.active && m.controllable && m.team_index == 0)
+                            .filter(|m| m.active && m.controllable && m.team_index == local_team)
                             .map(|m| m.monster_id)
                             .collect();
                         self.selection_machine.stop_looking();
@@ -1264,14 +1333,17 @@ impl M3WindowApp {
             match code {
                 KeyCode::KeyH => self.apply_hud_action(M3HudAction::ToggleHints),
                 KeyCode::F8 => self.apply_hud_action(M3HudAction::ToggleStatusBar),
-                KeyCode::Minus => self.adjust_speed(-1),
-                KeyCode::Equal => self.adjust_speed(1),
+                KeyCode::Minus if !self.is_network_game() => self.adjust_speed(-1),
+                KeyCode::Equal if !self.is_network_game() => self.adjust_speed(1),
                 KeyCode::KeyA if self.keys.modifiers().ctrl && !self.is_replay => {
-                    if let Some(snap) = self.latest_snapshot.as_ref() {
+                    let local_team = self.local_team_index();
+                    if local_team >= 0
+                        && let Some(snap) = self.latest_snapshot.as_ref()
+                    {
                         self.selected_unit_ids = snap
                             .monsters
                             .iter()
-                            .filter(|m| m.active && m.controllable && m.team_index == 0)
+                            .filter(|m| m.active && m.controllable && m.team_index == local_team)
                             .map(|m| m.monster_id)
                             .collect();
                         self.selection_machine.stop_looking();
@@ -1319,6 +1391,7 @@ impl M3WindowApp {
             self.speed_index = next;
             let (title, value) = self.notification_strings.speed_notification(next);
             self.show_popup(title, Some(value), M3_POPUP_SPEED_HOLD_TICKS);
+            self.sync_replay_theater_playback();
         }
     }
 
@@ -1376,6 +1449,7 @@ impl M3WindowApp {
     }
 
     pub(super) fn update_hover(&mut self, x: f32, y: f32) {
+        let local_team = self.local_team_index();
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
@@ -1389,6 +1463,7 @@ impl M3WindowApp {
             (x, y),
             4.0,
             &self.pick_bounds,
+            local_team,
         )
         .map(|m| m.monster_id);
         if hovered != self.hovered_monster_id {
@@ -1454,6 +1529,7 @@ impl M3WindowApp {
             self.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL;
         let was_formation_mode =
             self.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION;
+        let local_team = self.local_team_index();
         let outcome = {
             let mut world = M3SelectionWorld {
                 mesh: &self.map.mesh.mesh,
@@ -1463,6 +1539,7 @@ impl M3WindowApp {
                 sim: self.sim.as_ref(),
                 pick_bounds: &self.pick_bounds,
                 selected: selection.clone(),
+                local_team,
             };
             self.selection_machine
                 .update(&action, &mut world, &mut selection)

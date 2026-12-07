@@ -135,6 +135,20 @@ impl DoubleArrow {
         self.wrapping = wrapping;
     }
 
+    pub fn set_font(&mut self, item: &mut ItemState, family: Option<Arc<font::FontFamily>>) {
+        if family.is_some() {
+            self.family = family;
+            item.dirty = true;
+        }
+    }
+
+    pub fn set_color(&mut self, item: &mut ItemState, color: RgbColor) {
+        if self.color != color {
+            self.color = color;
+            item.dirty = true;
+        }
+    }
+
     fn step(&self, up: bool) -> i32 {
         let mut delta = 1;
         let mut negate = !up;

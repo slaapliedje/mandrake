@@ -7,10 +7,10 @@
 
 use std::path::Path;
 
-use mandrake_common::M2Error;
+use mandrake_common::{M2Error, VirtualFileSystem};
 
 use crate::archive::TagArchive;
-use crate::tag_files::collect_loose_tag_files;
+use crate::tag_files::collect_loose_tag_files_in_vfs;
 use crate::tfl::gor::GorTagHeader;
 
 /// One loose tag file: its header and payload. An error unless it is a `myth` tag whose
@@ -37,8 +37,14 @@ pub fn read_loose_tag(bytes: &[u8]) -> Result<(GorTagHeader, Vec<u8>), M2Error> 
 /// Every loose tag under `dir` (`tags/Local`), in one in-memory archive, in sorted path order.
 /// Unreadable or non-`myth` stray files are skipped with a warning; a missing folder gives an empty archive.
 pub fn loose_archive(dir: &Path) -> Result<TagArchive, M2Error> {
-    let files = collect_loose_tag_files(dir);
-    let vfs = mandrake_common::game_vfs();
+    loose_archive_in_vfs(mandrake_common::game_vfs(), dir)
+}
+
+pub fn loose_archive_in_vfs(
+    vfs: &dyn VirtualFileSystem,
+    dir: &Path,
+) -> Result<TagArchive, M2Error> {
+    let files = collect_loose_tag_files_in_vfs(vfs, dir);
     let mut tags = Vec::with_capacity(files.len());
     for file in &files {
         let raw = match vfs.read_file(file) {

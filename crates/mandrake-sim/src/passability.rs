@@ -48,6 +48,108 @@ pub struct MeshCells {
     pub models: Vec<i16>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SharedMeshCells(std::sync::Arc<MeshCells>);
+
+impl SharedMeshCells {
+    pub fn new(cells: MeshCells) -> Self {
+        Self(std::sync::Arc::new(cells))
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Clone for SharedMeshCells {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl From<MeshCells> for SharedMeshCells {
+    fn from(cells: MeshCells) -> Self {
+        Self::new(cells)
+    }
+}
+
+impl std::ops::Deref for SharedMeshCells {
+    type Target = MeshCells;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedMeshCells {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AsRef<MeshCells> for SharedMeshCells {
+    fn as_ref(&self) -> &MeshCells {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(Vec::new()))
+    }
+}
+
+impl<T> SharedVec<T> {
+    pub fn new(data: Vec<T>) -> Self {
+        Self(std::sync::Arc::new(data))
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T> From<Vec<T>> for SharedVec<T> {
+    fn from(data: Vec<T>) -> Self {
+        Self::new(data)
+    }
+}
+
+impl<T> FromIterator<T> for SharedVec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> AsRef<[T]> for SharedVec<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+
 impl MeshCells {
     pub fn from_mesh(mesh: &mandrake_tag::MeshTag) -> Self {
         let n = mesh.cells.len();

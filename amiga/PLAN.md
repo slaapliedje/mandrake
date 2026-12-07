@@ -618,6 +618,16 @@ Toward 30 fps (2026-12-07), m2view on cr01 at --lod 18: 25.2 to 26.2 fps (27.7 a
   spans (~15 pixels) leave the CPU only ~250 ns idle per span, so the two barely overlap: the
   fill is a floor at 640x480.
 
+Merged upstream v0.5.1 (2026-12-07). Five conflicts: the sim's mover boxing against upstream's
+temporary mover for retargeting (taken from upstream, boxed); upstream's sprite-decoding changes
+(palette-aware image dedup, parallel decode) applied to `mandrake-sprites/src/decode.rs`, where
+that half of `sprite_manager.rs` now lives, with the threaded decode left out on m68k as in the
+browser; and upstream's split of `tfl/scene.rs`. The new `rav1d` dependency needs nasm on the
+PC (in the Nix shell; here unpacked from Arch's package into `~/dev/toolchains/nasm`). Checks:
+both films' draw logs and end states identical to plain upstream on the PC, the battle film's
+68k draw log identical to the PC's, headless pictures at ticks 300 and 3000 identical to
+upstream's, 3072 tests, web build; m2view on the V4 26.5 fps at --lod 18.
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

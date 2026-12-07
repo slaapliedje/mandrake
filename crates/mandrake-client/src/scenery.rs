@@ -63,12 +63,16 @@ fn log_movement(sim: &Simulation, load: &mandrake_sim::MovementLoad) {
     }
 }
 
-fn open_engine_tag_files(archive_path: &Path, plugins: &[&str]) -> Vec<TagArchive> {
+fn open_engine_tag_files(
+    archive_path: &Path,
+    plugins: &[&str],
+    metaserver: Option<&str>,
+) -> Vec<TagArchive> {
     let vfs = mandrake_common::game_vfs();
     let Some(game_dir) = archive_path.parent().and_then(Path::parent) else {
         return Vec::new();
     };
-    let files = mandrake_tag::engine_tag_files(game_dir, plugins);
+    let files = mandrake_tag::engine_tag_files_with_metaserver(game_dir, plugins, metaserver);
     if !files.complete() && !files.paths.is_empty() {
         warn!(
             "Map load: not the engine's tag set (missing patches {:?}, plugins {:?})",
@@ -82,15 +86,16 @@ fn open_engine_tag_files(archive_path: &Path, plugins: &[&str]) -> Vec<TagArchiv
         .collect()
 }
 
-pub fn open_override_tag_files(
+pub fn open_override_tag_files_with_metaserver(
     archive_path: &Path,
     plugins: &[&str],
+    metaserver: Option<&str>,
 ) -> (Vec<TagArchive>, Vec<String>) {
     let vfs = mandrake_common::game_vfs();
     let Some(game_dir) = archive_path.parent().and_then(Path::parent) else {
         return (Vec::new(), plugins.iter().map(|p| p.to_string()).collect());
     };
-    let files = mandrake_tag::engine_tag_files(game_dir, plugins);
+    let files = mandrake_tag::engine_tag_files_with_metaserver(game_dir, plugins, metaserver);
     let foundation = game_dir.join("tags");
     let opened = files
         .paths
@@ -101,19 +106,22 @@ pub fn open_override_tag_files(
     (opened, files.missing_plugins)
 }
 
-pub fn client_game(
+#[allow(clippy::too_many_arguments)]
+pub fn client_game_with_metaserver(
     archive_path: &Path,
     plugins: &[&str],
+    metaserver: Option<&str>,
     fallback: &[&TagArchive],
     mesh_id: FourCC,
     client_mesh: &MeshTag,
     start: GameStart<'_>,
     spawn_units: bool,
 ) -> ClientGame {
-    client_game_on(
+    client_game_on_with_metaserver(
         start_simulation(&start),
         archive_path,
         plugins,
+        metaserver,
         fallback,
         mesh_id,
         client_mesh,
@@ -134,17 +142,18 @@ fn start_simulation(start: &GameStart<'_>) -> Simulation {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn client_game_on(
+pub fn client_game_on_with_metaserver(
     mut sim: Simulation,
     archive_path: &Path,
     plugins: &[&str],
+    metaserver: Option<&str>,
     fallback: &[&TagArchive],
     mesh_id: FourCC,
     client_mesh: &MeshTag,
     params: GameParameters,
     spawn_units: bool,
 ) -> ClientGame {
-    let opened = open_engine_tag_files(archive_path, plugins);
+    let opened = open_engine_tag_files(archive_path, plugins, metaserver);
     let archives: Vec<&TagArchive> = if opened.is_empty() {
         fallback.to_vec()
     } else {

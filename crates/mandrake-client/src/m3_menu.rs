@@ -45,9 +45,36 @@ const MAX_FILM_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) const M3_MENU_TITLE: &str = "Myth III: The Wolf Age";
 pub(crate) const OVERLAY_CANVAS: (u32, u32) = crate::ui_scale::ZOOM_REFERENCE;
+const UNIT_TRADING_BASE_HEIGHT: i32 = 146;
 
 pub(crate) fn overlay_fit(ui: UiScale) -> CanvasFit {
     crate::ui_scale::dialog_fit(ui, OVERLAY_CANVAS)
+}
+
+fn ui_scale_for(size: (u32, u32), zoom_percent: Option<u16>) -> UiScale {
+    let mode = match zoom_percent {
+        Some(pct) => crate::ui_scale::UiScaleMode::Zoom(pct),
+        None => crate::ui_scale::UiScaleMode::Native,
+    };
+    UiScale::new(mode, size.0, size.1)
+}
+
+pub(crate) fn unit_trading_overlay_fit(
+    ui: UiScale,
+    hud_defs: &crate::m3_hud::M3HudDialogDefs,
+    dialog_height: i32,
+) -> CanvasFit {
+    let base = overlay_fit(ui);
+    let layout = crate::m3_hud::M3HudLayout::compute_for_ui(ui, hud_defs, 1.0);
+    let aligned_top = ui.view_bars((layout.unit_set_bar.top, 0)).0;
+    let scaled_h = (f64::from(dialog_height.max(1)) * base.factor).round() as i32;
+    let max_y = (ui.window.1 as i32 - scaled_h).max(0);
+    let origin_y = aligned_top.clamp(0, max_y);
+    CanvasFit {
+        origin: (base.origin.0, origin_y),
+        factor: base.factor,
+        size: base.size,
+    }
 }
 
 pub(crate) fn scale_overlay_dst(dst: [i32; 4], fit: CanvasFit) -> [i32; 4] {
@@ -59,7 +86,7 @@ pub(crate) fn scale_overlay_dst(dst: [i32; 4], fit: CanvasFit) -> [i32; 4] {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum M3Launch {
+pub enum M3Launch {
     Level {
         level: FourCC,
         difficulty: i16,
@@ -67,18 +94,19 @@ pub(crate) enum M3Launch {
     },
     Film(PathBuf),
     Restore(PathBuf),
+    NetGame(FourCC),
     Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum M3SaveRequest {
+pub enum M3SaveRequest {
     Named(Vec<u8>),
     Autosave,
     Quicksave,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct M3MenuStep {
+pub struct M3MenuStep {
     pub launch: Option<M3Launch>,
     pub paused: Option<bool>,
     pub drop_game: bool,
@@ -143,6 +171,9 @@ fn open_session_with_archive(
 }
 
 fn launch_of(start: &GameStart) -> M3Launch {
+    if start.net.is_some() {
+        return M3Launch::NetGame(start.mesh);
+    }
     match &start.film {
         Some(path) if start.restore => M3Launch::Restore(path.clone()),
         Some(path) => M3Launch::Film(path.clone()),
@@ -172,7 +203,9 @@ impl MenuScreenTag {
     fn of(screen: &Screen<'_>) -> Self {
         match screen {
             Screen::MainMenu(_) => Self::MainMenu,
-            Screen::NewGame(_) | Screen::Films(_) | Screen::SavedGames(_) => Self::SubMenu,
+            Screen::NewGame(_) | Screen::Films(_) | Screen::SavedGames(_) | Screen::Net(_) => {
+                Self::SubMenu
+            }
             Screen::Cutscene(_) => Self::Cutscene,
             Screen::Briefing(_) => Self::Briefing,
             Screen::Postgame(_) => Self::Postgame,
@@ -185,9 +218,10 @@ impl MenuScreenTag {
     }
 }
 
-pub(crate) struct M3Menus {
+pub struct M3Menus {
     session: Session,
     progress: Option<crate::settings::ProgressFile>,
+    net: crate::m3_menu_net::M3MenuNet,
     dialogs: M3Dialogs,
     presenter: Option<InterfacePresenter>,
     sound: M3MenuSound,
@@ -206,6 +240,7 @@ pub(crate) struct M3Menus {
     last_cursor: Option<(i32, i32)>,
     last_compact_overlay: bool,
     last_overlay_fit: Option<CanvasFit>,
+    hud_defs: crate::m3_hud::M3HudDialogDefs,
     #[cfg(not(target_arch = "wasm32"))]
     allow_native_dialogs: bool,
 }
@@ -229,6 +264,23 @@ impl M3Menus {
         )
     }
 
+    pub fn new_headless(
+        game_dir: &Path,
+        args: &Args,
+        settings_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_net_settings(
+            game_dir,
+            args,
+            None,
+            InterfaceFilter::default(),
+            None,
+            None,
+            None,
+            settings_path,
+        )
+    }
+
     pub(crate) fn new_with_dirs(
         game_dir: &Path,
         args: &Args,
@@ -237,6 +289,29 @@ impl M3Menus {
         our_films: Option<PathBuf>,
         our_saves: Option<PathBuf>,
         progress_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_net_settings(
+            game_dir,
+            args,
+            audio,
+            menu_filter,
+            our_films,
+            our_saves,
+            progress_path,
+            crate::settings::user_settings_path(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_net_settings(
+        game_dir: &Path,
+        args: &Args,
+        audio: Option<AudioLink>,
+        menu_filter: InterfaceFilter,
+        our_films: Option<PathBuf>,
+        our_saves: Option<PathBuf>,
+        progress_path: Option<PathBuf>,
+        net_settings_path: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         let plugin_refs: Vec<&str> = args.plugin.iter().map(String::as_str).collect();
         let tag_files = mandrake_tag::m3::m3_tag_files_with_plugins(game_dir, &plugin_refs);
@@ -257,6 +332,12 @@ impl M3Menus {
             our_saves,
             progress_path,
         );
+        let net = crate::m3_menu_net::M3MenuNet::new(
+            game_dir.to_path_buf(),
+            Arc::clone(&archive),
+            true,
+            net_settings_path,
+        );
         let audio = audio.filter(|_| !args.mute);
         let flags = crate::m3_audio::m3_sound_preference_flags(game_dir);
         let music_enabled = !args.mute && (flags & NO_MENU_MUSIC == 0);
@@ -269,12 +350,14 @@ impl M3Menus {
             dialogs_archive.get_tag_data(entry).ok()
         });
         let cursor = CursorBitmap::m3_default_from_archive(&archive).map(SoftwareCursor::new);
+        let hud_defs = crate::m3_hud::M3HudDialogDefs::from_archive(&archive);
         let sound = M3MenuSound::new(audio, archive, game_dir.to_path_buf(), seed);
         let dialogs = M3Dialogs::with_resources(dialogs_res).with_menu_filter(menu_filter);
         let last_screen = MenuScreenTag::of(&session.screen());
         Ok(Self {
             session,
             progress,
+            net,
             dialogs,
             presenter: None,
             sound,
@@ -293,17 +376,49 @@ impl M3Menus {
             last_cursor: None,
             last_compact_overlay: false,
             last_overlay_fit: None,
+            hud_defs,
             #[cfg(not(target_arch = "wasm32"))]
             allow_native_dialogs: crate::folder_picker::allows_native_dialogs(args),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn session(&self) -> &Session {
+    pub fn session(&self) -> &Session {
         &self.session
     }
 
-    pub(crate) fn has_overlay(&self) -> bool {
+    pub fn dialogs(&self) -> &M3Dialogs {
+        &self.dialogs
+    }
+
+    pub fn dialogs_mut(&mut self) -> &mut M3Dialogs {
+        &mut self.dialogs
+    }
+
+    pub fn net(&self) -> &crate::m3_menu_net::M3MenuNet {
+        &self.net
+    }
+
+    pub fn net_mut(&mut self) -> &mut crate::m3_menu_net::M3MenuNet {
+        &mut self.net
+    }
+
+    pub(crate) fn set_net_waker(&mut self, waker: Option<mandrake_net::transport::Waker>) {
+        self.net.set_waker(waker);
+    }
+
+    pub fn reset_dialogs(&mut self) {
+        self.dialogs.reset();
+    }
+
+    pub fn can_open_unit_trading(&self) -> bool {
+        matches!(self.session.screen(), Screen::Playing { overlay: None })
+    }
+
+    pub fn is_net_loading(&self) -> bool {
+        matches!(self.session.screen(), Screen::Loading(_))
+    }
+
+    pub fn has_overlay(&self) -> bool {
         matches!(
             self.session.screen(),
             Screen::Playing { overlay: Some(_) } | Screen::Restoring(_)
@@ -314,9 +429,68 @@ impl M3Menus {
         matches!(
             self.session.screen(),
             Screen::Playing {
-                overlay: Some(Overlay::Paused(_) | Overlay::Hints(_)),
+                overlay: Some(Overlay::Paused(_) | Overlay::Hints(_) | Overlay::UnitTrading(_)),
             }
         )
+    }
+
+    pub(crate) fn is_unit_trading_overlay(&self) -> bool {
+        matches!(
+            self.session.screen(),
+            Screen::Playing {
+                overlay: Some(Overlay::UnitTrading(_)),
+            }
+        )
+    }
+
+    pub(crate) fn active_overlay_fit(&self, ui: UiScale) -> CanvasFit {
+        if self.is_unit_trading_overlay() {
+            let dialog_h = self
+                .dialogs
+                .stack()
+                .find(mandrake_dialogs::m3::unit_trading::UNTR)
+                .or_else(|| {
+                    self.dialogs
+                        .stack()
+                        .find(mandrake_dialogs::m3::unit_trading::UNT8)
+                })
+                .or_else(|| {
+                    self.dialogs
+                        .stack()
+                        .find(mandrake_dialogs::m3::unit_trading::UNT1)
+                })
+                .map_or(UNIT_TRADING_BASE_HEIGHT, |d| d.bounds().height());
+            unit_trading_overlay_fit(ui, &self.hud_defs, dialog_h)
+        } else {
+            overlay_fit(ui)
+        }
+    }
+
+    pub fn active_overlay_fit_scaled(
+        &self,
+        size: (u32, u32),
+        zoom_percent: Option<u16>,
+    ) -> CanvasFit {
+        self.active_overlay_fit(ui_scale_for(size, zoom_percent))
+    }
+
+    pub fn top_bar_bottom_scaled(&self, size: (u32, u32), zoom_percent: Option<u16>) -> i32 {
+        let ui = ui_scale_for(size, zoom_percent);
+        let layout = crate::m3_hud::M3HudLayout::compute_for_ui(ui, &self.hud_defs, 1.0);
+        ui.view_bars((layout.unit_set_bar.top, 0)).0
+    }
+
+    pub fn overlay_layer_dsts_scaled(
+        &mut self,
+        size: (u32, u32),
+        zoom_percent: Option<u16>,
+    ) -> Vec<[i32; 4]> {
+        self.overlay_layer_dsts(ui_scale_for(size, zoom_percent))
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn hud_defs(&self) -> &crate::m3_hud::M3HudDialogDefs {
+        &self.hud_defs
     }
 
     pub(crate) fn has_cursor(&self) -> bool {
@@ -332,9 +506,18 @@ impl M3Menus {
         self.cursor_in_window = false;
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn dialogs(&self) -> &M3Dialogs {
-        &self.dialogs
+    pub(crate) fn overlay_layer_dsts(&mut self, ui: UiScale) -> Vec<[i32; 4]> {
+        if !self.last_compact_overlay {
+            return Vec::new();
+        }
+        let fit = self.active_overlay_fit(ui);
+        match self.dialogs.picture(OVERLAY_CANVAS) {
+            InterfacePicture::Layers { layers, .. } => layers
+                .into_iter()
+                .map(|l| scale_overlay_dst(l.dst, fit))
+                .collect(),
+            InterfacePicture::Menu(_) => Vec::new(),
+        }
     }
 
     pub(crate) fn our_films_dir(&self) -> Option<&Path> {
@@ -477,8 +660,15 @@ impl M3Menus {
     }
 
     fn pump_requests(&mut self) -> M3MenuStep {
+        self.pump_requests_with_game(None)
+    }
+
+    pub(crate) fn pump_requests_with_game(
+        &mut self,
+        mut game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
         let mut step = M3MenuStep::default();
-        for _ in 0..4 {
+        for _ in 0..16 {
             let requests = self.session.take_requests();
             if requests.is_empty() {
                 break;
@@ -591,6 +781,18 @@ impl M3Menus {
                         step.save_game.push(M3SaveRequest::Quicksave);
                     }
                     Request::BeginPlay => {}
+                    req @ (Request::SaveNetPlayer(_)
+                    | Request::Net(_)
+                    | Request::NetChatTo(..)
+                    | Request::DescribeNetGame(_)) => {
+                        let events = self.net.perform(req, game.as_deref_mut());
+                        if !events.is_empty() {
+                            followup = true;
+                            for event in events {
+                                self.session.game_event(GameEvent::Net(event));
+                            }
+                        }
+                    }
                     other => {
                         tracing::debug!(?other, "Myth III menus: unhandled request");
                     }
@@ -603,12 +805,83 @@ impl M3Menus {
         step
     }
 
+    pub(crate) fn feed_net_events(
+        &mut self,
+        events: Vec<mandrake_session::net::NetEvent>,
+        game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
+        for event in events {
+            self.session.game_event(GameEvent::Net(event));
+        }
+        self.pump_requests_with_game(game)
+    }
+
     pub(crate) fn step(&mut self, ui: UiScale) -> M3MenuStep {
+        self.step_with_game(ui, None)
+    }
+
+    pub fn step_headless(&mut self, size: (u32, u32)) -> M3MenuStep {
+        self.step_headless_with_game(size, None)
+    }
+
+    pub fn step_headless_with_game(
+        &mut self,
+        size: (u32, u32),
+        game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
+        self.step_headless_scaled(size, None, game)
+    }
+
+    pub fn step_headless_scaled(
+        &mut self,
+        size: (u32, u32),
+        zoom_percent: Option<u16>,
+        game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
+        self.step_with_game(ui_scale_for(size, zoom_percent), game)
+    }
+
+    pub fn feed_net_events_headless(
+        &mut self,
+        events: Vec<mandrake_session::net::NetEvent>,
+        game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
+        self.feed_net_events(events, game)
+    }
+
+    pub fn notify_loaded_headless(&mut self) -> M3MenuStep {
+        self.notify_loaded()
+    }
+
+    pub fn notify_map_over_headless(
+        &mut self,
+        report: PostgameReport,
+        veterans: Vec<M3MonsterInitializer>,
+    ) -> M3MenuStep {
+        self.notify_map_over(report, veterans)
+    }
+
+    pub(crate) fn step_with_game(
+        &mut self,
+        ui: UiScale,
+        mut game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
         if let Some(launch) = self.pending_launch.take() {
             return M3MenuStep {
                 launch: Some(launch),
                 ..M3MenuStep::default()
             };
+        }
+        let mut combined = M3MenuStep::default();
+        if game.is_none() {
+            self.net.step(&mut self.session);
+            let net_step = self.pump_requests_with_game(None);
+            let has_launch = net_step.launch.is_some();
+            combined.merge(net_step);
+            if has_launch {
+                self.sound.stop();
+                return combined;
+            }
         }
         let now_ms = self.now_ms();
         self.sound.update(now_ms);
@@ -617,14 +890,14 @@ impl M3Menus {
         let compact = self.is_compact_overlay();
         let mut events = std::mem::take(&mut self.events);
         let size = if compact {
-            let fit = overlay_fit(ui);
+            let fit = self.active_overlay_fit(ui);
             if self.last_overlay_fit != Some(fit)
                 && !events
                     .iter()
                     .any(|e| matches!(e, UiEvent::PointerMoved { .. }))
                 && let Some((cx, cy)) = self.last_cursor
             {
-                events.push(UiEvent::PointerMoved { x: cx, y: cy });
+                events.insert(0, UiEvent::PointerMoved { x: cx, y: cy });
             }
             for event in &mut events {
                 if let UiEvent::PointerMoved { x, y } = event {
@@ -652,11 +925,10 @@ impl M3Menus {
             self.sound.cue(cue, now_ms);
         }
 
-        let mut combined = M3MenuStep::default();
         for action in out.actions {
             self.play_action_sfx(&action);
             self.session.act(action);
-            let step = self.pump_requests();
+            let step = self.pump_requests_with_game(game.as_deref_mut());
             let has_launch = step.launch.is_some();
             combined.merge(step);
             if has_launch {
@@ -677,11 +949,13 @@ impl M3Menus {
                 "m3 menu clear",
             );
         }
+        let compact_fit = self
+            .last_compact_overlay
+            .then(|| self.active_overlay_fit(ui));
         let presenter = self
             .presenter
             .get_or_insert_with(|| InterfacePresenter::new(frame));
-        let picture = if self.last_compact_overlay {
-            let fit = overlay_fit(ui);
+        let picture = if let Some(fit) = compact_fit {
             match self.dialogs.picture(OVERLAY_CANVAS) {
                 InterfacePicture::Layers {
                     mut layers,
@@ -791,10 +1065,13 @@ impl M3Menus {
         self.pump_requests()
     }
 
-    #[cfg(test)]
-    pub(crate) fn act(&mut self, action: Action) -> M3MenuStep {
+    pub fn act(&mut self, action: Action) -> M3MenuStep {
         self.session.act(action);
         self.pump_requests()
+    }
+
+    pub fn push_ui_event(&mut self, event: UiEvent) {
+        self.events.push(event);
     }
 }
 
@@ -1051,7 +1328,7 @@ pub(crate) fn write_m3_save_file(
     })
 }
 
-fn m3_monster_display_name(
+pub(crate) fn m3_monster_display_name(
     archive: &TagArchive,
     monster_tag: FourCC,
     unit_tag: FourCC,
@@ -1324,7 +1601,7 @@ fn resolve_player_color(color: [u16; 3], team: i16) -> [u16; 3] {
     }
 }
 
-pub(crate) fn film_pages_from_sim(sim: &mandrake_m3_sim::M3Sim) -> FilmPages {
+pub fn film_pages_from_sim(sim: &mandrake_m3_sim::M3Sim) -> FilmPages {
     let header = &sim.data.film.header;
     let report = sim.carnage_report();
     let stats = &sim.statistics;
@@ -1338,17 +1615,35 @@ pub(crate) fn film_pages_from_sim(sim: &mandrake_m3_sim::M3Sim) -> FilmPages {
         secondary: [u16; 3],
     }
 
-    let mut players: Vec<PlayerEntry> = header
-        .players
-        .iter()
-        .filter(|p| p.field_02 == 0 && p.team >= 0 && !p.name.is_empty())
-        .map(|p| PlayerEntry {
-            name: p.name.clone(),
-            team: p.team,
-            primary: resolve_player_color(p.primary_color, p.team),
-            secondary: resolve_player_color(p.secondary_color, p.team),
-        })
-        .collect();
+    let mut players: Vec<PlayerEntry> = if sim.is_network_game() {
+        header
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_observer() && !p.is_computer() && !p.name.is_empty())
+            .filter_map(|(slot, p)| {
+                let team = sim.mp_state.player_team(slot as i16);
+                (team >= 0).then(|| PlayerEntry {
+                    name: p.name.clone(),
+                    team,
+                    primary: resolve_player_color(p.primary_color, team),
+                    secondary: resolve_player_color(p.secondary_color, team),
+                })
+            })
+            .collect()
+    } else {
+        header
+            .players
+            .iter()
+            .filter(|p| p.field_02 == 0 && p.team >= 0 && !p.name.is_empty())
+            .map(|p| PlayerEntry {
+                name: p.name.clone(),
+                team: p.team,
+                primary: resolve_player_color(p.primary_color, p.team),
+                secondary: resolve_player_color(p.secondary_color, p.team),
+            })
+            .collect()
+    };
 
     if players.is_empty() {
         let active_teams: Vec<i16> = report.teams.iter().map(|t| t.team_index).collect();
@@ -1397,9 +1692,16 @@ pub(crate) fn film_pages_from_sim(sim: &mandrake_m3_sim::M3Sim) -> FilmPages {
     let victory = report
         .outcome
         .is_some_and(|o| o.kind == mandrake_m3_sim::M3GameOutcomeKind::Victory);
+    let winning_team = if sim.is_network_game() {
+        sim.mp_state.winning_team
+    } else if victory {
+        Some(0)
+    } else {
+        None
+    };
     team_order.sort_by(|&a, &b| {
-        let a_win = victory && a == 0;
-        let b_win = victory && b == 0;
+        let a_win = winning_team == Some(a);
+        let b_win = winning_team == Some(b);
         let (sa, ka, da, _) = team_metrics(a);
         let (sb, kb, db, _) = team_metrics(b);
         b_win

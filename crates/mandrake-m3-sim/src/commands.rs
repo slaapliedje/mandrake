@@ -152,10 +152,22 @@ impl M3Sim {
         }
     }
 
-    pub(crate) fn execute_tick_commands(&mut self) -> Result<(), Stop> {
+    pub(crate) fn execute_tick_commands_with(
+        &mut self,
+        external_commands: Option<&[CommandPacket]>,
+    ) -> Result<(), Stop> {
         let queued = std::mem::take(&mut self.pending_player_commands);
         for cmd in queued {
+            if self.is_network_game() && self.mp_state.planning_ticks_remaining > 0 {
+                continue;
+            }
             self.execute_player_command(cmd);
+        }
+        if let Some(cmds) = external_commands {
+            for cmd in cmds {
+                self.execute_command(cmd)?;
+            }
+            return Ok(());
         }
         let tick = self.tick;
         let mut idx = self.next_command_block;
@@ -183,6 +195,14 @@ impl M3Sim {
     }
 
     pub fn execute_command(&mut self, cmd: &CommandPacket) -> Result<(), Stop> {
+        let wire = cmd.command_type.to_u8();
+        if self.is_network_game()
+            && self.mp_state.planning_ticks_remaining > 0
+            && wire < 32
+            && (crate::net_game::PLANNING_COMMAND_MASK & (1u32 << wire)) != 0
+        {
+            return Ok(());
+        }
         let Some(decoded) = decode_m3_command(cmd) else {
             return Ok(());
         };
@@ -212,7 +232,11 @@ impl M3Sim {
                 Ok(())
             }
             M3Command::Movement(mv) => {
-                let monster_indices = self.take_player_command_subjects(&mv.unit_ids);
+                let monster_indices =
+                    self.take_player_command_subjects_for(player_index, &mv.unit_ids);
+                if monster_indices.is_empty() && self.is_network_game() {
+                    return Ok(());
+                }
                 let points: Vec<(i32, i32)> = mv.waypoints.iter().map(|wp| (wp.x, wp.y)).collect();
                 let player_def = self
                     .player_formations
@@ -233,13 +257,13 @@ impl M3Sim {
                 Ok(())
             }
             M3Command::Target(tgt) => {
-                let attackers = self.take_player_command_subjects(&tgt.unit_ids);
+                let attackers = self.take_player_command_subjects_for(player_index, &tgt.unit_ids);
                 let targets = self.resolve_alive_units(tgt.target_ids.iter().map(|&id| id as i16));
                 self.apply_target_command(&attackers, &targets, tgt.flags);
                 Ok(())
             }
             M3Command::AttackLocation(loc) => {
-                let attackers = self.take_player_command_subjects(&loc.unit_ids);
+                let attackers = self.take_player_command_subjects_for(player_index, &loc.unit_ids);
                 self.apply_attack_location_command(
                     &attackers,
                     [loc.target_x, loc.target_y, loc.target_z],
@@ -248,12 +272,12 @@ impl M3Sim {
                 Ok(())
             }
             M3Command::General(general) => {
-                let units = self.take_player_command_subjects(&general.unit_ids);
+                let units = self.take_player_command_subjects_for(player_index, &general.unit_ids);
                 self.apply_general_command(general.action, &units);
                 Ok(())
             }
             M3Command::PickUp(pu) => {
-                let units = self.take_player_command_subjects(&pu.unit_ids);
+                let units = self.take_player_command_subjects_for(player_index, &pu.unit_ids);
                 if let Some(obj_idx) =
                     self.resolve_command_object(pu.object_index, pu.object_identifier)
                 {
@@ -270,7 +294,7 @@ impl M3Sim {
                 Ok(())
             }
             M3Command::ObjectActivation(oa) => {
-                let units = self.take_player_command_subjects(&oa.unit_ids);
+                let units = self.take_player_command_subjects_for(player_index, &oa.unit_ids);
                 if let Some(obj_idx) =
                     self.resolve_command_object(oa.object_index, oa.object_identifier)
                 {
@@ -288,17 +312,32 @@ impl M3Sim {
                 Ok(())
             }
             M3Command::Rename(r) => {
-                if let Some(m) = self
-                    .monsters
-                    .iter_mut()
-                    .find(|m| m.alive && m.identifier == r.unit_id as i16)
-                {
+                let is_net = self.is_network_game();
+                let allowed_owner = if is_net {
+                    self.resolve_active_command_player(player_index)
+                } else {
+                    None
+                };
+                if is_net && allowed_owner.is_none() {
+                    return Ok(());
+                }
+                if let Some(m) = self.monsters.iter_mut().find(|m| {
+                    if !m.alive || m.identifier != r.unit_id as i16 {
+                        return false;
+                    }
+                    if let Some((p_slot, p_team, is_cap)) = allowed_owner {
+                        m.team == p_team
+                            && (m.owner_player == p_slot || (is_cap && m.owner_player < 0))
+                    } else {
+                        true
+                    }
+                }) {
                     m.custom_name = r.name;
                 }
                 Ok(())
             }
             M3Command::Rotation(rot) => {
-                let units = self.take_player_command_subjects(&rot.unit_ids);
+                let units = self.take_player_command_subjects_for(player_index, &rot.unit_ids);
                 self.apply_rotation_command(
                     &units,
                     rot.flags,
@@ -313,6 +352,60 @@ impl M3Sim {
                 if pidx < self.player_formations.len() {
                     self.player_formations[pidx] =
                         crate::formations::FormationDefinition { fields };
+                }
+                Ok(())
+            }
+            M3Command::DropPlayer(dropped) => {
+                self.apply_drop_player(dropped);
+                Ok(())
+            }
+            M3Command::Chat(chat) => {
+                let sender = player_index as i8;
+                let valid = sender == -1
+                    || (sender >= 0
+                        && (sender as usize) < self.data.film.header.players.len().max(16));
+                if valid {
+                    self.chat_events.push(crate::net_game::M3ChatEvent {
+                        tick: self.tick,
+                        player: sender,
+                        team_only: chat.team_only(),
+                        message: chat.message,
+                    });
+                }
+                Ok(())
+            }
+            M3Command::Detach(detach) => {
+                self.apply_detach_command(player_index, detach.target_player, &detach.unit_ids);
+                Ok(())
+            }
+            M3Command::UnitAdjustment(adj) => {
+                self.apply_unit_adjustment_command(player_index, &adj.counts);
+                Ok(())
+            }
+            M3Command::PresetSelection(preset) => {
+                self.apply_preset_selection_command(
+                    player_index,
+                    preset.preset_index,
+                    &preset.unit_ids,
+                );
+                Ok(())
+            }
+            M3Command::Ally(ally) => {
+                self.apply_ally_command(player_index, ally.team, ally.other_team);
+                Ok(())
+            }
+            M3Command::Sketch(sketch) => {
+                let sender = player_index as i8;
+                let valid = sender == -1
+                    || (sender >= 0
+                        && (sender as usize) < self.data.film.header.players.len().max(16));
+                if valid {
+                    self.sketch_events.push(crate::net_game::M3SketchEvent {
+                        tick: self.tick,
+                        player: sender,
+                        flags: sketch.flags,
+                        points: sketch.points,
+                    });
                 }
                 Ok(())
             }
@@ -349,12 +442,425 @@ impl M3Sim {
         None
     }
 
+    fn resolve_active_command_player(&self, player_index: u8) -> Option<(i16, i16, bool)> {
+        if player_index == crate::net_game::NOBODY {
+            return None;
+        }
+        let pi = usize::from(player_index);
+        let pl = self.mp_state.players.get(pi)?;
+        if pl.dropped || pl.is_observer || pl.team < 0 {
+            return None;
+        }
+        let slot = pi as i16;
+        let is_captain = self.mp_state.is_team_captain(slot, pl.team);
+        Some((slot, pl.team, is_captain))
+    }
+
+    fn take_player_command_subjects_for(
+        &mut self,
+        player_index: u8,
+        unit_ids: &[u16],
+    ) -> Vec<usize> {
+        if !self.is_network_game() {
+            return self.take_player_command_subjects(unit_ids);
+        }
+        let Some((p_slot, p_team, is_captain)) = self.resolve_active_command_player(player_index)
+        else {
+            return Vec::new();
+        };
+        let resolved: Vec<usize> = self
+            .resolve_alive_units(unit_ids.iter().map(|&id| id as i16))
+            .into_iter()
+            .filter(|&mi| {
+                let m = &self.monsters[mi];
+                m.team == p_team && (m.owner_player == p_slot || (is_captain && m.owner_player < 0))
+            })
+            .collect();
+        self.filter_controllable_subjects(resolved)
+    }
+
+    fn apply_drop_player(&mut self, dropped_player: u8) {
+        if !self.is_network_game() || dropped_player == crate::net_game::NOBODY {
+            return;
+        }
+        let pi = usize::from(dropped_player);
+        let Some(player) = self.mp_state.players.get(pi) else {
+            return;
+        };
+        if player.dropped {
+            return;
+        }
+        let team = player.team;
+        let mut reassigned_to = None;
+        let mut eliminated_team = None;
+
+        if team >= 0 {
+            let ti = team as usize;
+            let captain = self.mp_state.teams.get(ti).map_or(-1, |t| t.captain_player);
+            let next_owner = if captain == pi as i16 {
+                self.mp_state
+                    .players
+                    .iter()
+                    .enumerate()
+                    .find(|(j, other)| {
+                        *j != pi && !other.dropped && !other.is_observer && other.team == team
+                    })
+                    .map(|(j, _)| j as i16)
+            } else if captain >= 0
+                && self
+                    .mp_state
+                    .players
+                    .get(captain as usize)
+                    .is_some_and(|c| !c.dropped && !c.is_observer && c.team == team)
+            {
+                Some(captain)
+            } else {
+                None
+            };
+
+            if let Some(next) = next_owner {
+                reassigned_to = Some(next);
+                for (mi, m) in self.monsters.iter_mut().enumerate() {
+                    if m.identifier != 0 && m.alive && m.owner_player == pi as i16 {
+                        m.owner_player = next;
+                        self.mp_state
+                            .owner_changes
+                            .push(crate::scoring::M3OwnerChangeEvent {
+                                tick: self.tick,
+                                monster_index: mi,
+                                monster_id: m.identifier,
+                                from_player: pi as i16,
+                                to_player: next,
+                            });
+                    }
+                }
+                if let Some(team_rec) = self.mp_state.teams.get_mut(ti) {
+                    if team_rec.captain_player == pi as i16 {
+                        team_rec.captain_player = next;
+                    }
+                    team_rec.active_players = team_rec.active_players.saturating_sub(1);
+                }
+            } else {
+                eliminated_team = Some(team);
+                if let Some(team_rec) = self.mp_state.teams.get_mut(ti) {
+                    team_rec.active_players = 0;
+                }
+                self.eliminate_team(team);
+            }
+        }
+
+        if let Some(pl) = self.mp_state.players.get_mut(pi) {
+            pl.dropped = true;
+            pl.team = -1;
+            pl.flags |= 4;
+        }
+        self.mp_state.drop_events.push(crate::scoring::M3DropEvent {
+            tick: self.tick,
+            player: dropped_player,
+            reassigned_to,
+            eliminated_team,
+        });
+    }
+
+    fn apply_detach_command(&mut self, player_index: u8, target_player: i16, unit_ids: &[u16]) {
+        if !self.is_network_game() {
+            return;
+        }
+        let Some((sender_slot, sender_team, is_captain)) =
+            self.resolve_active_command_player(player_index)
+        else {
+            return;
+        };
+        if target_player == sender_slot || target_player < 0 {
+            return;
+        }
+        let Some(target) = self.mp_state.players.get(target_player as usize) else {
+            return;
+        };
+        if target.dropped || target.is_observer || target.team != sender_team {
+            return;
+        }
+        let resolved = self.resolve_alive_units(unit_ids.iter().map(|&id| id as i16));
+        for mi in resolved {
+            let m = &mut self.monsters[mi];
+            if m.team != sender_team {
+                continue;
+            }
+            if m.owner_player != sender_slot && !(is_captain && m.owner_player < 0) {
+                continue;
+            }
+            let from_player = m.owner_player;
+            m.owner_player = target_player;
+            self.mp_state
+                .owner_changes
+                .push(crate::scoring::M3OwnerChangeEvent {
+                    tick: self.tick,
+                    monster_index: mi,
+                    monster_id: m.identifier,
+                    from_player,
+                    to_player: target_player,
+                });
+        }
+    }
+
+    fn apply_unit_adjustment_command(&mut self, player_index: u8, counts: &[i16]) {
+        if !self.is_network_game() {
+            return;
+        }
+        if (self.data.film.header.game_options_flags & mandrake_common::game_options::UNIT_TRADING)
+            == 0
+        {
+            return;
+        }
+        let planning_time = self.data.film.header.planning_time;
+        let within_deadline = self.mp_state.planning_ticks_remaining > 0
+            || (planning_time > 0
+                && self.tick
+                    <= planning_time.saturating_add(crate::scoring::UNIT_TRADE_GRACE_TICKS));
+        if !within_deadline {
+            return;
+        }
+        let Some((sender_slot, team, is_captain)) =
+            self.resolve_active_command_player(player_index)
+        else {
+            return;
+        };
+        if !is_captain || team < 0 {
+            return;
+        }
+        let ti = team as usize;
+        let Some(team_rec) = self.mp_state.teams.get(ti) else {
+            return;
+        };
+        if !team_rec.occupied
+            || team_rec.eliminated
+            || team_rec.unit_trading_applied
+            || counts.is_empty()
+            || counts.len() > team_rec.trade_rows.len()
+            || counts.len() > 16
+        {
+            return;
+        }
+        let rows = team_rec.trade_rows.clone();
+        let budget = team_rec.trade_budget;
+        let mut desired_counts = Vec::with_capacity(rows.len());
+        let mut spent = 0i32;
+        for (idx, row) in rows.iter().enumerate() {
+            let desired = counts.get(idx).copied().unwrap_or(row.placed);
+            if desired < row.minimum || desired > row.maximum {
+                return;
+            }
+            if !row.adjustable && desired != row.placed {
+                return;
+            }
+            spent = spent.saturating_add(i32::from(desired).saturating_mul(i32::from(row.cost)));
+            desired_counts.push(desired);
+        }
+        if spent > budget {
+            return;
+        }
+
+        self.mp_state.teams[ti].unit_trading_applied = true;
+
+        let unit_palettes: Vec<(usize, mandrake_tag::mesh::MarkerPaletteEntry)> =
+            crate::scoring::unit_trading::indexed_unit_palettes(&self.data)
+                .into_iter()
+                .map(|(idx, p)| (idx, p.clone()))
+                .collect();
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            let desired = desired_counts[row_idx].max(0) as usize;
+            if !row.adjustable {
+                self.mp_state.teams[ti].trade_rows[row_idx].current = desired_counts[row_idx];
+                continue;
+            }
+
+            let crate::scoring::unit_trading::RowTradeMarkers {
+                fixed_active,
+                tradable_pals,
+                marker_indices,
+            } = crate::scoring::unit_trading::collect_row_trade_markers(
+                &self.data,
+                &unit_palettes,
+                team,
+                row,
+            );
+
+            let mut deleted_slots = Vec::new();
+            for (mi, m) in self.monsters.iter_mut().enumerate() {
+                if m.identifier != 0
+                    && m.marker_index
+                        .is_some_and(|mi_idx| marker_indices.iter().any(|&(k, _)| k == mi_idx))
+                {
+                    let obj_idx = m.object_index;
+                    self.map_actions
+                        .datum_ids
+                        .delete_object_slot_fast(&mut self.objects, obj_idx);
+                    m.alive = false;
+                    m.identifier = 0;
+                    m.flags |= MONS_FLAG_INACTIVE;
+                    m.marker_index = None;
+                    deleted_slots.push(mi);
+                }
+            }
+            if !deleted_slots.is_empty() {
+                for m in &mut self.monsters {
+                    if m.target.is_some_and(|t| deleted_slots.contains(&t)) {
+                        m.target = None;
+                    }
+                }
+            }
+
+            let mut remaining = desired.saturating_sub(fixed_active);
+            for &(marker_idx, _) in &marker_indices {
+                let mk = &mut self.data.mesh.mesh.markers[marker_idx];
+                if (mk.flags & 1) == 0 {
+                    if remaining > 0 {
+                        remaining -= 1;
+                    } else {
+                        mk.flags |= 1;
+                    }
+                }
+            }
+            for &(marker_idx, _) in &marker_indices {
+                let mk = &mut self.data.mesh.mesh.markers[marker_idx];
+                if (mk.flags & 1) != 0 && remaining > 0 {
+                    mk.flags &= !1;
+                    remaining -= 1;
+                }
+            }
+
+            for &(marker_idx, pal_pos) in &marker_indices {
+                let mk = self.data.mesh.mesh.markers[marker_idx].clone();
+                if (mk.flags & 1) != 0 {
+                    continue;
+                }
+                let pal = &tradable_pals[pal_pos].1;
+                if let Some(mi) = crate::setup::spawn_monster_from_marker(
+                    &self.data,
+                    &mut self.rng,
+                    &mk,
+                    pal,
+                    None,
+                    &mut self.objects,
+                    &mut self.monsters,
+                    &mut self.projectiles,
+                    &mut self.mons_counters,
+                    &mut self.map_actions.datum_ids,
+                ) {
+                    let is_ambient = self
+                        .data
+                        .monster_defs
+                        .get(&self.monsters[mi].monster_tag)
+                        .is_some_and(crate::data::MonsterDef::is_ambient);
+                    self.monsters[mi].marker_index = Some(marker_idx);
+                    self.monsters[mi].owner_player = sender_slot;
+                    self.monsters[mi].controllable = !row.uncontrollable && !is_ambient;
+                }
+            }
+
+            self.mp_state.teams[ti].trade_rows[row_idx].current = desired_counts[row_idx];
+        }
+
+        self.mp_state.init_objective_tracking(&self.monsters);
+    }
+
+    fn apply_preset_selection_command(
+        &mut self,
+        player_index: u8,
+        preset_index: u16,
+        unit_ids: &[u16],
+    ) {
+        if !self.is_network_game() {
+            return;
+        }
+        let Some((p_slot, p_team, is_captain)) = self.resolve_active_command_player(player_index)
+        else {
+            return;
+        };
+        let filtered: Vec<u16> = unit_ids
+            .iter()
+            .copied()
+            .filter(|&uid| {
+                self.monsters.iter().any(|m| {
+                    m.alive
+                        && (m.flags & MONS_FLAG_INACTIVE) == 0
+                        && m.identifier == uid as i16
+                        && m.team == p_team
+                        && (m.owner_player == p_slot || (is_captain && m.owner_player < 0))
+                })
+            })
+            .collect();
+        self.mp_state
+            .preset_selections
+            .insert((player_index, preset_index), filtered);
+    }
+
+    fn apply_ally_command(&mut self, player_index: u8, team: i16, other_team: i16) {
+        if !self.is_network_game() {
+            return;
+        }
+        let options = self.data.film.header.game_options_flags;
+        if (options & mandrake_common::game_options::ALLIANCES) == 0
+            || (options & mandrake_common::game_options::COOPERATIVE) != 0
+        {
+            return;
+        }
+        let Some((_, sender_team, _)) = self.resolve_active_command_player(player_index) else {
+            return;
+        };
+        let a = if team < 0 { sender_team } else { team };
+        if a != sender_team || a == other_team {
+            return;
+        }
+        let (Ok(ai), Ok(bi)) = (usize::try_from(a), usize::try_from(other_team)) else {
+            return;
+        };
+        if ai >= self.mp_state.teams.len()
+            || bi >= self.mp_state.teams.len()
+            || ai >= 16
+            || bi >= 16
+        {
+            return;
+        }
+        if !self.mp_state.teams[ai].occupied
+            || !self.mp_state.teams[bi].occupied
+            || self.mp_state.teams[ai].eliminated
+            || self.mp_state.teams[bi].eliminated
+        {
+            return;
+        }
+        let bit = 1u16 << bi;
+        let now_allied = (self.data.alliances[ai] & bit) == 0;
+        if now_allied {
+            self.data.alliances[ai] |= bit;
+        } else {
+            self.data.alliances[ai] &= !bit;
+        }
+        self.mp_state
+            .alliance_events
+            .push(crate::scoring::M3AllianceChange {
+                tick: self.tick,
+                team: a,
+                other_team,
+                allied: now_allied,
+            });
+    }
+
     fn take_player_command_subjects(&mut self, unit_ids: &[u16]) -> Vec<usize> {
         let resolved = self.resolve_alive_units(unit_ids.iter().map(|&id| id as i16));
         self.filter_controllable_subjects(resolved)
     }
 
     fn take_player_command_subjects_i16(&mut self, unit_ids: &[i16]) -> Vec<usize> {
+        if self.is_network_game() {
+            let local = self.data.film.header.local_player;
+            if local < 0 {
+                return Vec::new();
+            }
+            let u16s: Vec<u16> = unit_ids.iter().map(|&id| id as u16).collect();
+            return self.take_player_command_subjects_for(local as u8, &u16s);
+        }
         let resolved = self.resolve_alive_units(unit_ids.iter().copied());
         self.filter_controllable_subjects(resolved)
     }

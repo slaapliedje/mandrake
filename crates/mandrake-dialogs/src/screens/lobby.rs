@@ -207,6 +207,10 @@ pub(super) fn row_of(p: &PlayerData) -> PlayerRow {
         heading: false,
         right: right_column(p, Some(u16::MAX)),
         right_under_bar: false,
+        rank_icon: None,
+        is_buddy: false,
+        is_gagged: false,
+        is_admin_watermark: false,
     }
 }
 
@@ -505,6 +509,7 @@ mod tests {
             heading: false,
             right: Vec::new(),
             right_under_bar: false,
+            ..PlayerRow::default()
         };
         assert_eq!(chat_color(std::slice::from_ref(&row), b"Ours"), [1, 2, 3]);
         assert_eq!(chat_color(&[row], b"Gone"), [0; 3]);

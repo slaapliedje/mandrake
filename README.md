@@ -6,13 +6,13 @@
 
 A modern, cross-platform open-source game engine (written in Rust) for playing Bungie's ***Myth II: Soulblighter***, ***Myth: The Fallen Lords***, and MumboJumbo's ***Myth III: The Wolf Age*** on modern hardware.
 
-Play the full solo campaigns, load your plugins and third-party maps, host or join TCP/IP and LAN multiplayer games (including cross-play with original 1.8.5 clients), and record or watch films — all powered by a modern `wgpu` renderer (Vulkan, DirectX 12, Metal) with optional Modern-Retro visual enhancements.
+Play the full solo campaigns, load your plugins and third-party maps, play online via metaserver (Bagrada, Gate of Storms, or self-hosted), host or join TCP/IP and LAN multiplayer games across Myth II (including cross-play with original 1.8.5 clients), TFL, and Myth III, and record or watch films — all powered by a modern `wgpu` renderer (Vulkan, DirectX 12, Metal) with optional Modern-Retro visual enhancements.
 
 ### Highlights
 - **Full Myth II (1.8.5), TFL (1.5) & Myth III (1.3.1) playability:** Solo campaigns with veterans, saved games, pure-Rust `.smk` and QuickTime `.mov` cutscenes, plugins/third-party maps (including Myth III runtime plugins and `local/` tag overrides), and complete original UI/menus across all three games.
-- **Multiplayer & 1.8.5 compatibility:** TCP/IP and LAN multiplayer that interoperates with original 1.8.5 peers, plus deterministic film recording and tick-for-tick replay of original films.
-- **Modern graphics & retro authenticity:** Hardware-accelerated rendering via `wgpu` (Vulkan, DirectX 12, Metal) with Modern-Retro defaults (sharp sprites, Lanczos-2 UI scaling, height fog, dynamic lighting with animating scenery and darkness-scaled firelight, enhanced water, opt-in `--fire enhanced` HDR fire and explosions for Myth II and Myth III, automatic TFL locomotion sprite interpolation, automatic conflict resolution for detail texture enhancement packs, and skeletal 3D models with shadow mapping and opt-in ragdolls for Myth III) — or switch to the authentic original 1.8.5 / TFL 1.5 / 1.3.1 look with one flag.
-- **Tools & portability:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), a pre-game launcher (`mandrake-launcher`), **Mandrake Ballistic** (`mandrake-ballistic`, a standalone Myth III map and tag editor), plus a self-hosted dedicated server and WebGPU browser client.
+- **Multiplayer & 1.8.5 compatibility:** Myth II 1.8.5 metaserver support (Bagrada, Gate of Storms, type-7 server plugins, plus a standalone `mandrake-metaserver`), TCP/IP and LAN multiplayer that interoperates with original 1.8.5 peers, Myth III deterministic lockstep multiplayer (all 14 scoring modes, unit trading, and dedicated server), TFL external `.gor` plugins and `--tfl-15-wire` compatibility mode, plus deterministic film recording and tick-for-tick replay of original films.
+- **Modern graphics & retro authenticity:** Hardware-accelerated rendering via `wgpu` (Vulkan, DirectX 12, Metal) with Modern-Retro defaults (sharp sprites, Lanczos-2 UI scaling, height fog, real-time dynamic point-light and fire shadows across Myth II, TFL, and Myth III via `--lighting on` with animating scenery and darkness-scaled firelight, enhanced water, opt-in `--fire enhanced` HDR fire and explosions for Myth II and Myth III, automatic TFL locomotion sprite interpolation, automatic conflict resolution for detail texture enhancement packs, skeletal 3D models with shadow mapping and opt-in ragdolls for Myth III, fast parallel mission loading with background briefing preload, and the opt-in `F10` Film Theater replay HUD with timeline scrubbing, `0.25x`–`16x` speeds, and live Army/Kill-Feed overlay across all three games) — or switch to the authentic original 1.8.5 / TFL 1.5 / 1.3.1 look with one flag.
+- **Tools & portability:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), a pre-game launcher (`mandrake-launcher`) with a Plugins & Mod Manager (named profiles, ZIP/file installer) and TFL Sprite Cache Manager, **Mandrake Ballistic** (`mandrake-ballistic`, a standalone Myth III map and tag editor featuring a Map Linter, Gameplay Tag Editors, and Colormap Painting / Lightmap Baking), plus a self-hosted dedicated server and WebGPU browser client with Myth II and TFL support.
 
 **[Download the latest release](https://github.com/bbeazley/mandrake/releases/latest)** — prebuilt portable archives for **Windows (x86_64 & ARM64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64 / Steam Deck)**.
 
@@ -68,7 +68,7 @@ Mandrake plays *Myth: The Fallen Lords* from the same install — select **Myth:
 
 If TFL isn't found automatically, Mandrake prompts you to pick your `Myth_TFL` folder (containing `tags/*.gor`) and saves it to `[game] tfl_data` in `mandrake.toml`.
 
-> **TFL Sprite Interpolation:** On first TFL launch, Mandrake automatically downloads the MIT-licensed RIFE v4.6 weights (~10 MB, SHA-256 verified) into `cache/` and builds smooth in-between locomotion frames with a progress bar on the TFL loading screen. Subsequent launches are instant. If you are offline, Mandrake falls back cleanly to TFL's original frames.
+> **TFL Sprite Interpolation:** On first TFL launch, Mandrake automatically downloads the MIT-licensed RIFE v4.6 weights (~10 MB, SHA-256 verified) into `cache/` and builds smooth in-between locomotion frames with a progress bar on the TFL loading screen. Subsequent launches are instant. You can also inspect, pre-build, rebuild, or clear the TFL sprite interpolation cache directly from `mandrake-launcher` before launching. If you are offline, Mandrake falls back cleanly to TFL's original frames.
 
 ---
 
@@ -85,12 +85,13 @@ Mandrake plays *Myth III: The Wolf Age* (patched to 1.3.1 / FlyingFlip) from the
 
 If Myth III isn't found automatically (via `MYTH3_DATA_DIR`, `[game] myth3_data`, beside the executable, or in a Steam Proton prefix), Mandrake prompts you to pick your Myth III folder (containing `tags/small.tag` and `plugins/ffPatch.tag`) and saves it to `[game] myth3_data` in `mandrake.toml`. You can also pass `--m3-data DIR` directly.
 
-Myth III supports runtime `.tag` plugins (`--plugin NAME`, repeatable), loose tag overrides from `local/` (`--m3-local`), pure-Rust QuickTime `.mov` cutscene playback, and **Mandrake Ballistic** — a standalone 3D map and tag editor included in every release archive (`mandrake-ballistic.exe` on Windows, `Mandrake Ballistic.app` on macOS, `./mandrake-ballistic` on Linux) for creating and packaging Myth III plugins.
+Myth III supports deterministic lockstep multiplayer (native dialogs, all 14 game types, unit trading, and dedicated server), runtime `.tag` plugins (`--plugin NAME`, repeatable), loose tag overrides from `local/` (`--m3-local`), pure-Rust QuickTime `.mov` cutscene playback, and **Mandrake Ballistic** — a standalone 3D map and tag editor included in every release archive (`mandrake-ballistic.exe` on Windows, `Mandrake Ballistic.app` on macOS, `./mandrake-ballistic` on Linux) with a Map Linter, Gameplay Tag Editors, and Colormap Painting / Lightmap Baking for creating and packaging Myth III plugins.
 
 ### Quality-of-Life Shortcuts
 - **Shift+drag** the overhead minimap to resize it dynamically (as in the original Myth II 1.8.5 engine).
 - **Ctrl + / Ctrl -** adjusts the interface zoom level and persists it to `mandrake.toml`.
 - **Shift+click New Game** unlocks all campaign missions; **Shift+Ctrl+click New Game** unlocks all missions including secret missions across Myth II, TFL, and Myth III.
+- **`F10`** toggles the Film Theater replay HUD (play/pause, `0.25x`–`16x` speeds, timeline scrubbing, and live Army/Kill-Feed overlay) while watching films in Myth II, TFL, or Myth III.
 
 ---
 
@@ -135,8 +136,8 @@ cargo build --release --locked -p mandrake-client --bin mandrake -p mandrake-lau
 # Mandrake Ballistic (Myth III map & tag editor)
 cargo build --release --locked -p mandrake-ballistic --bin mandrake-ballistic
 
-# Dedicated server & WebSocket proxy (self-hosted multiplayer)
-cargo build --release --locked -p mandrake-server --bin mandrake-server --bin mandrake-ws-proxy
+# Dedicated server, WebSocket proxy & standalone metaserver (self-hosted multiplayer)
+cargo build --release --locked -p mandrake-server --bin mandrake-server --bin mandrake-ws-proxy --bin mandrake-metaserver
 
 # Data inspection tools (tag archives & recordings)
 cargo build --release --locked -p m2-tag-dump -p m2-rec-dump
@@ -154,6 +155,7 @@ Run `mandrake --help` for the full list. Common flags:
 | `--archive PATH` | Path to `tags/small install` (overrides auto-detection) |
 | `--game tfl` / `--game myth3` | Launch *Myth: The Fallen Lords* or *Myth III: The Wolf Age* |
 | `--tfl-data DIR` | Path to your `Myth_TFL` folder |
+| `--tfl-15-wire` | With `--game tfl`, enable strict TFL 1.5 peer wire compatibility mode |
 | `--m3-data DIR` | Path to your Myth III folder (containing `tags/small.tag`) |
 | `--plugin NAME` | Load an installed Myth II or Myth III `.tag` plugin (repeatable) |
 | `--m3-local` | With `--game myth3`, overlay loose tag files from `local/` |

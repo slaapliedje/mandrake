@@ -1,6 +1,7 @@
 use crate::game_description::GameDescription;
 
 pub const TFL_GAMEPLAY_VERSION: u32 = u32::from_be_bytes(*b"TFL5");
+pub const M3_GAMEPLAY_VERSION: u32 = u32::from_be_bytes(*b"M331");
 const TFL_VERSION_AT: std::ops::Range<usize> = 0x24..0x28;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -8,14 +9,15 @@ pub enum GameKind {
     #[default]
     Myth2,
     Tfl,
+    Myth3,
 }
 
 impl GameKind {
     pub fn of(description: &GameDescription) -> GameKind {
-        if description.parameters.version == TFL_GAMEPLAY_VERSION {
-            GameKind::Tfl
-        } else {
-            GameKind::Myth2
+        match description.parameters.version {
+            TFL_GAMEPLAY_VERSION => GameKind::Tfl,
+            M3_GAMEPLAY_VERSION => GameKind::Myth3,
+            _ => GameKind::Myth2,
         }
     }
 
@@ -23,12 +25,13 @@ impl GameKind {
         match self {
             GameKind::Myth2 => MYTH2_COMMANDS,
             GameKind::Tfl => TFL_COMMANDS,
+            GameKind::Myth3 => M3_COMMANDS,
         }
     }
 
     pub const fn join_answer_timeout_ms(self) -> u64 {
         match self {
-            GameKind::Myth2 => crate::topology::JOIN_ANSWER_TIMEOUT_MS,
+            GameKind::Myth2 | GameKind::Myth3 => crate::topology::JOIN_ANSWER_TIMEOUT_MS,
             GameKind::Tfl => crate::topology::TFL_JOIN_ANSWER_TIMEOUT_MS,
         }
     }
@@ -36,7 +39,7 @@ impl GameKind {
     pub const fn chat_shift(self) -> u8 {
         match self {
             GameKind::Myth2 => crate::wire::CHAT_SHIFT,
-            GameKind::Tfl => 0,
+            GameKind::Tfl | GameKind::Myth3 => 0,
         }
     }
 
@@ -79,6 +82,7 @@ impl GameKind {
         match self {
             GameKind::Myth2 => "Myth II",
             GameKind::Tfl => "TFL",
+            GameKind::Myth3 => "Myth III",
         }
     }
 
@@ -86,6 +90,7 @@ impl GameKind {
         match self {
             GameKind::Myth2 => "myth2",
             GameKind::Tfl => "tfl",
+            GameKind::Myth3 => "myth3",
         }
     }
 }
@@ -100,12 +105,17 @@ pub struct CommandCodes {
     pub forced_end: Option<u8>,
     pub pause: Option<u8>,
     pub game_speed: Option<u8>,
+    pub planning_blocked_mask: u32,
     pub highest: u8,
 }
 
 impl CommandCodes {
     pub const fn has(&self, kind: u8) -> bool {
         kind <= self.highest
+    }
+
+    pub const fn blocked_during_planning(&self, kind: u8) -> bool {
+        kind < 32 && (self.planning_blocked_mask & (1u32 << kind)) != 0
     }
 }
 
@@ -118,6 +128,7 @@ pub const MYTH2_COMMANDS: CommandCodes = CommandCodes {
     forced_end: Some(0x15),
     pause: Some(0x17),
     game_speed: Some(0x18),
+    planning_blocked_mask: 0x17c,
     highest: 0x18,
 };
 
@@ -130,7 +141,21 @@ pub const TFL_COMMANDS: CommandCodes = CommandCodes {
     forced_end: None,
     pause: None,
     game_speed: None,
+    planning_blocked_mask: 0x7c,
     highest: 13,
+};
+
+pub const M3_COMMANDS: CommandCodes = CommandCodes {
+    null: 0,
+    sync: 1,
+    drop_player: 10,
+    chat: 11,
+    unit_adjustment: 13,
+    forced_end: None,
+    pause: None,
+    game_speed: None,
+    planning_blocked_mask: 0x27c,
+    highest: 17,
 };
 
 #[cfg(test)]

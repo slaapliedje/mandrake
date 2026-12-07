@@ -157,7 +157,8 @@ impl TflNetPlay {
     }
 
     pub(crate) fn set_up(&mut self, game_dir: &Path) -> Result<TflSim, Stop> {
-        let sim = TflSim::network_game(game_dir, &self.film(0))?;
+        let plugin = resolve_plugin_path(game_dir, self.description.field_230);
+        let sim = TflSim::network_game_with_plugin(game_dir, plugin.as_deref(), &self.film(0))?;
         self.set_up_done(&sim);
         Ok(sim)
     }
@@ -523,10 +524,21 @@ fn refuse_myth2_aids(args: &Args) -> anyhow::Result<()> {
 }
 
 pub(crate) fn lobby(args: &Args) -> anyhow::Result<TflNetPlay> {
+    let tfl_dir = args
+        .tfl_data
+        .clone()
+        .unwrap_or_else(crate::tfl_map::default_tfl_dir);
+    let wire_mode = if args.tfl_15_wire {
+        mandrake_net::tfl::TflWireMode::Stock15
+    } else {
+        mandrake_net::tfl::TflWireMode::Mandrake
+    };
+    let host_mode = mandrake_net::endpoint::HostMode::tfl(wire_mode);
     let lobbied = if args.net_host.is_some() && args.net_description.is_some() {
         let d = crate::net_game::host_game_description(args)?;
-        crate::net_game::host_lobby(args, d, |_| Ok(()))?
+        crate::net_game::host_lobby_with_mode(args, d, host_mode, |_| Ok(()))?
     } else if args.net_host.is_some() {
+        let checksums = film::checksums(&tfl_dir, None);
         let mut d = mandrake_session::net::tfl_host_description(
             &mandrake_session::Text(
                 args.net_name
@@ -535,10 +547,10 @@ pub(crate) fn lobby(args: &Args) -> anyhow::Result<TflNetPlay> {
                     .into_bytes(),
             ),
             &mandrake_session::Text(args.net_password.clone().unwrap_or_default().into_bytes()),
-            film::CHECKSUMS,
+            checksums,
         );
         crate::net_game::host_overrides(args, &mut d)?;
-        crate::net_game::host_lobby(args, d, |_| Ok(()))?
+        crate::net_game::host_lobby_with_mode(args, d, host_mode, |_| Ok(()))?
     } else {
         crate::net_game::join_lobby(args, GameKind::Tfl)?
     };
@@ -689,7 +701,13 @@ impl TflNetWindow {
         game_dir: &Path,
     ) -> anyhow::Result<(crate::tfl_map::TflMap, Option<crate::tfl_game::TflReplay>)> {
         let mesh = self.play.new_game.parameters.mesh;
-        let mut map = crate::tfl_map::load_tfl_map(game_dir, None, Some(mesh.as_str().trim_end()))?;
+        let plugin = resolve_plugin_path(game_dir, self.play.description.field_230);
+        let mut map = crate::tfl_map::load_tfl_map_with_plugin(
+            game_dir,
+            None,
+            Some(mesh.as_str().trim_end()),
+            plugin.as_deref(),
+        )?;
         let inmn = mandrake_common::FourCC(*b"inmn");
         self.strings = mandrake_session::tfl::tfl_tag(&map.archive, b"stli", inmn)
             .and_then(|(v, d)| mandrake_tag::tfl::menus::TflStringList::from_tag(inmn, v, &d).ok())
@@ -700,7 +718,12 @@ impl TflNetWindow {
             .ok()
             .map(|r| crate::tfl_map::with_game_colours(r.header));
         map.film_bytes = Some(bytes);
-        let replay = crate::tfl_game::TflReplay::new_as(game_dir, &map, NETWORK_GAME_MODE);
+        let replay = crate::tfl_game::TflReplay::new_as_with_plugin(
+            game_dir,
+            &map,
+            NETWORK_GAME_MODE,
+            plugin.as_deref(),
+        );
         self.trading = (false, false);
         let mut replay = replay;
         self.trade = replay
@@ -776,14 +799,10 @@ impl TflNetWindow {
         };
         let tick = sim.tick;
         self.tick = tick;
-        if self.play.net.out_of_sync.len() > self.oos_reported {
-            self.oos_reported = self.play.net.out_of_sync.len();
+        if let Some(total) = self.take_new_oos_count() {
             crate::crash_report::record_sim_stop(
                 "out_of_sync",
-                &format!(
-                    "TFL network game out of sync at tick {tick} ({} mismatch(es))",
-                    self.oos_reported
-                ),
+                &format!("TFL network game out of sync at tick {tick} ({total} mismatch(es))"),
                 self.film_path.as_deref(),
             );
         }
@@ -879,6 +898,26 @@ impl TflNetWindow {
         self.play.leave();
     }
 
+    fn take_new_oos_count(&mut self) -> Option<usize> {
+        if self.play.net.out_of_sync.len() > self.oos_reported {
+            self.oos_reported = self.play.net.out_of_sync.len();
+            Some(self.oos_reported)
+        } else {
+            None
+        }
+    }
+
+    fn reset_per_map_state(&mut self) {
+        self.film_written = false;
+        self.oos_reported = 0;
+        self.loaded = false;
+        self.stopped = None;
+        self.leave_after = None;
+        self.reported = false;
+        self.tick = 0;
+        self.next_order = self.script_every;
+    }
+
     pub(crate) fn next_map(
         &mut self,
         game_dir: &Path,
@@ -891,14 +930,94 @@ impl TflNetWindow {
             .iter()
             .map(|p| p.name.clone())
             .collect();
-        self.film_written = false;
-        self.loaded = false;
-        self.stopped = None;
-        self.leave_after = None;
-        self.reported = false;
-        self.tick = 0;
-        self.next_order = self.script_every;
+        self.reset_per_map_state();
         self.load(game_dir)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod oos_reset_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn next_map_resets_oos_reported_counter() {
+        let desc_bytes = vec![0u8; mandrake_net::game_description::FIXED_SIZE + 2];
+        let description =
+            mandrake_net::game_description::GameDescription::read(&desc_bytes).unwrap();
+        let options = mandrake_net::endpoint::HostOptions {
+            player: mandrake_net::player_data::JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: mandrake_net::player_data::PlayerData::new(b"Host", b"", [0; 8]),
+            },
+            password: Vec::new(),
+            description: description.clone(),
+        };
+        let endpoint = mandrake_net::endpoint::Endpoint::host(0, options, 0).unwrap();
+        let clock = Instant::now();
+        let core = NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "tfl-test");
+        let play = TflNetPlay {
+            core,
+            net: NetGame::new(0, 0),
+            new_game: TflNewGame {
+                parameters: mandrake_rec::tfl::TflGameParameters {
+                    mode: 1,
+                    game_type: 0,
+                    options: 0,
+                    time_limit: 0,
+                    mesh: mandrake_common::FourCC(*b"test"),
+                    difficulty: 0,
+                    max_players: 2,
+                    field_14: 0,
+                    team_size: 1,
+                    seed: 1,
+                    planning_time: 0,
+                    field_20: [0; 8],
+                },
+                local_player: 0,
+                players: Vec::new(),
+            },
+            description,
+            local_id: 0,
+            dropped: Vec::new(),
+            forward: false,
+            session_events: Vec::new(),
+            survivors: Vec::new(),
+            veterans: Vec::new(),
+        };
+        let args = Args::try_parse_from(["mandrake"]).unwrap();
+        let mut window = TflNetWindow::new(&args, play, clock);
+
+        window
+            .play
+            .net
+            .out_of_sync
+            .push(mandrake_tfl_sim::net_game::OutOfSync {
+                file: "commands.c",
+                line: 100,
+                tick: 128,
+            });
+        assert_eq!(window.take_new_oos_count(), Some(1));
+        assert_eq!(window.oos_reported, 1);
+        assert_eq!(window.take_new_oos_count(), None);
+
+        window.play.net.out_of_sync.clear();
+        window.reset_per_map_state();
+        assert_eq!(window.oos_reported, 0);
+
+        window
+            .play
+            .net
+            .out_of_sync
+            .push(mandrake_tfl_sim::net_game::OutOfSync {
+                file: "commands.c",
+                line: 200,
+                tick: 128,
+            });
+        assert_eq!(window.take_new_oos_count(), Some(1));
+        assert_eq!(window.oos_reported, 1);
+        window.play.leave();
     }
 }
 
@@ -1116,6 +1235,20 @@ impl TflNetPlay {
     pub(crate) fn is_host(&self) -> bool {
         self.core.endpoint.as_host().is_some()
     }
+}
+
+pub(crate) fn resolve_plugin_path(
+    game_dir: &Path,
+    plugin_checksum: u32,
+) -> Option<std::path::PathBuf> {
+    if plugin_checksum == mandrake_net::tfl::NO_PLUGIN {
+        return None;
+    }
+    if mandrake_tag::tag_files::tfl_private_checksum(game_dir).ok() == Some(plugin_checksum) {
+        return None;
+    }
+    mandrake_tag::tag_files::find_tfl_external_plugin_by_checksum(game_dir, plugin_checksum)
+        .map(|p| p.path)
 }
 
 #[cfg(all(test, feature = "slow-tests"))]

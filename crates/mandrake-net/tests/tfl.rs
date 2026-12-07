@@ -598,3 +598,168 @@ fn dedicated_tfl_validates_client_commands_and_relay_allowlist() {
         );
     }
 }
+
+#[test]
+fn stock15_wire_mode_emits_zero_version_and_no_messages_above_type_7() {
+    use mandrake_net::endpoint::HostMode;
+    use mandrake_net::tfl::TflWireMode;
+
+    let d = tfl::description_with_mode(
+        &tfl_parameters(),
+        OURS,
+        b"Stock 1.5 game",
+        b"For Carnage Apply Within",
+        false,
+        TflWireMode::Stock15,
+    );
+    assert_eq!(d.parameters.version, 0);
+    let mut host = Host::new_with_mode(
+        HostOptions {
+            player: request(b"Host", -1),
+            password: Vec::new(),
+            description: d,
+        },
+        HostMode::tfl(TflWireMode::Stock15),
+        0xa635,
+        0,
+    );
+    assert_eq!(host.kind(), GameKind::Tfl);
+    assert_eq!(host.lobby().kind(), GameKind::Tfl);
+    assert_eq!(host.tfl_wire(), TflWireMode::Stock15);
+    assert_eq!(host.lobby().description().parameters.version, 0);
+    host.poll(0);
+
+    let mut joiner_req = request(b"Joiner", 0);
+    joiner_req.player.version = mandrake_net::player_data::GAMEPLAY_VERSION;
+    let id = host.accept().unwrap();
+    let mut joiner = Joiner::new_as(GameKind::Tfl, joiner_req, 0x1001, 0);
+    let mut splitter = Splitter::with_greeting();
+    let mut wire_messages = Vec::new();
+    let mut pump = |host: &mut Host, joiner: &mut Joiner, now: u64| {
+        host.receive(id, &joiner.take_outgoing());
+        host.poll(now);
+        let bytes = host.take_outgoing(id);
+        splitter.push(&bytes);
+        while let Some(frame) = splitter.next_frame().unwrap() {
+            if let Frame::Message(raw) = frame {
+                wire_messages.push(Message::decode(&raw).unwrap());
+            }
+        }
+        joiner.receive(&bytes);
+        joiner.poll(now);
+    };
+
+    pump(&mut host, &mut joiner, 10);
+    pump(&mut host, &mut joiner, 20);
+    assert_eq!(joiner.description_check(), Some(Ok(())));
+    assert_eq!(
+        GameKind::of(joiner.description().unwrap()),
+        GameKind::Tfl,
+        "Mandrake TFL joiner decodes wire version 0 as TFL"
+    );
+
+    host.set_options(tfl_description());
+    pump(&mut host, &mut joiner, 5_000);
+    pump(&mut host, &mut joiner, 10_000);
+
+    host.set_vets(Some(vec![1, 2, 3, 4]));
+    host.start(0x0091_a6a8);
+    host.begin_barrier(BarrierKind::Start);
+    pump(&mut host, &mut joiner, 15_000);
+    assert!(joiner.loaded());
+    assert!(host.local_mut().loaded());
+    pump(&mut host, &mut joiner, 15_100);
+    pump(&mut host, &mut joiner, 15_200);
+    assert!(host.server().is_running());
+
+    for t in [16_000, 18_000, 20_000, 25_000, 30_000] {
+        pump(&mut host, &mut joiner, t);
+    }
+
+    let descriptions: Vec<GameDescription> = wire_messages
+        .iter()
+        .filter_map(|m| match &m.body {
+            b @ Body::GameDescription(_) => Some(GameDescription::from_body(b).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert!(!descriptions.is_empty());
+    for desc in &descriptions {
+        assert_eq!(
+            desc.parameters.version, 0,
+            "Stock15 wire mode must always emit version 0"
+        );
+        assert_eq!(
+            check(desc),
+            Err(InvalidGame::Version(0)),
+            "Myth II still rejects version 0"
+        );
+    }
+
+    for msg in &wire_messages {
+        let kind = msg.body.kind();
+        assert!(
+            kind >= 0x8000 || kind <= 7,
+            "TFL host must only send net-layer (0x8000+) or game messages 0..=7, saw {kind:#x}"
+        );
+    }
+}
+
+#[test]
+fn mandrake_wire_mode_preserves_tfl5_and_suppresses_pings() {
+    use mandrake_net::endpoint::HostMode;
+    use mandrake_net::tfl::TflWireMode;
+
+    let mut host = Host::new_with_mode(
+        HostOptions {
+            player: request(b"Host", -1),
+            password: Vec::new(),
+            description: tfl_description(),
+        },
+        HostMode::tfl(TflWireMode::Mandrake),
+        0xa635,
+        0,
+    );
+    assert_eq!(host.kind(), GameKind::Tfl);
+    assert_eq!(host.tfl_wire(), TflWireMode::Mandrake);
+    host.poll(0);
+
+    let mut joiner_req = request(b"Joiner", 0);
+    joiner_req.player.version = mandrake_net::player_data::GAMEPLAY_VERSION;
+    let id = host.accept().unwrap();
+    let mut joiner = Joiner::new_as(GameKind::Tfl, joiner_req, 0x1002, 0);
+    let mut splitter = Splitter::with_greeting();
+    let mut wire_messages = Vec::new();
+    for now in [10, 20, 5_000, 10_000, 15_000] {
+        host.receive(id, &joiner.take_outgoing());
+        host.poll(now);
+        let bytes = host.take_outgoing(id);
+        splitter.push(&bytes);
+        while let Some(frame) = splitter.next_frame().unwrap() {
+            if let Frame::Message(raw) = frame {
+                wire_messages.push(Message::decode(&raw).unwrap());
+            }
+        }
+        joiner.receive(&bytes);
+        joiner.poll(now);
+    }
+
+    let seen_desc = wire_messages
+        .iter()
+        .find_map(|m| match &m.body {
+            b @ Body::GameDescription(_) => Some(GameDescription::from_body(b).unwrap()),
+            _ => None,
+        })
+        .expect("description on wire");
+    assert_eq!(seen_desc.parameters.version, TFL_GAMEPLAY_VERSION);
+    assert_eq!(
+        check_as(GameKind::Myth2, &seen_desc),
+        Err(InvalidGame::OtherGame(GameKind::Tfl))
+    );
+    assert!(
+        wire_messages
+            .iter()
+            .all(|m| m.body.kind() >= 0x8000 || m.body.kind() <= 7),
+        "Mandrake TFL mode also suppresses Ping and other non-TFL game messages"
+    );
+}

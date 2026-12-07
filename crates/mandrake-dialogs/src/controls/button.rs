@@ -14,6 +14,7 @@ pub mod button_flags {
     pub const STATE_WHEN_DISABLED: u32 = 0x08;
     pub const TOP_LEFT: u32 = 0x10;
     pub const NO_SHADOW: u32 = 0x20;
+    pub const NO_SHAPE: u32 = 0x40;
 }
 
 const CHECKBOX_SEQUENCE: i32 = 1;
@@ -33,6 +34,7 @@ pub struct Button {
     text_rect: Rect,
     art: Option<Arc<InterfaceArt>>,
     sequence: i32,
+    checked_sequence: Option<i32>,
     states: i32,
     state: i32,
     transparency: i32,
@@ -51,6 +53,7 @@ impl Button {
             text_rect: item.rect,
             art: None,
             sequence: -1,
+            checked_sequence: None,
             states: 0,
             state: 0,
             transparency: 0,
@@ -204,6 +207,37 @@ impl Button {
             item.dirty = true;
         }
     }
+
+    pub fn set_checked_shape(
+        &mut self,
+        item: &mut ItemState,
+        art: Option<Arc<InterfaceArt>>,
+        unchecked_sequence: i32,
+        checked_sequence: i32,
+    ) {
+        self.checked_sequence = Some(checked_sequence);
+        self.set_shape(item, art, unchecked_sequence);
+        if self.states > 0 {
+            self.states = 2;
+            item.flags &= !item_flags::SINGLE_STATE;
+        }
+    }
+
+    pub fn set_no_shape(&mut self, item: &mut ItemState, left_inset: i32, right_inset: i32) {
+        self.flags |= button_flags::NO_SHAPE;
+        self.art = None;
+        self.checked_sequence = None;
+        self.states = 1;
+        item.flags &= !item_flags::SINGLE_STATE;
+        item.rect = self.original;
+        self.text_rect = Rect::new(
+            self.original.top,
+            self.original.left + left_inset,
+            self.original.bottom,
+            (self.original.right - right_inset).max(self.original.left + left_inset),
+        );
+        item.dirty = true;
+    }
 }
 
 impl ControlProc for Button {
@@ -240,6 +274,27 @@ impl ControlProc for Button {
             return;
         }
         let transparency = transparency.max(0) as u32;
+        if self.flags & button_flags::NO_SHAPE != 0 {
+            if let Some(family) = self.family.as_ref().filter(|_| !self.caption.is_empty()) {
+                let mut tf = text_flags::MIDDLE | text_flags::SHADOW;
+                if self.flags & button_flags::NO_SHADOW != 0 {
+                    tf &= !text_flags::SHADOW;
+                }
+                font::draw_string(
+                    bitmap,
+                    self.text_rect,
+                    TextClip::Rect(self.text_rect),
+                    family,
+                    font::STYLE_PLAIN,
+                    &self.caption,
+                    self.color,
+                    tf,
+                    transparency,
+                    ctx.res.locale(),
+                );
+            }
+            return;
+        }
         let Some(art) = &self.art else { return };
         let mut rect = self.original;
         let top_left = self.flags & button_flags::TOP_LEFT != 0;
@@ -268,7 +323,14 @@ impl ControlProc for Button {
         } else {
             0
         };
-        let (seq, draw_view, draw_frame) = if top_left {
+        let (seq, draw_view, draw_frame) = if let Some(checked_seq) = self.checked_sequence {
+            let s = if view != 0 && art.coll.sequence(checked_seq as usize).is_some() {
+                checked_seq
+            } else {
+                self.sequence
+            };
+            (s, 0, 0)
+        } else if top_left {
             if item.pressed && art.coll.sequence((self.sequence + 1) as usize).is_some() {
                 (self.sequence + 1, 0, 0)
             } else if item.pressed && art.frames(self.sequence) > 1 {

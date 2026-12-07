@@ -15,6 +15,7 @@ use crate::netsave::{Progress, SavedGame};
 use crate::ours::{CLIENT_MARK, Ours, SERVER_MARK};
 use crate::player_data::{JoinRequest, PlayerData};
 use crate::server::Server;
+use crate::tfl::TflWireMode;
 use crate::topology::{Denial, HOST_NET_ID, HostTopology, NET_LAYER_SENDER, Outgoing, Player};
 use crate::wire::{
     Body, Chat, Command, Frame, Message, Splitter, TO_ALL, TO_HOST, WireError, encode_greeting,
@@ -50,6 +51,54 @@ pub struct HostOptions {
     pub player: JoinRequest,
     pub password: Vec<u8>,
     pub description: GameDescription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMode {
+    pub use_greeting: bool,
+    pub on_metaserver: bool,
+    pub kind: Option<GameKind>,
+    pub tfl_wire: TflWireMode,
+}
+
+impl Default for HostMode {
+    fn default() -> Self {
+        Self::LAN
+    }
+}
+
+impl HostMode {
+    pub const LAN: Self = Self {
+        use_greeting: true,
+        on_metaserver: false,
+        kind: None,
+        tfl_wire: TflWireMode::Mandrake,
+    };
+    pub const METASERVER: Self = Self {
+        use_greeting: false,
+        on_metaserver: true,
+        kind: None,
+        tfl_wire: TflWireMode::Mandrake,
+    };
+
+    pub const fn tfl(tfl_wire: TflWireMode) -> Self {
+        Self {
+            use_greeting: true,
+            on_metaserver: false,
+            kind: Some(GameKind::Tfl),
+            tfl_wire,
+        }
+    }
+
+    pub const fn with_kind(mut self, kind: GameKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    pub const fn with_tfl_wire(mut self, tfl_wire: TflWireMode) -> Self {
+        self.tfl_wire = tfl_wire;
+        self
+    }
 }
 
 const MAX_UNDECODED_PER_PEER: usize = 32;
@@ -121,12 +170,22 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(greeting: Option<u16>) -> Peer {
-        Peer {
-            splitter: Splitter::with_greeting(),
-            out: greeting
+    fn new(use_greeting: bool, greeting: Option<u16>) -> Peer {
+        let splitter = if use_greeting {
+            Splitter::with_greeting()
+        } else {
+            Splitter::without_greeting()
+        };
+        let out = if use_greeting {
+            greeting
                 .map(|p| encode_greeting(p).to_vec())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Peer {
+            splitter,
+            out,
             udp_port: None,
             arrived_ms: None,
             accepted_ms: None,
@@ -167,6 +226,7 @@ impl Peer {
 
 #[derive(Debug, Clone)]
 pub struct Host {
+    kind: GameKind,
     topology: HostTopology,
     lobby: HostLobby,
     server: Server,
@@ -185,6 +245,7 @@ pub struct Host {
     server_hidden_from: BTreeSet<u8>,
     game_observers: BTreeSet<u8>,
     tfl_sim_players: usize,
+    use_greeting: bool,
 }
 
 fn about_server(m: &Message) -> bool {
@@ -290,6 +351,7 @@ fn valid_dedicated_command(
             14 => p.len() >= 8,
             15 => skip_counted_array(p, 2, 2).is_some(),
             16 => valid_sync_formation(p),
+            17 | 18 => skip_counted_array(p, 4, 2).is_some(),
             _ => false,
         },
         GameKind::Tfl => match c.kind {
@@ -324,11 +386,56 @@ fn valid_dedicated_command(
             12 => skip_counted_array(p, 2, 2).is_some(),
             _ => false,
         },
+        GameKind::Myth3 => match c.kind {
+            2 => skip_counted_array(p, 4, 2).is_some(),
+            3 => {
+                let (Some(flags), Some(formation)) = (u16_at(p, 0), i16_at(p, 2)) else {
+                    return false;
+                };
+                if flags & 8 != 0 && !matches!(formation, 0..=11 | 13) {
+                    return false;
+                }
+                let Some(at) = skip_counted_array(p, 8, 2) else {
+                    return false;
+                };
+                let Some(end) = skip_counted_array(p, at, 8) else {
+                    return false;
+                };
+                if flags & 0x80 != 0 {
+                    end.checked_add(8).is_some_and(|need| need <= p.len())
+                } else {
+                    true
+                }
+            }
+            4 => skip_counted_array(p, 2, 2)
+                .and_then(|at| skip_counted_array(p, at, 2))
+                .is_some(),
+            5 => skip_counted_array(p, 16, 2).is_some(),
+            6 | 7 => skip_counted_array(p, 8, 2).is_some(),
+            8 => u16_at(p, 2).is_some_and(|len| {
+                4usize
+                    .checked_add(usize::from(len))
+                    .is_some_and(|end| end <= p.len())
+            }),
+            9 => skip_counted_array(p, 12, 2).is_some(),
+            11 => p.len() >= 2,
+            12 => valid_detach_target(p, sim_players),
+            13 => !sender_is_observer && unit_trading && skip_counted_array(p, 2, 2).is_some(),
+            14 => skip_counted_array(p, 2, 2).is_some(),
+            15 => p.len() >= 8,
+            16 => skip_counted_array(p, 2, 2).is_some(),
+            17 => valid_sync_formation(p),
+            _ => false,
+        },
     }
 }
 
 impl Host {
     pub fn new(options: HostOptions, udp_port: u16, now_ms: u64) -> Host {
+        Self::new_with_mode(options, HostMode::LAN, udp_port, now_ms)
+    }
+
+    pub fn new_with_mode(options: HostOptions, mode: HostMode, udp_port: u16, now_ms: u64) -> Host {
         let HostOptions {
             mut player,
             password,
@@ -337,20 +444,33 @@ impl Host {
         let max = description.parameters.max_players.max(1) as usize;
         let dedicated = player.player.field_22 == SERVER_MARK;
         player.password = password.clone();
+        if mode.on_metaserver {
+            player.player.metaserver = 1;
+        }
         if description.parameters.options & game_options::HOST_OBSERVER != 0 {
             player.player.flags |= FLAG_NO_TEAM_CHANGE;
         } else {
             player.player.flags &= !FLAG_NO_TEAM_CHANGE;
         }
-        let kind = GameKind::of(&description);
-        let mut local = Joiner::new_as(kind, player, udp_port, now_ms);
+        let kind = mode.kind.unwrap_or_else(|| {
+            if mode.tfl_wire == TflWireMode::Stock15 {
+                GameKind::Tfl
+            } else {
+                GameKind::of(&description)
+            }
+        });
+        let mut local =
+            Joiner::new_with_greeting(kind, player, udp_port, now_ms, mode.use_greeting);
         local.server = true;
-        local.receive(&encode_greeting(udp_port));
+        if mode.use_greeting {
+            local.receive(&encode_greeting(udp_port));
+        }
         let mut peers = BTreeMap::new();
-        peers.insert(HOST_NET_ID, Peer::new(None));
+        peers.insert(HOST_NET_ID, Peer::new(mode.use_greeting, None));
         Host {
-            topology: HostTopology::new(max, password),
-            lobby: HostLobby::new(description),
+            kind,
+            topology: HostTopology::new_with_metaserver(max, password, mode.on_metaserver),
+            lobby: HostLobby::new_as(kind, mode.tfl_wire, description),
             server: Server::new(kind),
             peers,
             local,
@@ -367,7 +487,16 @@ impl Host {
             server_hidden_from: BTreeSet::new(),
             game_observers: BTreeSet::new(),
             tfl_sim_players: 0,
+            use_greeting: mode.use_greeting,
         }
+    }
+
+    pub fn use_greeting(&self) -> bool {
+        self.use_greeting
+    }
+
+    pub fn on_metaserver(&self) -> bool {
+        self.topology.on_metaserver()
     }
 
     pub fn is_dedicated(&self) -> bool {
@@ -404,9 +533,25 @@ impl Host {
     }
 
     pub fn accept(&mut self) -> Option<u8> {
+        let greeting = self.use_greeting.then_some(self.udp_port);
         match self.topology.accept() {
             Some(id) => {
-                self.peers.insert(id, Peer::new(Some(self.udp_port)));
+                self.peers
+                    .insert(id, Peer::new(self.use_greeting, greeting));
+                self.events.push(HostEvent::Accepted { id });
+                Some(id)
+            }
+            None => {
+                self.events.push(HostEvent::Refused);
+                None
+            }
+        }
+    }
+
+    pub fn accept_outbound_peer(&mut self) -> Option<u8> {
+        match self.topology.accept() {
+            Some(id) => {
+                self.peers.insert(id, Peer::new(false, None));
                 self.events.push(HostEvent::Accepted { id });
                 Some(id)
             }
@@ -843,6 +988,9 @@ impl Host {
     }
 
     fn ping(&mut self, now_ms: u64) {
+        if self.kind == GameKind::Tfl {
+            return;
+        }
         let ids = self.table_order();
         let Some((sdl_ticks, latencies)) = self.server.ping(now_ms, &ids, HOST_NET_ID) else {
             return;
@@ -962,7 +1110,7 @@ impl Host {
                     self.topology.joined_ids().len()
                 }
             }
-            GameKind::Tfl => self.tfl_sim_players,
+            GameKind::Tfl | GameKind::Myth3 => self.tfl_sim_players,
         }
     }
 
@@ -978,7 +1126,11 @@ impl Host {
     }
 
     pub fn kind(&self) -> GameKind {
-        self.server.kind()
+        self.kind
+    }
+
+    pub fn tfl_wire(&self) -> TflWireMode {
+        self.lobby.tfl_wire()
     }
 
     pub fn tick(&self, now_ms: u64) -> i32 {
@@ -1128,7 +1280,7 @@ impl Host {
         }
         self.midgame = self.start_midgame();
         self.game_observers.clear();
-        if self.kind() == GameKind::Myth2 {
+        if matches!(self.kind(), GameKind::Myth2 | GameKind::Myth3) {
             let first_observer = self
                 .topology
                 .joined()
@@ -1143,11 +1295,14 @@ impl Host {
                 }
             }
         }
-        self.tfl_sim_players = self
-            .topology
-            .joined()
-            .filter(|p| !self.dedicated || p.id != u16::from(HOST_NET_ID))
-            .count();
+        self.tfl_sim_players = match self.kind() {
+            GameKind::Tfl => self
+                .topology
+                .joined()
+                .filter(|p| !self.dedicated || p.id != u16::from(HOST_NET_ID))
+                .count(),
+            GameKind::Myth2 | GameKind::Myth3 => self.topology.joined().count(),
+        };
         let keep_history = self.midgame.start.is_some()
             && !self.closed
             && midgame::reopens(&self.lobby.description().parameters, self.midgame.gameplay);
@@ -1157,6 +1312,9 @@ impl Host {
     }
 
     fn broadcast_saved_game(&mut self) {
+        if self.kind == GameKind::Tfl {
+            return;
+        }
         if let Some(save) = &self.saved {
             let m = save.message(HOST_NET_ID);
             self.broadcast(&m);
@@ -1227,7 +1385,7 @@ impl Host {
     }
 
     fn start_midgame(&self) -> Midgame {
-        if self.lobby.kind() == GameKind::Tfl {
+        if matches!(self.lobby.kind(), GameKind::Tfl | GameKind::Myth3) {
             return Midgame::default();
         }
         let Some(local) = self.local.local_id() else {
@@ -1398,6 +1556,23 @@ impl Host {
         ))
     }
 
+    pub fn m3_start_preview(
+        &self,
+        machine_ticks: u32,
+    ) -> Option<Result<mandrake_rec::m3::M3RecordingHeader, NewGameError>> {
+        let (lobby, local) = self.preview_lobby(machine_ticks)?;
+        let records: Vec<PlayerData> = self
+            .topology
+            .joined()
+            .map(|p| {
+                let mut r = crate::lobby::record(p);
+                r.ready = 1;
+                r
+            })
+            .collect();
+        Some(crate::m3::new_game(lobby.description(), &records, local))
+    }
+
     pub fn set_vets(&mut self, initializers: Option<Vec<u8>>) {
         self.lobby.set_vets(initializers);
     }
@@ -1444,5 +1619,102 @@ impl Host {
         let lowered = boot_unready(&players, u16::from(HOST_NET_ID), i32::from(id));
         self.local.topology.lower_ready(&lowered);
         self.kick(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inventory_payload(projectile_def: i16, slot: i16, count: i16, units: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + units.len() * 2);
+        out.extend_from_slice(&projectile_def.to_be_bytes());
+        out.extend_from_slice(&slot.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        for &u in units {
+            out.extend_from_slice(&u.to_be_bytes());
+        }
+        out
+    }
+
+    fn cmd(kind: u8, payload: Vec<u8>) -> Command {
+        Command {
+            tick: 0,
+            kind,
+            player: 1,
+            payload,
+        }
+    }
+
+    #[test]
+    fn myth2_dedicated_allows_valid_inventory_and_inventory_drop() {
+        for kind in [17u8, 18u8] {
+            let empty = cmd(kind, inventory_payload(3, 0, 0, &[]));
+            assert!(
+                valid_dedicated_command(GameKind::Myth2, &empty, false, false, 2),
+                "kind {kind} with 0 units should be valid"
+            );
+            let with_units = cmd(kind, inventory_payload(3, 1, 2, &[10, 20]));
+            assert!(
+                valid_dedicated_command(GameKind::Myth2, &with_units, false, false, 2),
+                "kind {kind} with 2 units should be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn myth2_dedicated_rejects_truncated_or_negative_inventory_commands() {
+        for kind in [17u8, 18u8] {
+            for short in [vec![], vec![0, 1, 0, 2], vec![0, 1, 0, 2, 0]] {
+                let c = cmd(kind, short);
+                assert!(
+                    !valid_dedicated_command(GameKind::Myth2, &c, false, false, 2),
+                    "truncated header for kind {kind} must fail"
+                );
+            }
+            let truncated_units = cmd(kind, inventory_payload(3, 1, 2, &[10]));
+            assert!(
+                !valid_dedicated_command(GameKind::Myth2, &truncated_units, false, false, 2),
+                "truncated unit list for kind {kind} must fail"
+            );
+            let mut one_byte_short = inventory_payload(3, 1, 2, &[10, 20]);
+            one_byte_short.pop();
+            assert!(
+                !valid_dedicated_command(
+                    GameKind::Myth2,
+                    &cmd(kind, one_byte_short),
+                    false,
+                    false,
+                    2
+                ),
+                "odd-byte truncated unit list for kind {kind} must fail"
+            );
+            let negative_count = cmd(kind, inventory_payload(3, 1, -1, &[]));
+            assert!(
+                !valid_dedicated_command(GameKind::Myth2, &negative_count, false, false, 2),
+                "negative unit count for kind {kind} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn non_myth2_dedicated_does_not_accept_myth2_inventory_payloads() {
+        let valid_m2 = inventory_payload(3, 1, 1, &[42]);
+        for kind in [17u8, 18u8] {
+            assert!(!valid_dedicated_command(
+                GameKind::Tfl,
+                &cmd(kind, valid_m2.clone()),
+                false,
+                false,
+                2
+            ));
+        }
+        assert!(!valid_dedicated_command(
+            GameKind::Myth3,
+            &cmd(18, valid_m2),
+            false,
+            false,
+            2
+        ));
     }
 }

@@ -113,6 +113,8 @@ pub struct Core {
     pub permutations: Vec<i16>,
 }
 
+pub(crate) type DefsSnapshot = FxMap<(FourCC, FourCC), Arc<Def>>;
+
 pub struct TflData {
     pub archive: TagArchive,
     pub film: TflRecording,
@@ -152,7 +154,15 @@ fn load_err(what: String) -> Stop {
 
 impl TflData {
     pub fn load(game_dir: &Path, film: &[u8]) -> Result<Self, Stop> {
-        let archive = mandrake_tag::tag_files::open_tfl_tags(game_dir)
+        Self::load_with_plugin(game_dir, None, film)
+    }
+
+    pub fn load_with_plugin(
+        game_dir: &Path,
+        plugin_path: Option<&Path>,
+        film: &[u8],
+    ) -> Result<Self, Stop> {
+        let archive = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path)
             .map_err(|e| load_err(format!("tags in {}: {e}", game_dir.display())))?;
         let film = TflRecording::from_bytes(film).map_err(|e| load_err(format!("film: {e}")))?;
         let mesh_id = film.header.mesh_tag_id;
@@ -265,6 +275,14 @@ impl TflData {
         }
         self.load_def(b"mons", id)?;
         Ok(self.closed_terrains[&id])
+    }
+
+    pub(crate) fn defs_snapshot(&self) -> DefsSnapshot {
+        self.defs.clone()
+    }
+
+    pub(crate) fn restore_defs(&mut self, defs: &DefsSnapshot) {
+        self.defs = defs.clone();
     }
 
     pub(crate) fn set_def_tag(

@@ -195,7 +195,7 @@ impl MapActionRuntime {
         let and_mask = !clear_mask;
         for s in snaps {
             let dst_idx = (s.cy as usize) * stride + (s.cx as usize);
-            let Some(cell) = data.mesh.mesh.cells.get_mut(dst_idx) else {
+            let Some(cell) = data.mesh_cells_mut().get_mut(dst_idx) else {
                 continue;
             };
             cell.flags = (s.flags & and_mask) | or_mask;

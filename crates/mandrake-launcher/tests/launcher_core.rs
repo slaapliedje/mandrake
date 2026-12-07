@@ -741,10 +741,13 @@ fn duplicate_binding_detection_is_scoped_per_profile() {
 
 #[test]
 fn tabs_profile_mapping_and_clone_with_controls_edits() {
-    assert_eq!(LauncherTab::ALL.len(), 7);
-    assert_eq!(LauncherTab::ALL[4], LauncherTab::Controls);
+    assert_eq!(LauncherTab::ALL.len(), 8);
+    assert_eq!(LauncherTab::ALL[1], LauncherTab::Plugins);
+    assert_eq!(LauncherTab::Plugins.label(), "Plugins");
+    assert_eq!(LauncherTab::Plugins.capture_filename(), "02_plugins.png");
+    assert_eq!(LauncherTab::ALL[5], LauncherTab::Controls);
     assert_eq!(LauncherTab::Controls.label(), "Controls");
-    assert_eq!(LauncherTab::Controls.capture_filename(), "05_controls.png");
+    assert_eq!(LauncherTab::Controls.capture_filename(), "06_controls.png");
 
     assert_eq!(
         ControlsProfile::for_game(Game::Myth2),

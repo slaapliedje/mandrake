@@ -292,3 +292,114 @@ fn drawer_toggling_popout_dock_and_visual_editor_render_all_modes() {
     }
     let _ = run_virtual_frame(&ctx, &mut app, 2.0);
 }
+
+#[test]
+fn debounced_lint_waits_until_window_expires_or_immediate_request() {
+    use std::time::Duration;
+
+    use crate::mesh_editor::MESH_LINT_DEBOUNCE;
+
+    let mesh_bytes = build_synthetic_mesh_bytes();
+    let mut session = MeshEditorSession::from_bytes(&mesh_bytes).expect("session");
+    let t0 = Instant::now();
+    assert_eq!(session.debounced_lint_wait(t0), Some(Duration::ZERO));
+
+    session.lint_report = Some(crate::map_linter::LintReport::default());
+    session.lint_dirty = false;
+    session.lint_dirty_since = None;
+    assert_eq!(session.debounced_lint_wait(t0), None);
+
+    session.mark_lint_dirty();
+    let since = session.lint_dirty_since.expect("dirty timestamp");
+    let mid_wait = session
+        .debounced_lint_wait(since + Duration::from_millis(50))
+        .expect("pending debounce");
+    assert!(mid_wait > Duration::ZERO && mid_wait <= MESH_LINT_DEBOUNCE);
+
+    assert_eq!(
+        session.debounced_lint_wait(since + MESH_LINT_DEBOUNCE),
+        Some(Duration::ZERO)
+    );
+
+    session.lint_dirty_since = None;
+    assert_eq!(session.debounced_lint_wait(since), Some(Duration::ZERO));
+}
+
+#[test]
+fn async_lightmap_preview_and_bake_to_colormap_complete_off_ui_thread() {
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+
+    let mut app =
+        BallisticApp::new_with_options(None, None, None, Some(BallisticTheme::Dark), None);
+    let spec = NewMeshSpec {
+        mesh_id: FourCC(*b"alm1"),
+        name: "Async Lightmap".to_owned(),
+        pixel_width: 252,
+        pixel_height: 252,
+    };
+    let bundle = create_new_mesh_in_project(app.project_mut(), &spec).expect("new mesh");
+    app.open_tab(&ctx, bundle.mesh_key);
+    let _ = run_virtual_frame(&ctx, &mut app, 0.0);
+
+    if let Some(session) = app.mesh_session_mut(bundle.mesh_key) {
+        let cw = usize::from(session.editable.mesh.cell_width);
+        let ch = usize::from(session.editable.mesh.cell_height);
+        for r in 4..ch.saturating_sub(4) {
+            for c in (cw / 2).saturating_sub(2)..(cw / 2 + 2).min(cw) {
+                if let Some(cell) = session.editable.mesh.cells.get_mut(r * cw + c) {
+                    cell.physical_height = 6 * 512;
+                }
+            }
+        }
+        session.lightmap_options.bake_to_colormap_blend = 0.8;
+    }
+
+    app.start_preview_baked_lightmap_async(&ctx, bundle.mesh_key)
+        .expect("spawn async preview");
+    assert!(app.is_lightmap_bake_running());
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let mut t = 0.1;
+    while app.is_lightmap_bake_running() {
+        assert!(Instant::now() < deadline, "async preview timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let _ = run_virtual_frame(&ctx, &mut app, t);
+        t += 0.05;
+    }
+    let session = app.mesh_session(bundle.mesh_key).expect("session");
+    assert!(session.lightmap_preview_active);
+    assert!(session.last_baked_lightmap.is_some());
+
+    let before_txst = app
+        .project
+        .get_tag(bundle.txst_key)
+        .expect("txst")
+        .data
+        .clone();
+    app.start_bake_lightmap_to_colormap_async(&ctx, bundle.mesh_key)
+        .expect("spawn async bake to colormap");
+    assert!(app.is_lightmap_bake_running());
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while app.is_lightmap_bake_running() {
+        assert!(Instant::now() < deadline, "async colormap bake timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let _ = run_virtual_frame(&ctx, &mut app, t);
+        t += 0.05;
+    }
+    let session = app.mesh_session(bundle.mesh_key).expect("session");
+    assert!(!session.lightmap_preview_active);
+    assert!(
+        session.colormap_canvas.is_some(),
+        "canvas must be returned to session after background encode"
+    );
+    assert!(session.undo.can_undo());
+    let after_txst = app
+        .project
+        .get_tag(bundle.txst_key)
+        .expect("txst")
+        .data
+        .clone();
+    assert_ne!(before_txst, after_txst);
+}

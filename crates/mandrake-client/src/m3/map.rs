@@ -25,7 +25,7 @@ use super::skmd::{BoneEffectTag, CachedSkmd, PlacedModel, load_skmd_gpu, transfo
 pub(super) const MARKER_TYPE_SCENERY: i16 = 1;
 pub(super) const MARKER_TYPE_UNIT: i16 = 3;
 pub(super) const MARKER_FLAG_INVISIBLE: u32 = 0x0001;
-pub(super) struct M3Map {
+pub(crate) struct M3Map {
     pub(super) archive: TagArchive,
     pub(super) mesh: M3MeshTag,
     pub(super) mesh_name: String,
@@ -276,9 +276,13 @@ pub(super) fn load_m3_map_with_options(
 }
 
 pub(super) fn start_camera(map: &M3Map, args: &Args) -> Camera {
+    start_camera_for(map, args, 2, 0)
+}
+
+pub(super) fn start_camera_for(map: &M3Map, args: &Args, mode: i16, local_team: i16) -> Camera {
     let teams = crate::start_camera::StartTeams {
-        mode: 2,
-        local_team: 0,
+        mode,
+        local_team,
         players: Vec::new(),
     };
     let limits = observer_limits(&map.mesh);

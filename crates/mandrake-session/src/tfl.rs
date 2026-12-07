@@ -417,6 +417,9 @@ pub fn epilogue_level(archive: &TagArchive, level: FourCC) -> Option<Level> {
 pub struct TflGame {
     pub game_dir: PathBuf,
     pub archive: Arc<TagArchive>,
+    base_archive: Option<Arc<TagArchive>>,
+    pub external_plugins: Vec<mandrake_tag::tag_files::TflExternalPlugin>,
+    pub active_plugin: Option<mandrake_tag::tag_files::TflExternalPlugin>,
     pub prefs: TflPrefs,
     pub our_films: Option<PathBuf>,
     pub(crate) carry: Option<Box<dyn LevelCarry>>,
@@ -464,9 +467,13 @@ impl TflGame {
         prefs: TflPrefs,
         our_films: Option<PathBuf>,
     ) -> Self {
+        let external_plugins = mandrake_tag::tag_files::tfl_external_plugins(game_dir);
         Self {
             game_dir: game_dir.to_path_buf(),
             archive,
+            base_archive: None,
+            external_plugins,
+            active_plugin: None,
             prefs,
             our_films,
             carry: None,
@@ -474,6 +481,48 @@ impl TflGame {
             level: None,
             epilogue: None,
         }
+    }
+
+    pub fn active_plugin_path(&self) -> Option<&Path> {
+        self.active_plugin.as_ref().map(|p| p.path.as_path())
+    }
+
+    pub fn switch_plugin(&mut self, checksum: u32, private_checksum: u32) -> Result<bool, String> {
+        if checksum == private_checksum || checksum == mandrake_net::tfl::NO_PLUGIN {
+            if self.active_plugin.take().is_some() {
+                if let Some(base) = self.base_archive.take() {
+                    self.archive = base;
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let Some(plugin) = self
+            .external_plugins
+            .iter()
+            .find(|p| p.checksum == checksum)
+            .cloned()
+        else {
+            return Err(format!(
+                "unknown TFL external plugin checksum {checksum:08x}"
+            ));
+        };
+        if self
+            .active_plugin
+            .as_ref()
+            .is_some_and(|p| p.checksum == checksum)
+        {
+            return Ok(false);
+        }
+        let archive =
+            mandrake_tag::tag_files::open_tfl_tags_with_plugin(&self.game_dir, Some(&plugin.path))
+                .map_err(|e| format!("TFL plugin {}: {e}", plugin.name))?;
+        if self.base_archive.is_none() {
+            self.base_archive = Some(Arc::clone(&self.archive));
+        }
+        self.archive = Arc::new(archive);
+        self.active_plugin = Some(plugin);
+        Ok(true)
     }
 
     pub(crate) fn set_carry(&mut self, carry: Option<Box<dyn LevelCarry>>) {

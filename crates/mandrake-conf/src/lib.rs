@@ -1,5 +1,6 @@
 pub mod controls;
 pub mod controls_tfl;
+pub mod plugins;
 pub mod preferences;
 pub mod toml_patch;
 
@@ -16,6 +17,10 @@ pub use controls::{
     KEY_NAMES, LEFT_HANDED_CAMERA_BINDINGS, LayoutPreset, Modifiers, MouseWheel, MythKey, PRESETS,
     RIGHT_HANDED_CAMERA_BINDINGS, RightClick, TFL_PRESETS, format_binding_list, line_of,
     read_controls_profile, read_controls_set, write_controls_profile, write_controls_set,
+};
+pub use plugins::{
+    AddonChoice, DEFAULT_PROFILE_NAME, EnhancementMode, M3PluginProfile, Myth2PluginProfile,
+    PLUGINS_CONFIG_FILENAME, PluginGame, PluginProfilesConfig, TflPluginProfile,
 };
 pub use preferences::{
     CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref, MenuArtPref,

@@ -5,8 +5,9 @@ use crate::client::{Barrier, Client, command_message, drop_player_message_for};
 use crate::game_description::{GameDescription, NewGameError};
 use crate::game_kind::GameKind;
 use crate::lobby::{
-    ChatTo, InvalidGame, Lobby, chat, chat_message, check_as, code, configuration_request,
-    list_players, pass_on_chat, team_button_value, team_kick, team_lock, team_request,
+    ChatTo, InvalidGame, Lobby, chat, chat_message, check_as_with_checksum, code,
+    configuration_request, list_players, pass_on_chat, team_button_value, team_kick, team_lock,
+    team_request,
 };
 use crate::netsave::SavedGame;
 use crate::ours::{CLIENT_MARK, Ours, SERVER_MARK};
@@ -88,6 +89,8 @@ pub struct Joiner {
     game_players: Vec<i32>,
     midgame: Option<Vec<u8>>,
     pub(super) saved: Option<SavedGame>,
+    use_greeting: bool,
+    expected_foundation_checksum: Option<u32>,
 }
 
 impl Joiner {
@@ -95,15 +98,33 @@ impl Joiner {
         Joiner::new_as(GameKind::Myth2, request, udp_port, now_ms)
     }
 
-    pub fn new_as(kind: GameKind, mut request: JoinRequest, udp_port: u16, now_ms: u64) -> Joiner {
+    pub fn new_as(kind: GameKind, request: JoinRequest, udp_port: u16, now_ms: u64) -> Joiner {
+        Joiner::new_with_greeting(kind, request, udp_port, now_ms, true)
+    }
+
+    pub fn new_with_greeting(
+        kind: GameKind,
+        mut request: JoinRequest,
+        udp_port: u16,
+        now_ms: u64,
+        use_greeting: bool,
+    ) -> Joiner {
         if kind == GameKind::Tfl && request.player.field_22 == [0; 6] {
             request.player.field_22 = CLIENT_MARK;
         }
         let (topology, message) =
             Topology::new_waiting(request, now_ms, kind.join_answer_timeout_ms());
+        let (splitter, out) = if use_greeting {
+            (
+                Splitter::with_greeting(),
+                encode_greeting(udp_port).to_vec(),
+            )
+        } else {
+            (Splitter::without_greeting(), Vec::new())
+        };
         let mut j = Joiner {
-            splitter: Splitter::with_greeting(),
-            out: encode_greeting(udp_port).to_vec(),
+            splitter,
+            out,
             topology,
             lobby: Lobby::default(),
             client: Client::default(),
@@ -118,9 +139,23 @@ impl Joiner {
             game_players: Vec::new(),
             midgame: None,
             saved: None,
+            use_greeting,
+            expected_foundation_checksum: None,
         };
         j.send(&message);
         j
+    }
+
+    pub fn use_greeting(&self) -> bool {
+        self.use_greeting
+    }
+
+    pub fn set_expected_foundation_checksum(&mut self, checksum: Option<u32>) {
+        self.expected_foundation_checksum = checksum;
+    }
+
+    pub fn expected_foundation_checksum(&self) -> Option<u32> {
+        self.expected_foundation_checksum
     }
 
     pub fn kind(&self) -> GameKind {
@@ -132,7 +167,9 @@ impl Joiner {
     }
 
     pub fn description_check(&self) -> Option<Result<(), InvalidGame>> {
-        self.lobby.description().map(|d| check_as(self.kind, d))
+        self.lobby
+            .description()
+            .map(|d| check_as_with_checksum(self.kind, d, self.expected_foundation_checksum))
     }
 
     pub fn game_players(&self) -> &[i32] {
@@ -230,12 +267,14 @@ impl Joiner {
             {
                 self.midgame = None;
                 self.deferred_drops.clear();
-                if self.kind != GameKind::Tfl {
+                if self.kind == GameKind::Myth2 {
                     self.topology.sort_for_game();
                 }
             }
-            if self.kind == GameKind::Tfl {
-                self.tfl_in(&message, &mut stamped[before..]);
+            match self.kind {
+                GameKind::Tfl => self.tfl_in(&message, &mut stamped[before..]),
+                GameKind::Myth3 => self.m3_in(&message, &mut stamped[before..]),
+                GameKind::Myth2 => {}
             }
             self.team_request_in(&message, &mut out);
             if let Body::Ping { latencies, .. } = &message.body
@@ -275,11 +314,28 @@ impl Joiner {
         }
     }
 
+    fn m3_in(&mut self, message: &Message, stamped: &mut [Command]) {
+        if let Body::Configuration {
+            flags: 0,
+            code: code::START,
+            ..
+        } = message.body
+            && let Some(d) = self.lobby.description()
+        {
+            let records: Vec<PlayerData> =
+                self.topology.players().map(crate::lobby::record).collect();
+            self.game_players = crate::m3::player_order(d, &records);
+        }
+        for c in stamped {
+            c.player = crate::m3::player_index(&self.game_players, c.player);
+        }
+    }
+
     fn midgame_in(&mut self, message: &Message, events: &mut Vec<Event>) -> bool {
         let Body::BeginGameMidgame(raw) = &message.body else {
             return false;
         };
-        if self.kind == GameKind::Tfl {
+        if matches!(self.kind, GameKind::Tfl | GameKind::Myth3) {
             return false;
         }
         let Some((count, records)) = raw.split_first_chunk::<2>() else {
@@ -299,7 +355,7 @@ impl Joiner {
         let Body::SavedGameHeader(raw) = &message.body else {
             return false;
         };
-        if self.kind == GameKind::Tfl {
+        if matches!(self.kind, GameKind::Tfl | GameKind::Myth3) {
             return false;
         }
         if self.server {
@@ -703,7 +759,7 @@ impl Joiner {
         let Some(id) = self.local_id() else {
             return false;
         };
-        if self.kind == GameKind::Tfl && !self.kind.commands().has(kind) {
+        if matches!(self.kind, GameKind::Tfl | GameKind::Myth3) && !self.kind.commands().has(kind) {
             return false;
         }
         self.send(&command_message(id, kind, payload));
@@ -739,6 +795,10 @@ impl Joiner {
 
     pub fn tfl_new_game(&self) -> Option<Result<mandrake_rec::tfl::TflNewGame, NewGameError>> {
         self.lobby.tfl_new_game(&self.players(), self.local_id()?)
+    }
+
+    pub fn m3_new_game(&self) -> Option<Result<mandrake_rec::m3::M3RecordingHeader, NewGameError>> {
+        self.lobby.m3_new_game(&self.players(), self.local_id()?)
     }
 
     pub fn new_map(&mut self) {

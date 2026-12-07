@@ -36,11 +36,12 @@ pub(crate) fn load_observer_physics_constants(archive: &TagArchive) -> ObserverP
 pub(crate) fn load_observer_physics_constants_with_addons(
     archive_path: &Path,
     explicit_addons: &[String],
+    choice: &mandrake_conf::AddonChoice,
     archive: &TagArchive,
 ) -> ObserverPhysicsConstants {
     let obpc = FourCC::new(*b"obpc");
     if let Some((addon_name, data)) =
-        crate::map_load::find_addon_tag(archive_path, explicit_addons, obpc, obpc)
+        crate::map_load::find_addon_tag(archive_path, explicit_addons, choice, obpc, obpc)
     {
         match ObserverPhysicsConstants::from_tag_bytes(&data) {
             Some(constants) => {
@@ -417,7 +418,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                &base_archive,
+            ),
             base_constants,
             "without a camera add-on, uses the base archive obpc tag"
         );
@@ -443,9 +449,24 @@ mod tests {
         );
 
         assert_eq!(
-            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                &base_archive,
+            ),
             modern,
             "type-6 Modern Camera Addon overrides the base archive obpc tag"
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                &base_archive,
+            ),
+            base_constants,
+            "stock camera choice ignores installed camera add-on"
         );
 
         let explicit_unrelated =
@@ -454,6 +475,7 @@ mod tests {
             load_observer_physics_constants_with_addons(
                 &base_archive_path,
                 &explicit_unrelated,
+                &mandrake_conf::AddonChoice::Auto,
                 &base_archive,
             ),
             modern,
@@ -474,9 +496,24 @@ mod tests {
         );
 
         assert_eq!(
-            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                &base_archive,
+            ),
             turbo,
             "higher-version type-6 camera add-on wins by default"
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Named("Modern Camera Addon".to_owned()),
+                &base_archive,
+            ),
+            modern,
+            "named camera add-on selects exact pack over higher-version add-on"
         );
 
         let explicit_modern =
@@ -485,6 +522,7 @@ mod tests {
             load_observer_physics_constants_with_addons(
                 &base_archive_path,
                 &explicit_modern,
+                &mandrake_conf::AddonChoice::Auto,
                 &base_archive,
             ),
             modern,
@@ -501,7 +539,12 @@ mod tests {
             &[0u8; 16],
         );
         assert_eq!(
-            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                &base_archive,
+            ),
             base_constants,
             "truncated obpc tag in highest-precedence add-on falls back to base archive"
         );
@@ -530,7 +573,12 @@ mod tests {
             TagArchive::open(mandrake_common::game_vfs(), &archive_path.to_string_lossy()).unwrap();
 
         assert_eq!(
-            load_observer_physics_constants_with_addons(&archive_path, &[], &archive),
+            load_observer_physics_constants_with_addons(
+                &archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                &archive,
+            ),
             ObserverPhysicsConstants::SHIPPED_TAG
         );
 

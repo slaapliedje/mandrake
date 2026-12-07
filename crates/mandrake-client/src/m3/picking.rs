@@ -264,10 +264,11 @@ pub(super) fn project_monster_screen_bounds(
     })
 }
 
-pub(super) fn monster_is_hidden_submerged_enemy(m: &M3MonsterSnapshot) -> bool {
-    m.submerged && m.team_index != 0
+pub(super) fn monster_is_hidden_submerged_enemy(m: &M3MonsterSnapshot, local_team: i16) -> bool {
+    local_team >= 0 && m.submerged && m.team_index != local_team
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pick_monster_at_screen<'a>(
     monsters: &'a [M3MonsterSnapshot],
     mesh: &mandrake_tag::mesh::MeshTag,
@@ -276,6 +277,7 @@ pub(super) fn pick_monster_at_screen<'a>(
     cursor: (f32, f32),
     slop_px: f32,
     bounds: &M3PickBoundsCache,
+    local_team: i16,
 ) -> Option<&'a M3MonsterSnapshot> {
     let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
     let vp = camera.view_proj_matrix(aspect);
@@ -288,7 +290,7 @@ pub(super) fn pick_monster_at_screen<'a>(
     let mut best_near: Option<(f32, f32, &M3MonsterSnapshot)> = None;
 
     for m in monsters {
-        if !m.active || m.is_ambient || monster_is_hidden_submerged_enemy(m) {
+        if !m.active || m.is_ambient || monster_is_hidden_submerged_enemy(m, local_team) {
             continue;
         }
         let Some(proj) =
@@ -337,7 +339,11 @@ pub(super) fn select_monsters_in_box(
     viewport: (u32, u32),
     rect: [f32; 4],
     bounds: &M3PickBoundsCache,
+    local_team: i16,
 ) -> Vec<i16> {
+    if local_team < 0 {
+        return Vec::new();
+    }
     let min_x = rect[0].min(rect[2]);
     let max_x = rect[0].max(rect[2]);
     let min_y = rect[1].min(rect[3]);
@@ -346,7 +352,7 @@ pub(super) fn select_monsters_in_box(
     let vp = camera.view_proj_matrix(aspect);
     monsters
         .iter()
-        .filter(|m| m.active && m.controllable && !m.is_ambient && m.team_index == 0)
+        .filter(|m| m.active && m.controllable && !m.is_ambient && m.team_index == local_team)
         .filter_map(|m| {
             let proj =
                 project_monster_screen_bounds(m, mesh, &vp, viewport, bounds.get(m.skmd_tag))?;
@@ -365,7 +371,11 @@ pub(super) fn select_same_type_on_screen(
     camera: &Camera,
     viewport: (u32, u32),
     unit_tag: FourCC,
+    local_team: i16,
 ) -> Vec<i16> {
+    if local_team < 0 {
+        return Vec::new();
+    }
     let vw = viewport.0 as f32;
     let vh = viewport.1 as f32;
     monsters
@@ -374,7 +384,7 @@ pub(super) fn select_same_type_on_screen(
             m.active
                 && m.controllable
                 && !m.is_ambient
-                && m.team_index == 0
+                && m.team_index == local_team
                 && m.unit_tag == unit_tag
         })
         .filter_map(|m| {
@@ -688,6 +698,7 @@ pub(super) struct M3SelectionWorld<'a> {
     pub(super) sim: Option<&'a M3Sim>,
     pub(super) pick_bounds: &'a M3PickBoundsCache,
     pub(super) selected: Vec<u32>,
+    pub(super) local_team: i16,
 }
 
 impl SelectionWorld for M3SelectionWorld<'_> {
@@ -701,9 +712,11 @@ impl SelectionWorld for M3SelectionWorld<'_> {
             pos,
             8.0,
             self.pick_bounds,
+            self.local_team,
         ) {
             let id = u32::from(m.monster_id.max(0) as u16);
-            let pick = if m.controllable && m.team_index == 0 {
+            let pick = if m.controllable && self.local_team >= 0 && m.team_index == self.local_team
+            {
                 MonsterPick::own(id, self.selected.contains(&id))
             } else {
                 MonsterPick::enemy(id)
@@ -726,6 +739,7 @@ impl SelectionWorld for M3SelectionWorld<'_> {
                 rect.bottom as f32,
             ],
             self.pick_bounds,
+            self.local_team,
         )
         .into_iter()
         .filter_map(|id| (id >= 0).then_some(id as u32))
@@ -770,6 +784,7 @@ impl SelectionWorld for M3SelectionWorld<'_> {
             self.camera,
             self.viewport,
             unit_tag,
+            self.local_team,
         )
         .into_iter()
         .filter_map(|id| (id >= 0).then_some(id as u32))
@@ -778,10 +793,11 @@ impl SelectionWorld for M3SelectionWorld<'_> {
 
     fn monster_visible(&mut self, id: u32) -> bool {
         let target_id = id as i16;
-        self.snap
-            .monsters
-            .iter()
-            .any(|m| m.active && !monster_is_hidden_submerged_enemy(m) && m.monster_id == target_id)
+        self.snap.monsters.iter().any(|m| {
+            m.active
+                && !monster_is_hidden_submerged_enemy(m, self.local_team)
+                && m.monster_id == target_id
+        })
     }
 
     fn special_against_friendlies(&mut self, selection: &[u32]) -> Vec<u32> {
@@ -796,10 +812,16 @@ impl SelectionWorld for M3SelectionWorld<'_> {
     }
 
     fn all_controlled(&mut self, selection: &[u32]) -> bool {
+        if self.local_team < 0 {
+            return false;
+        }
         selection.iter().all(|&id| {
             let target_id = id as i16;
             self.snap.monsters.iter().any(|m| {
-                m.active && m.controllable && m.team_index == 0 && m.monster_id == target_id
+                m.active
+                    && m.controllable
+                    && m.team_index == self.local_team
+                    && m.monster_id == target_id
             })
         })
     }
@@ -849,6 +871,7 @@ mod tests {
             (sx, sy),
             8.0,
             &bounds,
+            0,
         )
         .expect("picks center monster");
         assert_eq!(picked.monster_id, 1);
@@ -860,6 +883,7 @@ mod tests {
             viewport,
             [0.0, 0.0, 1280.0, 720.0],
             &bounds,
+            0,
         );
         assert_eq!(boxed, vec![1, 2]);
 
@@ -869,6 +893,7 @@ mod tests {
             &camera,
             viewport,
             FourCC::new(*b"warr"),
+            0,
         );
         assert_eq!(same_type, vec![1, 2]);
     }
@@ -1006,6 +1031,7 @@ mod tests {
                     (sx, sy),
                     0.0,
                     &bounds,
+                    0,
                 );
                 assert_eq!(
                     hit.map(|m| m.monster_id),
@@ -1029,7 +1055,8 @@ mod tests {
                         viewport,
                         (mx, my),
                         8.0,
-                        &bounds
+                        &bounds,
+                        0,
                     )
                     .is_none(),
                     "expected miss at ({mx:.1}, {my:.1}) outside bounds on {vw}x{vh}"
@@ -1043,7 +1070,7 @@ mod tests {
                 proj.min_y + 25.0,
             ];
             assert_eq!(
-                select_monsters_in_box(&monsters, mesh, &camera, viewport, head_box, &bounds),
+                select_monsters_in_box(&monsters, mesh, &camera, viewport, head_box, &bounds, 0),
                 vec![7]
             );
             let miss_box = [
@@ -1053,7 +1080,7 @@ mod tests {
                 proj.max_y,
             ];
             assert!(
-                select_monsters_in_box(&monsters, mesh, &camera, viewport, miss_box, &bounds)
+                select_monsters_in_box(&monsters, mesh, &camera, viewport, miss_box, &bounds, 0)
                     .is_empty()
             );
         }
@@ -1079,7 +1106,7 @@ mod tests {
             &[near.clone(), far.clone()][..],
         ] {
             let picked =
-                pick_monster_at_screen(order, mesh, &camera, viewport, (sx, sy), 8.0, &bounds)
+                pick_monster_at_screen(order, mesh, &camera, viewport, (sx, sy), 8.0, &bounds, 0)
                     .expect("picks overlapping unit");
             assert_eq!(picked.monster_id, 10);
         }
@@ -1097,6 +1124,7 @@ mod tests {
             (head_x, head_y),
             8.0,
             &bounds,
+            0,
         )
         .expect("direct hit on tall far head");
         assert_eq!(picked_head.monster_id, 20);
@@ -1152,6 +1180,7 @@ mod tests {
                 sub_enemy_px,
                 6.0,
                 &bounds,
+                0,
             )
             .is_none(),
             "submerged enemy must not be pickable"
@@ -1167,6 +1196,7 @@ mod tests {
                 surf_enemy_px,
                 6.0,
                 &bounds,
+                0,
             )
             .map(|m| m.monster_id),
             Some(2),
@@ -1183,6 +1213,7 @@ mod tests {
                 sub_ally_px,
                 6.0,
                 &bounds,
+                0,
             )
             .map(|m| m.monster_id),
             Some(3),
@@ -1197,10 +1228,172 @@ mod tests {
             sim: None,
             pick_bounds: &bounds,
             selected: Vec::new(),
+            local_team: 0,
         };
         assert!(!world.monster_visible(1));
         assert!(world.monster_visible(2));
         assert!(world.monster_visible(3));
+    }
+
+    #[test]
+    fn non_zero_local_team_selects_own_units_and_treats_team_zero_as_enemy() {
+        let map = test_map();
+        let camera = Camera::new([0.0, 0.0, 0.0], 18.0, 0.0, 0.7);
+        let viewport = (1280, 720);
+        let own_a = world_to_m3_fixed(&map.mesh.mesh, [0.0, 0.0, 0.0]);
+        let own_b = world_to_m3_fixed(&map.mesh.mesh, [2.0, 0.0, 0.0]);
+        let team0 = world_to_m3_fixed(&map.mesh.mesh, [-2.0, 0.0, 0.0]);
+        let sub_own = world_to_m3_fixed(&map.mesh.mesh, [4.0, 0.0, 0.0]);
+        let sub_enemy = world_to_m3_fixed(&map.mesh.mesh, [-4.0, 0.0, 0.0]);
+
+        let mut own_submerged = make_monster(4, sub_own.0, sub_own.1, 3, true, *b"wigh");
+        own_submerged.submerged = true;
+        let mut team0_submerged = make_monster(5, sub_enemy.0, sub_enemy.1, 0, false, *b"wigh");
+        team0_submerged.submerged = true;
+
+        let snap = test_snapshot(vec![
+            make_monster(1, own_a.0, own_a.1, 3, true, *b"warr"),
+            make_monster(2, own_b.0, own_b.1, 3, true, *b"warr"),
+            make_monster(3, team0.0, team0.1, 0, true, *b"warr"),
+            own_submerged,
+            team0_submerged,
+        ]);
+
+        let bounds = M3PickBoundsCache::default();
+        let boxed = select_monsters_in_box(
+            &snap.monsters,
+            &map.mesh.mesh,
+            &camera,
+            viewport,
+            [0.0, 0.0, 1280.0, 720.0],
+            &bounds,
+            3,
+        );
+        assert_eq!(boxed, vec![1, 2, 4]);
+
+        let same_type = select_same_type_on_screen(
+            &snap.monsters,
+            &map.mesh.mesh,
+            &camera,
+            viewport,
+            FourCC::new(*b"warr"),
+            3,
+        );
+        assert_eq!(same_type, vec![1, 2]);
+
+        let mut world = M3SelectionWorld {
+            mesh: &map.mesh.mesh,
+            camera: &camera,
+            viewport,
+            snap: &snap,
+            sim: None,
+            pick_bounds: &bounds,
+            selected: Vec::new(),
+            local_team: 3,
+        };
+        let (own_sx, own_sy, _) =
+            project_world_to_screen(&camera, viewport, [0.0, 0.5, 0.0]).expect("own unit projects");
+        let (t0_sx, t0_sy, _) = project_world_to_screen(&camera, viewport, [-2.0, 0.5, 0.0])
+            .expect("team 0 unit projects");
+
+        assert_eq!(
+            world.press_target((own_sx.round() as i16, own_sy.round() as i16)),
+            PressTarget::Unit(MonsterPick::own(1, false))
+        );
+        assert_eq!(
+            world.press_target((t0_sx.round() as i16, t0_sy.round() as i16)),
+            PressTarget::Unit(MonsterPick::enemy(3))
+        );
+        assert_eq!(
+            world.band_units(PixelRect {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720,
+            }),
+            vec![1, 2, 4]
+        );
+        assert_eq!(world.same_type_flood(1), vec![1, 2]);
+        assert!(world.all_controlled(&[1, 2]));
+        assert!(!world.all_controlled(&[3]));
+        assert!(world.monster_visible(4));
+        assert!(!world.monster_visible(5));
+    }
+
+    #[test]
+    fn observer_mode_cannot_own_or_box_select_and_sees_submerged_units() {
+        let map = test_map();
+        let camera = Camera::new([0.0, 0.0, 0.0], 18.0, 0.0, 0.7);
+        let viewport = (1280, 720);
+        let p0 = world_to_m3_fixed(&map.mesh.mesh, [0.0, 0.0, 0.0]);
+        let p1 = world_to_m3_fixed(&map.mesh.mesh, [2.0, 0.0, 0.0]);
+
+        let mut submerged = make_monster(2, p1.0, p1.1, 2, false, *b"wigh");
+        submerged.submerged = true;
+        let snap = test_snapshot(vec![
+            make_monster(1, p0.0, p0.1, 0, true, *b"warr"),
+            submerged,
+        ]);
+
+        let bounds = M3PickBoundsCache::default();
+        assert!(
+            select_monsters_in_box(
+                &snap.monsters,
+                &map.mesh.mesh,
+                &camera,
+                viewport,
+                [0.0, 0.0, 1280.0, 720.0],
+                &bounds,
+                -1,
+            )
+            .is_empty()
+        );
+        assert!(
+            select_same_type_on_screen(
+                &snap.monsters,
+                &map.mesh.mesh,
+                &camera,
+                viewport,
+                FourCC::new(*b"warr"),
+                -1,
+            )
+            .is_empty()
+        );
+
+        let mut world = M3SelectionWorld {
+            mesh: &map.mesh.mesh,
+            camera: &camera,
+            viewport,
+            snap: &snap,
+            sim: None,
+            pick_bounds: &bounds,
+            selected: Vec::new(),
+            local_team: -1,
+        };
+        let (sx, sy, _) =
+            project_world_to_screen(&camera, viewport, [0.0, 0.5, 0.0]).expect("unit projects");
+        assert_eq!(
+            world.press_target((sx.round() as i16, sy.round() as i16)),
+            PressTarget::Unit(MonsterPick::enemy(1))
+        );
+        assert!(!world.all_controlled(&[1]));
+        assert!(world.monster_visible(2));
+        let (sub_sx, sub_sy, _) = project_world_to_screen(&camera, viewport, [2.0, 0.5, 0.0])
+            .expect("submerged projects");
+        assert_eq!(
+            pick_monster_at_screen(
+                &snap.monsters,
+                &map.mesh.mesh,
+                &camera,
+                viewport,
+                (sub_sx, sub_sy),
+                8.0,
+                &bounds,
+                -1,
+            )
+            .map(|m| m.monster_id),
+            Some(2)
+        );
     }
 
     #[test]

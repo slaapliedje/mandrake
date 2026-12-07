@@ -1,6 +1,7 @@
 mod game_scene;
 mod headless;
 mod input;
+mod replay_theater;
 mod scene;
 mod shell;
 

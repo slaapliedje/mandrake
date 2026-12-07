@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use mandrake_session::UiKey;
-use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, text_flags};
+use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, TextLocale, text_flags};
 use mandrake_tag::{DialogItem, Rect};
 
 use super::list::{fill_rect, frame_rect, inset};
@@ -46,6 +46,8 @@ pub struct Edit {
     family: Option<Arc<FontFamily>>,
     wants_focus: bool,
     flags: u32,
+    multiline: bool,
+    max_length: usize,
     placeholder: Option<Vec<u8>>,
 }
 
@@ -67,6 +69,8 @@ impl Edit {
             family: res.font(0).cloned(),
             wants_focus: false,
             flags: edit_flags::FOCUS_RING,
+            multiline: false,
+            max_length: MAX_LENGTH,
             placeholder: None,
         }
     }
@@ -89,6 +93,22 @@ impl Edit {
             self.flags &= !flag;
         }
         item.dirty = true;
+    }
+
+    pub fn set_multiline(&mut self, item: &mut ItemState, multiline: bool) {
+        if self.multiline != multiline {
+            self.multiline = multiline;
+            item.dirty = true;
+        }
+    }
+
+    pub fn set_max_length(&mut self, max: usize) {
+        self.max_length = max.min(MAX_LENGTH);
+        if self.text.len() > self.max_length {
+            self.text.truncate(self.max_length);
+            self.start = self.start.min(self.text.len());
+            self.end = self.end.min(self.text.len());
+        }
     }
 
     fn follow(&mut self, at: usize) {
@@ -123,21 +143,35 @@ impl Edit {
     }
 
     pub fn set_text(&mut self, item: &mut ItemState, text: &[u8]) {
-        self.text = text[..text.len().min(MAX_LENGTH)].to_vec();
+        self.text = text[..text.len().min(self.max_length)].to_vec();
         self.start = 0;
         self.end = 0;
         self.scroll = 0;
         item.dirty = true;
     }
 
+    pub fn set_font(&mut self, item: &mut ItemState, family: Option<Arc<FontFamily>>) {
+        if family.is_some() {
+            self.family = family;
+            item.dirty = true;
+        }
+    }
+
+    pub fn set_color(&mut self, item: &mut ItemState, color: RgbColor) {
+        if self.color != color {
+            self.color = color;
+            item.dirty = true;
+        }
+    }
+
     pub const fn prepare(item: &mut ItemState) {
         item.flags |= item_flags::WANTS_IDLE;
     }
 
-    fn width(&self, text: &[u8], res: &Resources) -> i32 {
-        self.family.as_ref().map_or(0, |f| {
-            font::string_width(f, font::STYLE_PLAIN, text, res.locale())
-        })
+    fn width(&self, style: i16, text: &[u8], res: &Resources) -> i32 {
+        self.family
+            .as_ref()
+            .map_or(0, |f| font::string_width(f, style, text, res.locale()))
     }
 
     pub fn select_range(&mut self, item: &mut ItemState, from: usize, to: usize) {
@@ -277,12 +311,12 @@ impl ControlProc for Edit {
             return false;
         }
         let selected = self.end - self.start;
-        if self.text.len() + 1 - selected > MAX_LENGTH {
+        if self.text.len() + 1 - selected > self.max_length {
             return false;
         }
         let byte = ch as u8;
-        let unlimited =
-            self.flags & (edit_flags::NO_WIDTH_LIMIT | edit_flags::NO_WIDTH_LIMIT_TOO) != 0;
+        let unlimited = self.multiline
+            || self.flags & (edit_flags::NO_WIDTH_LIMIT | edit_flags::NO_WIDTH_LIMIT_TOO) != 0;
         if self.family.is_some() && !unlimited {
             let grown = self.measure(&self.text) + self.measure(&[byte]);
             let cut = self.measure(&self.text[self.start..self.end]);
@@ -355,14 +389,69 @@ impl ControlProc for Edit {
             _ => (Cow::Borrowed(self.text.as_slice()), 0),
         };
         let text: &[u8] = &shown;
-        let draw = |bitmap: &mut Bitmap32, pen, text: &[u8], color, flags| {
+        if self.multiline {
+            let padded = inset(inner, 2, 2);
+            let wrap_flags = text_flags::WRAP | text_flags::SHADOW;
+            font::draw_string(
+                bitmap,
+                padded,
+                TextClip::SameAsRect,
+                family,
+                font::STYLE_PLAIN,
+                text,
+                self.color,
+                wrap_flags,
+                transparency,
+                locale,
+            );
+            if ctx.focused && self.start == self.end && self.caret_on {
+                let caret_pos = self.start.min(text.len());
+                let pitch = family.font(font::STYLE_PLAIN).line_pitch().max(1);
+                let line_h = family.font(font::STYLE_PLAIN).line_height().max(pitch);
+                let width = padded.width().max(1);
+                let mut at = 0;
+                let mut line_idx = 0;
+                let mut line_style = font::STYLE_PLAIN;
+                let caret_x;
+                loop {
+                    let rest = &text[at.min(text.len())..];
+                    let wrapped =
+                        font::wrap_string(family, line_style, rest, width, font::TEXT_WRAP, locale);
+                    let count = wrapped.count.min(rest.len());
+                    if caret_pos <= at + count || wrapped.end == font::LineEnd::End || count == 0 {
+                        let slice_end = caret_pos.min(at + count).max(at);
+                        caret_x = padded.left
+                            + font::string_width(family, line_style, &text[at..slice_end], locale);
+                        break;
+                    }
+                    at += count;
+                    if wrapped.end == font::LineEnd::Line && text.get(at) == Some(&b'\r') {
+                        at += 1;
+                    }
+                    line_style = wrapped.style;
+                    line_idx += 1;
+                }
+                let top = padded.top + line_idx * pitch;
+                let caret = Rect::new(
+                    top.max(padded.top),
+                    caret_x.min(padded.right - 1),
+                    (top + line_h).min(padded.bottom),
+                    (caret_x + 1).min(padded.right),
+                );
+                if caret.width() > 0 && caret.height() > 0 {
+                    fill_rect(bitmap, self.color, caret, 0);
+                }
+            }
+            return;
+        }
+        let draw = |bitmap: &mut Bitmap32, pen, style, text: &[u8], color, flags| {
             font::draw_string_at(
                 bitmap,
                 pen,
                 inner,
                 TextClip::None,
                 family,
-                font::STYLE_PLAIN,
+                style,
                 text,
                 color,
                 flags,
@@ -372,7 +461,15 @@ impl ControlProc for Edit {
         };
         let (start, end) = (self.start.min(text.len()), self.end.min(text.len()));
         let mut pen = (-self.scroll, 0);
-        pen = draw(bitmap, pen, &text[..start], self.color, TEXT_FLAGS);
+        let style_at_start = style_after(font::STYLE_PLAIN, &text[..start], locale);
+        pen = draw(
+            bitmap,
+            pen,
+            font::STYLE_PLAIN,
+            &text[..start],
+            self.color,
+            TEXT_FLAGS,
+        );
         if ctx.focused && start == end && self.caret_on {
             let x = inner.left + pen.0 + 1;
             let height = family.font(font::STYLE_PLAIN).line_height();
@@ -386,10 +483,10 @@ impl ControlProc for Edit {
             );
             fill_rect(bitmap, self.color, caret, 0);
         }
-        if start != end {
+        let style_at_end = if start != end {
             let x = inner.left + pen.0 + 1;
             let right = if end < text.len() {
-                (x + self.width(&text[start..end], ctx.res)).min(inner.right)
+                (x + self.width(style_at_start, &text[start..end], ctx.res)).min(inner.right)
             } else {
                 inner.right
             };
@@ -397,12 +494,28 @@ impl ControlProc for Edit {
             let bar = Rect::new(inner.top, x.max(inner.left), inner.top + height, right);
             fill_rect(bitmap, WHITE, bar, 0x4000);
             let flags = TEXT_FLAGS & !(text_flags::WRAP | text_flags::SHADOW);
-            pen = draw(bitmap, pen, &text[start..end], BLACK, flags);
-        }
+            pen = draw(bitmap, pen, style_at_start, &text[start..end], BLACK, flags);
+            style_after(style_at_start, &text[start..end], locale)
+        } else {
+            style_at_start
+        };
         if end < text.len() {
-            draw(bitmap, pen, &text[end..], self.color, TEXT_FLAGS);
+            draw(
+                bitmap,
+                pen,
+                style_at_end,
+                &text[end..],
+                self.color,
+                TEXT_FLAGS,
+            );
         }
     }
+}
+
+fn style_after(style: i16, text: &[u8], locale: &TextLocale) -> i16 {
+    let mut cursor = font::TextCursor::new(text, style);
+    while cursor.advance(locale) != font::CharClass::End {}
+    cursor.style
 }
 
 #[cfg(test)]
@@ -473,5 +586,136 @@ mod tests {
             }
         ));
         assert!(edit.scroll <= 1);
+    }
+
+    fn make_font_tag(glyphs: &[(u8, i16, i16, i16, i16, i16, u8)]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for &(c, adv, w, h, ox, oy, fill) in glyphs {
+            for v in [i16::from(c), adv, w, h, ox, oy, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            let n = (w * h) as usize;
+            data.extend(std::iter::repeat_n(fill, n));
+            if n & 1 == 1 {
+                data.push(0);
+            }
+        }
+        let mut header = vec![0u8; 64];
+        header[4..6].copy_from_slice(&8i16.to_be_bytes());
+        header[6..8].copy_from_slice(&2i16.to_be_bytes());
+        header[8..10].copy_from_slice(&0i16.to_be_bytes());
+        header[0x0c..0x10].copy_from_slice(&(glyphs.len() as i32).to_be_bytes());
+        header[0x10..0x14].copy_from_slice(&64u32.to_be_bytes());
+        header[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        header.extend_from_slice(&data);
+        header
+    }
+
+    #[test]
+    fn italic_style_carries_across_caret_and_selection_splits() {
+        let plain_bytes = make_font_tag(&[
+            (b'A', 6, 4, 6, 0, 6, 0x00),
+            (b'B', 6, 4, 6, 0, 6, 0x00),
+            (b'C', 6, 4, 6, 0, 6, 0x00),
+        ]);
+        let italic_bytes = make_font_tag(&[
+            (b'A', 9, 7, 6, 0, 6, 0x00),
+            (b'B', 9, 7, 6, 0, 6, 0x00),
+            (b'C', 9, 7, 6, 0, 6, 0x00),
+        ]);
+        let base = mandrake_tag::font::FontTag::from_bytes(&plain_bytes).expect("plain font");
+        let italic = mandrake_tag::font::FontTag::from_bytes(&italic_bytes).expect("italic font");
+        let family = Arc::new(FontFamily {
+            id: FourCC(*b"test"),
+            base,
+            styles: [Some(italic), None, None, None],
+        });
+
+        let mut res = Resources::from_source(|_, _| None);
+        let def = DialogItem {
+            kind: FourCC(*b"edit"),
+            field_04: 0,
+            id: 1,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 0, 20, 80),
+            name: b"|iABC".to_vec(),
+        };
+        let mut item = ItemState {
+            id: 1,
+            kind: FourCC(*b"edit"),
+            rect: def.rect,
+            flags: 0,
+            pressed: false,
+            dirty: false,
+        };
+        let mut edit = Edit::new(&def, &mut res);
+        edit.set_font(&mut item, Some(family));
+        edit.set_color(&mut item, WHITE);
+
+        let mut plain_edit = Edit::new(
+            &DialogItem {
+                name: b"ABC".to_vec(),
+                ..def.clone()
+            },
+            &mut res,
+        );
+        plain_edit.set_font(&mut item, edit.family.clone());
+        plain_edit.set_color(&mut item, WHITE);
+        plain_edit.select(3, 3);
+
+        let ctx = DrawContext {
+            res: &res,
+            now_tick: 0,
+            focused: false,
+        };
+
+        edit.select(5, 5);
+        let mut whole = Bitmap32::new(80, 20, 0xff00_0000);
+        edit.draw(&item, &ctx, &mut whole);
+
+        let mut plain_bmp = Bitmap32::new(80, 20, 0xff00_0000);
+        plain_edit.draw(&item, &ctx, &mut plain_bmp);
+        assert_ne!(whole.pixels, plain_bmp.pixels);
+
+        edit.select(2, 2);
+        let mut after_tag = Bitmap32::new(80, 20, 0xff00_0000);
+        edit.draw(&item, &ctx, &mut after_tag);
+        assert_eq!(after_tag.pixels, whole.pixels);
+
+        edit.select(3, 3);
+        let mut mid_word = Bitmap32::new(80, 20, 0xff00_0000);
+        edit.draw(&item, &ctx, &mut mid_word);
+        assert_eq!(mid_word.pixels, whole.pixels);
+
+        edit.select(3, 4);
+        let mut selected = Bitmap32::new(80, 20, 0xff00_0000);
+        edit.draw(&item, &ctx, &mut selected);
+        for y in 0..20 {
+            for x in 20..80 {
+                let idx = (y * 80 + x) as usize;
+                assert_eq!(
+                    selected.pixels[idx], whole.pixels[idx],
+                    "suffix pixel ({x},{y}) after selection must stay italic"
+                );
+            }
+        }
+
+        let locale = res.locale();
+        assert_eq!(
+            style_after(font::STYLE_PLAIN, b"|iA", locale),
+            font::STYLE_ITALIC
+        );
+        assert_eq!(
+            style_after(font::STYLE_PLAIN, b"|iA|pB", locale),
+            font::STYLE_PLAIN
+        );
+        assert_eq!(
+            style_after(font::STYLE_PLAIN, b"|bA", locale),
+            font::STYLE_BOLD
+        );
+        assert_eq!(
+            style_after(font::STYLE_ITALIC, b"BC", locale),
+            font::STYLE_ITALIC
+        );
     }
 }

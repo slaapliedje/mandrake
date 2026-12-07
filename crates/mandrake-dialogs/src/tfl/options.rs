@@ -41,8 +41,8 @@ const PLAYER_LIMIT_CAPTION: i16 = 29;
 pub const PLAYER_LIMIT: i16 = 30;
 const TRADING_CAPTION: i16 = 31;
 const VETERANS_CAPTION: i16 = 32;
-const PLUGINS: i16 = 33;
-const PLUGINS_CAPTION: i16 = 34;
+pub const PLUGINS: i16 = 33;
+pub const PLUGINS_CAPTION: i16 = 34;
 
 pub const OPTION_ITEMS: [(i16, u32); 4] = [
     (TEAMS, 0x2),
@@ -131,6 +131,8 @@ pub(super) struct Open {
     sent_password: Vec<u8>,
     details: Option<mandrake_session::FilmDetails>,
     single_player: bool,
+    shown_plugin: u32,
+    shown_maps: Vec<NetMap>,
 }
 
 impl Open {
@@ -152,23 +154,32 @@ impl Open {
         }
         set_edit_text(&mut dialog, PASSWORD, &options.password.0);
         dialog.set_background(res.art(INGO), 0);
-        for id in [
-            ADVANCED,
-            LIMITED_VISIBILITY,
-            RANDOM_ENDING,
-            PLUGINS,
-            PLUGINS_CAPTION,
-        ] {
+        for id in [ADVANCED, LIMITED_VISIBILITY, RANDOM_ENDING] {
             dialog.set_visible(id, false);
         }
+        let plugins = options.tfl_plugins();
+        let has_plugins = !plugins.is_empty();
+        dialog.set_visible(PLUGINS, has_plugins);
+        dialog.set_visible(PLUGINS_CAPTION, has_plugins);
         if let Some(list) = list_of(&mut dialog, MAPS) {
             list.set_flag(list_flags::FRAME, false);
         }
-        for id in [GAME_TYPES, DIFFICULTIES] {
+        for id in [GAME_TYPES, DIFFICULTIES, PLUGINS] {
             if let Some(list) = list_of(&mut dialog, id) {
                 list.set_flag(list_flags::KEEP_SELECTION, true);
                 list.set_flag(list_flags::FRAME, false);
             }
+        }
+        if has_plugins && let Some(list) = list_of(&mut dialog, PLUGINS) {
+            for (i, plugin) in plugins.iter().enumerate() {
+                list.add_row(&plugin.name, i as i32, true);
+            }
+            let chosen = plugins
+                .iter()
+                .position(|p| p.checksum == description.field_230)
+                .unwrap_or(0);
+            list.select(chosen);
+            list.show_selected();
         }
         let color = Some(res.dialog_color(2));
         for (id, color, flags) in [
@@ -207,6 +218,8 @@ impl Open {
             sent_password: options.password.0.clone(),
             details: None,
             single_player: false,
+            shown_plugin: description.field_230,
+            shown_maps: Vec::new(),
             description,
         };
         open.set_items(&mut dialog, options, res);
@@ -282,9 +295,10 @@ impl Open {
         self.single_player_enables(dialog, options, res);
     }
 
-    fn fill_maps(&self, dialog: &mut Dialog, options: &GameOptions) {
+    fn fill_maps(&mut self, dialog: &mut Dialog, options: &GameOptions) {
         let mesh = FourCC(self.description.parameters.mesh);
         let maps = self.maps(options);
+        self.shown_maps = maps.to_vec();
         if let Some(list) = list_of(dialog, MAPS) {
             list.clear();
             for (i, map) in maps.iter().enumerate() {
@@ -412,6 +426,12 @@ impl Open {
                 p.planning_time = arrow_value(dialog, PLANNING_TIME);
             }
         }
+        if let Some(row) = selected(dialog, PLUGINS)
+            && let Ok(index) = usize::try_from(row)
+            && let Some(plugin) = options.tfl_plugins().get(index)
+        {
+            d.field_230 = plugin.checksum;
+        }
         self.description = d;
     }
 
@@ -451,7 +471,26 @@ impl Open {
         let Some(dialog) = frame.stack.find_mut(NEPD) else {
             return;
         };
+        let refreshed = self.maps(options) != self.shown_maps.as_slice()
+            || options.description.field_230 != self.shown_plugin;
+        if refreshed {
+            self.shown_plugin = options.description.field_230;
+            self.description.field_230 = options.description.field_230;
+            if let Some(index) = options
+                .tfl_plugins()
+                .iter()
+                .position(|p| p.checksum == self.shown_plugin)
+                && let Some(list) = list_of(dialog, PLUGINS)
+            {
+                list.select(index);
+                list.show_selected();
+            }
+            self.fill_maps(dialog, options);
+            self.game_types(dialog, options, frame.res, None);
+            self.build(dialog, options);
+        }
         let mut done = None;
+        let mut switched_plugin = None;
         for item in hits {
             match item {
                 OK => {
@@ -466,13 +505,26 @@ impl Open {
                     done = Some(Action::Cancel);
                     break;
                 }
+                PLUGINS => {
+                    if let Some(row) = selected(dialog, PLUGINS)
+                        && let Ok(index) = usize::try_from(row)
+                        && let Some(plugin) = options.tfl_plugins().get(index)
+                        && plugin.checksum != self.description.field_230
+                    {
+                        self.description.field_230 = plugin.checksum;
+                        switched_plugin = Some(plugin.checksum);
+                    }
+                }
                 item => {
                     self.hit(item, dialog, options, frame.res);
                     self.build(dialog, options);
                 }
             }
         }
-        if self.description != self.sent {
+        if let Some(checksum) = switched_plugin {
+            frame.out.actions.push(Action::SelectTflPlugin(checksum));
+            self.sent.field_230 = checksum;
+        } else if self.description != self.sent {
             frame
                 .out
                 .actions
@@ -548,5 +600,248 @@ mod tests {
         assert!(dialog.is_enabled(TEAMS_MAXIMUM));
         assert!(dialog.is_enabled(TEAMS_COUNT));
         assert!(dialog.is_enabled(TEAMS_STAT));
+    }
+
+    fn synthetic_nepd_def() -> mandrake_tag::DialogDefinition {
+        use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+        let make = |kind: &[u8; 4], id: i16, name: &[u8]| DialogItem {
+            kind: FourCC(*kind),
+            field_04: 0,
+            id: id as u32,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 0, 20, 20),
+            name: name.to_vec(),
+        };
+        DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 640, 480),
+            items: vec![
+                make(b"butt", OK, b"OK"),
+                make(b"butt", CANCEL, b"Cancel"),
+                make(b"game", GAME, b""),
+                make(b"edit", NAME, b""),
+                make(b"edit", PASSWORD, b""),
+                make(b"chek", TEAMS, b"Allow Teams"),
+                make(b"stat", TEAMS_STAT, b""),
+                make(b"numb", TIME_LIMIT, b""),
+                make(b"chek", RANDOM_ENDING, b"Random Ending"),
+                make(b"lstm", MAPS, b""),
+                make(b"slst", GAME_TYPES, b""),
+                make(b"slst", DIFFICULTIES, b""),
+                make(b"chek", LIMITED_VISIBILITY, b"Limited Visibility"),
+                make(b"chek", UNIT_TRADING, b"Allow unit trading"),
+                make(b"chek", VETERANS, b"Allow veteran units"),
+                make(b"chek", SINGLE_PLAYER, b"Use Single Player Levels"),
+                make(b"chek", TEAMS_MAXIMUM, b"Maximum"),
+                make(b"numb", TEAMS_COUNT, b""),
+                make(b"chek", ADVANCED, b"Advanced Options"),
+                make(b"chek", PLANNING, b"Planning Time:"),
+                make(b"numb", PLANNING_TIME, b""),
+                make(b"numb", PLAYER_LIMIT, b""),
+                make(b"slst", PLUGINS, b""),
+                make(b"stat", PLUGINS_CAPTION, b"External Plugins:"),
+            ],
+        }
+    }
+
+    fn encode_nepd_def(def: &mandrake_tag::DialogDefinition) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&def.version.to_be_bytes());
+        out.extend_from_slice(&(def.items.len() as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.top as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.left as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.bottom as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.right as i16).to_be_bytes());
+        for item in &def.items {
+            out.extend_from_slice(&item.kind.0);
+            out.extend_from_slice(&item.field_04.to_be_bytes());
+            out.extend_from_slice(&(item.id as i16).to_be_bytes());
+            for f in item.fields_08 {
+                out.extend_from_slice(&f.to_be_bytes());
+            }
+            out.extend_from_slice(&(item.rect.top as i16).to_be_bytes());
+            out.extend_from_slice(&(item.rect.left as i16).to_be_bytes());
+            out.extend_from_slice(&(item.rect.bottom as i16).to_be_bytes());
+            out.extend_from_slice(&(item.rect.right as i16).to_be_bytes());
+        }
+        for item in &def.items {
+            out.extend_from_slice(&item.name);
+            out.push(0);
+        }
+        out
+    }
+
+    fn test_resources() -> Resources {
+        let nepd_bytes = encode_nepd_def(&synthetic_nepd_def());
+        let innn_bytes = b"Body Count\rSteal the Bacon\rLast Man on the Hill\0".to_vec();
+        Resources::from_source(move |group, id| {
+            if group == FourCC(*b"bina") && id == NEPD {
+                Some(nepd_bytes.clone())
+            } else if group == FourCC(*b"stli") && id == INNN {
+                Some(innn_bytes.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn sample_tfl_options(
+        plugins: Vec<mandrake_session::net::Plugin>,
+        maps: Vec<NetMap>,
+        active_plugin: u32,
+    ) -> GameOptions {
+        let description = mandrake_session::net::tfl_host_description(
+            &Text(b"TFL Game".to_vec()),
+            &Text::default(),
+            [0x1841_8fcf, active_plugin],
+        );
+        GameOptions {
+            description,
+            password: Text::default(),
+            mapsets: vec![mandrake_session::net::NetMapset {
+                name: Text(b"Myth: The Fallen Lords".to_vec()),
+                plugin_names: Vec::new(),
+                plugins,
+                maps,
+            }],
+            cooperative_mapsets: Vec::new(),
+            difficulties: vec![mandrake_session::Difficulty {
+                name: Text(b"Normal".to_vec()),
+                description: Text::default(),
+            }],
+            details: None,
+            saved_game: None,
+            picker: None,
+        }
+    }
+
+    #[test]
+    fn nepd_hides_plugins_when_none_exist() {
+        let mut res = test_resources();
+        let mut stack = DialogStack::tfl();
+        let options = sample_tfl_options(
+            Vec::new(),
+            vec![NetMap {
+                mesh: FourCC(*b"58cm"),
+                name: Text(b"For Carnage Apply Within".to_vec()),
+                flags: 0x3,
+                order: 0,
+                max_teams: 8,
+            }],
+            0x22cb_50e1,
+        );
+        let _open = Open::push(&options, &mut res, &mut stack).expect("nepd opens");
+        let dialog = stack.find(NEPD).expect("nepd on stack");
+        assert!(!dialog.control(PLUGINS).unwrap().item.visible());
+        assert!(!dialog.control(PLUGINS_CAPTION).unwrap().item.visible());
+    }
+
+    #[test]
+    fn nepd_shows_switches_plugins_and_refreshes_maps_and_game_types() {
+        use crate::core::Hit;
+        use mandrake_session::{FrameInput, FrameOutput};
+
+        let mut res = test_resources();
+        let mut stack = DialogStack::tfl();
+        let plugins = vec![
+            mandrake_session::net::Plugin {
+                checksum: 0x22cb_50e1,
+                name: b"|iNone".to_vec(),
+                url: Vec::new(),
+            },
+            mandrake_session::net::Plugin {
+                checksum: 0xaaaa_1111,
+                name: b"Alpha Mod".to_vec(),
+                url: Vec::new(),
+            },
+            mandrake_session::net::Plugin {
+                checksum: 0xbbbb_2222,
+                name: b"Beta Mod".to_vec(),
+                url: Vec::new(),
+            },
+        ];
+        let base_maps = vec![NetMap {
+            mesh: FourCC(*b"58cm"),
+            name: Text(b"For Carnage Apply Within".to_vec()),
+            flags: 0x1,
+            order: 0,
+            max_teams: 8,
+        }];
+        let mut options = sample_tfl_options(plugins.clone(), base_maps, 0x22cb_50e1);
+        let mut open = Open::push(&options, &mut res, &mut stack).expect("nepd opens");
+        {
+            let dialog = stack.find(NEPD).expect("nepd on stack");
+            assert!(dialog.control(PLUGINS).unwrap().item.visible());
+            assert!(dialog.control(PLUGINS_CAPTION).unwrap().item.visible());
+            assert_eq!(dialog.selected_list_value(PLUGINS), Some(0));
+            let list = dialog.control(PLUGINS).and_then(|c| c.list()).unwrap();
+            assert_eq!(list.row_count(), 3);
+        }
+
+        stack
+            .find_mut(NEPD)
+            .unwrap()
+            .list_mut(PLUGINS)
+            .unwrap()
+            .select(1);
+        let input = FrameInput {
+            now_ms: 100,
+            size: (640, 480),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        };
+        let mut out = FrameOutput::default();
+        let hits = [Hit {
+            dialog: NEPD,
+            item: PLUGINS,
+        }];
+        {
+            let mut frame = ScreenFrame {
+                res: &mut res,
+                stack: &mut stack,
+                input: &input,
+                now_tick: 3,
+                ticks: 1,
+                hits: &hits,
+                out: &mut out,
+            };
+            open.frame(&options, &mut frame);
+        }
+        assert_eq!(out.actions, [Action::SelectTflPlugin(0xaaaa_1111)]);
+
+        options.description.field_230 = 0xaaaa_1111;
+        options.mapsets[0].maps = vec![NetMap {
+            mesh: FourCC(*b"m001"),
+            name: Text(b"Alpha Arena".to_vec()),
+            flags: 0x2,
+            order: 0,
+            max_teams: 4,
+        }];
+        let mut out = FrameOutput::default();
+        {
+            let mut frame = ScreenFrame {
+                res: &mut res,
+                stack: &mut stack,
+                input: &input,
+                now_tick: 4,
+                ticks: 1,
+                hits: &[],
+                out: &mut out,
+            };
+            open.frame(&options, &mut frame);
+        }
+        let updated = out
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetGameOptions(d) => Some(d),
+                _ => None,
+            })
+            .expect("updated description after plugin map refresh");
+        assert_eq!(updated.field_230, 0xaaaa_1111);
+        assert_eq!(updated.parameters.mesh, *b"m001");
+        assert_eq!(updated.parameters.game_type, 1);
     }
 }

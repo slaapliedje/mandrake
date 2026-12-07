@@ -1,9 +1,11 @@
+pub mod banner;
 pub mod bitmap;
 pub mod button;
 pub mod carnage;
 pub mod color_picker;
 pub mod edit;
 pub mod game;
+pub mod game_list;
 pub mod icon_popup;
 pub mod list;
 pub mod lobby_rows;
@@ -12,8 +14,10 @@ pub mod numb;
 pub mod progress;
 pub mod prol;
 pub mod repo;
+pub mod room_popup;
 pub mod slider;
 pub mod snapshot;
+pub mod stat_bar;
 pub mod static_text;
 pub mod tab;
 
@@ -150,6 +154,9 @@ pub enum Behaviour {
     Progress(progress::ProgressBar),
     ColorPicker(color_picker::ColorPicker),
     IconPopup(icon_popup::IconPopup),
+    RoomPopup(room_popup::RoomPopup),
+    Banner(banner::Banner),
+    StatBar(stat_bar::StatBar),
     DoubleArrow(numb::DoubleArrow),
     Slider(slider::Slider),
     Other,
@@ -158,7 +165,19 @@ pub enum Behaviour {
 const fn is_list(kind: &[u8; 4]) -> bool {
     matches!(
         kind,
-        b"list" | b"slst" | b"lstm" | b"lstp" | b"lstg" | b"plli" | b"chat" | b"cstt" | b"mpll"
+        b"list"
+            | b"slst"
+            | b"lstm"
+            | b"lstp"
+            | b"lstg"
+            | b"plli"
+            | b"plig"
+            | b"pbli"
+            | b"poli"
+            | b"gaml"
+            | b"chat"
+            | b"cstt"
+            | b"mpll"
     )
 }
 
@@ -192,7 +211,16 @@ impl Control {
             }
             b"stat" => Behaviour::StaticText(static_text::StaticText::new(name, res)),
             b"bitm" => Behaviour::Bitmap(bitmap::BitmapItem::new()),
-            k if is_list(k) => Behaviour::List(list::List::new(item, res)),
+            b"bann" => Behaviour::Banner(banner::Banner::new()),
+            b"room" => Behaviour::RoomPopup(room_popup::RoomPopup::new(&control.item, res)),
+            b"sacc" => Behaviour::StatBar(stat_bar::StatBar::new(res)),
+            k if is_list(k) => {
+                let list = list::List::new(item, res);
+                if list.needs_idle_timer() {
+                    control.item.flags |= item_flags::WANTS_IDLE;
+                }
+                Behaviour::List(list)
+            }
             b"edit" => {
                 edit::Edit::prepare(&mut control.item);
                 Behaviour::Edit(edit::Edit::new(item, res))
@@ -203,6 +231,7 @@ impl Control {
             }
             b"colr" => Behaviour::ColorPicker(color_picker::ColorPicker::new(&mut control.item)),
             b"ipop" => Behaviour::IconPopup(icon_popup::IconPopup::new(&control.item, res)),
+            b"logo" => Behaviour::IconPopup(icon_popup::IconPopup::new_inline(&control.item, res)),
             b"prol" => Behaviour::Prologue(prol::Prologue::new(item, res)),
             b"tabc" => Behaviour::Tabs(tab::Tabs::new(item, res)),
             b"repo" => Behaviour::Report(repo::Report::new(item, res)),
@@ -235,6 +264,9 @@ impl Control {
             Behaviour::Progress(c) => c,
             Behaviour::ColorPicker(c) => c,
             Behaviour::IconPopup(c) => c,
+            Behaviour::RoomPopup(c) => c,
+            Behaviour::Banner(c) => c,
+            Behaviour::StatBar(c) => c,
             Behaviour::DoubleArrow(c) => c,
             Behaviour::Slider(c) => c,
             Behaviour::Other => return None,
@@ -258,6 +290,9 @@ impl Control {
             Behaviour::Progress(c) => Some(c),
             Behaviour::ColorPicker(c) => Some(c),
             Behaviour::IconPopup(c) => Some(c),
+            Behaviour::RoomPopup(c) => Some(c),
+            Behaviour::Banner(c) => Some(c),
+            Behaviour::StatBar(c) => Some(c),
             Behaviour::DoubleArrow(c) => Some(c),
             Behaviour::Slider(c) => Some(c),
             Behaviour::Other => None,
@@ -422,6 +457,48 @@ impl Control {
     pub fn icon_popup(&self) -> Option<&icon_popup::IconPopup> {
         match &self.behaviour {
             Behaviour::IconPopup(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn room_popup(&self) -> Option<&room_popup::RoomPopup> {
+        match &self.behaviour {
+            Behaviour::RoomPopup(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn room_popup_mut(&mut self) -> Option<(&mut ItemState, &mut room_popup::RoomPopup)> {
+        match &mut self.behaviour {
+            Behaviour::RoomPopup(c) => Some((&mut self.item, c)),
+            _ => None,
+        }
+    }
+
+    pub fn banner(&self) -> Option<&banner::Banner> {
+        match &self.behaviour {
+            Behaviour::Banner(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn banner_mut(&mut self) -> Option<(&mut ItemState, &mut banner::Banner)> {
+        match &mut self.behaviour {
+            Behaviour::Banner(c) => Some((&mut self.item, c)),
+            _ => None,
+        }
+    }
+
+    pub fn stat_bar(&self) -> Option<&stat_bar::StatBar> {
+        match &self.behaviour {
+            Behaviour::StatBar(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn stat_bar_mut(&mut self) -> Option<(&mut ItemState, &mut stat_bar::StatBar)> {
+        match &mut self.behaviour {
+            Behaviour::StatBar(c) => Some((&mut self.item, c)),
             _ => None,
         }
     }

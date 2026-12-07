@@ -1,11 +1,9 @@
 use crate::args::Args;
 use crate::interface_config::{self, InterfaceConfig};
-use crate::interface_setup::load_interface_colors;
 use crate::map_load::{
-    DEFAULT_MESH, LoadedMap, MODEL_ARCHIVES, MeshQuery, load_mesh_and_texture, open_model_archives,
-    resolve_film_path,
+    DEFAULT_MESH, LoadedMap, MODEL_ARCHIVES, MeshQuery, open_model_archives, resolve_film_path,
 };
-use crate::region_view::{VIEW_BARS, open_view_bars};
+use crate::region_view::VIEW_BARS;
 use crate::start_camera::{StartTeams, initial_camera_for, start_observer_state};
 use crate::{camera_control, media, move_marker, scenery, unit_anim};
 use mandrake_common::FourCC;
@@ -19,13 +17,14 @@ use mandrake_tag::{InterfaceColorTable, MeshConnectorList, MeshTag, TagArchive};
 use mandrake_view::camera::Camera;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use tracing::{info, warn};
 
 #[derive(Debug, Default)]
 pub(crate) struct LoadProgress {
     fraction: AtomicU16,
     name: Mutex<Option<Vec<u8>>>,
+    cancelled: AtomicBool,
 }
 
 impl LoadProgress {
@@ -48,6 +47,24 @@ impl LoadProgress {
     pub(crate) fn take_name(&self) -> Option<Vec<u8>> {
         self.name.lock().ok().and_then(|mut guard| guard.take())
     }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) const LOAD_CANCELLED_MSG: &str = "map load cancelled";
+
+fn check_cancelled(progress: Option<&LoadProgress>) -> anyhow::Result<()> {
+    if progress.is_some_and(LoadProgress::is_cancelled) {
+        anyhow::bail!("{LOAD_CANCELLED_MSG}");
+    }
+    Ok(())
 }
 
 fn level_display_name(
@@ -199,6 +216,7 @@ pub(crate) fn start_level_with_progress(
     veterans: &[MonsterInitializer],
     progress: Option<&LoadProgress>,
 ) -> anyhow::Result<Startup> {
+    check_cancelled(progress)?;
     let film_bytes = match &args.replay {
         Some(replay_path) => {
             let replay_path = resolve_film_path(replay_path, &args.archive);
@@ -272,41 +290,60 @@ fn resolve_plugins_and_enhancement_packs(
     archive: &Path,
     film: Option<Vec<String>>,
     plugin_args: &[String],
-    enhancement_pack_args: &[String],
+    selection: &crate::args::EnhancementPackSelection,
     want_packs: bool,
 ) -> (Vec<String>, Vec<(String, std::path::PathBuf)>) {
-    let explicit_names = explicit_enhancement_pack_names(enhancement_pack_args, plugin_args);
-    let explicit_packs = crate::map_load::enhancement_packs(archive, &explicit_names, false);
-    if want_packs {
-        for wanted in enhancement_pack_args {
-            let trimmed = wanted.trim();
-            if !explicit_packs
-                .iter()
-                .any(|(found, _)| found.trim().eq_ignore_ascii_case(trimmed))
-            {
-                warn!("Enhancement pack {wanted:?} was not found in plugins/");
+    match selection {
+        crate::args::EnhancementPackSelection::None => {
+            let type6_from_plugins =
+                crate::map_load::enhancement_packs(archive, plugin_args, false);
+            let film_plugin_names = game_plugin_names(film, plugin_args, &type6_from_plugins);
+            (film_plugin_names, Vec::new())
+        }
+        crate::args::EnhancementPackSelection::Explicit(enhancement_pack_args) => {
+            let explicit_names =
+                explicit_enhancement_pack_names(enhancement_pack_args, plugin_args);
+            let explicit_packs =
+                crate::map_load::enhancement_packs(archive, &explicit_names, false);
+            if want_packs {
+                for wanted in enhancement_pack_args {
+                    let trimmed = wanted.trim();
+                    if !explicit_packs
+                        .iter()
+                        .any(|(found, _)| found.trim().eq_ignore_ascii_case(trimmed))
+                    {
+                        warn!("Enhancement pack {wanted:?} was not found in plugins/");
+                    }
+                }
             }
+            let film_plugin_names = game_plugin_names(film, plugin_args, &explicit_packs);
+            (film_plugin_names, explicit_packs)
+        }
+        crate::args::EnhancementPackSelection::Auto => {
+            let explicit_packs = crate::map_load::enhancement_packs(archive, plugin_args, false);
+            let film_plugin_names = game_plugin_names(film, plugin_args, &explicit_packs);
+            let enhancement_packs = if !explicit_packs.is_empty() {
+                explicit_packs
+            } else if want_packs {
+                let active: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
+                crate::map_load::enhancement_packs_for_plugins(archive, &[], &active, true)
+            } else {
+                Vec::new()
+            };
+            (film_plugin_names, enhancement_packs)
         }
     }
-    let film_plugin_names = game_plugin_names(film, plugin_args, &explicit_packs);
-    let enhancement_packs = if !enhancement_pack_args.is_empty() || !explicit_packs.is_empty() {
-        explicit_packs
-    } else if want_packs {
-        let active: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
-        crate::map_load::enhancement_packs_for_plugins(archive, &[], &active, true)
-    } else {
-        Vec::new()
-    };
-    (film_plugin_names, enhancement_packs)
 }
 
 fn load_local_formation_definition(
     archive_path: &Path,
     explicit_names: &[String],
+    choice: &mandrake_conf::AddonChoice,
 ) -> Option<mandrake_sim::formations::FormationDefinition> {
     let (name, data) = crate::map_load::find_addon_tag(
         archive_path,
         explicit_names,
+        choice,
         FourCC::new(*b"form"),
         FourCC::new(*b"info"),
     )?;
@@ -377,6 +414,7 @@ fn start_level_of(
     network: Option<mandrake_sim::net_game::NetRole>,
     progress: Option<&LoadProgress>,
 ) -> anyhow::Result<Startup> {
+    check_cancelled(progress)?;
     let replay_recording = if let Some(data) = &film_bytes {
         let rec = Recording::from_bytes(data)
             .map_err(|e| anyhow::anyhow!("Failed to parse replay file {:?}: {}", args.replay, e))?;
@@ -410,6 +448,7 @@ fn start_level_of(
         interface.for_game(replay_recording.is_some() && restore.is_none() && network.is_none());
     let want_detail = detail_textures_wanted(args);
     let want_hd_sprites = hd_sprites_wanted(args);
+    let enhancement_selection = args.enhancement_pack_selection();
     let (film_plugin_names, enhancement_packs) = resolve_plugins_and_enhancement_packs(
         &args.archive,
         replay_recording.as_ref().map(|r| {
@@ -420,7 +459,7 @@ fn start_level_of(
                 .collect()
         }),
         &args.plugin,
-        &args.enhancement_packs,
+        &enhancement_selection,
         want_detail || want_hd_sprites,
     );
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
@@ -444,7 +483,9 @@ fn start_level_of(
     };
     info!("Target mesh: {}", mesh_query);
 
+    check_cancelled(progress)?;
     MODEL_ARCHIVES.get_or_init(|| open_model_archives(&args.archive));
+    let metaserver = args.metaserver_plugin.as_deref();
     let LoadedMap {
         mesh_tag,
         mesh_name,
@@ -454,11 +495,12 @@ fn start_level_of(
         large_archive,
         connectors,
         ambient_tag,
-    } = load_mesh_and_texture(
+    } = crate::map_load::load_mesh_and_texture_with_metaserver(
         &args.archive,
         args.textures_archive.as_deref(),
         &mesh_query,
         &film_plugins,
+        metaserver,
     )?;
     if let Some(progress) = progress {
         progress.set_name(level_display_name(
@@ -469,12 +511,14 @@ fn start_level_of(
         ));
         progress.set_fraction(8);
     }
+    check_cancelled(progress)?;
     VIEW_BARS.init(
         || {
-            open_view_bars(
+            crate::region_view::open_view_bars_with_metaserver(
                 &args.archive,
                 &film_plugins,
                 interface.menu_art.plugin_name(),
+                metaserver,
             )
         },
         interface.control_bar,
@@ -538,6 +582,7 @@ fn start_level_of(
         warn!("No landscape texture found; rendering with untextured fallback pipeline");
     }
 
+    check_cancelled(progress)?;
     let mut game = {
         let film_params = film_bytes.as_deref().and_then(GameParameters::from_film);
         if film_bytes.is_some() && args.seed.is_some() {
@@ -552,10 +597,11 @@ fn start_level_of(
                 .map_err(|e| anyhow::anyhow!("the network game's start: {e}"))?;
             sim.carried_initializers
                 .clone_from(&args.carried_initializers);
-            scenery::client_game_on(
+            scenery::client_game_on_with_metaserver(
                 sim,
                 &args.archive,
                 &film_plugins,
+                metaserver,
                 &fallback,
                 mesh_tag.mesh_id,
                 &mesh_tag,
@@ -564,10 +610,11 @@ fn start_level_of(
             )
         } else if args.play.is_some() {
             let (sim, params) = solo_simulation(args, mesh_tag.mesh_id.0, veterans)?;
-            scenery::client_game_on(
+            scenery::client_game_on_with_metaserver(
                 sim,
                 &args.archive,
                 &film_plugins,
+                metaserver,
                 &fallback,
                 mesh_tag.mesh_id,
                 &mesh_tag,
@@ -575,9 +622,10 @@ fn start_level_of(
                 !args.no_units,
             )
         } else {
-            scenery::client_game(
+            scenery::client_game_with_metaserver(
                 &args.archive,
                 &film_plugins,
+                metaserver,
                 &fallback,
                 mesh_tag.mesh_id,
                 &mesh_tag,
@@ -597,10 +645,14 @@ fn start_level_of(
         game.sim.halt_on_stop = true;
     }
     if replay_recording.is_none() || network.is_some() {
+        let explicit_pack_names = args.explicit_enhancement_pack_names();
         let explicit_addon_names =
-            explicit_enhancement_pack_names(&args.enhancement_packs, &args.plugin);
-        game.sim.local_formation_definition =
-            load_local_formation_definition(&args.archive, &explicit_addon_names);
+            explicit_enhancement_pack_names(&explicit_pack_names, &args.plugin);
+        game.sim.local_formation_definition = load_local_formation_definition(
+            &args.archive,
+            &explicit_addon_names,
+            &args.formation_addon,
+        );
     }
     info!(
         "Initialized simulation: {} unit entities ({} map-load monsters, {} on the placeholder \
@@ -616,6 +668,7 @@ fn start_level_of(
             Some(e) => format!("stopped at load ({e})"),
         }
     );
+    check_cancelled(progress)?;
     {
         let archives: Vec<&TagArchive> = large_archive
             .iter()
@@ -632,21 +685,24 @@ fn start_level_of(
         game.sim.set_combat_definitions(defs);
     }
 
-    let interface_colors = load_interface_colors(
+    check_cancelled(progress)?;
+    let interface_colors = crate::interface_setup::load_interface_colors_with_metaserver(
         &args.archive,
         &[Some(&archive), large_archive.as_ref()],
         &film_plugins,
         interface.menu_art.plugin_name(),
+        metaserver,
     );
     let interface_collection = args
         .archive
         .parent()
         .and_then(Path::parent)
         .and_then(|dir| {
-            move_marker::load_interface_collection_with_interface(
+            move_marker::load_interface_collection_with_options(
                 dir,
                 &film_plugins,
                 interface.menu_art.plugin_name(),
+                metaserver,
             )
         });
 
@@ -665,6 +721,7 @@ fn start_level_of(
         )));
     }
 
+    check_cancelled(progress)?;
     if let Some(progress) = progress {
         progress.set_fraction(20);
     }
@@ -836,7 +893,7 @@ mod tests {
             &archive,
             Some(vec!["Might & Magic - DATA".to_owned()]),
             &[],
-            &[],
+            &crate::args::EnhancementPackSelection::Auto,
             true,
         );
         assert_eq!(game_plugins, vec!["Might & Magic - DATA"]);
@@ -855,6 +912,16 @@ mod tests {
             ]
         );
 
+        let (game_plugins_none, packs_none) = resolve_plugins_and_enhancement_packs(
+            &archive,
+            Some(vec!["Might & Magic - DATA".to_owned()]),
+            &[],
+            &crate::args::EnhancementPackSelection::None,
+            true,
+        );
+        assert_eq!(game_plugins_none, vec!["Might & Magic - DATA"]);
+        assert!(packs_none.is_empty());
+
         let (game_plugins, packs) = resolve_plugins_and_enhancement_packs(
             &archive,
             None,
@@ -862,7 +929,9 @@ mod tests {
                 "Might & Magic - DATA".to_owned(),
                 "Magma - HD Megapack 2of2".to_owned(),
             ],
-            &["Magma - Detail Texture Megapack".to_owned()],
+            &crate::args::EnhancementPackSelection::Explicit(vec![
+                "Magma - Detail Texture Megapack".to_owned(),
+            ]),
             true,
         );
         assert_eq!(game_plugins, vec!["Might & Magic - DATA"]);
@@ -960,7 +1029,10 @@ mod tests {
             std::fs::write(plugins_dir.join(file), bytes).unwrap();
         };
 
-        assert_eq!(load_local_formation_definition(&archive, &[]), None);
+        assert_eq!(
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            None
+        );
 
         let asmo_bytes: [u8; 40] = [
             0x00, 0x1e, 0x01, 0x33, 0x00, 0x08, 0x02, 0x66, 0x00, 0x08, 0x04, 0x00, 0x00, 0x1e,
@@ -968,7 +1040,9 @@ mod tests {
             0x80, 0x00, 0x03, 0x00, 0x01, 0xcd, 0x01, 0xcd, 0x01, 0x9a, 0x00, 0x00,
         ];
         write_form_addon("Asmo's Competitive Formations", 100, &asmo_bytes);
-        let loaded = load_local_formation_definition(&archive, &[]).expect("asmo formation loaded");
+        let loaded =
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto)
+                .expect("asmo formation loaded");
         assert_eq!(
             loaded,
             mandrake_sim::formations::FormationDefinition::from_tag(&asmo_bytes).unwrap()
@@ -977,9 +1051,24 @@ mod tests {
             loaded,
             mandrake_sim::formations::FormationDefinition::STATIC_DEFAULT
         );
+        assert_eq!(
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Stock),
+            None
+        );
 
         write_form_addon("Broken Formation Addon", 200, &[0u8; 12]);
-        assert_eq!(load_local_formation_definition(&archive, &[]), None);
+        assert_eq!(
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            None
+        );
+        assert_eq!(
+            load_local_formation_definition(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Named("Asmo's Competitive Formations".to_owned()),
+            ),
+            Some(loaded)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1056,5 +1145,30 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn load_progress_cancel_aborts_start_level_before_io() {
+        let args = Args::try_parse_from([
+            "mandrake",
+            "--archive",
+            "/nonexistent/tags/small install",
+            "--play",
+            "le3e",
+        ])
+        .unwrap();
+        let progress = LoadProgress::default();
+        assert!(!progress.is_cancelled());
+        progress.cancel();
+        assert!(progress.is_cancelled());
+        let err = start_level_with_progress(
+            &args,
+            crate::interface_config::InterfaceConfig::defaults(),
+            &[],
+            Some(&progress),
+        )
+        .err()
+        .expect("cancelled load must fail immediately");
+        assert!(err.to_string().contains(LOAD_CANCELLED_MSG), "{err}");
     }
 }

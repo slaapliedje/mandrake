@@ -57,7 +57,16 @@ pub(crate) fn load_tfl_map(
     film: Option<&Path>,
     mesh: Option<&str>,
 ) -> anyhow::Result<TflMap> {
-    let archive = mandrake_tag::tag_files::open_tfl_tags(game_dir)
+    load_tfl_map_with_plugin(game_dir, film, mesh, None)
+}
+
+pub(crate) fn load_tfl_map_with_plugin(
+    game_dir: &Path,
+    film: Option<&Path>,
+    mesh: Option<&str>,
+    plugin_path: Option<&Path>,
+) -> anyhow::Result<TflMap> {
+    let archive = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path)
         .map_err(|e| anyhow::anyhow!("TFL tags in {}: {e}", game_dir.display()))?;
     info!(
         "TFL: {} tags from {}",

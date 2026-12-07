@@ -793,21 +793,26 @@ impl Minimap {
         start: &MinimapStart,
         screen: (i32, i32),
     ) -> Option<Self> {
-        Self::load_with_interface(game_dir, plugins, None, mesh_tag, mesh_flags, start, screen)
+        Self::load_with_options(
+            game_dir, plugins, None, None, mesh_tag, mesh_flags, start, screen,
+        )
     }
 
-    pub fn load_with_interface(
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_options(
         game_dir: &std::path::Path,
         plugins: &[&str],
         interface: Option<&str>,
+        metaserver: Option<&str>,
         mesh_tag: &mandrake_tag::MeshTag,
         mesh_flags: u32,
         start: &MinimapStart,
         screen: (i32, i32),
     ) -> Option<Self> {
-        let tags = mandrake_tag::TagLookup::open(
-            &mandrake_tag::engine_interface_tag_files_with_plugin(game_dir, plugins, interface),
-        );
+        let tags =
+            mandrake_tag::TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_options(
+                game_dir, plugins, interface, metaserver,
+            ));
         let id = mesh_tag.overhead_tag?;
         let raw = tags.get(mandrake_common::FourCC(*b".256"), id)?;
         let art = InterfaceArt::from_bytes(raw)?;

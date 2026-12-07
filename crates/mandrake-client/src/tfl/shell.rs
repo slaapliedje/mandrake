@@ -192,10 +192,17 @@ impl Menus {
         tfl_menu::list_saves(&mut session, tfl_live::save::saves_dir().as_deref());
         let pending = tfl_menu::take_launch(&mut session, progress.as_ref());
         let dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
-        let net = crate::tfl_net::menu::TflMenuNet::new(
+        let wire_mode = if args.tfl_15_wire {
+            mandrake_net::tfl::TflWireMode::Stock15
+        } else {
+            mandrake_net::tfl::TflWireMode::Mandrake
+        };
+        let net = crate::tfl_net::menu::TflMenuNet::new_with_options(
             std::sync::Arc::clone(&archive),
             true,
             crate::settings::user_settings_path(),
+            Some(game_dir.to_path_buf()),
+            wire_mode,
         );
         Ok(Self {
             session,
@@ -850,7 +857,7 @@ impl TflApp {
                     }
                     TflLaunch::Restore(path) => {
                         println!("TFL menus: restoring {}", path.display());
-                        std::fs::read(path)
+                        tfl_live::save::read_save_bytes(path)
                             .ok()
                             .and_then(|b| tfl_live::save::TflSave::from_bytes(&b))
                             .and_then(|saved| saved.game().map(|g| (saved, g)))
@@ -889,6 +896,7 @@ impl TflApp {
                             self.audio.clone(),
                             (level, difficulty),
                         ));
+                        view.replay_theater = None;
                         view.film_end = None;
                         view.restoring = restoring;
                         self.game = Some(view);

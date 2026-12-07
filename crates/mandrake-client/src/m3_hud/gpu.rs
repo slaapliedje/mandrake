@@ -194,6 +194,7 @@ pub(super) struct MinimapFrustumKey {
 pub(super) struct MinimapDotsKey {
     pub(super) units_rev: u64,
     pub(super) visibility_rev: u64,
+    pub(super) local_team: i16,
     pub(super) rect: Rect,
     pub(super) src: [i32; 4],
 }
@@ -293,6 +294,7 @@ pub struct M3HudGpu {
     pub(super) visibility_initialized: bool,
     pub(super) visibility_rev: u64,
     pub(super) last_vis_units_rev: Option<u64>,
+    pub(super) last_vis_local_team: Option<i16>,
     pub(super) last_vis_sig: Vec<(i32, i32, i16, bool)>,
     pub(super) vis_sig_scratch: Vec<(i32, i32, i16, bool)>,
     pub(super) white: OverlayImage,
@@ -347,6 +349,7 @@ pub struct M3HudGpu {
     pub(super) dragging_minimap: bool,
     pub(super) drawing_minimap: bool,
     pub(super) last_minimap_view: Option<MinimapView>,
+    pub(super) replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
 }
 
 impl M3HudGpu {
@@ -477,6 +480,7 @@ impl M3HudGpu {
             visibility_initialized: false,
             visibility_rev: 0,
             last_vis_units_rev: None,
+            last_vis_local_team: None,
             last_vis_sig: Vec::new(),
             vis_sig_scratch: Vec::new(),
             white,
@@ -531,6 +535,7 @@ impl M3HudGpu {
             dragging_minimap: false,
             drawing_minimap: false,
             last_minimap_view: None,
+            replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
         }
     }
 
@@ -600,10 +605,11 @@ impl M3HudGpu {
         self.overhead_overlay_rgba.get(idx).copied().unwrap_or(0) > 0
     }
 
-    pub(super) fn sync_visibility(&mut self, units: &[M3HudUnit], units_rev: u64) {
+    pub(super) fn sync_visibility(&mut self, units: &[M3HudUnit], units_rev: u64, local_team: i16) {
         if units_rev != 0
             && self.visibility_initialized
             && self.last_vis_units_rev == Some(units_rev)
+            && self.last_vis_local_team == Some(local_team)
         {
             return;
         }
@@ -613,7 +619,7 @@ impl M3HudGpu {
         }
         self.vis_sig_scratch.clear();
         for u in units {
-            if u.team != 0 || u.is_ambient {
+            if u.is_ambient || (local_team >= 0 && u.team != local_team) {
                 continue;
             }
             let stencil = if u.submerged {
@@ -629,9 +635,13 @@ impl M3HudGpu {
             self.vis_sig_scratch.push((cx, cy, stencil, u.controllable));
         }
         self.last_vis_units_rev = (units_rev != 0).then_some(units_rev);
-        if self.visibility_initialized && self.vis_sig_scratch == self.last_vis_sig {
+        if self.visibility_initialized
+            && self.last_vis_local_team == Some(local_team)
+            && self.vis_sig_scratch == self.last_vis_sig
+        {
             return;
         }
+        self.last_vis_local_team = Some(local_team);
         std::mem::swap(&mut self.last_vis_sig, &mut self.vis_sig_scratch);
         self.visibility.reset_accumulating();
         let mut sum_owned = (0i32, 0i32);
@@ -986,6 +996,28 @@ impl M3HudGpu {
         ui_filter: Option<UiFilter>,
         camera: &Camera,
         state: &M3HudState,
+    ) {
+        self.render_with_replay_hud(
+            device, queue, encoder, target, ui, ui_filter, camera, state, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_replay_hud(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        ui: UiScale,
+        ui_filter: Option<UiFilter>,
+        camera: &Camera,
+        state: &M3HudState,
+        replay_hud: Option<(
+            &crate::replay_hud::ReplayHudState,
+            &crate::replay_hud::ReplayStatsSnapshot,
+            &crate::replay_hud::KillFeedLog,
+        )>,
     ) {
         let viewport = ui.window;
         let layout = self.layout(ui);
@@ -1450,7 +1482,7 @@ impl M3HudGpu {
             self.console_prompt_key = None;
         }
 
-        self.sync_visibility(&state.units, state.units_rev);
+        self.sync_visibility(&state.units, state.units_rev, state.local_team);
         if state.overhead_map_visible && self.overhead_explored_only && self.overhead_overlay_dirty
         {
             self.rebuild_explored_overlay(device, queue);
@@ -1511,6 +1543,24 @@ impl M3HudGpu {
             );
         }
 
+        let visible_replay_hud = replay_hud.filter(|(rstate, _, _)| rstate.visible);
+        let logical_vp = (ui.logical.0 as i32, ui.logical.1 as i32);
+        if let Some((rstate, rstats, rkill_feed)) = visible_replay_hud {
+            let font = self.font_small.as_ref().or(self.font_title.as_ref());
+            self.replay_hud_renderer.update(
+                &self.overlay,
+                device,
+                queue,
+                logical_vp.0,
+                logical_vp.1,
+                rstate,
+                rstats,
+                rkill_feed,
+                font,
+                Some(&self.locale),
+            );
+        }
+
         let mut hud_draws: Vec<OverlayDraw<'_>> = Vec::with_capacity(16);
         let mut minimap_bottom: Option<i32> = None;
 
@@ -1554,9 +1604,11 @@ impl M3HudGpu {
             }
             let mm_w = mm.width().max(1);
             let mm_h = mm.height().max(1);
+            let local_team = state.local_team;
             let dots_key = MinimapDotsKey {
                 units_rev: state.units_rev,
                 visibility_rev: self.visibility_rev,
+                local_team,
                 rect: mm,
                 src: mm_view.src,
             };
@@ -1570,10 +1622,10 @@ impl M3HudGpu {
                 }
                 self.minimap_dots_scratch.clear();
                 for u in &state.units {
-                    if u.is_ambient || (u.submerged && u.team != 0) {
+                    if u.is_ambient || (local_team >= 0 && u.submerged && u.team != local_team) {
                         continue;
                     }
-                    if u.team != 0 {
+                    if local_team >= 0 && u.team != local_team {
                         let cx = u.cell_pos.0.floor() as i32;
                         let cy = u.cell_pos.1.floor() as i32;
                         if !self.visibility.is_visible(cx, cy) {
@@ -1589,7 +1641,7 @@ impl M3HudGpu {
                         px,
                         py,
                         dot_sz,
-                        minimap_unit_dot_color(u.team, u.controllable),
+                        minimap_unit_dot_color(u.team, local_team, u.controllable),
                     ));
                 }
                 self.minimap_dots_scratch == self.last_minimap_dots
@@ -1969,6 +2021,14 @@ impl M3HudGpu {
                 alpha: popup.text_alpha,
                 tint: [255, 255, 255],
             });
+        }
+        if let Some((rstate, rstats, _)) = visible_replay_hud {
+            hud_draws.extend(self.replay_hud_renderer.draws(
+                logical_vp.0,
+                logical_vp.1,
+                rstate,
+                rstats,
+            ));
         }
 
         let (under_hud_fade, over_hud_fade) = match state.fade.filter(|f| f.alpha > 0.0) {

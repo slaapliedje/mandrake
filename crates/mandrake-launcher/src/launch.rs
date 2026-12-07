@@ -16,6 +16,7 @@ pub struct LaunchSpec<'a> {
     pub game: Game,
     pub game_dir: &'a Path,
     pub conf_path: &'a Path,
+    pub plugin_args: &'a [String],
     pub extra_args: &'a str,
 }
 
@@ -89,7 +90,7 @@ pub fn split_extra_args(raw: &str) -> Result<Vec<String>, String> {
 
 pub fn build_launch_command(spec: &LaunchSpec<'_>) -> Result<LaunchCommand, String> {
     let extra = split_extra_args(spec.extra_args)?;
-    let mut args: Vec<OsString> = Vec::with_capacity(6 + extra.len());
+    let mut args: Vec<OsString> = Vec::with_capacity(6 + spec.plugin_args.len() + extra.len());
     args.push(OsString::from("--game"));
     args.push(OsString::from(game_cli_name(spec.game)));
     match spec.game {
@@ -113,6 +114,9 @@ pub fn build_launch_command(spec: &LaunchSpec<'_>) -> Result<LaunchCommand, Stri
     }
     args.push(OsString::from("--conf"));
     args.push(spec.conf_path.as_os_str().to_owned());
+    for item in spec.plugin_args {
+        args.push(OsString::from(item));
+    }
     for item in extra {
         args.push(OsString::from(item));
     }

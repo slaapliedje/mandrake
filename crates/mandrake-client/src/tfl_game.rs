@@ -73,12 +73,16 @@ pub(crate) fn chosen_game(args: &Args) -> (Game, Option<PathBuf>) {
     }
 }
 
-fn is_tfl_film(path: &Path) -> bool {
-    use std::io::Read;
+fn is_tfl_film_in_vfs(vfs: &dyn mandrake_common::VirtualFileSystem, path: &Path) -> bool {
     let mut head = [0u8; 64];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok_and(|()| mandrake_rec::tfl::TflFilmHeader::is_tfl_film(&head))
+    vfs.open_reader(&path.to_string_lossy())
+        .ok()
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head).ok())
+        .is_some_and(|()| mandrake_rec::tfl::TflFilmHeader::is_tfl_film(&head))
+}
+
+fn is_tfl_film(path: &Path) -> bool {
+    is_tfl_film_in_vfs(mandrake_common::game_vfs(), path)
 }
 
 const SCEN_NET_GAME_ITEM: u32 = 0x8;
@@ -171,10 +175,21 @@ impl TflReplay {
     }
 
     pub(crate) fn new_as(game_dir: &Path, map: &TflMap, game_mode: i16) -> Option<Self> {
+        Self::new_as_with_plugin(game_dir, map, game_mode, None)
+    }
+
+    pub(crate) fn new_as_with_plugin(
+        game_dir: &Path,
+        map: &TflMap,
+        game_mode: i16,
+        plugin_path: Option<&Path>,
+    ) -> Option<Self> {
         let film = map.film_bytes.as_deref()?;
         let cells_across = (map.tfl_mesh.cell_width, map.tfl_mesh.cell_height);
         let observer = game_mode == 0 && map.film.as_ref().is_some_and(watched_as_observer);
-        let replay = match TflSim::set_up_as(game_dir, film, game_mode).map_err(|b| b.1) {
+        let replay = match TflSim::set_up_as_with_plugin(game_dir, plugin_path, film, game_mode)
+            .map_err(|b| b.1)
+        {
             Ok(mut sim) => {
                 let local_orders = sim.take_local_projectile_group_orders();
                 let local_group_starts = sim.take_local_group_starts();
@@ -522,6 +537,51 @@ impl TflReplay {
         self.sim.as_mut()
     }
 
+    pub(crate) fn checkpoint(&self) -> Option<mandrake_tfl_sim::TflSimCheckpoint> {
+        self.sim.as_ref().map(TflSim::checkpoint)
+    }
+
+    pub(crate) fn restore_checkpoint(&mut self, cp: &mandrake_tfl_sim::TflSimCheckpoint) {
+        let Some(sim) = self.sim.as_mut() else {
+            return;
+        };
+        sim.restore_checkpoint(cp);
+        let _ = sim.take_stains();
+        let _ = sim.take_marks();
+        let _ = sim.take_sound_events();
+        let _ = sim.take_interest_events();
+        let _ = sim.take_camera_movements();
+        let _ = sim.take_local_projectile_group_orders();
+        let _ = sim.take_local_group_starts();
+        let made = sim.take_colour_sources();
+
+        let mut placed: Vec<Placed> = (0..sim.objects.len())
+            .map(|i| look_of(sim, i, &[]))
+            .collect();
+        if !made.is_empty() {
+            let before: Vec<_> = placed.iter().map(|p| (p.identifier, p.unit)).collect();
+            let exact = coloured_by_source(before.iter().map(|(i, u)| (*i, u)), &made);
+            for p in &mut placed {
+                if let Some(unit) = exact.get(&p.identifier) {
+                    p.unit = *unit;
+                }
+            }
+        }
+        self.stop = None;
+        self.placed = placed;
+        self.history = None;
+        self.stains.clear();
+        self.stains_base = 0;
+        self.marks.clear();
+        self.marks_base = 0;
+        self.local_orders.clear();
+        self.local_orders_base = 0;
+        self.local_group_starts.clear();
+        self.local_group_starts_base = 0;
+        self.sources_buf.clear();
+        self.strides.clear();
+    }
+
     pub(crate) fn shapes(&self) -> &[(FourCC, usize, Option<UnitLook>)] {
         &self.shapes
     }
@@ -837,6 +897,29 @@ mod tests {
             fraction: 0,
         };
         assert!(same.is_whole() && time(FRACTION_ONE).is_whole() && !time(0xffff).is_whole());
+    }
+
+    #[test]
+    fn is_tfl_film_reads_through_memory_vfs() {
+        let vfs = mandrake_common::MemoryVfs::new();
+        let mut head = vec![0u8; 64];
+        head[0x20..0x24].copy_from_slice(b"reco");
+        head[0x3c..0x40].copy_from_slice(b"myth");
+        vfs.insert("/tfl/tags/Local/RECO/demo", head);
+        vfs.insert("/tfl/tags/Local/RECO/other", vec![0u8; 64]);
+
+        assert!(is_tfl_film_in_vfs(
+            &vfs,
+            Path::new("/tfl/tags/Local/RECO/demo")
+        ));
+        assert!(!is_tfl_film_in_vfs(
+            &vfs,
+            Path::new("/tfl/tags/Local/RECO/other")
+        ));
+        assert!(!is_tfl_film_in_vfs(
+            &vfs,
+            Path::new("/tfl/tags/Local/RECO/missing")
+        ));
     }
 
     fn look(core: &[u8; 4], player: i16, permutation: usize) -> Option<UnitLook> {

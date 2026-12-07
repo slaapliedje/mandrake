@@ -10,7 +10,10 @@ use mandrake_view::m3::M3GlobalLight;
 use mandrake_view::model::ModelVertex;
 use wgpu::util::DeviceExt;
 
-use crate::model::{M3InstancedBatch, M3ModelRenderer, M3ModelUniforms};
+use crate::model::{
+    M3InstancedBatch, M3InstancedBundleCache, M3InstancedBundleSpec, M3ModelRenderer,
+    M3ModelUniforms,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
@@ -186,52 +189,6 @@ impl M3StaticOccluderKey {
     }
 }
 
-struct CachedM3ShadowReceiverEntry {
-    alpha_tested: bool,
-    texture_bg: Option<wgpu::BindGroup>,
-    vertex_buffer: wgpu::Buffer,
-    vertex_offset: u64,
-    index_buffer: wgpu::Buffer,
-    index_count: u32,
-    instances: std::ops::Range<u32>,
-}
-
-struct CachedM3ShadowReceiverBundle {
-    scene_bg: wgpu::BindGroup,
-    receiver_bg: wgpu::BindGroup,
-    instance_buffer: wgpu::Buffer,
-    batch_epoch: Option<u64>,
-    entries: Vec<CachedM3ShadowReceiverEntry>,
-    bundle: wgpu::RenderBundle,
-}
-
-impl CachedM3ShadowReceiverBundle {
-    fn matches_draws(&self, draws: &[M3InstancedBatch<'_>]) -> bool {
-        let mut iter = draws.iter().filter(|b| !b.instances.is_empty());
-        for entry in &self.entries {
-            let Some(batch) = iter.next() else {
-                return false;
-            };
-            let tex_matches = if batch.part.alpha_tested {
-                entry.texture_bg.as_ref() == Some(&batch.part.texture_bind_group)
-            } else {
-                entry.texture_bg.is_none()
-            };
-            if entry.alpha_tested != batch.part.alpha_tested
-                || !tex_matches
-                || entry.vertex_buffer != *batch.vertex_buffer
-                || entry.vertex_offset != batch.vertex_offset
-                || entry.index_buffer != batch.part.index_buffer
-                || entry.index_count != batch.part.index_count
-                || entry.instances != batch.instances
-            {
-                return false;
-            }
-        }
-        iter.next().is_none()
-    }
-}
-
 pub struct M3ShadowMapRenderer {
     terrain_caster_pipeline: wgpu::RenderPipeline,
     opaque_caster_pipeline: wgpu::RenderPipeline,
@@ -251,10 +208,9 @@ pub struct M3ShadowMapRenderer {
     occluder_cleared: AtomicBool,
     last_uniforms: Mutex<Option<M3ShadowMapUniforms>>,
     cached_occluder_key: Mutex<Option<M3StaticOccluderKey>>,
-    static_receiver_bundle: Mutex<Option<CachedM3ShadowReceiverBundle>>,
+    static_receiver_bundle: M3InstancedBundleCache,
     occluder_render_count: AtomicU64,
     occluder_skip_count: AtomicU64,
-    receiver_bundle_builds: AtomicU64,
 }
 
 impl M3ShadowMapRenderer {
@@ -685,10 +641,9 @@ impl M3ShadowMapRenderer {
             occluder_cleared: AtomicBool::new(false),
             last_uniforms: Mutex::new(Some(default_u)),
             cached_occluder_key: Mutex::new(None),
-            static_receiver_bundle: Mutex::new(None),
+            static_receiver_bundle: M3InstancedBundleCache::new(),
             occluder_render_count: AtomicU64::new(0),
             occluder_skip_count: AtomicU64::new(0),
-            receiver_bundle_builds: AtomicU64::new(0),
         }
     }
 
@@ -755,13 +710,11 @@ impl M3ShadowMapRenderer {
     }
 
     pub fn receiver_bundle_build_count(&self) -> u64 {
-        self.receiver_bundle_builds.load(Ordering::Relaxed)
+        self.static_receiver_bundle.build_count()
     }
 
     pub fn invalidate_receiver_bundle(&self) {
-        if let Ok(mut guard) = self.static_receiver_bundle.lock() {
-            *guard = None;
-        }
+        self.static_receiver_bundle.invalidate();
     }
 
     pub fn has_cached_receiver_bundle(
@@ -770,19 +723,12 @@ impl M3ShadowMapRenderer {
         instance_buffer: &wgpu::Buffer,
         batch_epoch: u64,
     ) -> bool {
-        if batch_epoch == 0 {
-            return false;
-        }
-        let guard = self
-            .static_receiver_bundle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(|cached| {
-            cached.batch_epoch == Some(batch_epoch)
-                && cached.scene_bg == *scene_bind_group
-                && cached.receiver_bg == self.receiver_bind_group
-                && cached.instance_buffer == *instance_buffer
-        })
+        self.static_receiver_bundle.has_cached(
+            scene_bind_group,
+            &self.receiver_bind_group,
+            instance_buffer,
+            batch_epoch,
+        )
     }
 
     fn draw_caster_models<'a>(
@@ -1036,120 +982,26 @@ impl M3ShadowMapRenderer {
         if !self.has_casters.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self
-            .static_receiver_bundle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if batch_epoch != 0
-            && let Some(cached) = guard.as_ref()
-            && cached.batch_epoch == Some(batch_epoch)
-            && cached.scene_bg == *scene_bind_group
-            && cached.receiver_bg == self.receiver_bind_group
-            && cached.instance_buffer == *instance_buffer
-        {
-            pass.execute_bundles(std::iter::once(&cached.bundle));
-            return;
-        }
-        let Some(draws) = draws else {
-            return;
+        let spec = M3InstancedBundleSpec {
+            label: "M3 Static Shadow Receiver Bundle",
+            target_format: self.target_format,
+            depth_format: self.depth_format,
+            opaque_pipeline: &self.opaque_model_receiver_pipeline,
+            alpha_pipeline: &self.alpha_model_receiver_pipeline,
+            secondary_bg: &self.receiver_bind_group,
+            secondary_slot: 1,
+            texture_slot: 2,
+            texture_for_opaque: false,
         };
-        if draws.iter().all(|b| b.instances.is_empty()) {
-            return;
-        }
-        let reuse = guard.as_mut().is_some_and(|cached| {
-            if cached.scene_bg == *scene_bind_group
-                && cached.receiver_bg == self.receiver_bind_group
-                && cached.instance_buffer == *instance_buffer
-                && cached.matches_draws(draws)
-            {
-                cached.batch_epoch = (batch_epoch != 0).then_some(batch_epoch);
-                true
-            } else {
-                false
-            }
-        });
-        if !reuse {
-            let mut bundle_encoder =
-                device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                    label: Some("M3 Static Shadow Receiver Bundle"),
-                    color_formats: &[Some(self.target_format)],
-                    depth_stencil: self
-                        .depth_format
-                        .map(|format| wgpu::RenderBundleDepthStencil {
-                            format,
-                            depth_read_only: false,
-                            stencil_read_only: true,
-                        }),
-                    sample_count: 1,
-                    multiview: None,
-                });
-            bundle_encoder.set_bind_group(0, scene_bind_group, &[]);
-            bundle_encoder.set_bind_group(1, &self.receiver_bind_group, &[]);
-            bundle_encoder.set_vertex_buffer(1, instance_buffer.slice(..));
-            let mut current_alpha: Option<bool> = None;
-            let mut last_tex: Option<&wgpu::BindGroup> = None;
-            let mut last_vb: Option<(&wgpu::Buffer, u64)> = None;
-            let mut last_ib: Option<&wgpu::Buffer> = None;
-            let mut entries = Vec::with_capacity(draws.len());
-            for batch in draws {
-                if batch.instances.is_empty() {
-                    continue;
-                }
-                if current_alpha != Some(batch.part.alpha_tested) {
-                    if batch.part.alpha_tested {
-                        bundle_encoder.set_pipeline(&self.alpha_model_receiver_pipeline);
-                    } else {
-                        bundle_encoder.set_pipeline(&self.opaque_model_receiver_pipeline);
-                    }
-                    current_alpha = Some(batch.part.alpha_tested);
-                    last_tex = None;
-                }
-                if batch.part.alpha_tested && last_tex != Some(&batch.part.texture_bind_group) {
-                    bundle_encoder.set_bind_group(2, &batch.part.texture_bind_group, &[]);
-                    last_tex = Some(&batch.part.texture_bind_group);
-                }
-                if last_vb != Some((batch.vertex_buffer, batch.vertex_offset)) {
-                    bundle_encoder
-                        .set_vertex_buffer(0, batch.vertex_buffer.slice(batch.vertex_offset..));
-                    last_vb = Some((batch.vertex_buffer, batch.vertex_offset));
-                }
-                if last_ib != Some(&batch.part.index_buffer) {
-                    bundle_encoder.set_index_buffer(
-                        batch.part.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    last_ib = Some(&batch.part.index_buffer);
-                }
-                bundle_encoder.draw_indexed(0..batch.part.index_count, 0, batch.instances.clone());
-                entries.push(CachedM3ShadowReceiverEntry {
-                    alpha_tested: batch.part.alpha_tested,
-                    texture_bg: batch
-                        .part
-                        .alpha_tested
-                        .then(|| batch.part.texture_bind_group.clone()),
-                    vertex_buffer: batch.vertex_buffer.clone(),
-                    vertex_offset: batch.vertex_offset,
-                    index_buffer: batch.part.index_buffer.clone(),
-                    index_count: batch.part.index_count,
-                    instances: batch.instances.clone(),
-                });
-            }
-            let bundle = bundle_encoder.finish(&wgpu::RenderBundleDescriptor {
-                label: Some("M3 Static Shadow Receiver Bundle"),
-            });
-            self.receiver_bundle_builds.fetch_add(1, Ordering::Relaxed);
-            *guard = Some(CachedM3ShadowReceiverBundle {
-                scene_bg: scene_bind_group.clone(),
-                receiver_bg: self.receiver_bind_group.clone(),
-                instance_buffer: instance_buffer.clone(),
-                batch_epoch: (batch_epoch != 0).then_some(batch_epoch),
-                entries,
-                bundle,
-            });
-        }
-        if let Some(cached) = guard.as_ref() {
-            pass.execute_bundles(std::iter::once(&cached.bundle));
-        }
+        self.static_receiver_bundle.draw_or_rebuild(
+            device,
+            pass,
+            &spec,
+            scene_bind_group,
+            instance_buffer,
+            batch_epoch,
+            draws,
+        );
     }
 }
 
@@ -1484,35 +1336,15 @@ mod tests {
             target_format: wgpu::TextureFormat::Rgba8Unorm,
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
         };
-        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Test Shadow Scene BGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let scene_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Test Shadow Scene Uniforms"),
-            contents: bytemuck::bytes_of(&mandrake_render::SceneUniforms::default()),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Test Shadow Scene BG"),
-            layout: &scene_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buf.as_entire_binding(),
-            }],
-        });
-
-        let model_renderer = M3ModelRenderer::new(&device, &queue, &scene_bgl, &config);
-        let shadow_map = M3ShadowMapRenderer::new(&device, &scene_bgl, &model_renderer, &config);
+        let terrain = mandrake_render::TerrainRenderer::new(&device, &queue, &config);
+        let model_renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
+        let shadow_map = M3ShadowMapRenderer::new(
+            &device,
+            &terrain.uniform_bind_group_layout,
+            &model_renderer,
+            &config,
+        );
         let tex_bg = model_renderer.create_texture_bind_group(&device, &queue, 1, 1, &[255; 4]);
         let part = model_renderer.upload_static_part_with_alpha(&device, &[0, 1, 2], tex_bg, true);
         let verts = [
@@ -1601,7 +1433,12 @@ mod tests {
                         multiview_mask: None,
                     });
                     shadow_map.draw_on_models_cached_bundle(
-                        &device, &mut pass, &scene_bg, inst_buf, epoch, draws,
+                        &device,
+                        &mut pass,
+                        &terrain.uniform_bind_group,
+                        inst_buf,
+                        epoch,
+                        draws,
                     );
                 }
                 queue.submit(Some(encoder.finish()));
@@ -1609,7 +1446,11 @@ mod tests {
 
         run_recv(inst_buf_a.buffer(), 1, Some(&batch_one));
         assert_eq!(shadow_map.receiver_bundle_build_count(), 1);
-        assert!(shadow_map.has_cached_receiver_bundle(&scene_bg, inst_buf_a.buffer(), 1));
+        assert!(shadow_map.has_cached_receiver_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_a.buffer(),
+            1
+        ));
 
         run_recv(inst_buf_a.buffer(), 1, None);
         assert_eq!(shadow_map.receiver_bundle_build_count(), 1);
@@ -1623,7 +1464,11 @@ mod tests {
         run_recv(inst_buf_a.buffer(), 2, Some(&batch_two));
         assert_eq!(shadow_map.receiver_bundle_build_count(), 2);
 
-        assert!(!shadow_map.has_cached_receiver_bundle(&scene_bg, inst_buf_b.buffer(), 2));
+        assert!(!shadow_map.has_cached_receiver_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_b.buffer(),
+            2
+        ));
         run_recv(inst_buf_b.buffer(), 2, Some(&batch_two));
         assert_eq!(shadow_map.receiver_bundle_build_count(), 3);
     }

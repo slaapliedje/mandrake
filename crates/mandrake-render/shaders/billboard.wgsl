@@ -29,6 +29,7 @@ struct VertexOutput {
     @location(7) @interpolate(flat) shade_xyz: vec4<f32>,
     @location(8) @interpolate(flat) frame: vec4<f32>,
     @location(9) @interpolate(flat) software_snap: vec4<f32>,
+    @location(10) @interpolate(flat) shadow_center: vec2<f32>,
 };
 
 fn sprite_basis(instance: InstanceInput) -> array<vec3<f32>, 2> {
@@ -318,6 +319,7 @@ fn culled_vertex(instance: InstanceInput) -> VertexOutput {
     out.shade_kpqr = vec4<f32>(1.0, 0.0, 0.0, 0.0);
     out.shade_xyz = vec4<f32>(0.0);
     out.frame = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    out.shadow_center = vec2<f32>(0.0);
     return out;
 }
 
@@ -386,6 +388,7 @@ fn billboard_vertex(vertex_idx: u32, instance: InstanceInput) -> VertexOutput {
     out.overlay = vec4<f32>(0.0);
     out.shade_kpqr = instance.shade_kpqr;
     out.shade_xyz = instance.shade_xyz;
+    out.shadow_center = instance.position.xz;
 
     if ((instance.flags & 4u) != 0u) {
         var viewport = scene.render_params.zw;
@@ -635,6 +638,23 @@ fn sample_sprite(frame: vec4<f32>, layer: i32, f: vec2<f32>, rho: f32, rate: vec
 
 override SPRITE_HEIGHT_FOG_AFTER: bool = false;
 
+fn billboard_shadow_visibility(
+    in: VertexOutput,
+    light_pos: vec3<f32>,
+    light_idx: u32,
+    dir_to_light: vec3<f32>,
+) -> f32 {
+    if ((in.flags & (256u | 32768u | 524288u)) != 0u) {
+        return point_light_shadow_visibility(in.world_pos, light_idx, dir_to_light * 0.28);
+    }
+    let shadow_pos = vec3<f32>(in.shadow_center.x, in.world_pos.y, in.shadow_center.y);
+    let to_light_xz = vec2<f32>(light_pos.x - in.shadow_center.x, light_pos.z - in.shadow_center.y);
+    let to_light_xz_len = length(to_light_xz);
+    let dir_xz = select(vec2<f32>(0.0, 0.0), to_light_xz / to_light_xz_len, to_light_xz_len > 1.0e-4);
+    let shadow_offset = vec3<f32>(dir_xz.x * 0.28, 0.0, dir_xz.y * 0.28);
+    return point_light_shadow_visibility(shadow_pos, light_idx, shadow_offset);
+}
+
 fn shade_sprite(in: VertexOutput) -> vec4<f32> {
     let tex0 = in.uv * in.frame.zw;
     let tex0_dx = dpdx(tex0);
@@ -702,7 +722,13 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
                     let d = sqrt(d2);
                     let norm_d = 1.0 - d / radius;
                     let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
-                    lit_color += light.color.rgb * (light.color.w * atten) * color.rgb;
+                    let weight = light.color.w * atten;
+                    var shadow = 1.0;
+                    if (weight > 0.004) {
+                        let dir_to_light = delta / max(d, 0.0001);
+                        shadow = billboard_shadow_visibility(in, light_pos, i, dir_to_light);
+                    }
+                    lit_color += light.color.rgb * (weight * shadow) * color.rgb;
                 }
             }
         }
@@ -720,7 +746,13 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
                 let d = sqrt(d2);
                 let norm_d = 1.0 - d / radius;
                 let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
-                bounce += light.color.rgb * (light.color.w * atten);
+                let weight = light.color.w * atten;
+                var shadow = 1.0;
+                if (weight > 0.004) {
+                    let dir_to_light = delta / max(d, 0.0001);
+                    shadow = billboard_shadow_visibility(in, light.pos.xyz, i, dir_to_light);
+                }
+                bounce += light.color.rgb * (weight * shadow);
             }
         }
         let straight = color.rgb / max(color.a, 1.0e-4);

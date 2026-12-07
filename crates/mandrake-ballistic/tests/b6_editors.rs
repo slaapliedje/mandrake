@@ -577,10 +577,10 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
         extension: Some(0x1234_5678),
     };
     let mut glli_ed = GlliEditorState::from_bytes(&glli_init.to_bytes()).expect("glli state");
-    glli_ed.glli.colors[2] = [0xffff, 0xd000, 0x8000, 0xffff];
-    glli_ed.glli.vectors[0..3].copy_from_slice(&[32768, 32768, 46341]);
-    let reparsed_glli = GlliTag::from_bytes(&glli_ed.glli.to_bytes()).expect("reparse glli");
-    assert_eq!(reparsed_glli, glli_ed.glli);
+    glli_ed.value.colors[2] = [0xffff, 0xd000, 0x8000, 0xffff];
+    glli_ed.value.vectors[0..3].copy_from_slice(&[32768, 32768, 46341]);
+    let reparsed_glli = GlliTag::from_bytes(&glli_ed.value.to_bytes()).expect("reparse glli");
+    assert_eq!(reparsed_glli, glli_ed.value);
     let gl = M3GlobalLight::from_glli(&reparsed_glli);
     assert!(gl.sun_color[0] > 0.99 && gl.sun_color[2] < 0.55);
 
@@ -590,21 +590,21 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
         extension: Some([1, 2, 3]),
     };
     let mut loli_ed = LoliEditorState::from_bytes(&loli_init.to_bytes()).expect("loli state");
-    loli_ed.fields.flags = 0x0007;
-    loli_ed.fields.fade_in_ticks = 15;
-    loli_ed.fields.sustain_ticks = -1;
-    loli_ed.fields.fade_out_ticks = 25;
-    loli_ed.fields.radius_wu = 12.5;
-    loli_ed.fields.dim_color = [0x8000, 0x4000, 0x2000];
-    loli_ed.fields.bright_color = [0xffff, 0xe000, 0x6000];
-    loli_ed.fields.flicker_speed_0 = 2048;
-    loli_ed.fields.flicker_amplitude_1 = 33;
-    loli_ed.fields.jitter_speed = [512, 1024, 1536];
-    loli_ed.fields.jitter_size_wu = [0.5, 1.0, 0.25];
+    loli_ed.value.flags = 0x0007;
+    loli_ed.value.fade_in_ticks = 15;
+    loli_ed.value.sustain_ticks = -1;
+    loli_ed.value.fade_out_ticks = 25;
+    loli_ed.value.radius_wu = 12.5;
+    loli_ed.value.dim_color = [0x8000, 0x4000, 0x2000];
+    loli_ed.value.bright_color = [0xffff, 0xe000, 0x6000];
+    loli_ed.value.flicker_speed_0 = 2048;
+    loli_ed.value.flicker_amplitude_1 = 33;
+    loli_ed.value.jitter_speed = [512, 1024, 1536];
+    loli_ed.value.jitter_size_wu = [0.5, 1.0, 0.25];
     let reparsed_loli =
-        LoliTag::from_bytes(&loli_ed.fields.to_tag().to_bytes()).expect("reparse loli");
+        LoliTag::from_bytes(&loli_ed.value.to_tag().to_bytes()).expect("reparse loli");
     let reparsed_fields = LoliFields::from_tag(&reparsed_loli);
-    assert_eq!(reparsed_fields, loli_ed.fields);
+    assert_eq!(reparsed_fields, loli_ed.value);
     let ll = M3LocalLightParams::from_loli(&reparsed_loli);
     assert!((ll.radius_cells - 12.5).abs() < 0.01);
 
@@ -619,13 +619,13 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
     };
     let mut grsp_ed =
         GrspEditorState::from_bytes(&grsp_init.to_bytes().unwrap()).expect("grsp state");
-    grsp_ed.grsp.slots[0].sprite_or_model_tag = Some(FourCC(*b"sp01"));
-    grsp_ed.grsp.slots[0].density = 42000;
+    grsp_ed.value.slots[0].sprite_or_model_tag = Some(FourCC(*b"sp01"));
+    grsp_ed.value.slots[0].density = 42000;
     grsp_ed
         .set_slot_mask_luma(0, 16, 16, &vec![200u8; 256], "grass_mask.png".to_owned())
         .expect("set grsp mask");
     let reparsed_grsp =
-        GrspTag::from_bytes(&grsp_ed.grsp.to_bytes().unwrap()).expect("reparse grsp");
+        GrspTag::from_bytes(&grsp_ed.value.to_bytes().unwrap()).expect("reparse grsp");
     assert_eq!(
         reparsed_grsp.slots[0].sprite_or_model_tag,
         Some(FourCC(*b"sp01"))
@@ -638,18 +638,18 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
         .expect("mask present");
     assert_eq!((decoded_mask.width, decoded_mask.height), (16, 16));
     grsp_ed.clear_slot_mask(0);
-    assert!(grsp_ed.grsp.slots[0].mask_jfif.is_empty());
+    assert!(grsp_ed.value.slots[0].mask_jfif.is_empty());
 
     let mut medi_raw = M3MediTag::default().to_bytes();
     medi_raw[0xf0] = 0xab;
     let mut medi_ed = MediEditorState::from_bytes(&medi_raw).expect("medi state");
-    medi_ed.medi.flags = MEDI_FLAG_DOES_NOT_REFLECT;
-    medi_ed.medi.texture_stack = Some(FourCC(*b"wtx1"));
-    medi_ed.medi.surface_effect_lpgr = Some(FourCC(*b"wlp1"));
-    medi_ed.medi.min_opacity = 64;
-    medi_ed.medi.max_opacity = 240;
-    medi_ed.medi.tex_layers[1].wobble_scale = 123;
-    let reparsed_medi = M3MediTag::from_bytes(&medi_ed.medi.to_bytes()).expect("reparse medi");
+    medi_ed.value.flags = MEDI_FLAG_DOES_NOT_REFLECT;
+    medi_ed.value.texture_stack = Some(FourCC(*b"wtx1"));
+    medi_ed.value.surface_effect_lpgr = Some(FourCC(*b"wlp1"));
+    medi_ed.value.min_opacity = 64;
+    medi_ed.value.max_opacity = 240;
+    medi_ed.value.tex_layers[1].wobble_scale = 123;
+    let reparsed_medi = M3MediTag::from_bytes(&medi_ed.value.to_bytes()).expect("reparse medi");
     assert_eq!(reparsed_medi.flags, MEDI_FLAG_DOES_NOT_REFLECT);
     assert_eq!(reparsed_medi.texture_stack, Some(FourCC(*b"wtx1")));
     assert_eq!(reparsed_medi.tex_layers[1].wobble_scale, 123);
@@ -658,11 +658,11 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
     let mut amso_raw = M3AmsoTag::default().to_bytes();
     amso_raw[0x3e] = 0x5c;
     let mut amso_ed = AmsoEditorState::from_bytes(&amso_raw).expect("amso state");
-    amso_ed.amso.inner_radius = 1024;
-    amso_ed.amso.outer_radius = 4096;
-    amso_ed.amso.sound_tags[0] = Some(FourCC(*b"bg01"));
-    amso_ed.amso.sound_tags[1] = Some(FourCC(*b"rn01"));
-    let reparsed_amso = M3AmsoTag::from_bytes(&amso_ed.amso.to_bytes()).expect("reparse amso");
+    amso_ed.value.inner_radius = 1024;
+    amso_ed.value.outer_radius = 4096;
+    amso_ed.value.sound_tags[0] = Some(FourCC(*b"bg01"));
+    amso_ed.value.sound_tags[1] = Some(FourCC(*b"rn01"));
+    let reparsed_amso = M3AmsoTag::from_bytes(&amso_ed.value.to_bytes()).expect("reparse amso");
     assert_eq!(reparsed_amso.inner_radius, 1024);
     assert_eq!(reparsed_amso.sound_tags[0], Some(FourCC(*b"bg01")));
     assert_eq!(reparsed_amso.raw[0x3e], 0x5c);
@@ -670,10 +670,10 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
     let mut wind_raw = M3WindTag::default().to_bytes();
     wind_raw[0x7f] = 0x77;
     let mut wind_ed = WindEditorState::from_bytes(&wind_raw).expect("wind state");
-    wind_ed.wind.time_between_adjustments_lower_bound = 90;
-    wind_ed.wind.maximum_adjustment_per_tick = 1024;
-    wind_ed.wind.velocity_lower_bound = [4096, -2048, 0];
-    let reparsed_wind = M3WindTag::from_bytes(&wind_ed.wind.to_bytes()).expect("reparse wind");
+    wind_ed.value.time_between_adjustments_lower_bound = 90;
+    wind_ed.value.maximum_adjustment_per_tick = 1024;
+    wind_ed.value.velocity_lower_bound = [4096, -2048, 0];
+    let reparsed_wind = M3WindTag::from_bytes(&wind_ed.value.to_bytes()).expect("reparse wind");
     assert_eq!(reparsed_wind.time_between_adjustments_lower_bound, 90);
     assert_eq!(reparsed_wind.velocity_lower_bound, [4096, -2048, 0]);
     assert_eq!(reparsed_wind.raw[0x7f], 0x77);
@@ -682,9 +682,9 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
         strings: vec!["First".to_owned(), "Second".to_owned()],
     };
     let mut stli_ed = StliEditorState::from_bytes(&stli_init.to_bytes()).expect("stli state");
-    stli_ed.stli.strings.push("Third".to_owned());
-    stli_ed.stli.strings.swap(0, 2);
-    let reparsed_stli = StringListTag::from_bytes(&stli_ed.stli.to_bytes()).expect("reparse stli");
+    stli_ed.value.strings.push("Third".to_owned());
+    stli_ed.value.strings.swap(0, 2);
+    let reparsed_stli = StringListTag::from_bytes(&stli_ed.value.to_bytes()).expect("reparse stli");
     assert_eq!(reparsed_stli.strings, vec!["Third", "Second", "First"]);
 
     let mut text_ed = TextEditorState::from_bytes(
@@ -694,7 +694,7 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
         .to_bytes(),
         false,
     );
-    text_ed.text = "Line One\nLine Two".to_owned();
+    text_ed.value = "Line One\nLine Two".to_owned();
     assert_eq!(
         M3TextTag::from_bytes(&text_ed.serialize()).text,
         "Line One\nLine Two"
@@ -707,7 +707,7 @@ fn all_mvp_tag_editors_roundtrip_load_edit_apply_parse() {
         .to_bytes(),
         true,
     );
-    temp_ed.text = "Template A\nTemplate B".to_owned();
+    temp_ed.value = "Template A\nTemplate B".to_owned();
     assert_eq!(
         M3TempTag::from_bytes(&temp_ed.serialize()).text,
         "Template A\nTemplate B"

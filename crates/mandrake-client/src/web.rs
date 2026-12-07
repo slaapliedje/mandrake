@@ -38,10 +38,37 @@ pub fn mix_audio(out: &mut [f32]) -> bool {
     crate::audio_out::web_mix(out)
 }
 
+struct ConfigStoreFilmStore;
+
+impl mandrake_session::films::tfl::FilmStore for ConfigStoreFilmStore {
+    fn write_replacing(&self, path: &std::path::Path, data: &[u8]) -> io::Result<()> {
+        crate::config_store::write_bytes_replacing(path, ".tmp", data)
+    }
+
+    fn remove_file(&self, path: &std::path::Path) -> io::Result<()> {
+        crate::config_store::remove_file(path)
+    }
+
+    fn rename_header(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+        _header_prefix: &[u8],
+        full_data: &[u8],
+    ) -> io::Result<()> {
+        crate::config_store::write_bytes(to, full_data)?;
+        if from != to {
+            crate::config_store::remove_file(from)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn set_game_files(sink: fn(&str, Option<Vec<u8>>)) {
     if let Some(dir) = crate::tfl_live::our_films_dir() {
         crate::config_store::mirror_into_game_files(&dir, sink);
     }
+    let _ = mandrake_session::films::tfl::set_film_store(Box::new(ConfigStoreFilmStore));
 }
 
 pub fn push_log_line(line: &str) {

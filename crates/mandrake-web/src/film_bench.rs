@@ -68,6 +68,37 @@ impl FilmBench {
     }
 }
 
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct TflFilmBench {
+    files: Vec<(String, Vec<u8>)>,
+    tick_ms: Vec<f64>,
+}
+
+#[wasm_bindgen]
+impl TflFilmBench {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_file(&mut self, path: String, bytes: Vec<u8>) {
+        self.files.push((path, bytes));
+    }
+
+    pub fn run(&mut self, film: &[u8]) -> Result<String, JsValue> {
+        let files = std::mem::take(&mut self.files);
+        let r = film_replay::tfl_replay(film, files, &now).map_err(|e| JsValue::from_str(&e))?;
+        let summary = r.summary();
+        self.tick_ms = r.tick_ms;
+        Ok(summary)
+    }
+
+    pub fn tick_ms(&self) -> Vec<f64> {
+        self.tick_ms.clone()
+    }
+}
+
 /// The wasm memory's size in bytes. It only grows, so after a run it is the peak.
 #[wasm_bindgen]
 pub fn bench_memory_bytes() -> f64 {

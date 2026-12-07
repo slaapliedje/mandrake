@@ -354,6 +354,7 @@ pub(crate) fn update_animated_model_materials(
     }
 }
 
+#[cfg(all(test, feature = "slow-tests"))]
 pub(crate) fn opaque_model_draws<'a>(
     instances: &'a [ModelInstance],
     meshes: &'a BTreeMap<ModelMeshKey, ModelMesh>,
@@ -363,6 +364,28 @@ pub(crate) fn opaque_model_draws<'a>(
         .filter(|i| i.in_region.get())
         .filter_map(|i| Some((&i.bind_group, i.mesh_for(i.opaque_mesh_key()?, meshes)?)))
         .collect()
+}
+
+pub(crate) fn opaque_model_draws_with_bounds<'a>(
+    instances: &'a [ModelInstance],
+    meshes: &'a BTreeMap<ModelMeshKey, ModelMesh>,
+) -> (
+    Vec<crate::render_passes::ModelDraw<'a>>,
+    Vec<crate::render_passes::ModelBoundSphere>,
+) {
+    let mut draws = Vec::new();
+    let mut bounds = Vec::new();
+    for inst in instances.iter().filter(|i| i.in_region.get()) {
+        let Some(key) = inst.opaque_mesh_key() else {
+            continue;
+        };
+        let Some(mesh) = inst.mesh_for(key, meshes) else {
+            continue;
+        };
+        bounds.push(mesh.world_bounding_sphere(&inst.model_matrix));
+        draws.push((&inst.bind_group, mesh));
+    }
+    (draws, bounds)
 }
 
 pub(crate) fn attach_model_media(

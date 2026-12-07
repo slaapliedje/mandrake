@@ -90,6 +90,7 @@ pub enum Action {
     SetReady(bool),
     OpenOptions,
     SetGameOptions(Box<GameDescription>),
+    SelectTflPlugin(u32),
     SetGamePassword(Text),
     StartNetGame,
     LobbyChat(Text),

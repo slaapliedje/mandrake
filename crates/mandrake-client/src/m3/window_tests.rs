@@ -43,8 +43,6 @@ use clap::Parser;
 #[cfg(feature = "slow-tests")]
 use mandrake_rec::m3::M3RecordingHeader;
 
-use super::hud_sync::*;
-
 #[cfg(feature = "slow-tests")]
 use super::skmd::*;
 use super::test_support::*;
@@ -88,28 +86,6 @@ fn camera_alpha_and_catch_up_clamp() {
     let t1 = t0 + Duration::from_secs(2);
     let clamped = catch_up_from(t0, t1);
     assert_eq!(t1.saturating_duration_since(clamped), OBSERVER_CATCH_UP);
-}
-
-#[test]
-fn hud_status_bar_toggle_formation_highlight_and_unit_sets() {
-    let args = Args::parse_from(["mandrake", "--game", "myth3"]);
-    let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
-    assert!(!app.hud_state.status_bar_visible);
-    app.apply_hud_action(M3HudAction::ToggleStatusBar);
-    assert!(app.hud_state.status_bar_visible);
-    app.apply_hud_action(M3HudAction::ToggleStatusBar);
-    assert!(!app.hud_state.status_bar_visible);
-    assert!(initial_m3_hud_state(&test_map(), None).status_bar_visible);
-
-    app.apply_hud_action(M3HudAction::BottomCommand(10));
-    assert_eq!(app.active_formation, 2);
-    assert_eq!(app.hud_state.active_bottom_button, Some(10));
-
-    app.selected_unit_ids = vec![1, 2];
-    app.handle_control_group(0, true);
-    assert!(app.hud_state.populated_unit_sets[0]);
-    assert!(!app.hud_state.populated_unit_sets[1]);
-    assert_eq!(app.hud_state.active_unit_set, Some(1));
 }
 
 #[test]

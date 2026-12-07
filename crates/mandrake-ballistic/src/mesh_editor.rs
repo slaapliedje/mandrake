@@ -1,4 +1,7 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+pub const MESH_LINT_DEBOUNCE: Duration = Duration::from_millis(250);
 
 use anyhow::Result;
 use egui::{
@@ -8,7 +11,13 @@ use mandrake_common::FourCC;
 use mandrake_tag::m3::M3EditableMesh;
 
 use crate::camera::EditorCamera;
+use crate::catalog::TagKey;
+use crate::colormap_paint::{
+    ColormapBrushMode, ColormapBrushSettings, ColormapBrushShape, ColormapCanvas, PixelRect,
+};
+use crate::lightmap_bake::{BakedLightmap, LightmapBakeOptions};
 use crate::map_actions_ui::MapActionsEditorState;
+use crate::map_linter::{LintFilterState, LintReport, LintTarget};
 use crate::map_script::{ScriptCompileError, compile_map_actions, decompile_map_actions};
 use crate::mesh_edit::{
     AxisMode, BandGridSession, BrushSettings, BrushShape, CellPaintStroke, MarkerDragSession,
@@ -32,6 +41,14 @@ pub enum MeshBottomDrawer {
     None,
     Details,
     MapActions,
+    Problems,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColormapAccess {
+    MissingTag,
+    ReadOnly(TagKey),
+    Editable(TagKey),
 }
 
 #[derive(Clone, Debug)]
@@ -96,21 +113,37 @@ pub enum ActiveViewportDrag {
         start_screen_x: f32,
         last_delta_deg: f32,
     },
+    ColormapPaint {
+        last_cell: Option<(f32, f32)>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub enum MeshUiAction {
     CopyMeshToPlugin,
+    CopyColormapToPlugin,
     PersistAndSync {
         scope: MeshSyncScope,
         status: String,
     },
     LiveSync(MeshSyncScope),
+    UploadColormapRegion(PixelRect),
+    CommitColormapTiles {
+        status: String,
+    },
+    SyncColormapFromUndo {
+        rects: Vec<PixelRect>,
+        status: String,
+    },
+    OpenBakeLightmapModal,
+    JumpToLintTarget(LintTarget),
     OpenEditMarkerDialog,
     OpenNewPaletteDialog,
     OpenEditPaletteDialog(usize),
     ImportMapActions,
     ExportMapActions,
+    Undo,
+    Redo,
     StatusMessage(String),
     ReadOnlyBlocked,
 }
@@ -120,6 +153,18 @@ pub struct MeshEditorSession {
     pub undo: MeshUndoStack,
     pub tool: MeshEditTool,
     pub brush: BrushSettings,
+    pub colormap_brush: ColormapBrushSettings,
+    pub colormap_canvas: Option<ColormapCanvas>,
+    pub colormap_error: Option<String>,
+    pub colormap_quality: u8,
+    pub lightmap_options: LightmapBakeOptions,
+    pub last_baked_lightmap: Option<BakedLightmap>,
+    pub last_baked_lightmap_options: Option<LightmapBakeOptions>,
+    pub lightmap_preview_active: bool,
+    pub lint_report: Option<LintReport>,
+    pub lint_filter: LintFilterState,
+    pub lint_dirty: bool,
+    pub lint_dirty_since: Option<Instant>,
     pub water_erase_mode: bool,
     pub marker_place_mode: bool,
     pub selected_cells: HashSet<usize>,
@@ -152,6 +197,18 @@ impl MeshEditorSession {
             undo: MeshUndoStack::default(),
             tool: MeshEditTool::PullGrid,
             brush: BrushSettings::default(),
+            colormap_brush: ColormapBrushSettings::default(),
+            colormap_canvas: None,
+            colormap_error: None,
+            colormap_quality: 85,
+            lightmap_options: LightmapBakeOptions::default(),
+            last_baked_lightmap: None,
+            last_baked_lightmap_options: None,
+            lightmap_preview_active: false,
+            lint_report: None,
+            lint_filter: LintFilterState::default(),
+            lint_dirty: true,
+            lint_dirty_since: None,
             water_erase_mode: false,
             marker_place_mode: false,
             selected_cells: HashSet::new(),
@@ -177,6 +234,14 @@ impl MeshEditorSession {
         let editable = M3EditableMesh::from_bytes(data)?;
         self.editable = editable;
         self.undo.clear();
+        self.colormap_canvas = None;
+        self.colormap_error = None;
+        self.last_baked_lightmap = None;
+        self.last_baked_lightmap_options = None;
+        self.lightmap_preview_active = false;
+        self.lint_report = None;
+        self.lint_dirty = true;
+        self.lint_dirty_since = None;
         self.selected_cells.clear();
         self.selected_markers.clear();
         self.active_drag = ActiveViewportDrag::None;
@@ -186,9 +251,83 @@ impl MeshEditorSession {
             Some(0)
         };
         self.reload_script_from_mesh();
+        self.map_actions_ui.bump_revision();
         self.map_actions_ui.pending_point_pick = None;
+        self.map_actions_ui.pending_edit = None;
         self.ensure_selected_action_valid();
         Ok(())
+    }
+
+    pub fn mark_lint_dirty(&mut self) {
+        self.lint_dirty = true;
+        self.lint_dirty_since = Some(Instant::now());
+    }
+
+    pub fn debounced_lint_wait(&self, now: Instant) -> Option<Duration> {
+        if self.lint_report.is_none() {
+            return Some(Duration::ZERO);
+        }
+        if !self.lint_dirty {
+            return None;
+        }
+        let Some(since) = self.lint_dirty_since else {
+            return Some(Duration::ZERO);
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= MESH_LINT_DEBOUNCE {
+            Some(Duration::ZERO)
+        } else {
+            Some(MESH_LINT_DEBOUNCE.saturating_sub(elapsed))
+        }
+    }
+
+    pub fn invalidate_colormap_cache(&mut self) {
+        self.colormap_canvas = None;
+        self.colormap_error = None;
+        self.undo.prune_colormap_commands();
+    }
+
+    pub fn invalidate_baked_lightmap(&mut self) {
+        self.last_baked_lightmap = None;
+        self.last_baked_lightmap_options = None;
+    }
+
+    pub fn apply_colormap_stroke_points(
+        &mut self,
+        points: &[(f32, f32)],
+        actions: &mut Vec<MeshUiAction>,
+    ) -> usize {
+        let cw = self.editable.mesh.cell_width;
+        let ch = self.editable.mesh.cell_height;
+        let Some(canvas) = self.colormap_canvas.as_mut() else {
+            return 0;
+        };
+        canvas.begin_stroke();
+        let mut merged_rect: Option<PixelRect> = None;
+        for &(col, row) in points {
+            if let Some(rect) = canvas.apply_dab(col, row, cw, ch, &self.colormap_brush) {
+                merged_rect = Some(match merged_rect {
+                    Some(prev) => merge_pixel_rects(prev, rect),
+                    None => rect,
+                });
+            }
+        }
+        if let Some(rect) = merged_rect {
+            actions.push(MeshUiAction::UploadColormapRegion(rect));
+        }
+        let patches = canvas.finish_stroke();
+        let count = patches.len();
+        if !patches.is_empty() {
+            let label = format!("Colormap {}", self.colormap_brush.mode.label());
+            self.undo.push(MeshEditCommand::ColormapTiles {
+                label: label.clone(),
+                tiles: patches,
+            });
+            actions.push(MeshUiAction::CommitColormapTiles {
+                status: format!("{label} ({count} tile(s))"),
+            });
+        }
+        count
     }
 
     pub fn reload_script_from_mesh(&mut self) {
@@ -219,6 +358,7 @@ impl MeshEditorSession {
         self.script_action_count = compiled.actions.len();
         let before = self.editable.map_actions.clone();
         self.editable.map_actions = compiled.clone();
+        self.map_actions_ui.bump_revision();
         self.undo.push(MeshEditCommand::MapActions {
             label: "Edit Map Actions".to_owned(),
             before,
@@ -271,6 +411,39 @@ impl MeshEditorSession {
             return None;
         }
         let hit = self.hover_hit?;
+        if self.tool == MeshEditTool::ColormapPaint {
+            let cw = f32::from(self.editable.mesh.cell_width).max(1.0);
+            let canvas_w = self.colormap_canvas.as_ref().map_or_else(
+                || (usize::from(self.editable.mesh.submesh_w) * 256).max(1) as f32,
+                |c| c.width().max(1) as f32,
+            );
+            let px_per_cell = (canvas_w / cw).max(1.0);
+            let radius = (self.colormap_brush.radius_px / px_per_cell).max(0.15);
+            let shape = match self.colormap_brush.shape {
+                ColormapBrushShape::Round => BrushShape::Round,
+                ColormapBrushShape::Square => BrushShape::Square,
+            };
+            let color = match self.colormap_brush.mode {
+                ColormapBrushMode::Eyedropper => [0.25, 0.92, 1.0, 0.98],
+                ColormapBrushMode::Smudge => [1.0, 0.78, 0.25, 0.98],
+                ColormapBrushMode::Paint | ColormapBrushMode::Tint => [
+                    f32::from(self.colormap_brush.color[0]) / 255.0,
+                    f32::from(self.colormap_brush.color[1]) / 255.0,
+                    f32::from(self.colormap_brush.color[2]) / 255.0,
+                    0.98,
+                ],
+            };
+            return Some(BrushCursorOverlay {
+                center_col: hit.col,
+                center_row: hit.row,
+                radius,
+                softness: self.colormap_brush.softness,
+                shape,
+                grid_kind: crate::overlays::GridOverlayKind::Render,
+                default_media_height: self.brush.target_media_height,
+                color,
+            });
+        }
         let (grid_kind, color) = match self.tool {
             MeshEditTool::PullGrid => (
                 self.brush.click_target.to_grid_overlay_kind(),
@@ -330,28 +503,50 @@ impl MeshEditorSession {
     }
 
     pub fn run_undo(&mut self, actions: &mut Vec<MeshUiAction>) {
-        if let Some((label, scope)) = self.undo.undo(&mut self.editable) {
+        if let Some((label, scope, rects)) = self
+            .undo
+            .undo_with_colormap(&mut self.editable, self.colormap_canvas.as_mut())
+        {
             self.clamp_selections();
             if scope.map_actions {
+                self.map_actions_ui.bump_revision();
                 self.reload_script_from_mesh();
             }
-            actions.push(MeshUiAction::PersistAndSync {
-                scope,
-                status: format!("Undo: {label}"),
-            });
+            if scope.colormap {
+                actions.push(MeshUiAction::SyncColormapFromUndo {
+                    rects,
+                    status: format!("Undo: {label}"),
+                });
+            } else {
+                actions.push(MeshUiAction::PersistAndSync {
+                    scope,
+                    status: format!("Undo: {label}"),
+                });
+            }
         }
     }
 
     pub fn run_redo(&mut self, actions: &mut Vec<MeshUiAction>) {
-        if let Some((label, scope)) = self.undo.redo(&mut self.editable) {
+        if let Some((label, scope, rects)) = self
+            .undo
+            .redo_with_colormap(&mut self.editable, self.colormap_canvas.as_mut())
+        {
             self.clamp_selections();
             if scope.map_actions {
+                self.map_actions_ui.bump_revision();
                 self.reload_script_from_mesh();
             }
-            actions.push(MeshUiAction::PersistAndSync {
-                scope,
-                status: format!("Redo: {label}"),
-            });
+            if scope.colormap {
+                actions.push(MeshUiAction::SyncColormapFromUndo {
+                    rects,
+                    status: format!("Redo: {label}"),
+                });
+            } else {
+                actions.push(MeshUiAction::PersistAndSync {
+                    scope,
+                    status: format!("Redo: {label}"),
+                });
+            }
         }
     }
 
@@ -384,6 +579,8 @@ impl MeshEditorSession {
                     water: false,
                     markers: sync_markers,
                     map_actions: false,
+                    colormap: false,
+                    lightmap: false,
                 },
                 status: "F2: Set Physical Height = Render Height".to_owned(),
             });
@@ -419,6 +616,8 @@ impl MeshEditorSession {
                     water: false,
                     markers: sync_markers,
                     map_actions: false,
+                    colormap: false,
+                    lightmap: false,
                 },
                 status: "F5: Raised mesh edges".to_owned(),
             });
@@ -474,11 +673,13 @@ impl MeshEditorSession {
         camera: &EditorCamera,
         markers: &[MarkerOverlayInput],
         is_read_only: bool,
+        colormap_access: ColormapAccess,
         actions: &mut Vec<MeshUiAction>,
     ) {
         let viewport_px = [rect.width().max(1.0), rect.height().max(1.0)];
         let effective_click_target = match self.tool {
             MeshEditTool::WaterMedia => ClickTarget::Media,
+            MeshEditTool::ColormapPaint => ClickTarget::Render,
             MeshEditTool::TerrainType | MeshEditTool::BandMarkers => {
                 if self.brush.click_target == ClickTarget::None {
                     ClickTarget::Render
@@ -605,6 +806,12 @@ impl MeshEditorSession {
                             actions.push(MeshUiAction::ReadOnlyBlocked);
                             return;
                         }
+                    }
+                    MeshEditTool::ColormapPaint
+                        if self.colormap_brush.mode == ColormapBrushMode::Eyedropper =>
+                    {
+                        self.try_sample_colormap_at_hover(actions);
+                        return;
                     }
                     _ => {
                         actions.push(MeshUiAction::ReadOnlyBlocked);
@@ -817,6 +1024,31 @@ impl MeshEditorSession {
                         };
                     }
                 }
+                MeshEditTool::ColormapPaint => {
+                    if self.colormap_brush.mode == ColormapBrushMode::Eyedropper {
+                        self.try_sample_colormap_at_hover(actions);
+                        return;
+                    }
+                    if !matches!(colormap_access, ColormapAccess::Editable(_)) {
+                        actions.push(MeshUiAction::ReadOnlyBlocked);
+                        return;
+                    }
+                    let cw = self.editable.mesh.cell_width;
+                    let ch = self.editable.mesh.cell_height;
+                    if let (Some(hit), Some(canvas)) =
+                        (self.hover_hit, self.colormap_canvas.as_mut())
+                    {
+                        canvas.begin_stroke();
+                        if let Some(rect) =
+                            canvas.apply_dab(hit.col, hit.row, cw, ch, &self.colormap_brush)
+                        {
+                            actions.push(MeshUiAction::UploadColormapRegion(rect));
+                        }
+                        self.active_drag = ActiveViewportDrag::ColormapPaint {
+                            last_cell: Some((hit.col, hit.row)),
+                        };
+                    }
+                }
             }
             return;
         }
@@ -846,6 +1078,8 @@ impl MeshEditorSession {
                             water: self.brush.modify.media,
                             markers: self.brush.modify.physics,
                             map_actions: false,
+                            colormap: false,
+                            lightmap: false,
                         }));
                     }
                 }
@@ -868,6 +1102,8 @@ impl MeshEditorSession {
                             water: self.brush.modify.media,
                             markers: self.brush.modify.physics,
                             map_actions: false,
+                            colormap: false,
+                            lightmap: false,
                         }));
                     }
                 }
@@ -918,6 +1154,8 @@ impl MeshEditorSession {
                             water: self.brush.modify.media,
                             markers: self.brush.modify.physics,
                             map_actions: false,
+                            colormap: false,
+                            lightmap: false,
                         }));
                     }
                 }
@@ -1022,6 +1260,46 @@ impl MeshEditorSession {
                         actions.push(MeshUiAction::LiveSync(MeshSyncScope::MARKERS));
                     }
                 }
+                ActiveViewportDrag::ColormapPaint { last_cell } => {
+                    let cw = self.editable.mesh.cell_width;
+                    let ch = self.editable.mesh.cell_height;
+                    if let (Some(hit), Some(canvas)) =
+                        (self.hover_hit, self.colormap_canvas.as_mut())
+                    {
+                        let (prev_col, prev_row) = last_cell.unwrap_or((hit.col, hit.row));
+                        let dist = (hit.col - prev_col).hypot(hit.row - prev_row);
+                        if last_cell.is_none() || dist >= 0.05 {
+                            let px_per_cell =
+                                (canvas.width() as f32 / f32::from(cw.max(1))).max(1.0);
+                            let radius_cells =
+                                (self.colormap_brush.radius_px / px_per_cell).max(0.15);
+                            let step = (radius_cells * 0.35).max(0.15);
+                            let steps = if dist < 1e-4 {
+                                1usize
+                            } else {
+                                (dist / step).ceil().clamp(1.0, 32.0) as usize
+                            };
+                            let mut merged_rect: Option<PixelRect> = None;
+                            for s in 1..=steps {
+                                let t = s as f32 / steps as f32;
+                                let c = prev_col + (hit.col - prev_col) * t;
+                                let r = prev_row + (hit.row - prev_row) * t;
+                                if let Some(rect) =
+                                    canvas.apply_dab(c, r, cw, ch, &self.colormap_brush)
+                                {
+                                    merged_rect = Some(match merged_rect {
+                                        Some(prev) => merge_pixel_rects(prev, rect),
+                                        None => rect,
+                                    });
+                                }
+                            }
+                            *last_cell = Some((hit.col, hit.row));
+                            if let Some(rect) = merged_rect {
+                                actions.push(MeshUiAction::UploadColormapRegion(rect));
+                            }
+                        }
+                    }
+                }
                 ActiveViewportDrag::None => {}
             }
         }
@@ -1037,6 +1315,8 @@ impl MeshEditorSession {
                             water: self.brush.modify.media,
                             markers: self.brush.modify.physics,
                             map_actions: false,
+                            colormap: false,
+                            lightmap: false,
                         };
                         self.undo.push(cmd);
                         actions.push(MeshUiAction::PersistAndSync {
@@ -1053,6 +1333,8 @@ impl MeshEditorSession {
                             water: self.brush.modify.media,
                             markers: self.brush.modify.physics,
                             map_actions: false,
+                            colormap: false,
+                            lightmap: false,
                         };
                         self.undo.push(cmd);
                         actions.push(MeshUiAction::PersistAndSync {
@@ -1069,6 +1351,8 @@ impl MeshEditorSession {
                             water: self.brush.modify.media,
                             markers: self.brush.modify.physics,
                             map_actions: false,
+                            colormap: false,
+                            lightmap: false,
                         };
                         self.undo.push(cmd);
                         actions.push(MeshUiAction::PersistAndSync {
@@ -1143,8 +1427,41 @@ impl MeshEditorSession {
                         self.selected_markers.len()
                     )));
                 }
+                ActiveViewportDrag::ColormapPaint { .. } => {
+                    if let Some(canvas) = self.colormap_canvas.as_mut() {
+                        let patches = canvas.finish_stroke();
+                        if !patches.is_empty() {
+                            let tile_count = patches.len();
+                            let label = format!("Colormap {}", self.colormap_brush.mode.label());
+                            self.undo.push(MeshEditCommand::ColormapTiles {
+                                label: label.clone(),
+                                tiles: patches,
+                            });
+                            actions.push(MeshUiAction::CommitColormapTiles {
+                                status: format!("{label} ({tile_count} tile(s))"),
+                            });
+                        }
+                    }
+                }
                 ActiveViewportDrag::None => {}
             }
+        }
+    }
+
+    fn try_sample_colormap_at_hover(&mut self, actions: &mut Vec<MeshUiAction>) {
+        if let (Some(hit), Some(canvas)) = (self.hover_hit, self.colormap_canvas.as_ref())
+            && let Some(rgb) = canvas.sample_color(
+                hit.col,
+                hit.row,
+                self.editable.mesh.cell_width,
+                self.editable.mesh.cell_height,
+            )
+        {
+            self.colormap_brush.color = rgb;
+            actions.push(MeshUiAction::StatusMessage(format!(
+                "Sampled colormap RGB({}, {}, {})",
+                rgb[0], rgb[1], rgb[2]
+            )));
         }
     }
 
@@ -1152,6 +1469,7 @@ impl MeshEditorSession {
         &mut self,
         ui: &mut egui::Ui,
         is_read_only: bool,
+        colormap_access: ColormapAccess,
         actions: &mut Vec<MeshUiAction>,
     ) {
         let palette = BallisticPalette::for_ui(ui);
@@ -1199,7 +1517,7 @@ impl MeshEditorSession {
                         .on_hover_text(undo_text)
                         .clicked()
                     {
-                        self.run_undo(actions);
+                        actions.push(MeshUiAction::Undo);
                     }
                     if ui
                         .add_enabled(
@@ -1209,7 +1527,7 @@ impl MeshEditorSession {
                         .on_hover_text(redo_text)
                         .clicked()
                     {
-                        self.run_redo(actions);
+                        actions.push(MeshUiAction::Redo);
                     }
                 });
                 ui.separator();
@@ -1373,6 +1691,169 @@ impl MeshEditorSession {
                         ui.label(
                             RichText::new(
                                 "Click/box select; Shift multi; Alt+click team; drag XZ, Shift+drag Z; Ctrl+click place.",
+                            )
+                            .small()
+                            .color(palette.muted_text),
+                        );
+                    }
+                    MeshEditTool::ColormapPaint => {
+                        match colormap_access {
+                            ColormapAccess::MissingTag => {
+                                egui::Frame::new()
+                                    .fill(palette.warn_banner_bg)
+                                    .stroke(Stroke::new(1.0, palette.warn_banner_border))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "No terrain colormap (terrain_txst) assigned in Mesh Header.",
+                                            )
+                                            .small()
+                                            .color(palette.warn_banner_text),
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                            }
+                            ColormapAccess::ReadOnly(txst_key) => {
+                                egui::Frame::new()
+                                    .fill(palette.readonly_banner_bg)
+                                    .stroke(Stroke::new(1.0, palette.readonly_banner_border))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Colormap {txst_key} is read-only"
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(palette.readonly_banner_text),
+                                        );
+                                        if ui
+                                            .button(
+                                                RichText::new("Copy Colormap to Plugin").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(MeshUiAction::CopyColormapToPlugin);
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                            ColormapAccess::Editable(_) => {}
+                        }
+
+                        if let Some(err) = self.colormap_error.as_deref() {
+                            ui.colored_label(palette.status_error_text, RichText::new(err).small());
+                            ui.add_space(4.0);
+                        }
+
+                        ui.label(RichText::new("Brush Mode").small().strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for mode in ColormapBrushMode::ALL {
+                                ui.selectable_value(
+                                    &mut self.colormap_brush.mode,
+                                    mode,
+                                    RichText::new(mode.label()).small(),
+                                );
+                            }
+                        });
+
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Shape:").small());
+                            for shape in ColormapBrushShape::ALL {
+                                ui.selectable_value(
+                                    &mut self.colormap_brush.shape,
+                                    shape,
+                                    RichText::new(shape.label()).small(),
+                                );
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Color:").small());
+                            ui.color_edit_button_srgb(&mut self.colormap_brush.color);
+                            let [r, g, b] = self.colormap_brush.color;
+                            ui.label(
+                                RichText::new(format!("#{r:02X}{g:02X}{b:02X}"))
+                                    .monospace()
+                                    .small()
+                                    .color(palette.muted_text),
+                            );
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Size (px):").small());
+                            ui.add(
+                                egui::DragValue::new(&mut self.colormap_brush.radius_px)
+                                    .speed(0.5)
+                                    .range(1.0..=128.0),
+                            );
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Softness:").small());
+                            let mut pct = self.colormap_brush.softness * 100.0;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut pct)
+                                        .speed(2.0)
+                                        .range(0.0..=100.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                self.colormap_brush.softness = (pct / 100.0).clamp(0.0, 1.0);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Opacity:").small());
+                            let mut pct = self.colormap_brush.opacity * 100.0;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut pct)
+                                        .speed(2.0)
+                                        .range(1.0..=100.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                self.colormap_brush.opacity = (pct / 100.0).clamp(0.01, 1.0);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("JPEG Quality:").small());
+                            ui.add(
+                                egui::DragValue::new(&mut self.colormap_quality)
+                                    .speed(1.0)
+                                    .range(1..=100),
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        if ui.small_button("Bake Lightmap...").clicked() {
+                            actions.push(MeshUiAction::OpenBakeLightmapModal);
+                        }
+                        if let Some(canvas) = self.colormap_canvas.as_ref() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Canvas: {}x{} px ({}x{} tiles)",
+                                    canvas.width(),
+                                    canvas.height(),
+                                    canvas.tiles_x(),
+                                    canvas.tiles_y(),
+                                ))
+                                .small()
+                                .color(palette.muted_text),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Click/drag on terrain to paint. Eyedropper samples active color.",
                             )
                             .small()
                             .color(palette.muted_text),
@@ -1627,5 +2108,20 @@ impl MeshEditorSession {
                     }
                 }
             });
+    }
+}
+
+fn merge_pixel_rects(a: PixelRect, b: PixelRect) -> PixelRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
+    let y1 =
+        a.y.saturating_add(a.height)
+            .max(b.y.saturating_add(b.height));
+    PixelRect {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0),
+        height: y1.saturating_sub(y0),
     }
 }

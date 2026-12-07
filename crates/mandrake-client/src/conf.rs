@@ -248,7 +248,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         ("sound", sound_flags),
     ] {
         for (id, [flag, word]) in section_flags {
-            if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+            if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+                || (id == "enhancement_packs"
+                    && matches.value_source("enhancement_pack")
+                        == Some(clap::parser::ValueSource::CommandLine))
+            {
                 continue;
             }
             let one = [program.clone(), flag.clone().into(), word.clone().into()];

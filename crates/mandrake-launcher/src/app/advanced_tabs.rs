@@ -403,6 +403,8 @@ impl LauncherApp {
                         self.store.refresh();
                         self.folders = GlobalGameFolders::load(&self.config_dir);
                         self.map_catalog.clear();
+                        self.plugins_tab.invalidate_caches();
+                        self.interface_plugins_cache = (None, Vec::new());
                         for g in ALL_GAMES {
                             self.sync_folder_input(g);
                         }

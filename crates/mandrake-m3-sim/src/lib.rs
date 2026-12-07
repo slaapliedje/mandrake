@@ -6,10 +6,12 @@ pub mod fire;
 pub mod formations;
 pub mod map_actions;
 pub mod monsters;
+pub mod net_game;
 pub mod pathfinding;
 pub mod physics;
 pub mod projectiles;
 pub mod rng;
+pub mod scoring;
 pub mod setup;
 pub mod snapshot;
 pub mod sniffing;
@@ -30,20 +32,30 @@ pub use data::{M3Data, MONSTER_SOUND_SLOTS, m3_dir, m3_films_dir, resolve_monste
 pub use mandrake_common::Stop;
 pub use map_actions::MapActionRuntime;
 pub use monsters::ModelAnimationState;
+pub use net_game::{
+    CommandQueue, GAME_SPEEDS, GateStep, INCOMING_QUEUE_SIZE, M3ChatEvent, M3SketchEvent,
+    MAX_TICKS_PER_FRAME, NET_LEAD, NET_LEAD_STEP, NET_STARVATIONS, NET_WINDOW, NOBODY,
+    NORMAL_SPEED_INDEX, NetGame, NetGate, OutOfSync, PLANNING_COMMAND_MASK, SYNC_RESET,
+};
 pub use projectiles::{
     DEATH_EXPLODE, DEATH_NORMAL, DEATH_VAPORIZE, M3BloodMark, M3DeathVisualEvent,
     M3DormantProjectile, M3ExplosionVisualEvent, M3GroundStain, M3LpgrTargetBounds, M3Projectile,
     M3ProjectileVisualEvents, M3SpriteContrailEvent,
 };
 pub use rng::{Draw, M3Rng};
+pub use scoring::{
+    END_GAME_COUNTDOWN_TICKS, M3_HOST_OBSERVER, M3AllianceChange, M3DropEvent, M3FlagRecord,
+    M3FlagState, M3GameType, M3MultiplayerState, M3OwnerChangeEvent, M3PlayerRuntime,
+    M3TeamRuntime, M3TeamScoreSnapshot, M3UnitTradeRow, M3UnitTradingState,
+};
 pub use setup::{AttachedSkmdParts, InitializerSlot, M3Monster, M3Object};
 pub use snapshot::{
     M3AttachedSkmdSnapshot, M3AttachedSkmds, M3CameraAction, M3CameraHint, M3CameraMove,
     M3CameraShake, M3CameraTarget, M3CarnageReport, M3FadeState, M3FireCellSnapshot, M3GameOutcome,
     M3GameOutcomeKind, M3LightningSnapshot, M3LocalLightSnapshot, M3MeshCellHeight,
-    M3MeshEffectSnapshot, M3MonsterSnapshot, M3NarrationEvent, M3ProjectileSnapshot,
-    M3ScenerySnapshot, M3SimSnapshot, M3SoundEvent, M3SoundSink, M3TeamCarnageRow,
-    M3UnitCarnageRow,
+    M3MeshEffectSnapshot, M3MonsterSnapshot, M3MultiplayerSnapshot, M3NarrationEvent,
+    M3ProjectileSnapshot, M3ScenerySnapshot, M3SimSnapshot, M3SoundEvent, M3SoundSink,
+    M3TeamCarnageRow, M3UnitCarnageRow,
 };
 pub use sniffing::{M3InputAction, M3Sniffed};
 pub use statistics::{
@@ -78,6 +90,9 @@ pub struct M3Sim {
     pub initializers: Vec<InitializerSlot>,
     pub team_stats: HashMap<i16, TeamCombatStats>,
     pub statistics: M3Statistics,
+    pub mp_state: scoring::M3MultiplayerState,
+    pub chat_events: Vec<net_game::M3ChatEvent>,
+    pub sketch_events: Vec<net_game::M3SketchEvent>,
     pub player_formations: [formations::FormationDefinition; 16],
     pub(crate) next_command_block: usize,
     pub(crate) pending_player_commands: Vec<M3PlayerCommand>,
@@ -186,7 +201,12 @@ impl M3Sim {
             ) {
                 continue;
             }
-            let player_id = if players.is_empty() {
+            let player_id = if self.is_network_game() {
+                if m.owner_player < 0 {
+                    continue;
+                }
+                m.owner_player as u32
+            } else if players.is_empty() {
                 if m.team != 0 {
                     continue;
                 }
@@ -300,7 +320,7 @@ impl M3Sim {
             .filter_map(|(&tag, def)| def.is_invisible_on_overhead_map().then_some(tag))
             .collect();
         cached_minimap_hidden_mons_tags.sort_unstable();
-        Self {
+        let mut sim = Self {
             difficulty: data.film.header.difficulty,
             tick: 0,
             sync_tick: 0,
@@ -322,6 +342,9 @@ impl M3Sim {
             initializers: setup.initializers,
             team_stats,
             statistics: M3Statistics::new(),
+            mp_state: setup.mp_state,
+            chat_events: Vec::new(),
+            sketch_events: Vec::new(),
             player_formations: [data.formation_def; 16],
             next_command_block: 0,
             pending_player_commands: Vec::new(),
@@ -333,7 +356,31 @@ impl M3Sim {
             scenery_snapshot_cache: std::sync::Mutex::new(None),
             data,
             rng,
+        };
+        if sim.is_network_game() {
+            sim.rebuild_mp_rankings();
         }
+        sim
+    }
+
+    pub fn take_chats(&mut self) -> Vec<net_game::M3ChatEvent> {
+        std::mem::take(&mut self.chat_events)
+    }
+
+    pub fn take_sketches(&mut self) -> Vec<net_game::M3SketchEvent> {
+        std::mem::take(&mut self.sketch_events)
+    }
+
+    pub fn take_alliance_events(&mut self) -> Vec<scoring::M3AllianceChange> {
+        std::mem::take(&mut self.mp_state.alliance_events)
+    }
+
+    pub fn take_drop_events(&mut self) -> Vec<scoring::M3DropEvent> {
+        std::mem::take(&mut self.mp_state.drop_events)
+    }
+
+    pub fn take_owner_changes(&mut self) -> Vec<scoring::M3OwnerChangeEvent> {
+        std::mem::take(&mut self.mp_state.owner_changes)
     }
 
     pub fn drain_sound_events(&mut self) -> Vec<M3SoundEvent> {
@@ -401,6 +448,20 @@ impl M3Sim {
     }
 
     pub fn step(&mut self) -> Result<(), Stop> {
+        self.step_inner(None)
+    }
+
+    pub fn step_with_commands(
+        &mut self,
+        commands: &[mandrake_rec::command::CommandPacket],
+    ) -> Result<(), Stop> {
+        self.step_inner(Some(commands))
+    }
+
+    fn step_inner(
+        &mut self,
+        external_commands: Option<&[mandrake_rec::command::CommandPacket]>,
+    ) -> Result<(), Stop> {
         self.sound_events.clear();
         self.map_actions.sound_events.clear();
         self.map_actions.narration_events.clear();
@@ -409,7 +470,7 @@ impl M3Sim {
             self.sync_tick = self.tick;
             self.sync_seed = self.rng.state();
         }
-        self.execute_tick_commands()?;
+        self.execute_tick_commands_with(external_commands)?;
         self.visual_events
             .sprite_contrails
             .retain(|ev| self.tick.saturating_sub(ev.tick) <= 60);
@@ -446,10 +507,14 @@ impl M3Sim {
             &mut self.map_actions.datum_ids,
         );
         {
-            let winning_team = self.map_actions.game_outcome.map(|o| match o.kind {
-                M3GameOutcomeKind::Victory => 0i16,
-                M3GameOutcomeKind::Defeat => 1i16,
-            });
+            let winning_team = if self.is_network_game() {
+                self.mp_state.winning_team
+            } else {
+                self.map_actions.game_outcome.map(|o| match o.kind {
+                    M3GameOutcomeKind::Victory => 0i16,
+                    M3GameOutcomeKind::Defeat => 1i16,
+                })
+            };
             let mut ctx = M3SimCtx {
                 tick: self.tick,
                 data: &self.data,
@@ -585,6 +650,9 @@ impl M3Sim {
         self.data.wind_velocity = wind_velocity_from_state(&self.model_animations);
         self.statistics
             .record_tick(&self.team_stats, self.map_actions.game_outcome.is_some());
+        if self.is_network_game() {
+            self.update_mp_scoring();
+        }
         self.tick = self.tick.saturating_add(1);
         Ok(())
     }
@@ -656,6 +724,130 @@ impl M3Sim {
     pub fn is_point_impassable_for_selection(&self, unit_ids: &[i16], x: i32, y: i32) -> bool {
         let mask = self.selection_impassable_mask(unit_ids);
         self.is_point_impassable_for_mask(mask, x, y)
+    }
+
+    pub fn checkpoint(&self) -> M3SimCheckpoint {
+        M3SimCheckpoint {
+            rng: self.rng.clone(),
+            difficulty: self.difficulty,
+            tick: self.tick,
+            sync_tick: self.sync_tick,
+            sync_seed: self.sync_seed,
+            sync_checks_passed: self.sync_checks_passed,
+            last_sync_tick: self.last_sync_tick,
+            objects: self.objects.clone(),
+            monsters: self.monsters.clone(),
+            projectiles: self.projectiles.clone(),
+            explosions: self.explosions.clone(),
+            mesh_effects: self.mesh_effects.clone(),
+            visual_events: self.visual_events.clone(),
+            sound_events: self.sound_events.clone(),
+            map_actions: self.map_actions.clone(),
+            model_animations: self.model_animations.clone(),
+            particle_clock: self.particle_clock,
+            fire: self.fire.clone(),
+            mons_counters: self.mons_counters.clone(),
+            initializers: self.initializers.clone(),
+            team_stats: self.team_stats.clone(),
+            statistics: self.statistics.clone(),
+            mp_state: self.mp_state.clone(),
+            chat_events: self.chat_events.clone(),
+            sketch_events: self.sketch_events.clone(),
+            player_formations: self.player_formations,
+            next_command_block: self.next_command_block,
+            pending_player_commands: self.pending_player_commands.clone(),
+            wind_velocity: self.data.wind_velocity,
+            particle_density_current: self.data.particle_density_current,
+            alliances: self.data.alliances,
+            mesh_cells: self.data.snapshot_mesh_cells(),
+            mesh_markers: self.data.mesh.mesh.markers.clone(),
+        }
+    }
+
+    pub fn restore_checkpoint(&mut self, cp: &M3SimCheckpoint) {
+        self.rng = cp.rng.clone();
+        self.difficulty = cp.difficulty;
+        self.tick = cp.tick;
+        self.sync_tick = cp.sync_tick;
+        self.sync_seed = cp.sync_seed;
+        self.sync_checks_passed = cp.sync_checks_passed;
+        self.last_sync_tick = cp.last_sync_tick;
+        self.objects = cp.objects.clone();
+        self.monsters = cp.monsters.clone();
+        self.projectiles = cp.projectiles.clone();
+        self.explosions = cp.explosions.clone();
+        self.mesh_effects = cp.mesh_effects.clone();
+        self.visual_events = cp.visual_events.clone();
+        self.sound_events = cp.sound_events.clone();
+        self.map_actions = cp.map_actions.clone();
+        self.model_animations = cp.model_animations.clone();
+        self.particle_clock = cp.particle_clock;
+        self.fire = cp.fire.clone();
+        self.mons_counters = cp.mons_counters.clone();
+        self.initializers = cp.initializers.clone();
+        self.team_stats = cp.team_stats.clone();
+        self.statistics = cp.statistics.clone();
+        self.mp_state = cp.mp_state.clone();
+        self.chat_events = cp.chat_events.clone();
+        self.sketch_events = cp.sketch_events.clone();
+        self.player_formations = cp.player_formations;
+        self.next_command_block = cp.next_command_block;
+        self.pending_player_commands = cp.pending_player_commands.clone();
+
+        self.data.wind_velocity = cp.wind_velocity;
+        self.data.particle_density_current = cp.particle_density_current;
+        self.data.alliances = cp.alliances;
+        self.data.restore_mesh_cells(&cp.mesh_cells);
+        self.data.mesh.mesh.markers = cp.mesh_markers.clone();
+
+        self.scenery_grid.sync(&self.objects, &self.data.skmd_defs);
+        self.scenery_snapshot_epoch = self.scenery_snapshot_epoch.wrapping_add(1);
+        if let Ok(mut cache) = self.scenery_snapshot_cache.lock() {
+            *cache = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct M3SimCheckpoint {
+    rng: M3Rng,
+    difficulty: i16,
+    tick: u32,
+    sync_tick: u32,
+    sync_seed: u32,
+    sync_checks_passed: u32,
+    last_sync_tick: Option<u32>,
+    objects: Vec<M3Object>,
+    monsters: Vec<M3Monster>,
+    projectiles: Vec<M3Projectile>,
+    explosions: Vec<combat::M3Explosion>,
+    mesh_effects: Vec<Option<physics::M3MeshEffect>>,
+    visual_events: M3ProjectileVisualEvents,
+    sound_events: Vec<M3SoundEvent>,
+    map_actions: MapActionRuntime,
+    model_animations: Option<ModelAnimationState>,
+    particle_clock: Option<setup::ParticleClockState>,
+    fire: fire::FireState,
+    mons_counters: HashMap<FourCC, i16>,
+    initializers: Vec<InitializerSlot>,
+    team_stats: HashMap<i16, TeamCombatStats>,
+    statistics: M3Statistics,
+    mp_state: scoring::M3MultiplayerState,
+    chat_events: Vec<net_game::M3ChatEvent>,
+    sketch_events: Vec<net_game::M3SketchEvent>,
+    player_formations: [formations::FormationDefinition; 16],
+    next_command_block: usize,
+    pending_player_commands: Vec<M3PlayerCommand>,
+    wind_velocity: [i16; 3],
+    particle_density_current: u16,
+    alliances: [u16; 16],
+    mesh_cells: std::sync::Arc<Vec<mandrake_tag::Myth2Cell>>,
+    mesh_markers: Vec<mandrake_tag::mesh::MarkerEntry>,
+}
+
+impl M3SimCheckpoint {
+    pub fn tick(&self) -> u32 {
+        self.tick
     }
 }
 

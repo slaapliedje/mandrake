@@ -148,6 +148,29 @@ fn parse_menu_art(text: &str) -> Result<crate::interface_config::MenuArt, String
         .ok_or_else(|| "expected \"800x600\", \"stock\", or an interface plugin name".to_owned())
 }
 
+fn parse_addon_choice(text: &str) -> Result<mandrake_conf::AddonChoice, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("expected \"auto\", \"stock\", or a type-6 add-on plugin name".to_owned());
+    }
+    Ok(mandrake_conf::AddonChoice::from_toml_str(trimmed))
+}
+
+fn parse_non_empty_name(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("expected a non-empty plugin name".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnhancementPackSelection {
+    Auto,
+    None,
+    Explicit(Vec<String>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum BudgetOverlay {
     Paused,
@@ -197,6 +220,12 @@ fn parse_script_step(text: &str) -> Result<ScriptStep, String> {
 
 #[derive(Parser, Debug, Clone)]
 #[command(group(clap::ArgGroup::new("session_game").args(["play", "replay"])))]
+#[command(group(clap::ArgGroup::new("tfl_sprite_cache_cli").args([
+    "tfl_sprite_cache_status",
+    "build_tfl_sprite_cache",
+    "rebuild_tfl_sprite_cache",
+    "clear_tfl_sprite_cache",
+])))]
 #[command(
     name = "mandrake",
     author,
@@ -233,6 +262,40 @@ pub struct Args {
                 tags/Local/RECO"
     )]
     pub(crate) tfl_data: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "With --game tfl: emit stock TFL 1.5 wire descriptions (version 0 instead of the \
+                TFL5 marker) for interoperability with stock TFL 1.5 peers"
+    )]
+    pub(crate) tfl_15_wire: bool,
+
+    #[arg(
+        long,
+        help = "Headless: inspect the TFL sprite interpolation cache and print a JSON status line"
+    )]
+    pub(crate) tfl_sprite_cache_status: bool,
+
+    #[arg(
+        long,
+        help = "Headless: generate any missing or stale TFL sprite interpolation cache files, \
+                streaming JSON progress lines to stdout"
+    )]
+    pub(crate) build_tfl_sprite_cache: bool,
+
+    #[arg(
+        long,
+        help = "Headless: delete existing TFL sprite interpolation cache files (preserving RIFE \
+                weights) and rebuild the full cache"
+    )]
+    pub(crate) rebuild_tfl_sprite_cache: bool,
+
+    #[arg(
+        long,
+        help = "Headless: delete existing TFL sprite interpolation cache files (preserving RIFE \
+                weights) and print the updated JSON status line"
+    )]
+    pub(crate) clear_tfl_sprite_cache: bool,
 
     #[arg(
         long,
@@ -327,6 +390,29 @@ pub struct Args {
         help = "Headless video capture: encode raw RGBA8 frames via ffmpeg to OUT.mp4"
     )]
     pub(crate) capture_video: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "OUT.wav",
+        requires = "capture_video",
+        help = "Headless video capture: render deterministic 48 kHz stereo PCM WAV audio to OUT.wav"
+    )]
+    pub(crate) capture_audio: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "OUT.wav",
+        help = "Headless: decode the selected game's menu music track to a 48 kHz stereo PCM WAV and exit"
+    )]
+    pub(crate) export_menu_music: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 0,
+        help = "With --export-menu-music: zero-based index into the game's menu music track list"
+    )]
+    pub(crate) music_index: usize,
 
     #[arg(
         long,
@@ -910,6 +996,60 @@ pub struct Args {
                 Detail Textures'), overriding automatic pack discovery and ranking"
     )]
     pub(crate) enhancement_packs: Vec<String>,
+
+    #[arg(
+        long = "enhancement-pack",
+        value_name = "NAME",
+        help = "Type-6 enhancement pack to load in precedence order (repeatable; does not split \
+                on commas; pass 'none' to disable automatic enhancement pack discovery)"
+    )]
+    pub(crate) enhancement_pack: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "AUTO|STOCK|NAME",
+        default_value = "auto",
+        value_parser = parse_addon_choice,
+        help = "Type-6 formation add-on selector: auto (default, highest-version add-on), \
+                stock (disable type-6 formation add-ons), or a specific add-on plugin name"
+    )]
+    pub(crate) formation_addon: mandrake_conf::AddonChoice,
+
+    #[arg(
+        long,
+        value_name = "AUTO|STOCK|NAME",
+        default_value = "auto",
+        value_parser = parse_addon_choice,
+        help = "Type-6 camera (obpc) add-on selector: auto (default, highest-version add-on), \
+                stock (disable type-6 camera add-ons), or a specific add-on plugin name"
+    )]
+    pub(crate) camera_addon: mandrake_conf::AddonChoice,
+
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = parse_non_empty_name,
+        help = "Type-7 metaserver component plugin override (defaults to preferences/metaserver \
+                plugin or bagrada metaserver)"
+    )]
+    pub(crate) metaserver_plugin: Option<String>,
+
+    #[arg(
+        long = "metaserver-host",
+        value_name = "HOST[:PORT]",
+        value_parser = parse_non_empty_name,
+        help = "Override the metaserver login server address (HOST or HOST:PORT, default port 6321)"
+    )]
+    pub(crate) metaserver_host: Option<String>,
+
+    #[arg(
+        long = "disabled-plugins",
+        value_name = "NAME",
+        help = "Hide this Myth II type-1 plugin from New Game, Host, and campaign plugin lists \
+                without modifying plugins/ (repeatable; films and saved games still load plugins \
+                they reference)"
+    )]
+    pub(crate) disabled_plugins: Vec<String>,
 
     #[arg(
         long,
@@ -1534,14 +1674,26 @@ pub(crate) fn records_direct_game(a: &Args) -> bool {
         && !a.headless
         && a.screenshot.is_none()
         && a.capture_video.is_none()
+        && a.export_menu_music.is_none()
         && a.film_report.is_none()
         && a.frame_budget.is_none()
         && a.fps_report.is_none()
 }
 
 impl Args {
+    pub(crate) fn tfl_sprite_cache_cli_requested(&self) -> bool {
+        self.tfl_sprite_cache_status
+            || self.build_tfl_sprite_cache
+            || self.rebuild_tfl_sprite_cache
+            || self.clear_tfl_sprite_cache
+    }
+
     pub(crate) fn is_headless(&self) -> bool {
-        self.headless || self.screenshot.is_some() || self.capture_video.is_some()
+        self.headless
+            || self.screenshot.is_some()
+            || self.capture_video.is_some()
+            || self.export_menu_music.is_some()
+            || self.tfl_sprite_cache_cli_requested()
     }
 
     pub(crate) fn capture_spec(&self) -> Option<crate::video_capture::CaptureSpec> {
@@ -1549,6 +1701,7 @@ impl Args {
             range: self.capture_range?,
             fps: self.capture_fps,
             output: self.capture_video.clone()?,
+            audio_output: self.capture_audio.clone(),
         })
     }
 
@@ -1566,6 +1719,44 @@ impl Args {
 
     pub(crate) fn fire_enhanced_enabled(&self) -> bool {
         self.fire.unwrap_or_default().is_enhanced()
+    }
+
+    pub(crate) fn enhancement_pack_selection(&self) -> EnhancementPackSelection {
+        let mut saw_any = false;
+        let mut packs: Vec<String> = Vec::new();
+        for raw in self
+            .enhancement_packs
+            .iter()
+            .chain(self.enhancement_pack.iter())
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            saw_any = true;
+            if trimmed.eq_ignore_ascii_case("none") {
+                packs.clear();
+            } else if !packs
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                packs.push(trimmed.to_owned());
+            }
+        }
+        if !saw_any {
+            EnhancementPackSelection::Auto
+        } else if packs.is_empty() {
+            EnhancementPackSelection::None
+        } else {
+            EnhancementPackSelection::Explicit(packs)
+        }
+    }
+
+    pub(crate) fn explicit_enhancement_pack_names(&self) -> Vec<String> {
+        match self.enhancement_pack_selection() {
+            EnhancementPackSelection::Explicit(names) => names,
+            EnhancementPackSelection::Auto | EnhancementPackSelection::None => Vec::new(),
+        }
     }
 }
 
@@ -2209,5 +2400,162 @@ mod sound_flag_tests {
         assert!(with.m3_local);
         assert_eq!(with.plugin, ["my_mod", "extra.tag"]);
         assert_eq!(with.mesh.as_deref(), Some("cstm"));
+    }
+
+    #[test]
+    fn plugin_profile_flags_parse_and_match_mandrake_conf_output() {
+        use mandrake_conf::{AddonChoice, EnhancementMode, Myth2PluginProfile, TflPluginProfile};
+
+        let def = parse(&[]).unwrap();
+        assert_eq!(
+            def.enhancement_pack_selection(),
+            EnhancementPackSelection::Auto
+        );
+        assert_eq!(def.formation_addon, AddonChoice::Auto);
+        assert_eq!(def.camera_addon, AddonChoice::Auto);
+        assert_eq!(def.metaserver_plugin, None);
+        assert!(def.disabled_plugins.is_empty());
+
+        let with_commas = parse(&[
+            "--enhancement-pack",
+            "Pack One, HD Edition",
+            "--enhancement-pack",
+            "Pack Two",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_commas.enhancement_pack_selection(),
+            EnhancementPackSelection::Explicit(vec![
+                "Pack One, HD Edition".to_owned(),
+                "Pack Two".to_owned(),
+            ])
+        );
+
+        let merged = parse(&[
+            "--enhancement-packs",
+            "Pack A,Pack B",
+            "--enhancement-pack",
+            "Pack C, v2",
+        ])
+        .unwrap();
+        assert_eq!(
+            merged.enhancement_pack_selection(),
+            EnhancementPackSelection::Explicit(vec![
+                "Pack A".to_owned(),
+                "Pack B".to_owned(),
+                "Pack C, v2".to_owned(),
+            ])
+        );
+
+        let none = parse(&["--enhancement-pack", "none"]).unwrap();
+        assert_eq!(
+            none.enhancement_pack_selection(),
+            EnhancementPackSelection::None
+        );
+        assert!(none.explicit_enhancement_pack_names().is_empty());
+
+        let override_none = parse(&[
+            "--enhancement-packs",
+            "Pack A",
+            "--enhancement-pack",
+            "NONE",
+        ])
+        .unwrap();
+        assert_eq!(
+            override_none.enhancement_pack_selection(),
+            EnhancementPackSelection::None
+        );
+
+        let profile = Myth2PluginProfile {
+            interface: Some("Expansive Interface 1024x768".to_owned()),
+            enhancement_mode: EnhancementMode::Custom,
+            enhancement_packs: vec!["Pack, Alpha".to_owned(), "Pack Beta".to_owned()],
+            formation_addon: AddonChoice::Named("Asmo's Competitive Formations".to_owned()),
+            camera_addon: AddonChoice::Stock,
+            metaserver: Some("GateofStormsNet".to_owned()),
+            disabled_plugins: vec!["Plugin One, v1".to_owned(), "Plugin Two".to_owned()],
+        };
+        let profile_args = profile.cli_args();
+        let argv: Vec<&str> = std::iter::once("mandrake")
+            .chain(profile_args.iter().map(String::as_str))
+            .collect();
+        let parsed = Args::try_parse_from(argv).unwrap();
+        assert_eq!(
+            parsed.menu_art,
+            Some(crate::interface_config::MenuArt::Plugin(
+                "Expansive Interface 1024x768".to_owned()
+            ))
+        );
+        assert_eq!(
+            parsed.enhancement_pack_selection(),
+            EnhancementPackSelection::Explicit(vec![
+                "Pack, Alpha".to_owned(),
+                "Pack Beta".to_owned(),
+            ])
+        );
+        assert_eq!(
+            parsed.formation_addon,
+            AddonChoice::Named("Asmo's Competitive Formations".to_owned())
+        );
+        assert_eq!(parsed.camera_addon, AddonChoice::Stock);
+        assert_eq!(parsed.metaserver_plugin.as_deref(), Some("GateofStormsNet"));
+        assert_eq!(parsed.disabled_plugins, ["Plugin One, v1", "Plugin Two"]);
+
+        let tfl_none = TflPluginProfile {
+            enhancement_mode: EnhancementMode::None,
+            enhancement_packs: vec!["Ignored".to_owned()],
+        };
+        let tfl_args = tfl_none.cli_args();
+        let tfl_argv: Vec<&str> = std::iter::once("mandrake")
+            .chain(tfl_args.iter().map(String::as_str))
+            .collect();
+        let parsed_tfl = Args::try_parse_from(tfl_argv).unwrap();
+        assert_eq!(
+            parsed_tfl.enhancement_pack_selection(),
+            EnhancementPackSelection::None
+        );
+
+        assert!(parse(&["--formation-addon", ""]).is_err());
+        assert!(parse(&["--camera-addon", "   "]).is_err());
+        assert!(parse(&["--metaserver-plugin", ""]).is_err());
+    }
+
+    #[test]
+    fn tfl_sprite_cache_cli_flags_parse_and_mark_headless() {
+        let def = parse(&[]).unwrap();
+        assert!(!def.tfl_sprite_cache_status);
+        assert!(!def.build_tfl_sprite_cache);
+        assert!(!def.rebuild_tfl_sprite_cache);
+        assert!(!def.clear_tfl_sprite_cache);
+        assert!(!def.tfl_sprite_cache_cli_requested());
+        assert!(!def.is_headless());
+
+        let status = parse(&["--tfl-data", "/tmp/tfl", "--tfl-sprite-cache-status"]).unwrap();
+        assert!(status.tfl_sprite_cache_status);
+        assert!(status.tfl_sprite_cache_cli_requested());
+        assert!(status.is_headless());
+        assert!(!wants_menu(&status));
+        assert_eq!(status.tfl_data, Some(PathBuf::from("/tmp/tfl")));
+
+        let build = parse(&["--build-tfl-sprite-cache"]).unwrap();
+        assert!(build.build_tfl_sprite_cache);
+        assert!(build.tfl_sprite_cache_cli_requested());
+        assert!(build.is_headless());
+        assert!(!wants_menu(&build));
+
+        let rebuild = parse(&["--rebuild-tfl-sprite-cache"]).unwrap();
+        assert!(rebuild.rebuild_tfl_sprite_cache);
+        assert!(rebuild.tfl_sprite_cache_cli_requested());
+        assert!(rebuild.is_headless());
+        assert!(!wants_menu(&rebuild));
+
+        let clear = parse(&["--clear-tfl-sprite-cache"]).unwrap();
+        assert!(clear.clear_tfl_sprite_cache);
+        assert!(clear.tfl_sprite_cache_cli_requested());
+        assert!(clear.is_headless());
+        assert!(!wants_menu(&clear));
+
+        assert!(parse(&["--tfl-sprite-cache-status", "--build-tfl-sprite-cache"]).is_err());
+        assert!(parse(&["--clear-tfl-sprite-cache", "--rebuild-tfl-sprite-cache"]).is_err());
     }
 }
