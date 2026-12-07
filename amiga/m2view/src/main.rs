@@ -2,11 +2,13 @@
 //! m2soft's Maggie path, with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
 //!   --team     the team whose units the camera follows (default 0, the film's player's)
+//!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
+//!              made if missing)
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -28,6 +30,7 @@ struct Opts {
     size: (u32, u32),
     shot: String,
     team: Option<u8>,
+    cache: Option<String>,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -40,6 +43,7 @@ fn parse_args() -> Result<Opts, String> {
         size: (640, 480),
         shot: "m2view.ppm".into(),
         team: None,
+        cache: None,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -54,12 +58,13 @@ fn parse_args() -> Result<Opts, String> {
                 );
             }
             "--shot" => o.shot = val("--shot")?,
+            "--cache" => o.cache = Some(val("--cache")?),
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
             _ => pos.push(a),
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off]",
     )?;
     o.data = data;
     o.film = film;
@@ -172,14 +177,24 @@ fn run(o: Opts) -> Result<(), String> {
     let land = Landscape::from_tags(&game.mesh_data, &game.mesh, &tex)?;
     let (cols, rows) = (game.mesh.cell_width.into(), game.mesh.cell_height.into());
     let fast = FastLandscape::new(&land, cols, rows);
-    let mag_land = MaggieLandscape::new(&land, cols, rows, fast.tris());
+    let t_land = t0.elapsed().as_millis();
+    let cache = match o.cache.as_deref() {
+        Some("off") => None,
+        Some(d) => Some(Path::new(d).to_path_buf()),
+        None => Some(Path::new(&o.data).join("m2cache")),
+    };
+    if let Some(d) = &cache {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let t1 = Instant::now();
+    let mag_land = MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
+    let t_tiles = t1.elapsed().as_millis();
     let mag = MaggieSpans { land: &mag_land };
     // Team 0 is the recording player's, as the client's LOCAL_PLAYER_TEAM.
     let team = o.team.unwrap_or(0);
     println!(
-        "setup {} ms, landscape {} ms; {} units, following team {team}",
+        "setup {} ms, landscape {t_land} ms, Maggie tiles {t_tiles} ms; {} units, following team {team}",
         game.setup_ms,
-        t0.elapsed().as_millis(),
         game.sim.units.len()
     );
 

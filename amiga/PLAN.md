@@ -489,3 +489,9 @@ Landscape only so far: no units, objects or interface.
 
 m2view now draws into three 64-byte-aligned `Frame16`s and shows them in place (no 600 KB copy
 per frame): **29.7 fps** on the same run (from 27.6), same end frame.
+
+Maggie tiles are cached on disk (`MaggieLandscape::with_cache`; `m2view --cache`, default
+`DATA_DIR/m2cache`; `m2frame --cache`), one file per landscape named by an FNV-1a hash of its
+texels and sizes (little-endian words, so the PC and the V4 name it the same). Pictures from
+the cache are byte-identical to freshly encoded ones. V4 start-up on cr01: the tiles take 1.4 s
+from the cache instead of 8.9 s; what is left is 5.2 s game set-up and 4.5 s landscape texels.

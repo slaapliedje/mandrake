@@ -2,6 +2,7 @@
 //! `--screenshot ... --fog off --lighting off --view-camera ...` and to time the renderer.
 //!
 //! m2frame DATA_DIR MESH OUT.ppm --camera TX,TY,TZ,DIST,YAW,PITCH [--size WxH] [--zbuffer] [--repeat N]
+//!         [--fast | --maggie [--cache DIR]]
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -17,6 +18,7 @@ fn run() -> Result<(), String> {
     let mut pos = Vec::new();
     let mut fast = false;
     let mut maggie = false;
+    let mut cache = None;
     let (mut camera, mut size, mut order, mut repeat) =
         (None, (640u32, 480u32), DepthOrder::Painter, 1u32);
     while let Some(a) = args.next() {
@@ -38,6 +40,7 @@ fn run() -> Result<(), String> {
                     h.parse().map_err(|_| "--size")?,
                 );
             }
+            "--cache" => cache = Some(args.next().ok_or("--cache needs a directory")?),
             "--zbuffer" => order = DepthOrder::ZBuffer,
             "--fast" => fast = true,
             "--maggie" => {
@@ -127,11 +130,12 @@ fn run() -> Result<(), String> {
         m2soft::fast::FastLandscape::new(&land, mesh.cell_width.into(), mesh.cell_height.into())
     });
     let mag_land = maggie.then(|| {
-        m2soft::maggie::MaggieLandscape::new(
+        m2soft::maggie::MaggieLandscape::with_cache(
             &land,
             mesh.cell_width.into(),
             mesh.cell_height.into(),
             fl.as_ref().map_or(&[][..], |f| f.tris()),
+            cache.as_deref().map(Path::new),
         )
     });
     let mag = mag_land

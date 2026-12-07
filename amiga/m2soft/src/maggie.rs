@@ -40,6 +40,25 @@ pub struct MaggieLandscape {
     decoded: Vec<Vec<u16>>,
 }
 
+/// The cache file's key: FNV-1a over the texels (a word at a time) and the sizes, with the
+/// encoder's version, so a changed encoder or landscape never reads a stale file.
+fn cache_key(texels: &[u8], size: [i32; 4]) -> u64 {
+    const ENCODER_VERSION: u64 = 1;
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ENCODER_VERSION;
+    let mut mix = |w: u64| h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    for v in size {
+        mix(v as u32 as u64);
+    }
+    let (words, rest) = texels.as_chunks::<4>();
+    for &w in words {
+        mix(u64::from(u32::from_le_bytes(w)));
+    }
+    for &b in rest {
+        mix(u64::from(b));
+    }
+    h
+}
+
 /// What a triangle's spans need: its tile, and the tile's origin to subtract from texture
 /// positions (16.16 texels).
 #[derive(Clone, Copy)]
@@ -54,6 +73,19 @@ impl MaggieLandscape {
     /// `tris` in the fast path's order (`FastLandscape::tris`): each one's tile is found once
     /// here, not per frame.
     pub fn new(land: &Landscape, cell_cols: u32, cell_rows: u32, tris: &[[u32; 3]]) -> Self {
+        Self::with_cache(land, cell_cols, cell_rows, tris, None)
+    }
+
+    /// As `new`, keeping the encoded tiles in `cache_dir` (one file per landscape, named by a
+    /// hash of its texels and size): encoding them takes seconds on the V4, reading them back
+    /// a fraction of that. A missing or unwritable directory only costs the encoding.
+    pub fn with_cache(
+        land: &Landscape,
+        cell_cols: u32,
+        cell_rows: u32,
+        tris: &[[u32; 3]],
+        cache_dir: Option<&std::path::Path>,
+    ) -> Self {
         let (tw, th) = (land.tex_w as i32, land.tex_h as i32);
         let texels_per_cell = tw / cell_cols as i32;
         assert_eq!(
@@ -72,18 +104,37 @@ impl MaggieLandscape {
         let n = (tiles_x * tiles_y) as usize;
         let mut store = vec![0u8; n * TILE_BYTES + 32];
         let base = store.as_ptr().align_offset(32);
-        let step = cells_per_tile * texels_per_cell;
-        let texel = |x: i32, y: i32| {
-            let i = ((y.clamp(0, th - 1) * tw + x.clamp(0, tw - 1)) * 4) as usize;
-            [land.texels[i], land.texels[i + 1], land.texels[i + 2]]
-        };
-        for ty in 0..tiles_y {
-            for tx in 0..tiles_x {
-                let (ox, oy) = (tx * step - BORDER, ty * step - BORDER);
-                let at = base + ((ty * tiles_x + tx) as usize) * TILE_BYTES;
-                encode_dxt1(&mut store[at..at + TILE_BYTES], |x, y| {
-                    texel(ox + x, oy + y)
-                });
+        let tiles = base..base + n * TILE_BYTES;
+        let cache = cache_dir.map(|d| {
+            d.join(format!(
+                "m2tiles-{:016x}.bin",
+                cache_key(&land.texels, [tw, th, cell_cols as i32, cell_rows as i32])
+            ))
+        });
+        let cached = cache
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .filter(|b| b.len() == tiles.len());
+        if let Some(bytes) = cached {
+            store[tiles].copy_from_slice(&bytes);
+        } else {
+            let step = cells_per_tile * texels_per_cell;
+            let texel = |x: i32, y: i32| {
+                let i = ((y.clamp(0, th - 1) * tw + x.clamp(0, tw - 1)) * 4) as usize;
+                [land.texels[i], land.texels[i + 1], land.texels[i + 2]]
+            };
+            for ty in 0..tiles_y {
+                for tx in 0..tiles_x {
+                    let (ox, oy) = (tx * step - BORDER, ty * step - BORDER);
+                    let at = base + ((ty * tiles_x + tx) as usize) * TILE_BYTES;
+                    encode_dxt1(&mut store[at..at + TILE_BYTES], |x, y| {
+                        texel(ox + x, oy + y)
+                    });
+                }
+            }
+            if let Some(p) = &cache {
+                // A partial file would be rejected by its length next time.
+                let _ = std::fs::write(p, &store[tiles]);
             }
         }
         #[cfg(not(target_arch = "m68k"))]
