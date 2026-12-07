@@ -1586,6 +1586,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "m2soft"
+version = "0.1.0"
+dependencies = [
+ "mandrake-common",
+ "mandrake-tag",
+ "mandrake-view",
+]
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

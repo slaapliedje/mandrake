@@ -27,6 +27,7 @@ members = [
     "tools/m2-tag-dump",
     "tools/m2-rec-dump",
     "amiga/m2replay",
+    "amiga/m2soft",
 ]
 
 [workspace.package]

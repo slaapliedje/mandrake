@@ -1,0 +1,11 @@
+[package]
+name = "m2soft"
+description = "Software renderer for the Apollo V4 port"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mandrake-common.workspace = true
+mandrake-tag.workspace = true
+mandrake-view.workspace = true
