@@ -524,6 +524,22 @@ one `[u8; 4]` at a time on every image lookup; bitmap decoding 21%, paletted dec
 m2view's own RGBA-to-RGB565 conversion 8.5%. (pcsamp.py's `--last` counts back from the end of
 the run whatever `--skip` says: cut a window out of the .pcs file for a middle stretch.)
 
+First optimisations (2026-12-07), cr01 on the V4: **15.4 fps** (from 13.5).
+- `Frame16::clear` in assembly (16 `move.l` a pass, cpu.md's 702 MB/s): the landscape column went
+  from 28.6 to 24.7 ms.
+- The sprite crate's hot maps (image dedup at start-up, the monster-id map and the `FourCC` core
+  tables each frame) use `mandrake_sprites::fasthash` (32-bit FxHash mixing) instead of SipHash;
+  `PaletteImageKey` hashes its palette as one run of bytes. Sprite decoding at start-up: ~17 s to
+  10.4 s. PC client byte-identical (check: 2,741 tests, headless replay identical).
+- Sprites through Maggie (`m2view --sprites maggie`, the default; `cpu` keeps the CPU copier):
+  all 7,571 images packed in 16 DXT1 pages of 1024x1024 (8 MB against 26 MB of RGB565), each
+  image on 4-texel block boundaries with a transparent texel after it, transparency in DXT1's
+  three-colour mode, end points chosen among the block's own colours. One span a sprite row, point
+  sampled, rows along u. The pages are cached (`m2sprites-<key>.bin` beside the tiles): the first
+  V4 run spends 54 s encoding, later runs 2.8 s. The PC stand-in decodes the pages: against the CPU
+  copier 2,717 pixels of the frame differ (DXT1 in shading), units otherwise the same.
+- Sprites column 16.4 to 12.7 ms: what is left is building the list, not drawing it.
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

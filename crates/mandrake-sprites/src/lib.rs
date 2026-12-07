@@ -7,6 +7,7 @@ pub mod decode;
 pub mod drawn;
 pub mod drawn_world;
 pub mod effects;
+pub mod fasthash;
 pub mod fire_kind;
 pub mod frame;
 pub mod interface_state;

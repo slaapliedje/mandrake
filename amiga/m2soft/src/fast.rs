@@ -54,7 +54,16 @@ impl Frame16 {
 
     pub fn clear(&mut self) {
         let r = self.body();
-        self.pairs[r].fill(0);
+        let body = &mut self.pairs[r];
+        #[cfg(target_arch = "m68k")]
+        let body = {
+            // 16 longs (64 bytes) a pass, as cpu.md's fastest measured fill (702 MB/s).
+            let whole = body.len() & !15;
+            // SAFETY: the kernel writes exactly `whole` u32s from the start of `body`.
+            unsafe { m2soft_clear(body.as_mut_ptr(), whole as u32 / 16) };
+            &mut body[whole..]
+        };
+        body.fill(0);
     }
 
     /// Whether the guard words around the pixels are untouched (hardware drawing went nowhere
@@ -267,6 +276,44 @@ struct XfArgs {
 unsafe extern "C" {
     fn m2soft_vertices(args: *const XfArgs);
 }
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_clear(dst: *mut u32, passes: u32);
+}
+
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2soft_clear",
+    "m2soft_clear:",
+    "    move.l 4(%sp),%a0",
+    "    move.l 8(%sp),%d1",
+    "    beq.s 2f",
+    "    moveq #0,%d0",
+    "1:",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    move.l %d0,(%a0)+",
+    "    subq.l #1,%d1",
+    "    bne.s 1b",
+    "2:",
+    "    rts",
+);
 
 #[cfg(target_arch = "m68k")]
 fn transform_vertices(

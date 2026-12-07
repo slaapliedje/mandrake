@@ -1,6 +1,7 @@
 //! Sprite decoding: collections to RGBA images and frame tables, team and flag colours, HD
 //! substitutes and the unit list a map needs. No GPU: the client uploads the images it builds.
 
+use crate::fasthash::FastMap;
 use crate::shadowgen;
 use crate::team_colours;
 use crate::unit_anim::{FrameVisual, ShadowSprite, UnitSpriteVisual, ViewSprite};
@@ -12,7 +13,7 @@ use mandrake_view::{
     billboard::{AtlasFrame, SpriteFrames},
     selection,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tracing::info;
 
@@ -269,7 +270,7 @@ pub fn scenery_only_core_permutations(
     allowed
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteImageKey {
     Indexed {
         pixel: BitmapPixelKey,
@@ -286,14 +287,42 @@ pub enum PaletteImageKey {
     },
 }
 
+// Palettes are hashed as one run of bytes: derived, each colour was a separate length and write.
+impl std::hash::Hash for PaletteImageKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Indexed { pixel, colors } => {
+                state.write_u8(0);
+                pixel.hash(state);
+                state.write(colors.as_flattened());
+            }
+            Self::Wide { pixel, palette } => {
+                state.write_u8(1);
+                pixel.hash(state);
+                state.write(palette.as_flattened());
+            }
+            Self::Hd {
+                coll_id,
+                bitmap,
+                palette,
+            } => {
+                state.write_u8(2);
+                coll_id.hash(state);
+                bitmap.hash(state);
+                state.write(palette.as_flattened());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SpriteAtlasBuilder {
     pub images: Vec<image::RgbaImage>,
     pub frame_refs: Vec<AtlasFrameRef>,
-    pub base_pixel_images: HashMap<BitmapPixelKey, usize>,
-    pub pixel_used_masks: HashMap<BitmapPixelKey, PaletteMask>,
-    pub palette_images: HashMap<PaletteImageKey, usize>,
-    pub frame_by_image_offset: HashMap<(usize, i16, i16), usize>,
+    pub base_pixel_images: FastMap<BitmapPixelKey, usize>,
+    pub pixel_used_masks: FastMap<BitmapPixelKey, PaletteMask>,
+    pub palette_images: FastMap<PaletteImageKey, usize>,
+    pub frame_by_image_offset: FastMap<(usize, i16, i16), usize>,
     pub atlas_of: BTreeMap<(FourCC, usize), usize>,
 }
 
@@ -929,7 +958,7 @@ pub fn build_sequence_frame_visuals(
 ) -> Vec<FrameVisual> {
     let nv = (seq.num_views as usize).max(1);
     let mut frames = Vec::new();
-    let mut coverage_of: HashMap<BitmapPixelKey, Arc<[u8]>> = HashMap::new();
+    let mut coverage_of: FastMap<BitmapPixelKey, Arc<[u8]>> = FastMap::default();
     for frame in 0..seq.frames_per_view as usize {
         let mut fv = FrameVisual::default();
         for view in 0..nv {

@@ -5,8 +5,6 @@
 use mandrake_math::Fixed16;
 use mandrake_sim::{CombatEvent, Simulation, UnitEntity};
 
-use std::collections::HashMap;
-
 use crate::corpse::LandscapeEdit;
 use crate::interface_state;
 use crate::media;
@@ -465,7 +463,11 @@ pub fn underwater_game(sim: &Simulation) -> media::UnderwaterGame {
 fn live_unit_views(sim: &Simulation) -> Vec<ViewUnit> {
     let mut units: Vec<&UnitEntity> = sim.units.values().filter(|u| u.is_alive()).collect();
     units.sort_by_key(|u| u.id);
-    let mut by_id: HashMap<u16, usize> = HashMap::with_capacity(sim.engine.monsters.len());
+    let mut by_id: crate::fasthash::FastMap<u16, usize> =
+        crate::fasthash::FastMap::with_capacity_and_hasher(
+            sim.engine.monsters.len(),
+            Default::default(),
+        );
     for (i, m) in sim.engine.monsters.iter().enumerate() {
         let id = m.identifier as u16;
         if id != 0 {

@@ -284,7 +284,7 @@ pub struct MaggieSpans<'a> {
 }
 
 #[cfg(target_arch = "m68k")]
-mod regs {
+pub(crate) mod regs {
     //! Maggie's registers at $DFF250 (maggie.library's `maggie_internal.h`). Write-only.
     pub const BASE: usize = 0xdff250;
     pub const TEXTURE: usize = 0;

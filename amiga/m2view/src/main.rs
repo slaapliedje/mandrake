@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use m2soft::Landscape;
 use m2soft::fast::{FastLandscape, Frame16, Scratch, draw_landscape_fast};
 use m2soft::maggie::{MaggieLandscape, MaggieSpans};
-use m2soft::sprites::{SpriteStore, draw_sprites};
+use m2soft::sprites::{SpritePages, SpriteStore, Sprites, draw_sprites};
 use mandrake_sprites::corpse::EngineDeathGroups;
 use mandrake_sprites::decode::SpriteAtlasBuilder;
 use mandrake_sprites::drawn_world::drawn_world;
@@ -47,6 +47,8 @@ struct Opts {
     shot: String,
     team: Option<u8>,
     cache: Option<String>,
+    /// Sprites through Maggie (the default) or copied by the CPU.
+    cpu_sprites: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -60,6 +62,7 @@ fn parse_args() -> Result<Opts, String> {
         shot: "m2view.ppm".into(),
         team: None,
         cache: None,
+        cpu_sprites: false,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -75,12 +78,19 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--shot" => o.shot = val("--shot")?,
             "--cache" => o.cache = Some(val("--cache")?),
+            "--sprites" => {
+                o.cpu_sprites = match val("--sprites")?.as_str() {
+                    "maggie" => false,
+                    "cpu" => true,
+                    _ => return Err("--sprites maggie|cpu".into()),
+                }
+            }
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
             _ => pos.push(a),
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu]",
     )?;
     o.data = data;
     o.film = film;
@@ -183,19 +193,55 @@ impl Follow {
     }
 }
 
-/// A decoded sprite set's images in the frame's format, indexed by frame (a billboard's layer).
-fn sprite_store(builder: &SpriteAtlasBuilder) -> SpriteStore {
-    SpriteStore::new(
-        builder
+/// A decoded sprite set's images, ready for drawing: Maggie pages (cached under `cache` when
+/// given) or RGB565 images for the CPU. Indexed by frame (a billboard's layer).
+enum SpriteSource {
+    Cpu(SpriteStore),
+    Maggie(SpritePages),
+}
+
+impl SpriteSource {
+    fn new(builder: &SpriteAtlasBuilder, cpu: bool, cache: Option<&Path>) -> Self {
+        let images: Vec<(u32, u32, &[u8])> = builder
             .images
             .iter()
-            .map(|i| (i.width(), i.height(), i.as_raw().as_slice())),
-        builder
+            .map(|i| (i.width(), i.height(), i.as_raw().as_slice()))
+            .collect();
+        let frames = builder
             .frame_refs
             .iter()
             .map(|f| f.image_index as u32)
-            .collect(),
-    )
+            .collect();
+        if cpu {
+            Self::Cpu(SpriteStore::new(images, frames))
+        } else {
+            Self::Maggie(SpritePages::build(&images, frames, cache))
+        }
+    }
+
+    fn sprites(&self) -> Sprites<'_> {
+        match self {
+            Self::Cpu(s) => Sprites::Cpu(s),
+            Self::Maggie(p) => Sprites::Maggie(p),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Cpu(s) => format!(
+                "{} images for the CPU, {} KB",
+                s.image_count(),
+                s.bytes() / 1024
+            ),
+            Self::Maggie(p) => format!(
+                "{} Maggie pages{}, {} KB, {} images too big",
+                p.page_count(),
+                if p.from_cache { " from the cache" } else { "" },
+                p.bytes() / 1024,
+                p.unplaced()
+            ),
+        }
+    }
 }
 
 fn run(o: Opts) -> Result<(), String> {
@@ -234,7 +280,8 @@ fn run(o: Opts) -> Result<(), String> {
         false,
         &[],
     );
-    let store = sprite_store(&builder);
+    let t_decode = t2.elapsed().as_millis();
+    let store = SpriteSource::new(&builder, o.cpu_sprites, cache.as_deref());
     let mut sprites = SpriteManager {
         set,
         atlas: Box::new(builder.frame_table()),
@@ -242,14 +289,13 @@ fn run(o: Opts) -> Result<(), String> {
     };
     sprites.set.scenery_objects = std::mem::take(&mut game.scenery);
     drop(builder);
-    let mut team_store: Option<SpriteStore> = None;
+    let mut team_store: Option<SpriteSource> = None;
     let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
     animator.seed_motions(unit_motions(&game.sim, None));
     println!(
-        "sprites {} ms: {} images, {} KB",
+        "sprites {} ms (decoding {t_decode} ms): {}",
         t2.elapsed().as_millis(),
-        store.image_count(),
-        store.bytes() / 1024
+        store.describe()
     );
     // Team 0 is the recording player's, as the client's LOCAL_PLAYER_TEAM.
     let team = o.team.unwrap_or(0);
@@ -326,7 +372,16 @@ fn run(o: Opts) -> Result<(), String> {
         draw_time += td.elapsed();
         let tsp = Instant::now();
         if let Some(new_rows) = sprites.set.team_cache_update(&game.sim) {
-            team_store = Some(sprite_store(&new_rows));
+            let tt = Instant::now();
+            team_store = Some(SpriteSource::new(&new_rows, o.cpu_sprites, None));
+            println!(
+                "team colours {} ms: {}",
+                tt.elapsed().as_millis(),
+                team_store
+                    .as_ref()
+                    .map(|t| t.describe())
+                    .unwrap_or_default()
+            );
             sprites.team_cache_atlas = Some(Box::new(new_rows.frame_table()));
         }
         let ahead = (start.elapsed().saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
@@ -350,7 +405,14 @@ fn run(o: Opts) -> Result<(), String> {
             &mut shadows,
         );
         finish_sprites_into(&mut billboards, &cam, &mut pass_scratch, &mut order);
-        let stats = draw_sprites(frame, &vp, &billboards, &order, &store, team_store.as_ref());
+        let stats = draw_sprites(
+            frame,
+            &vp,
+            &billboards,
+            &order,
+            store.sprites(),
+            team_store.as_ref().map(|t| t.sprites()),
+        );
         sprite_count += u64::from(stats.drawn);
         sprite_time += tsp.elapsed();
         let tp = Instant::now();

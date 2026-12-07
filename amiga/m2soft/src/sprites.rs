@@ -1,6 +1,10 @@
-//! Sprites drawn by the CPU over the landscape: the sprite list the PC client draws
-//! (`mandrake-sprites`), placed as its billboard shader places screen-aligned sprites
-//! (`billboard.wgsl`, `screen_aligned_vertex`), nearest texel, the transparent texels skipped.
+//! Sprites drawn over the landscape: the sprite list the PC client draws (`mandrake-sprites`),
+//! placed as its billboard shader places screen-aligned sprites (`billboard.wgsl`,
+//! `screen_aligned_vertex`), nearest texel, the transparent texels skipped. Two ways to draw them:
+//! - [`SpriteStore`]: the CPU copies texels from RGB565 images;
+//! - [`SpritePages`]: Maggie draws one span a sprite row from DXT1 pages (1024x1024, the images
+//!   packed on 4-texel block boundaries, transparent texels in DXT1's three-colour mode). Off the
+//!   68k a software stand-in decodes the pages, so the PC shows what the V4 will.
 //!
 //! Not yet: tints and shading, translucency, media clipping, reflections, velocity and world
 //! quads, connectors and facing arrows (those billboards are counted as skipped).
@@ -35,6 +39,14 @@ const MIN_W: f32 = 34.0 / 512.0;
 const TRANSPARENT: u16 = 0;
 const NEAR_BLACK: u16 = 0x0020;
 
+fn texel565(p: &[u8; 4]) -> u16 {
+    match (p[3] >= 128, rgb565(p[0], p[1], p[2])) {
+        (false, _) => TRANSPARENT,
+        (true, TRANSPARENT) => NEAR_BLACK,
+        (true, c) => c,
+    }
+}
+
 struct Image {
     w: u32,
     h: u32,
@@ -60,16 +72,7 @@ impl SpriteStore {
             .map(|(w, h, rgba)| Image {
                 w,
                 h,
-                px: rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|p| match (p[3] >= 128, rgb565(p[0], p[1], p[2])) {
-                        (false, _) => TRANSPARENT,
-                        (true, TRANSPARENT) => NEAR_BLACK,
-                        (true, c) => c,
-                    })
-                    .collect(),
+                px: rgba.as_chunks::<4>().0.iter().map(texel565).collect(),
             })
             .collect();
         Self {
@@ -84,6 +87,342 @@ impl SpriteStore {
 
     pub fn image_count(&self) -> usize {
         self.images.len()
+    }
+}
+
+pub const PAGE: u32 = 1024;
+const PAGE_LOG2: u16 = 10;
+const PAGE_BYTES: usize = (PAGE * PAGE / 2) as usize;
+
+/// Where an image lies in the pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    page: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+}
+
+const UNPLACED: Place = Place {
+    page: u16::MAX,
+    x: 0,
+    y: 0,
+    w: 0,
+    h: 0,
+};
+
+/// Sprite images as Maggie textures.
+pub struct SpritePages {
+    store: Vec<u8>,
+    base: usize,
+    pages: usize,
+    places: Vec<Place>,
+    frames: Vec<u32>,
+    #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+    sink: *mut u32,
+    #[cfg(not(target_arch = "m68k"))]
+    decoded: Vec<Vec<u16>>,
+    /// Whether the pages came from the cache file.
+    pub from_cache: bool,
+}
+
+/// An image's cell in the pages: at least one transparent texel after it, rounded up to whole
+/// DXT1 blocks, so no block mixes two images and a step past the edge reads transparency.
+fn cell(n: u32) -> u32 {
+    (n + 1).div_ceil(4) * 4
+}
+
+/// Shelf packing, tallest first (ties in image order: the same layout every run).
+fn pack(sizes: &[(u32, u32)]) -> (Vec<Place>, usize) {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(cell(sizes[i].1)), i));
+    let mut places = vec![UNPLACED; sizes.len()];
+    let (mut page, mut x, mut y, mut shelf) = (0u32, 0u32, 0u32, 0u32);
+    let mut used = false;
+    for i in order {
+        let (w, h) = sizes[i];
+        let (cw, ch) = (cell(w), cell(h));
+        if w == 0 || h == 0 || cw > PAGE || ch > PAGE {
+            continue;
+        }
+        if x + cw > PAGE {
+            (x, y, shelf) = (0, y + shelf, 0);
+        }
+        if y + ch > PAGE {
+            (page, x, y, shelf) = (page + 1, 0, 0, 0);
+        }
+        places[i] = Place {
+            page: page as u16,
+            x: x as u16,
+            y: y as u16,
+            w: w as u16,
+            h: h as u16,
+        };
+        used = true;
+        x += cw;
+        shelf = shelf.max(ch);
+    }
+    (places, if used { page as usize + 1 } else { 0 })
+}
+
+fn from565(c: u16) -> [u8; 3] {
+    let (r, g, b) = ((c >> 11) as u8, (c >> 5 & 63) as u8, (c & 31) as u8);
+    [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
+}
+
+/// The four entries of a DXT1 block: four colours when c0 > c1, else three and transparency.
+fn dxt1_palette(c0: u16, c1: u16) -> ([[u8; 3]; 4], bool) {
+    let (a, b) = (from565(c0), from565(c1));
+    let mix = |wa: u16, wb: u16, d: u16| -> [u8; 3] {
+        core::array::from_fn(|k| ((u16::from(a[k]) * wa + u16::from(b[k]) * wb) / d) as u8)
+    };
+    if c0 > c1 {
+        ([a, b, mix(2, 1, 3), mix(1, 2, 3)], false)
+    } else {
+        ([a, b, mix(1, 1, 2), [0; 3]], true)
+    }
+}
+
+/// One 4x4 block. Texels are 0x01RRGGBB when opaque, 0 when transparent.
+fn encode_block(px: &[u32; 16]) -> [u8; 8] {
+    let rgb = |p: u32| [(p >> 16) as u8, (p >> 8) as u8, p as u8];
+    let opaque = |p: u32| p & 0x0100_0000 != 0;
+    if !px.iter().any(|&p| opaque(p)) {
+        return [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    }
+    let holes = px.iter().any(|&p| !opaque(p));
+    // End points: real colours of the block, far apart: the texel lowest along the colours'
+    // spread (the bounding box's diagonal), then the texel furthest from it, then the texel
+    // furthest from that (ties along the diagonal cannot merge two colours).
+    let (mut lo, mut hi) = ([255i32; 3], [0i32; 3]);
+    for &p in px.iter().filter(|&&p| opaque(p)) {
+        let c = rgb(p);
+        for k in 0..3 {
+            lo[k] = lo[k].min(i32::from(c[k]));
+            hi[k] = hi[k].max(i32::from(c[k]));
+        }
+    }
+    let axis = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let along = |c: [u8; 3]| -> i32 { (0..3).map(|k| i32::from(c[k]) * axis[k]).sum() };
+    let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
+        (0..3)
+            .map(|k| (i32::from(a[k]) - i32::from(b[k])).pow(2))
+            .sum()
+    };
+    let colours = || px.iter().filter(|&&p| opaque(p)).map(|&p| rgb(p));
+    let start = colours().min_by_key(|&c| along(c)).unwrap_or_default();
+    let furthest = |from: [u8; 3]| colours().max_by_key(|&c| dist(c, from)).unwrap_or(from);
+    let e_hi = furthest(start);
+    let e_lo = furthest(e_hi);
+    let (h, l) = (
+        rgb565(e_hi[0], e_hi[1], e_hi[2]),
+        rgb565(e_lo[0], e_lo[1], e_lo[2]),
+    );
+    let (c0, c1) = if holes {
+        (h.min(l), h.max(l))
+    } else {
+        (h.max(l), h.min(l))
+    };
+    let (pal, three) = dxt1_palette(c0, c1);
+    let choices = if three { 3 } else { 4 };
+    let mut bits = 0u32;
+    for (i, &p) in px.iter().enumerate() {
+        let k = if !opaque(p) {
+            3
+        } else if c0 == c1 {
+            0
+        } else {
+            let c = rgb(p);
+            (0..choices)
+                .min_by_key(|&k| {
+                    (0..3)
+                        .map(|j| {
+                            let d = i32::from(pal[k][j]) - i32::from(c[j]);
+                            d * d
+                        })
+                        .sum::<i32>()
+                })
+                .unwrap_or(0)
+        };
+        bits |= (k as u32) << (2 * i);
+    }
+    let (a, b, c) = (c0.to_le_bytes(), c1.to_le_bytes(), bits.to_le_bytes());
+    [a[0], a[1], b[0], b[1], c[0], c[1], c[2], c[3]]
+}
+
+#[cfg(not(target_arch = "m68k"))]
+fn decode_page(page: &[u8]) -> Vec<u16> {
+    let blocks = (PAGE / 4) as usize;
+    let mut out = vec![TRANSPARENT; (PAGE * PAGE) as usize];
+    for (n, blk) in page.as_chunks::<8>().0.iter().enumerate() {
+        let c0 = u16::from_le_bytes([blk[0], blk[1]]);
+        let c1 = u16::from_le_bytes([blk[2], blk[3]]);
+        let bits = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let (pal, three) = dxt1_palette(c0, c1);
+        let (bx, by) = (n % blocks, n / blocks);
+        for i in 0..16 {
+            let k = (bits >> (2 * i) & 3) as usize;
+            if three && k == 3 {
+                continue;
+            }
+            let c = pal[k];
+            out[(by * 4 + i / 4) * PAGE as usize + bx * 4 + i % 4] =
+                texel565(&[c[0], c[1], c[2], 255]);
+        }
+    }
+    out
+}
+
+/// The cache file's key: two 32-bit lanes over the sizes and texels (32-bit arithmetic: the 68k
+/// has no fast 64-bit multiply), with the encoder's version.
+fn pages_key(images: &[(u32, u32, &[u8])], frames: &[u32]) -> u64 {
+    const ENCODER_VERSION: u32 = 1;
+    let (mut a, mut b) = (0x811c_9dc5u32 ^ ENCODER_VERSION, 0x2545_f491u32);
+    let mut mix = |w: u32| {
+        a = (a.rotate_left(5) ^ w).wrapping_mul(0x9e37_79b9);
+        b = (b ^ w).wrapping_mul(0x0100_0193);
+    };
+    mix(images.len() as u32);
+    for &(w, h, px) in images {
+        mix(w);
+        mix(h);
+        for &t in px.as_chunks::<4>().0 {
+            mix(u32::from_le_bytes(t));
+        }
+    }
+    for &f in frames {
+        mix(f);
+    }
+    u64::from(a) << 32 | u64::from(b)
+}
+
+impl SpritePages {
+    /// Pack and encode `images` (RGBA, alpha under 128 transparent), or read the result from
+    /// `cache_dir` when an earlier run left it there.
+    pub fn build(
+        images: &[(u32, u32, &[u8])],
+        frame_images: Vec<u32>,
+        cache_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let (places, pages) = pack(&images.iter().map(|&(w, h, _)| (w, h)).collect::<Vec<_>>());
+        let mut store = vec![0u8; pages * PAGE_BYTES + 32];
+        let base = store.as_ptr().align_offset(32);
+        let body = base..base + pages * PAGE_BYTES;
+        let cache = cache_dir.map(|d| {
+            d.join(format!(
+                "m2sprites-{:016x}.bin",
+                pages_key(images, &frame_images)
+            ))
+        });
+        let cached = cache
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .filter(|b| b.len() == body.len());
+        let from_cache = cached.is_some();
+        if let Some(bytes) = cached {
+            store[body].copy_from_slice(&bytes);
+        } else {
+            let mut texels = vec![0u32; (PAGE * PAGE) as usize];
+            for page in 0..pages {
+                texels.fill(0);
+                for (&(w, _, px), pl) in images.iter().zip(&places) {
+                    if usize::from(pl.page) != page {
+                        continue;
+                    }
+                    for (r, row) in px.as_chunks::<4>().0.chunks_exact(w as usize).enumerate() {
+                        let at = (usize::from(pl.y) + r) * PAGE as usize + usize::from(pl.x);
+                        for (d, p) in texels[at..at + w as usize].iter_mut().zip(row) {
+                            if p[3] >= 128 {
+                                *d = 0x0100_0000
+                                    | u32::from(p[0]) << 16
+                                    | u32::from(p[1]) << 8
+                                    | u32::from(p[2]);
+                            }
+                        }
+                    }
+                }
+                let blocks = (PAGE / 4) as usize;
+                let out = &mut store[base + page * PAGE_BYTES..base + (page + 1) * PAGE_BYTES];
+                for (n, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let (bx, by) = (n % blocks, n / blocks);
+                    let px: [u32; 16] = core::array::from_fn(|i| {
+                        texels[(by * 4 + i / 4) * PAGE as usize + bx * 4 + i % 4]
+                    });
+                    *dst = encode_block(&px);
+                }
+            }
+            if let Some(p) = &cache {
+                // A partial file would be rejected by its length next time.
+                let _ = std::fs::write(p, &store[body]);
+            }
+        }
+        #[cfg(not(target_arch = "m68k"))]
+        let decoded = (0..pages)
+            .map(|k| decode_page(&store[base + k * PAGE_BYTES..base + (k + 1) * PAGE_BYTES]))
+            .collect();
+        Self {
+            store,
+            base,
+            pages,
+            places,
+            frames: frame_images,
+            sink: Box::leak(Box::new([0u32; 8])).as_mut_ptr(),
+            #[cfg(not(target_arch = "m68k"))]
+            decoded,
+            from_cache,
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.store.len()
+    }
+
+    /// Images too big for a page (not drawn).
+    pub fn unplaced(&self) -> usize {
+        self.places.iter().filter(|p| **p == UNPLACED).count()
+    }
+
+    #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+    fn page_ptr(&self, page: u16) -> *const u8 {
+        self.store[self.base + usize::from(page) * PAGE_BYTES..].as_ptr()
+    }
+
+    /// Send Maggie's last span tail to the sink: before the CPU reads the frame and before exit.
+    pub fn finish(&self) {
+        #[cfg(target_arch = "m68k")]
+        {
+            use crate::maggie::regs::*;
+            w32(PIX_DEST, self.sink as u32);
+            w16(START_LENGTH, 1);
+            w16(START_LENGTH, 1);
+        }
+    }
+}
+
+/// What draws a sprite list.
+#[derive(Clone, Copy)]
+pub enum Sprites<'a> {
+    Cpu(&'a SpriteStore),
+    Maggie(&'a SpritePages),
+}
+
+impl Sprites<'_> {
+    fn size(&self, layer: u32) -> Option<(u32, u32)> {
+        match self {
+            Self::Cpu(s) => {
+                let i = s.images.get(*s.frames.get(layer as usize)? as usize)?;
+                Some((i.w, i.h))
+            }
+            Self::Maggie(p) => {
+                let pl = p.places.get(*p.frames.get(layer as usize)? as usize)?;
+                (pl.page != u16::MAX).then_some((u32::from(pl.w), u32::from(pl.h)))
+            }
+        }
     }
 }
 
@@ -120,65 +459,33 @@ fn clip(vp: &Mat4, p: [f32; 3]) -> [f32; 4] {
     out
 }
 
-/// Draw the sprites of a finished list (`finish_sprites_into`): the depth-sorted range, then the
-/// overlays, in their order (back to front, as the client draws them).
-pub fn draw_sprites(
-    frame: &mut Frame16,
-    vp: &Mat4,
-    billboards: &[BillboardInstance],
-    order: &SpritePassOrder,
-    store: &SpriteStore,
-    team: Option<&SpriteStore>,
-) -> SpriteStats {
-    let c = &vp.cols;
-    let right = normalize([c[0][0], c[1][0], c[2][0]]);
-    let fwd = normalize([c[0][3], c[1][3], c[2][3]]);
-    let up = cross(right, fwd);
-    let mut stats = SpriteStats::default();
-    let ranges = [order.sorted.clone(), order.overlay.clone()];
-    for i in ranges.into_iter().flatten() {
-        let Some(b) = billboards.get(i as usize) else {
-            continue;
-        };
-        if b.flags & NOT_DRAWN != 0 {
-            stats.skipped += 1;
-            continue;
-        }
-        let store = if b.flags & TEAM_CACHE_FLAG != 0 {
-            match team {
-                Some(t) => t,
-                None => {
-                    stats.skipped += 1;
-                    continue;
-                }
-            }
-        } else {
-            store
-        };
-        let Some(image) = store
-            .frames
-            .get(b.layer() as usize)
-            .and_then(|&n| store.images.get(n as usize))
-        else {
-            stats.skipped += 1;
-            continue;
-        };
-        if draw_one(frame, vp, (right, up), b, image) {
-            stats.drawn += 1;
-        } else {
-            stats.culled += 1;
-        }
-    }
-    stats
+/// A sprite's pixels on screen and its texel steps (16.16, from the first pixel's centre).
+struct Rect {
+    px0: i32,
+    px1: i32,
+    py0: i32,
+    py1: i32,
+    u0: i32,
+    du: i32,
+    v0: i32,
+    dv: i32,
+    flip: bool,
+    mirror: bool,
 }
 
-fn draw_one(
-    frame: &mut Frame16,
+enum Placed {
+    Culled,
+    Offscreen,
+    On(Rect),
+}
+
+fn place(
+    (fw, fh): (u32, u32),
     vp: &Mat4,
     (right, up): ([f32; 3], [f32; 3]),
     b: &BillboardInstance,
-    img: &Image,
-) -> bool {
+    (iw, ih): (u32, u32),
+) -> Placed {
     let flip = b.flags & FLAG_FLIP_X != 0;
     let mirror = b.flags & FLAG_MIRROR_Y != 0;
     let ax = if flip { 1.0 - b.anchor[0] } else { b.anchor[0] };
@@ -192,8 +499,8 @@ fn draw_one(
     if mirror {
         (lo, hi) = (-hi, -lo);
     }
-    if hi <= lo || img.w == 0 || img.h == 0 {
-        return false;
+    if hi <= lo || iw == 0 || ih == 0 {
+        return Placed::Culled;
     }
     let at = |x: f32, y: f32| {
         let o = b.position;
@@ -205,51 +512,198 @@ fn draw_one(
     };
     let (a, z) = (clip(vp, at(x0, lo)), clip(vp, at(x1, hi)));
     if a[3] <= MIN_W || z[3] <= MIN_W {
-        return false;
+        return Placed::Culled;
     }
-    let (w, h) = (frame.width as f32, frame.height as f32);
+    let (w, h) = (fw as f32, fh as f32);
     let sx = |p: [f32; 4]| (p[0] / p[3] + 1.0) * 0.5 * w;
     let sy_ = |p: [f32; 4]| (1.0 - p[1] / p[3]) * 0.5 * h;
     // The bottom-left corner (x0, lo) and the top-right one (x1, hi).
     let (left, rgt) = (sx(a), sx(z));
     let (bottom, top) = (sy_(a), sy_(z));
     if !(rgt > left && bottom > top) {
-        return false;
+        return Placed::Culled;
     }
     let px0 = (left - 0.5).ceil().max(0.0) as i32;
     let px1 = (rgt - 0.5).ceil().min(w) as i32;
     let py0 = (top - 0.5).ceil().max(0.0) as i32;
     let py1 = (bottom - 0.5).ceil().min(h) as i32;
     if px0 >= px1 || py0 >= py1 {
-        return true;
+        return Placed::Offscreen;
     }
-    // Texel steps in 16.16, from the first covered pixel's centre.
-    let du = ((img.w as f32 / (rgt - left)) * 65536.0) as i64;
-    let dv = ((img.h as f32 / (bottom - top)) * 65536.0) as i64;
-    let u0 = (((px0 as f32 + 0.5 - left) / (rgt - left)) * img.w as f32 * 65536.0) as i64;
-    let v0 = (((py0 as f32 + 0.5 - top) / (bottom - top)) * img.h as f32 * 65536.0) as i64;
-    let (iw, ih) = (img.w as i64, img.h as i64);
+    let (iwf, ihf) = (iw as f32, ih as f32);
+    let u0 = ((((px0 as f32 + 0.5 - left) / (rgt - left)) * iwf * 65536.0) as i32).max(0);
+    let mut du = ((iwf / (rgt - left)) * 65536.0) as i32;
+    // Rounding must not carry the last pixel past the image (the CPU would clamp there, Maggie
+    // would read the padding).
+    let (last, end) = (px1 - px0 - 1, ((iw as i32) << 16) - 1);
+    if last > 0 && u0.saturating_add(du.saturating_mul(last)) > end {
+        du = ((end - u0) / last).max(0);
+    }
+    Placed::On(Rect {
+        px0,
+        px1,
+        py0,
+        py1,
+        du,
+        dv: ((ihf / (bottom - top)) * 65536.0) as i32,
+        u0: u0.min(end),
+        v0: (((py0 as f32 + 0.5 - top) / (bottom - top)) * ihf * 65536.0) as i32,
+        flip,
+        mirror,
+    })
+}
+
+/// Draw the sprites of a finished list (`finish_sprites_into`): the depth-sorted range, then the
+/// overlays, in their order (back to front, as the client draws them).
+pub fn draw_sprites(
+    frame: &mut Frame16,
+    vp: &Mat4,
+    billboards: &[BillboardInstance],
+    order: &SpritePassOrder,
+    sprites: Sprites<'_>,
+    team: Option<Sprites<'_>>,
+) -> SpriteStats {
+    let c = &vp.cols;
+    let right = normalize([c[0][0], c[1][0], c[2][0]]);
+    let fwd = normalize([c[0][3], c[1][3], c[2][3]]);
+    let up = cross(right, fwd);
+    let mut stats = SpriteStats::default();
+    let mut maggie_used = None;
+    let ranges = [order.sorted.clone(), order.overlay.clone()];
+    for i in ranges.into_iter().flatten() {
+        let Some(b) = billboards.get(i as usize) else {
+            continue;
+        };
+        if b.flags & NOT_DRAWN != 0 {
+            stats.skipped += 1;
+            continue;
+        }
+        let src = if b.flags & TEAM_CACHE_FLAG != 0 {
+            match team {
+                Some(t) => t,
+                None => {
+                    stats.skipped += 1;
+                    continue;
+                }
+            }
+        } else {
+            sprites
+        };
+        let layer = b.layer();
+        let Some(size) = src.size(layer) else {
+            stats.skipped += 1;
+            continue;
+        };
+        let r = match place((frame.width, frame.height), vp, (right, up), b, size) {
+            Placed::Culled => {
+                stats.culled += 1;
+                continue;
+            }
+            Placed::Offscreen => {
+                stats.drawn += 1;
+                continue;
+            }
+            Placed::On(r) => r,
+        };
+        stats.drawn += 1;
+        match src {
+            Sprites::Cpu(s) => {
+                let img = &s.images[s.frames[layer as usize] as usize];
+                cpu_rect(frame, &r, img);
+            }
+            Sprites::Maggie(p) => {
+                let n = p.frames[layer as usize] as usize;
+                maggie_rect(frame, &r, p, p.places[n]);
+                maggie_used = Some(p);
+            }
+        }
+    }
+    if let Some(p) = maggie_used {
+        p.finish();
+    }
+    stats
+}
+
+fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image) {
+    let (iw, ih) = (img.w as i32, img.h as i32);
     let fw = frame.width as usize;
     let pixels = frame.pixels_mut();
-    let mut v = v0;
-    for py in py0..py1 {
+    let mut v = r.v0;
+    for py in r.py0..r.py1 {
         let row = (v >> 16).clamp(0, ih - 1);
-        let row = if mirror { ih - 1 - row } else { row } as usize;
+        let row = if r.mirror { ih - 1 - row } else { row } as usize;
         let src = &img.px[row * img.w as usize..(row + 1) * img.w as usize];
         let dst = &mut pixels[py as usize * fw..(py as usize + 1) * fw];
-        let mut u = u0;
-        for d in &mut dst[px0 as usize..px1 as usize] {
+        let mut u = r.u0;
+        for d in &mut dst[r.px0 as usize..r.px1 as usize] {
             let col = (u >> 16).clamp(0, iw - 1);
-            let col = if flip { iw - 1 - col } else { col } as usize;
+            let col = if r.flip { iw - 1 - col } else { col } as usize;
             let t = src[col];
             if t != TRANSPARENT {
                 *d = t;
             }
-            u += du;
+            u = u.wrapping_add(r.du);
         }
-        v += dv;
+        v = v.wrapping_add(r.dv);
     }
-    true
+}
+
+/// One span a row. Texture positions in the page are 16.16 texels; Maggie takes 8:24 fractions
+/// of the texture, which for a 1024 page is the 16.16 value shifted right by two.
+fn maggie_rect(frame: &mut Frame16, r: &Rect, p: &SpritePages, pl: Place) {
+    let (iw, ih) = (i32::from(pl.w), i32::from(pl.h));
+    let ox = i32::from(pl.x) << 16;
+    let (u_start, du) = if r.flip {
+        (ox + (iw << 16) - 1 - r.u0, -r.du)
+    } else {
+        (ox + r.u0, r.du)
+    };
+    let len = r.px1 - r.px0;
+    #[cfg(target_arch = "m68k")]
+    {
+        use crate::maggie::regs::*;
+        w32(TEXTURE, p.page_ptr(pl.page) as u32);
+        w16(TEX_SIZE, PAGE_LOG2);
+        w16(MODE, 0x0004);
+        w32(U_DELTA, (du >> 2) as u32);
+        w32(V_DELTA, 0);
+        w16(LIGHT, 0xffff);
+        w32(LIGHT_RGBA, 0x00ff_ffff);
+    }
+    let fw = frame.width as usize;
+    let pixels = frame.pixels_mut();
+    let mut v = r.v0;
+    for py in r.py0..r.py1 {
+        let row = (v >> 16).clamp(0, ih - 1);
+        let row = if r.mirror { ih - 1 - row } else { row };
+        let tv = (i32::from(pl.y) + row) << 16 | 0x8000;
+        let dest = &mut pixels[py as usize * fw + r.px0 as usize..][..len as usize];
+        #[cfg(target_arch = "m68k")]
+        {
+            use crate::maggie::regs::*;
+            w32(PIX_DEST, dest.as_mut_ptr() as u32);
+            w32(U_COORD, (u_start >> 2) as u32);
+            w32(V_COORD, (tv >> 2) as u32);
+            w16(START_LENGTH, len as u16);
+        }
+        #[cfg(not(target_arch = "m68k"))]
+        {
+            // The stand-in: point samples, wrapping at the page edge as Maggie does.
+            let page = &p.decoded[usize::from(pl.page)];
+            let ty = ((tv >> 16) as u32 & (PAGE - 1)) as usize;
+            let mut u = u_start;
+            for d in dest.iter_mut() {
+                let t = page[ty * PAGE as usize + ((u >> 16) as u32 & (PAGE - 1)) as usize];
+                if t != TRANSPARENT {
+                    *d = t;
+                }
+                u = u.wrapping_add(du);
+            }
+        }
+        v = v.wrapping_add(r.dv);
+    }
+    #[cfg(not(target_arch = "m68k"))]
+    let _ = PAGE_LOG2;
 }
 
 #[cfg(test)]
@@ -257,17 +711,18 @@ mod tests {
     use super::*;
     use mandrake_view::camera::Camera;
 
-    #[test]
-    fn a_sprite_in_front_of_the_camera_is_drawn_upright_with_its_transparent_texels_kept() {
+    fn test_image() -> Vec<u8> {
         // A 2x2 image: top row red/transparent, bottom row blue/green.
-        let rgba: Vec<u8> = [
+        [
             [255, 0, 0, 255],
             [0, 0, 0, 0],
             [0, 0, 255, 255],
             [0, 255, 0, 255],
         ]
-        .concat();
-        let store = SpriteStore::new([(2, 2, rgba.as_slice())], vec![0]);
+        .concat()
+    }
+
+    fn draw(sprites: Sprites<'_>) -> Frame16 {
         let mut cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
         cam.distance = 10.0;
         cam.pitch = 0.0;
@@ -280,25 +735,75 @@ mod tests {
             sorted: 0..1,
             ..Default::default()
         };
-        let stats = draw_sprites(&mut frame, &vp, &[b], &order, &store, None);
+        let stats = draw_sprites(&mut frame, &vp, &[b], &order, sprites, None);
         assert_eq!(stats.drawn, 1);
+        frame
+    }
+
+    #[test]
+    fn a_sprite_in_front_of_the_camera_is_drawn_upright_with_its_transparent_texels_kept() {
+        let rgba = test_image();
+        let store = SpriteStore::new([(2, 2, rgba.as_slice())], vec![0]);
+        let frame = draw(Sprites::Cpu(&store));
         let p = frame.pixels();
-        let at = |x: usize, y: usize| p[y * 64 + x];
         let (red, blue, green) = (rgb565(255, 0, 0), rgb565(0, 0, 255), rgb565(0, 255, 0));
-        let drawn: Vec<u16> = p.iter().copied().filter(|&c| c != 0).collect();
-        assert!(drawn.contains(&red) && drawn.contains(&blue) && drawn.contains(&green));
+        let first_row = |c: u16| p.iter().position(|&x| x == c).map(|i| i / 64);
+        assert!(first_row(green).is_some());
         // Red above blue (row 0 at the top), and the transparent texel left as it was.
-        let (mut red_y, mut blue_y) = (None, None);
-        for y in 0..64 {
-            for x in 0..64 {
-                if at(x, y) == red && red_y.is_none() {
-                    red_y = Some(y);
-                }
-                if at(x, y) == blue && blue_y.is_none() {
-                    blue_y = Some(y);
-                }
+        assert!(first_row(red) < first_row(blue));
+        let reds = p.iter().filter(|&&x| x == red).count();
+        assert_eq!(reds, p.iter().filter(|&&x| x == green).count());
+    }
+
+    #[test]
+    fn maggie_pages_draw_the_same_pixels_as_the_cpu_for_a_two_colour_image() {
+        // Two colours and transparency fit one three-colour DXT1 block exactly.
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let rgba: Vec<u8> = [red, [0; 4], blue, red].concat();
+        let images = [(2, 2, rgba.as_slice())];
+        let store = SpriteStore::new(images, vec![0]);
+        let pages = SpritePages::build(&images, vec![0], None);
+        assert_eq!((pages.page_count(), pages.unplaced()), (1, 0));
+        let (a, b) = (draw(Sprites::Cpu(&store)), draw(Sprites::Maggie(&pages)));
+        assert!(a.pixels().iter().any(|&p| p != 0));
+        let diff: Vec<(usize, usize, u16, u16)> = (0..64 * 64)
+            .filter(|&i| a.pixels()[i] != b.pixels()[i])
+            .map(|i| (i % 64, i / 64, a.pixels()[i], b.pixels()[i]))
+            .collect();
+        assert!(diff.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn dxt1_end_points_are_colours_of_the_block() {
+        let px: [u32; 16] = core::array::from_fn(|i| match i % 3 {
+            0 => 0x01ff_0000,
+            1 => 0x0100_00ff,
+            _ => 0x0100_ff00,
+        });
+        let blk = encode_block(&px);
+        let ends = [
+            u16::from_le_bytes([blk[0], blk[1]]),
+            u16::from_le_bytes([blk[2], blk[3]]),
+        ];
+        let colours = [rgb565(255, 0, 0), rgb565(0, 0, 255), rgb565(0, 255, 0)];
+        assert!(ends.iter().all(|e| colours.contains(e)), "{ends:04x?}");
+    }
+
+    #[test]
+    fn packing_keeps_images_apart_on_block_boundaries() {
+        let sizes = [(3, 5), (4, 4), (1000, 2), (2000, 3), (7, 9)];
+        let (places, pages) = pack(&sizes);
+        assert_eq!(pages, 1);
+        assert_eq!(places[3], UNPLACED);
+        for (i, a) in places.iter().enumerate().filter(|(_, p)| **p != UNPLACED) {
+            assert!(a.x % 4 == 0 && a.y % 4 == 0);
+            for b in places[i + 1..].iter().filter(|p| **p != UNPLACED) {
+                let apart = a.x + cell(a.w.into()) as u16 <= b.x
+                    || b.x + cell(b.w.into()) as u16 <= a.x
+                    || a.y + cell(a.h.into()) as u16 <= b.y
+                    || b.y + cell(b.h.into()) as u16 <= a.y;
+                assert!(apart, "{a:?} {b:?}");
             }
         }
-        assert!(red_y < blue_y, "{red_y:?} {blue_y:?}");
     }
 }
