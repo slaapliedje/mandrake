@@ -5,6 +5,7 @@ pub mod clock;
 pub mod corpse;
 pub mod decode;
 pub mod drawn;
+pub mod drawn_world;
 pub mod effects;
 pub mod fire_kind;
 pub mod frame;

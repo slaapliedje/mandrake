@@ -17,8 +17,6 @@ pub(crate) use mandrake_sprites::sprite_manager::*;
 /// The client's sprites: the shared manager (dereferenced to) and the world-view cache.
 pub(crate) struct ClientSpriteManager {
     pub(crate) sprites: SpriteManager,
-    pub(crate) drawn_world_cache:
-        std::cell::RefCell<Option<crate::world_view::myth2::DrawnWorldCache>>,
 }
 
 impl std::ops::Deref for ClientSpriteManager {
@@ -184,7 +182,6 @@ impl ClientSpriteManager {
                 atlas: Box::new(atlas),
                 team_cache_atlas: None,
             },
-            drawn_world_cache: std::cell::RefCell::new(None),
         }
     }
 }
@@ -200,7 +197,6 @@ impl ClientSpriteManager {
     ) -> Self {
         Self {
             sprites: SpriteManager::for_tests(Box::new(atlas), unit_visuals),
-            drawn_world_cache: std::cell::RefCell::new(None),
         }
     }
 }

@@ -197,7 +197,8 @@ drawing rules (`rules`) and the sprite set itself (`sprite_manager`: `SpriteSet`
 which holds its atlases as `dyn SpriteAtlas`; the client's `ClientSpriteManager` wraps it with the
 uploaded textures and the world-view cache), the world view's data (`world_view`), the interface
 state, unit billboards and overlays, the view-region test (`region`) and the sprite order
-(`frame::finish_sprites_into`). The client re-exports
+(`frame::finish_sprites_into`), and the drawn world read from the sim once a frame (`drawn_world`,
+with its per-tick cache). The client re-exports
 its modules under their old paths.
 
 **mandrake-render**: the wgpu renderer.
