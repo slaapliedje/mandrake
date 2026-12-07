@@ -11,6 +11,7 @@ license.workspace = true
 mandrake-common.workspace = true
 mandrake-math.workspace = true
 mandrake-tag.workspace = true
+mandrake-rec.workspace = true
 mandrake-sim.workspace = true
 mandrake-view.workspace = true
 tracing.workspace = true

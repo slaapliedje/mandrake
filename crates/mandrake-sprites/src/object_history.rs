@@ -3,7 +3,7 @@ use mandrake_sim::engine_move::signed_angular_difference;
 use mandrake_sim::views::ObjectKind;
 use mandrake_sim::{ProjectileView, Simulation};
 
-use crate::object_sprites::DrawnObject;
+use crate::drawn::DrawnObject;
 
 pub const FRACTION_ONE: i32 = 0x10000;
 
@@ -112,7 +112,7 @@ pub struct ObjectMotion {
     pub scale: i16,
 }
 
-pub(crate) fn interpolate_i16(history: i16, live: i16, fraction: i32) -> i16 {
+pub fn interpolate_i16(history: i16, live: i16, fraction: i32) -> i16 {
     (((i32::from(live) - i32::from(history)).wrapping_mul(fraction) >> 16) + i32::from(history))
         as i16
 }
@@ -154,11 +154,7 @@ fn drawn_motion(o: &DrawnObject) -> ObjectMotion {
     }
 }
 
-pub(crate) fn interpolated_drawn(
-    history: &DrawnObject,
-    live: &DrawnObject,
-    fraction: i32,
-) -> DrawnObject {
+pub fn interpolated_drawn(history: &DrawnObject, live: &DrawnObject, fraction: i32) -> DrawnObject {
     let m = ObjectMotion::interpolated(&drawn_motion(history), &drawn_motion(live), fraction);
     let shape = if shows_history_shape(fraction) {
         history
@@ -349,43 +345,6 @@ pub fn parasite_views(sim: &Simulation) -> Vec<ParasiteView> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_drawn_object_between_ticks_is_between_its_two_states() {
-        let object = |world: [i32; 3], facing: u16, frame: i32| {
-            crate::tfl_objects::drawn_object(
-                3,
-                world,
-                (64, 64),
-                (facing, 0, frame),
-                (mandrake_common::FourCC::new(*b"dwar"), 2),
-                (0, false, 0x100),
-                None,
-            )
-        };
-        let before = object([1000, 2000, 64], 0xf000, 4);
-        let mut after = object([1040, 1960, 96], 0x1000, 5);
-        after.scale = 0x180;
-        after.mirror_x = true;
-        let at = |f| interpolated_drawn(&before, &after, f);
-        assert_eq!(at(0), {
-            let mut o = before.clone();
-            o.mirror_x = true;
-            o.position = after.position;
-            o
-        });
-        let quarter = at(0x4000);
-        assert_eq!(quarter.world, [1010, 1990, 72]);
-        assert_eq!(
-            (quarter.facing, quarter.scale, quarter.frame),
-            (0xf800, 0x120, 4)
-        );
-        let half = at(0x8000);
-        assert_eq!(half.world, [1020, 1980, 80]);
-        assert_eq!((half.facing, half.scale, half.frame), (0, 0x140, 5));
-        assert_eq!((at(0xc000).world, at(0xc000).frame), ([1030, 1970, 88], 5));
-        assert_eq!(at(FRACTION_ONE), after);
-    }
 
     fn motion(x: i32, facing: u16) -> ObjectMotion {
         ObjectMotion {

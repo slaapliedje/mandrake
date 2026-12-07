@@ -774,6 +774,46 @@ pub(crate) fn tfl_sprites(map: &TflMap, team: i16) -> TflSprites {
 
 #[cfg(test)]
 mod tint_tests {
+
+    // Moved here from object_history (now in mandrake-sprites): it builds objects with
+    // `drawn_object`.
+    #[test]
+    fn a_drawn_object_between_ticks_is_between_its_two_states() {
+        let object = |world: [i32; 3], facing: u16, frame: i32| {
+            drawn_object(
+                3,
+                world,
+                (64, 64),
+                (facing, 0, frame),
+                (mandrake_common::FourCC::new(*b"dwar"), 2),
+                (0, false, 0x100),
+                None,
+            )
+        };
+        let before = object([1000, 2000, 64], 0xf000, 4);
+        let mut after = object([1040, 1960, 96], 0x1000, 5);
+        after.scale = 0x180;
+        after.mirror_x = true;
+        let at = |f| crate::object_history::interpolated_drawn(&before, &after, f);
+        assert_eq!(at(0), {
+            let mut o = before.clone();
+            o.mirror_x = true;
+            o.position = after.position;
+            o
+        });
+        let quarter = at(0x4000);
+        assert_eq!(quarter.world, [1010, 1990, 72]);
+        assert_eq!(
+            (quarter.facing, quarter.scale, quarter.frame),
+            (0xf800, 0x120, 4)
+        );
+        let half = at(0x8000);
+        assert_eq!(half.world, [1020, 1980, 80]);
+        assert_eq!((half.facing, half.scale, half.frame), (0, 0x140, 5));
+        assert_eq!((at(0xc000).world, at(0xc000).frame), ([1030, 1970, 88], 5));
+        assert_eq!(at(crate::object_history::FRACTION_ONE), after);
+    }
+
     use super::*;
 
     #[test]
