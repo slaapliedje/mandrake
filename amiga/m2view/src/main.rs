@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -51,6 +51,8 @@ struct Opts {
     cpu_sprites: bool,
     /// Landscape mip levels (Maggie's texSize | $10); off (the default) samples the full-size tiles.
     mip: bool,
+    /// Tiles deeper than this many cells drawn simply (`--lod`); None: all in full.
+    lod: Option<f32>,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -66,6 +68,7 @@ fn parse_args() -> Result<Opts, String> {
         cache: None,
         cpu_sprites: false,
         mip: false,
+        lod: None,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -81,6 +84,13 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--shot" => o.shot = val("--shot")?,
             "--cache" => o.cache = Some(val("--cache")?),
+            "--lod" => {
+                let v = val("--lod")?;
+                o.lod = match v.as_str() {
+                    "off" => None,
+                    _ => Some(v.parse().map_err(|_| "--lod off|CELLS")?),
+                }
+            }
             "--mip" => {
                 o.mip = match val("--mip")?.as_str() {
                     "on" => true,
@@ -100,7 +110,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS]",
     )?;
     o.data = data;
     o.film = film;
@@ -263,7 +273,15 @@ fn run(o: Opts) -> Result<(), String> {
     let t0 = Instant::now();
     let land = Landscape::from_tags(&game.mesh_data, &game.mesh, &tex)?;
     let (cols, rows) = (game.mesh.cell_width.into(), game.mesh.cell_height.into());
-    let fast = FastLandscape::new(&land, cols, rows);
+    let fast = match o.lod {
+        Some(depth) => {
+            let texture_cells = m2soft::maggie::cells_per_tile(&land, cols);
+            let mut f = FastLandscape::with_lod(&land, cols, rows, texture_cells);
+            f.lod_depth = depth;
+            f
+        }
+        None => FastLandscape::new(&land, cols, rows),
+    };
     let t_land = t0.elapsed().as_millis();
     let cache = match o.cache.as_deref() {
         Some("off") => None,

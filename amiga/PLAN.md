@@ -584,6 +584,26 @@ memcpy and rounding (2026-12-07), cr01 20.3 to 21.0 fps (sprite list 11.3 to 9.8
   V4's libm is the one that is wrong. The sim has no floats, so films are unaffected; the client's
   f64 maths near or past 2^46 would be inexact on the V4.
 
+Far landscape option (2026-12-07): `m2view --lod CELLS`, `m2frame --lod CELLS`, default off.
+`FastLandscape::with_lod` uses tiles of the largest even divisor of the Maggie texture tile up to
+10 cells (10 on cr01, whose texture tiles are 30), and for each complete tile inside one texture
+tile a fan: triangles from the tile's middle grid vertex to the edge vertices its own triangles
+use. The map's mesh is 2x2-cell blocks with edges subdivided to match (MeshLod), so those edge
+vertices are the neighbours' too: no cracks against a full tile. Tiles whose centre's clip w
+passes the depth draw the fan. Off, the pictures are byte-identical to before.
+
+| V4, m2frame (640x480, Maggie) | off | --lod 40 | --lod 25 |
+|---|---|---|---|
+| Wide | 43.5 ms, 2137 tris | 35.9 ms, 1574 | 27.8 ms, 890 |
+| Mid | 24.8 ms, 892 | 24.5 ms, 892 | 21.8 ms, 695 |
+| Close-up with horizon | 88.1 ms, 5098 | 41.9 ms, 1537 | 40.1 ms, 1419 |
+
+m2view on cr01 (its camera is close): off 20.9 fps, 25: 23.5, 18: 25.2, 12: 26.5 (landscape 24.6
+to 17.2 ms). What it costs: distant hills lose their tops (the close-up's horizon: ~200 pixels
+differ by more than 24 levels); near the camera a fan would flatten the ground under the units,
+whose heights come from the sim, so keep the depth well past the units in view (18 looks right
+for m2view's camera).
+
 ## Units: moving the sprite pipeline into a shared crate (decided 2026-12-07)
 
 The client's world-sprite list (animation, object history, world view, sprite list in the original

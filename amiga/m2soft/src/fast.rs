@@ -129,6 +129,9 @@ pub struct FastLandscape {
     tile_verts: Vec<u32>,
     /// The grid points' texture positions, packed (8 bytes each) for `m2soft_draw_run`.
     uv: Vec<[f32; 2]>,
+    /// Tiles whose centre lies deeper than this (clip w, in cells) draw their fan instead of
+    /// their triangles (`with_lod`). Infinite: always the full triangles.
+    pub lod_depth: f32,
 }
 
 const PAD: i32 = 2;
@@ -147,6 +150,10 @@ struct Tile {
     tris: Range<u32>,
     /// The tile's grid vertices, each once (in `FastLandscape::tile_verts`).
     verts: Range<u32>,
+    /// The tile drawn simply (`with_lod`; empty otherwise): triangles from a middle vertex to
+    /// every vertex on the tile's edge, in `tris`, and those vertices, in `tile_verts`.
+    fan: Range<u32>,
+    fan_verts: Range<u32>,
     min: [f32; 3],
     max: [f32; 3],
 }
@@ -514,23 +521,58 @@ impl FastLandscape {
     }
 
     pub fn new(land: &Landscape, cell_cols: u32, cell_rows: u32) -> Self {
+        Self::build(land, cell_cols, cell_rows, TILE, None)
+    }
+
+    /// As `new`, with a fan for each complete tile: the far landscape's option (`lod_depth`).
+    /// `texture_cells` is the Maggie texture tiles' size in cells: a fan must lie inside one.
+    /// The tiles are the largest even divisor of it up to 10 cells (even: the map's mesh is made
+    /// of 2x2-cell blocks), or 8 cells if it has none, when tiles crossing a texture tile keep
+    /// their triangles. A fan keeps the edge vertices its tile's triangles use, the same as its
+    /// neighbours' along that edge, so it meets a full neighbour without cracks.
+    pub fn with_lod(land: &Landscape, cell_cols: u32, cell_rows: u32, texture_cells: u32) -> Self {
+        let tile = (2..=10)
+            .rev()
+            .step_by(2)
+            .find(|b| texture_cells.is_multiple_of(*b))
+            .unwrap_or(8);
+        Self::build(land, cell_cols, cell_rows, tile, Some(texture_cells))
+    }
+
+    fn build(
+        land: &Landscape,
+        cell_cols: u32,
+        cell_rows: u32,
+        tile: u32,
+        fans: Option<u32>,
+    ) -> Self {
         let vw = cell_cols + 1;
-        let tiles_x = cell_cols.div_ceil(TILE);
-        let tiles_y = cell_rows.div_ceil(TILE);
+        let tiles_x = cell_cols.div_ceil(tile);
+        let tiles_y = cell_rows.div_ceil(tile);
         let mut buckets: Vec<Vec<[u32; 3]>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
         for t in &land.triangles {
-            // The triangle's first corner decides its tile (all corners are in one 2x2 block).
-            let (c, r) = (t[0] % vw, t[0] / vw);
+            // The triangle's first corner decides its tile (all corners are in one 2x2 block);
+            // with fans its lowest column and row, as the Maggie tiles' (a first corner on the
+            // block's far edge would put it in the next tile, sticking out of it).
+            let (c, r) = if fans.is_some() {
+                (
+                    t.map(|v| v % vw).into_iter().min().unwrap_or(0),
+                    t.map(|v| v / vw).into_iter().min().unwrap_or(0),
+                )
+            } else {
+                (t[0] % vw, t[0] / vw)
+            };
             let (c, r) = (c.min(cell_cols - 1), r.min(cell_rows - 1));
-            buckets[((r / TILE) * tiles_x + c / TILE) as usize].push(*t);
+            buckets[((r / tile) * tiles_x + c / tile) as usize].push(*t);
         }
         let mut tris = Vec::with_capacity(land.triangles.len());
         let mut tile_verts = Vec::new();
         let mut tiles = Vec::with_capacity(buckets.len());
-        for b in buckets {
+        for (bi, b) in buckets.into_iter().enumerate() {
             if b.is_empty() {
                 continue;
             }
+            let (x0, y0) = ((bi as u32 % tiles_x) * tile, (bi as u32 / tiles_x) * tile);
             let mut min = [f32::INFINITY; 3];
             let mut max = [f32::NEG_INFINITY; 3];
             for v in b.iter().flatten() {
@@ -547,9 +589,87 @@ impl FastLandscape {
             vs.dedup();
             let vstart = tile_verts.len() as u32;
             tile_verts.extend_from_slice(&vs);
+            let verts = vstart..tile_verts.len() as u32;
+            let tris_range = start..tris.len() as u32;
+            // Complete: the tile's triangles lie inside it and cover it (twice the area in
+            // cells, by the grid coordinates). The map's mesh is already simplified where flat
+            // (MeshLod), so the count says nothing.
+            let rc = |v: u32| ((v % vw) as i64, (v / vw) as i64);
+            let (bx0, by0, bx1, by1) =
+                (x0 as i64, y0 as i64, (x0 + tile) as i64, (y0 + tile) as i64);
+            let inside = b.iter().flatten().all(|&v| {
+                let (c, r) = rc(v);
+                (bx0..=bx1).contains(&c) && (by0..=by1).contains(&r)
+            });
+            let area2: i64 = b
+                .iter()
+                .map(|t| {
+                    let [(ac, ar), (bc, br), (cc, cr)] = t.map(rc);
+                    ((bc - ac) * (cr - ar) - (cc - ac) * (br - ar)).abs()
+                })
+                .sum();
+            let one_texture = fans.is_some_and(|tc| {
+                x0 / tc == (x0 + tile - 1) / tc && y0 / tc == (y0 + tile - 1) / tc
+            });
+            let complete = x0 + tile <= cell_cols
+                && y0 + tile <= cell_rows
+                && one_texture
+                && inside
+                && area2 == 2 * (tile as i64) * (tile as i64);
+            let (fan, fan_verts) = if complete {
+                let at = |c: u32, r: u32| r * vw + c;
+                // The edge vertices the tile's triangles use (the same as its neighbours' along
+                // each edge), in order round the edge; the middle grid vertex.
+                let along = |v: u32| {
+                    let (c, r) = rc(v);
+                    let t = tile as i64;
+                    if r == by0 {
+                        Some(c - bx0)
+                    } else if c == bx1 {
+                        Some(t + r - by0)
+                    } else if r == by1 {
+                        Some(2 * t + bx1 - c)
+                    } else if c == bx0 {
+                        Some(3 * t + by1 - r)
+                    } else {
+                        None
+                    }
+                };
+                let mut edge: Vec<(i64, u32)> = vs
+                    .iter()
+                    .filter_map(|&v| along(v).map(|t| (t, v)))
+                    .collect();
+                edge.sort_unstable();
+                let ring: Vec<u32> = edge.into_iter().map(|(_, v)| v).collect();
+                let mid = at(x0 + tile / 2, y0 + tile / 2);
+                // The triangles' winding (seen from above, x and z) as the mesh's.
+                let side = |t: [u32; 3]| {
+                    let p = t.map(|v| land.points[v as usize].position);
+                    let a = (p[1][0] - p[0][0]) * (p[2][2] - p[0][2])
+                        - (p[2][0] - p[0][0]) * (p[1][2] - p[0][2]);
+                    a > 0.0
+                };
+                let flip = side([mid, ring[0], ring[1]]) != side(b[0]);
+                let fstart = tris.len() as u32;
+                for i in 0..ring.len() {
+                    let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+                    tris.push(if flip { [mid, q, p] } else { [mid, p, q] });
+                }
+                let fan = fstart..tris.len() as u32;
+                let fvstart = tile_verts.len() as u32;
+                let mut fv = ring;
+                fv.push(mid);
+                fv.sort_unstable();
+                tile_verts.extend_from_slice(&fv);
+                (fan, fvstart..tile_verts.len() as u32)
+            } else {
+                (0..0, 0..0)
+            };
             tiles.push(Tile {
-                verts: vstart..tile_verts.len() as u32,
-                tris: start..tris.len() as u32,
+                verts,
+                tris: tris_range,
+                fan,
+                fan_verts,
                 min,
                 max,
             });
@@ -591,6 +711,7 @@ impl FastLandscape {
             pad_neighbour,
             pos: land.points.iter().map(|p| p.position).collect(),
             tile_verts,
+            lod_depth: f32::INFINITY,
             uv: land.points.iter().map(|p| p.uv).collect(),
             tiles,
             tris,
@@ -660,15 +781,25 @@ pub fn draw_landscape_fast(
         if box_outside(&planes, tile.min, tile.max) {
             continue;
         }
-        stats.triangles_tested += tile.tris.len() as u32;
+        // Deep enough, and it has one: the tile's fan (`FastLandscape::with_lod`).
+        let simple = !tile.fan.is_empty() && {
+            let c: [f32; 3] = core::array::from_fn(|k| 0.5 * (tile.min[k] + tile.max[k]));
+            m[0][3] * c[0] + m[1][3] * c[1] + m[2][3] * c[2] + m[3][3] > fast.lod_depth
+        };
+        let (tris, verts) = if simple {
+            (tile.fan.clone(), &tile.fan_verts)
+        } else {
+            (tile.tris.clone(), &tile.verts)
+        };
+        stats.triangles_tested += tris.len() as u32;
         // The tile's vertices in one call (a vertex on a border of two visible tiles is
         // transformed twice, to the same values).
-        let verts = &fast.tile_verts[tile.verts.start as usize..tile.verts.end as usize];
+        let verts = &fast.tile_verts[verts.start as usize..verts.end as usize];
         if !verts.is_empty() {
             let k = [gx, gy, hw, hh, 1e-6];
             transform_vertices(verts, &fast.pos, m, &k, &mut scratch.vtx);
         }
-        for ti in tile.tris.clone() {
+        for ti in tris {
             let t = fast.tris[ti as usize];
             let mut code_and = !0u32;
             let mut key = u32::MAX;
@@ -2538,5 +2669,69 @@ mod tests {
             .map(|(&k, &x)| u64::from(k) << 32 | u64::from(x))
             .collect();
         assert_eq!(v, want);
+    }
+
+    /// A `cols` x `rows` grid of 2x2-cell blocks (as the maps' mesh is built), bumpy, two
+    /// triangles a cell, with the cell at `hole` left out.
+    fn grid(cols: u32, rows: u32, hole: (u32, u32)) -> crate::Landscape {
+        let vw = cols + 1;
+        let points = (0..(rows + 1) * vw)
+            .map(|i| {
+                let (c, r) = ((i % vw) as f32, (i / vw) as f32);
+                crate::GridPoint {
+                    position: [c, ((c * 0.7).sin() + (r * 1.3).cos()) * 0.3, r],
+                    uv: [c / cols as f32, r / rows as f32],
+                    cell_flags: 0,
+                }
+            })
+            .collect();
+        let mut triangles = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                if (c, r) != hole {
+                    let v = r * vw + c;
+                    triangles.push([v, v + 1, v + vw + 1]);
+                    triangles.push([v, v + vw + 1, v + vw]);
+                }
+            }
+        }
+        crate::Landscape {
+            points,
+            triangles,
+            texels: vec![0; (cols * 8 * rows * 8 * 4) as usize],
+            tex_w: cols * 8,
+            tex_h: rows * 8,
+        }
+    }
+
+    #[test]
+    fn fans_cover_their_tiles_with_the_mesh_winding() {
+        // Texture tiles of 30 cells: tiles of 10 cells, the 36 x 24 grid's last columns partial.
+        let land = grid(36, 24, (13, 4));
+        let f = super::FastLandscape::with_lod(&land, 36, 24, 30);
+        let vw = 37;
+        let rc = |v: u32| ((v % vw) as i64, (v / vw) as i64);
+        let side = |t: [u32; 3]| {
+            let [(ac, ar), (bc, br), (cc, cr)] = t.map(rc);
+            (bc - ac) * (cr - ar) - (cc - ac) * (br - ar)
+        };
+        let mesh_side = side(land.triangles[0]).signum();
+        let mut fans = 0;
+        for t in &f.tiles {
+            if t.fan.is_empty() {
+                continue;
+            }
+            fans += 1;
+            let fan = &f.tris[t.fan.start as usize..t.fan.end as usize];
+            // Each fan triangle wound as the mesh, together covering the 10 x 10 tile once.
+            assert!(fan.iter().all(|&tri| side(tri).signum() == mesh_side));
+            assert_eq!(fan.iter().map(|&tri| side(tri).abs()).sum::<i64>(), 2 * 100);
+            // Its vertices are listed for the vertex kernel.
+            let verts = &f.tile_verts[t.fan_verts.start as usize..t.fan_verts.end as usize];
+            assert!(fan.iter().flatten().all(|v| verts.contains(v)));
+        }
+        // 3 x 2 complete tiles inside the first texture tile's columns, less the one with the
+        // hole; the tiles past column 30 cross into the next texture tile or are partial.
+        assert_eq!(fans, 5);
     }
 }

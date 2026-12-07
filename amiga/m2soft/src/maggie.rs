@@ -17,6 +17,11 @@ use crate::Landscape;
 pub const TILE: i32 = 256;
 pub const BORDER: i32 = 8;
 pub const CONTENT: i32 = TILE - 2 * BORDER;
+/// The cells a texture tile covers on a side, for `FastLandscape::with_lod`.
+pub fn cells_per_tile(land: &crate::Landscape, cell_cols: u32) -> u32 {
+    (CONTENT / (land.tex_w / cell_cols) as i32) as u32
+}
+
 /// Mip levels a tile carries: 256, 128, 64 and 32 texels (Maggie's chain ends at 32).
 pub const LEVELS: usize = 4;
 /// One level's bytes (DXT1: 8 bytes a 4x4 block).

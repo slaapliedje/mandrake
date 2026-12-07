@@ -18,6 +18,7 @@ fn run() -> Result<(), String> {
     let mut pos = Vec::new();
     let mut fast = false;
     let mut mip = false;
+    let mut lod: Option<f32> = None;
     let mut maggie = false;
     let mut cache = None;
     let (mut camera, mut size, mut order, mut repeat) =
@@ -44,6 +45,13 @@ fn run() -> Result<(), String> {
             "--cache" => cache = Some(args.next().ok_or("--cache needs a directory")?),
             "--zbuffer" => order = DepthOrder::ZBuffer,
             "--mip" => mip = true,
+            "--lod" => {
+                lod = Some(
+                    args.next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--lod needs a depth in cells")?,
+                )
+            }
             "--fast" => fast = true,
             "--maggie" => {
                 fast = true;
@@ -129,7 +137,16 @@ fn run() -> Result<(), String> {
     }
     let t_fast = Instant::now();
     let fl = fast.then(|| {
-        m2soft::fast::FastLandscape::new(&land, mesh.cell_width.into(), mesh.cell_height.into())
+        let (c, r) = (mesh.cell_width.into(), mesh.cell_height.into());
+        match lod {
+            Some(depth) => {
+                let texture_cells = m2soft::maggie::cells_per_tile(&land, c);
+                let mut f = m2soft::fast::FastLandscape::with_lod(&land, c, r, texture_cells);
+                f.lod_depth = depth;
+                f
+            }
+            None => m2soft::fast::FastLandscape::new(&land, c, r),
+        }
     });
     let mag_land = maggie.then(|| {
         let mut m = m2soft::maggie::MaggieLandscape::with_cache(
