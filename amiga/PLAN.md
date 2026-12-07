@@ -389,3 +389,28 @@ frame differs from the earlier one in 189 pixels by at most 9 levels.
 Direction (user, 2026-12-07): Amiga-side code (renderer kernels, platform layer) in C or assembly;
 Rust stays where it must match upstream (the sim). A Rust branch with 68080 patches is optional,
 if useful (compiler issues collected in amiga/rust/bugs/).
+
+### Triangle set-up in C: no gain (2026-12-07, commit 0b48b9e, reverted)
+
+The Maggie path's per-triangle set-up (gradients, corner sort, edges, both halves' row state) as
+one C function, built by a build.rs with the m68k GCC of the Rust toolchain (ELF, the same ABI as
+the Rust objects; the link wrapper now also takes `-L DIR` / `-l NAME` as two arguments). PC
+pictures identical, C and Rust within 0.01 texel. On the V4 it was slower: 11.7 us a triangle
+against 10.6 for the Rust (close-up 149.0 ms against 139.5). Both are GCC's output: long chains
+of dependent FPU operations (5-6 cycles each) with stack spills; there is no hotspot to fix.
+About 1,000 cycles a triangle, 5,098 triangles in the close-up: ~50 ms of its 140. The way
+forward is hand-scheduled assembly (the vertex kernel's approach), or fewer triangles.
+
+**FPU facts measured on the V4 (core 12846)** with `amiga/tools/probes/fpucost.c` and
+`fpround.c` (bebbo gcc, `-m68060 -mhard-float`):
+
+- Cycles, dependent chain: fmul / fsmul / fsglmul 5, fadd / fsadd 6, fdiv / fsdiv 9, fintrz 3,
+  fmove.l fp,dN 3 (a C cast is 6), fmove.l dN,fp 2, fmove.s / fsmove 1, a float spill and reload
+  3. Nothing traps: GCC 17's `fs` forms cost the same as the plain ones.
+- **The single-precision forms do not round to single.** fsmul, fsadd, fsdiv, fsmove and fsglmul
+  leave the extended result (a real or emulated 68040 rounds it). So float results on the V4
+  depend on where the compiler stores values to memory: two compilations of the same expression
+  can differ (here 144 of 20,000 triangles' edges between the C and the Rust; none in volamos).
+  This is also why V4 frames differ from PC frames by a few levels. It matters to anything that
+  needs float results to be reproducible across builds or machines: the sim is integer-only, so
+  films and network games are not affected.
