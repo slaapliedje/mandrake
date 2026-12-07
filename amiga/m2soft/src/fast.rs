@@ -111,6 +111,8 @@ pub struct FastLandscape {
     /// The grid points' positions, packed (12 bytes each) for the vertex kernel.
     pos: Vec<[f32; 3]>,
     tile_verts: Vec<u32>,
+    /// The grid points' texture positions, packed (8 bytes each) for `m2soft_draw_run`.
+    uv: Vec<[f32; 2]>,
 }
 
 const PAD: i32 = 2;
@@ -522,6 +524,12 @@ impl FastLandscape {
                 padded.push(texels[row + x.clamp(0, tw - 1) as usize]);
             }
         }
+        // m2soft_draw_run indexes the vertices without checks.
+        assert!(
+            tris.iter()
+                .flatten()
+                .all(|&v| (v as usize) < land.points.len())
+        );
         let pad_neighbour = neighbour.map(|(dx, dy)| dy * pad_stride + dx);
         Self {
             padded,
@@ -529,6 +537,7 @@ impl FastLandscape {
             pad_neighbour,
             pos: land.points.iter().map(|p| p.position).collect(),
             tile_verts,
+            uv: land.points.iter().map(|p| p.uv).collect(),
             tiles,
             tris,
             texels,
@@ -646,8 +655,44 @@ pub fn draw_landscape_fast(
         v_origin: 0,
     };
     let mut out = TriOut::default();
-    for &ti in &todo {
-        let ti = ti as usize;
+    // On the 68k the Maggie path's ordinary triangles are drawn by m2soft_draw_run, which stops
+    // at each triangle the code below must draw (near-plane clipping, steep texture): the
+    // order stays the same.
+    #[cfg(target_arch = "m68k")]
+    let mut run = mag.filter(|_| skip == 0).map(|m| {
+        let mt = m.land.by_triangle();
+        // FastLandscape::new checked every corner index against the grid's points.
+        assert!(mt.len() == fast.tris.len() && fast.uv.len() == scratch.vtx.len());
+        DrawRun {
+            todo: todo.as_ptr(),
+            n: todo.len() as u32,
+            i: 0,
+            tris: fast.tris.as_ptr(),
+            vtx: scratch.vtx.as_ptr(),
+            uv: fast.uv.as_ptr(),
+            mag_tris: mt.as_ptr(),
+            tile_base: m.land.tile_ptr(0),
+            drawn: 0,
+            pixels: 0,
+            ctx: TriCtx { ..ctx },
+            tin: TriIn { c: [[0.0; 4]; 3] },
+            out: TriOut::default(),
+        }
+    });
+    let mut next = 0;
+    while next < todo.len() {
+        #[cfg(target_arch = "m68k")]
+        if let Some(r) = &mut run {
+            r.i = next as u32;
+            // SAFETY: the indices are checked above; the frame rows come from tri_setup.
+            unsafe { m2soft_draw_run(r) };
+            next = r.i as usize;
+            if next == todo.len() {
+                break;
+            }
+        }
+        let ti = todo[next] as usize;
+        next += 1;
         let t = fast.tris[ti];
         // Plain casts: an array `map` is out-of-line helper calls through the GCC backend.
         let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
@@ -656,7 +701,7 @@ pub fn draw_landscape_fast(
             // Inside the guard band and in front of the near plane: no clipping.
             let corner = |k: usize| {
                 let [x, y] = vtx[k].screen;
-                let [u, v] = land.points[k].uv;
+                let [u, v] = fast.uv[k];
                 [x, y, 0.0, u, v]
             };
             let (p, q, r) = (corner(a), corner(b), corner(c));
@@ -745,6 +790,11 @@ pub fn draw_landscape_fast(
                 };
             }
         }
+    }
+    #[cfg(target_arch = "m68k")]
+    if let Some(r) = &run {
+        stats.triangles_drawn += r.drawn;
+        stats.pixels += u64::from(r.pixels);
     }
     scratch.todo_tri = todo;
     if let Some(m) = mag {
@@ -1256,6 +1306,165 @@ pub fn tri_setup_kernel(t: &TriIn, k: &TriCtx, o: &mut TriOut) {
 
 #[cfg(not(target_arch = "m68k"))]
 pub use tri_setup_ref as tri_setup_kernel;
+
+/// The state of `m2soft_draw_run`: keep the layout (offsets in the assembly, checked below).
+#[cfg(target_arch = "m68k")]
+#[repr(C)]
+struct DrawRun {
+    todo: *const u32,
+    n: u32,
+    /// In: the first triangle of `todo` to draw. Out: where it stopped (`n`, or a triangle for
+    /// the Rust path).
+    i: u32,
+    tris: *const [u32; 3],
+    vtx: *const Vtx,
+    uv: *const [f32; 2],
+    mag_tris: *const crate::maggie::MagTri,
+    tile_base: *const u8,
+    drawn: u32,
+    pixels: u32,
+    ctx: TriCtx,
+    tin: TriIn,
+    out: TriOut,
+}
+
+#[cfg(target_arch = "m68k")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(DrawRun, drawn) == 32 && offset_of!(DrawRun, ctx) == 40);
+    assert!(offset_of!(DrawRun, tin) == 68 && offset_of!(DrawRun, out) == 116);
+    assert!(offset_of!(Vtx, screen) == 16 && offset_of!(Vtx, code) == 24);
+    assert!(core::mem::size_of::<Vtx>() == 32 && core::mem::size_of::<MagRows>() == 56);
+    assert!(core::mem::size_of::<crate::maggie::MagTri>() == 12);
+};
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_draw_run(r: *mut DrawRun);
+}
+
+// Draws the sorted triangles todo[i..] on the Maggie path until one needs the Rust: for each,
+// stop if a corner is outside the guard band or behind the near plane (OUT_SLOW); skip it if it
+// faces away (area not negative); m2soft_tri_setup; skip if degenerate, stop if the texture is
+// too steep; else count it, set Maggie's texture and steps, and run m2soft_mag_rows for each half.
+// a5 the DrawRun, a6 todo, d6 n, d7 i; a2-a4 the corners' Vtx, d1-d3 their indices, d5 the
+// triangle index.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_draw_run",
+    "m2soft_draw_run:",
+    "    fmovem.x %fp2-%fp3,-(%sp)",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    move.l 72(%sp),%a5",
+    "    move.l (%a5),%a6",
+    "    move.l 4(%a5),%d6",
+    "    move.l 8(%a5),%d7",
+    "1:  cmp.l %d6,%d7",
+    "    bcc.w 80f",
+    "    move.l (%a6,%d7.l*4),%d5",
+    "    move.l %d5,%d1",
+    "    add.l %d1,%d1",
+    "    add.l %d5,%d1",
+    "    lsl.l #2,%d1",
+    "    move.l 12(%a5),%a0",
+    "    movem.l (%a0,%d1.l),%d1-%d3",
+    "    move.l 16(%a5),%a1",
+    "    move.l %d1,%d0",
+    "    lsl.l #5,%d0",
+    "    lea (%a1,%d0.l),%a2",
+    "    move.l %d2,%d0",
+    "    lsl.l #5,%d0",
+    "    lea (%a1,%d0.l),%a3",
+    "    move.l %d3,%d0",
+    "    lsl.l #5,%d0",
+    "    lea (%a1,%d0.l),%a4",
+    "    move.l 24(%a2),%d0",
+    "    or.l 24(%a3),%d0",
+    "    or.l 24(%a4),%d0",
+    "    and.l #{out_slow},%d0",
+    "    bne.w 81f",
+    // area = (qx - px)(ry - py) - (rx - px)(qy - py); front faces negative
+    "    fmove.s 16(%a2),%fp0",
+    "    fmove.s 20(%a2),%fp1",
+    "    fmove.s 16(%a3),%fp2",
+    "    fmove.s 20(%a4),%fp3",
+    "    fsub.x %fp0,%fp2",
+    "    fsub.x %fp1,%fp3",
+    "    fneg.x %fp1",
+    "    fadd.s 20(%a3),%fp1",
+    "    fneg.x %fp0",
+    "    fadd.s 16(%a4),%fp0",
+    "    fmul.x %fp3,%fp2",
+    "    fmul.x %fp1,%fp0",
+    "    fsub.x %fp0,%fp2",
+    "    fmove.s %fp2,%d0",
+    "    tst.l %d0",
+    "    bpl.w 70f",
+    // the set-up's input: x, y, u, v of each corner; the triangle's texture origin
+    "    lea 68(%a5),%a0",
+    "    move.l 20(%a5),%a1",
+    "    move.l 16(%a2),(%a0)+",
+    "    move.l 20(%a2),(%a0)+",
+    "    move.l (%a1,%d1.l*8),(%a0)+",
+    "    move.l 4(%a1,%d1.l*8),(%a0)+",
+    "    move.l 16(%a3),(%a0)+",
+    "    move.l 20(%a3),(%a0)+",
+    "    move.l (%a1,%d2.l*8),(%a0)+",
+    "    move.l 4(%a1,%d2.l*8),(%a0)+",
+    "    move.l 16(%a4),(%a0)+",
+    "    move.l 20(%a4),(%a0)+",
+    "    move.l (%a1,%d3.l*8),(%a0)+",
+    "    move.l 4(%a1,%d3.l*8),(%a0)",
+    "    move.l %d5,%d1",
+    "    add.l %d1,%d1",
+    "    add.l %d5,%d1",
+    "    lsl.l #2,%d1",
+    "    move.l 24(%a5),%a0",
+    "    add.l %d1,%a0",
+    "    move.l (%a0)+,%d4",
+    "    move.l (%a0)+,60(%a5)",
+    "    move.l (%a0),64(%a5)",
+    "    pea 116(%a5)",
+    "    pea 40(%a5)",
+    "    pea 68(%a5)",
+    "    jsr m2soft_tri_setup",
+    "    lea 12(%sp),%sp",
+    "    move.l 116(%a5),%d3",
+    "    bmi.s 75f",
+    "    addq.l #1,32(%a5)",
+    "    muls.l #{tile_bytes},%d4",
+    "    add.l 28(%a5),%d4",
+    "    lea 0xdff250,%a0",
+    "    move.l %d4,(%a0)",
+    "    move.l 120(%a5),40(%a0)",
+    "    move.l 124(%a5),44(%a0)",
+    "    lea 128(%a5),%a2",
+    "2:  tst.l %d3",
+    "    beq.s 70f",
+    "    move.l %a2,-(%sp)",
+    "    jsr m2soft_mag_rows",
+    "    addq.l #4,%sp",
+    "    add.l %d0,36(%a5)",
+    "    lea 56(%a2),%a2",
+    "    subq.l #1,%d3",
+    "    bra.s 2b",
+    "70: addq.l #1,%d7",
+    "    bra.w 1b",
+    "75: addq.l #2,%d3",
+    "    beq.s 70b",
+    "    moveq #2,%d0",
+    "    bra.s 90f",
+    "80: moveq #0,%d0",
+    "    bra.s 90f",
+    "81: moveq #1,%d0",
+    "90: move.l %d7,8(%a5)",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    fmovem.x (%sp)+,%fp2-%fp3",
+    "    rts",
+    out_slow = const OUT_SLOW,
+    tile_bytes = const crate::maggie::TILE_BYTES,
+);
 
 // The triangle set-up of `tri_setup_ref` for the 68080. Differences from the Rust (all within
 // the self-test's tolerances): one edge formula, s = dx / dy and x = xa + s (rc - ya), for both of

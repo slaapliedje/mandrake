@@ -17,7 +17,7 @@ use crate::Landscape;
 pub const TILE: i32 = 256;
 pub const BORDER: i32 = 8;
 pub const CONTENT: i32 = TILE - 2 * BORDER;
-const TILE_BYTES: usize = (TILE * TILE / 2) as usize; // DXT1: 8 bytes a 4x4 block
+pub(crate) const TILE_BYTES: usize = (TILE * TILE / 2) as usize; // DXT1: 8 bytes a 4x4 block
 
 /// The landscape texture as Maggie tiles.
 pub struct MaggieLandscape {
@@ -43,6 +43,7 @@ pub struct MaggieLandscape {
 /// What a triangle's spans need: its tile, and the tile's origin to subtract from texture
 /// positions (16.16 texels).
 #[derive(Clone, Copy)]
+#[repr(C)] // read by fast.rs's m2soft_draw_run: keep the layout
 pub struct MagTri {
     pub tile: u32,
     pub u_origin: i32,
@@ -133,6 +134,11 @@ impl MaggieLandscape {
     }
 
     /// A tile's DXT1 data (32-byte aligned), as Maggie reads it.
+    /// Every triangle's `MagTri`, in `FastLandscape::tris` order.
+    pub fn by_triangle(&self) -> &[MagTri] {
+        &self.by_triangle
+    }
+
     pub fn tile_ptr(&self, tile: u32) -> *const u8 {
         self.store[self.base + tile as usize * TILE_BYTES..].as_ptr()
     }

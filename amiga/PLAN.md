@@ -453,3 +453,21 @@ byte-identical to the previous V4 frame):
 | Wide | 32.6 ms | 30.2 ms |
 | Mid | 56.4 ms | 51.0 ms |
 | Close-up with horizon | 117.5 ms | 102.3 ms |
+
+### The drawing loop in assembly (2026-12-07)
+
+`m2soft_draw_run` (fast.rs) runs through the sorted triangles on the Maggie path: guard-band and
+near-plane test on the corners' clip codes, back-face test, the set-up kernel, Maggie's texture
+and step registers, and `m2soft_mag_rows` for each half. It returns to the Rust at any triangle
+that needs clipping or has a too-steep texture, and the Rust draws that one and calls it again,
+so the drawing order is unchanged. Texture positions are packed per vertex
+(`FastLandscape::uv`, also used by the Rust path); the corner indices are checked once when the
+map loads (a check per frame over all 60,000 triangles cost 55 ms on the V4).
+
+V4 frames byte-identical to the previous V4 frames; PC unchanged (the PC keeps the Rust loop).
+
+| V4, 640x480, Maggie | Before | After |
+|---|---|---|
+| Wide | 30.2 ms | 28.9 ms |
+| Mid | 51.0 ms | 47.8 ms |
+| Close-up with horizon | 102.3 ms | 91.9 ms |
