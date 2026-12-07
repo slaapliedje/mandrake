@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use mandrake_common::FourCC;
-use mandrake_render::billboard::TextureAtlas;
 use mandrake_sim::Simulation;
 use mandrake_sim::mesh_effects::MeshEffectDatum;
 use mandrake_sim::projectile_groups::ProjectileCatalog;
 use mandrake_tag::MeshTag;
 use mandrake_view::billboard::BillboardInstance;
+use mandrake_view::billboard::SpriteFrames;
 use mandrake_view::camera::Camera;
 use mandrake_view::media::{ShadingSlot, build_tinting_shader};
 use mandrake_view::model_surfaces::WorldFrame;
@@ -210,7 +210,7 @@ pub fn instances(
     draw: &MeshEffectSprites,
     quads: &[RingQuad],
     sprites: &LocalSprites,
-    atlas: &TextureAtlas,
+    atlas: &dyn SpriteFrames,
     frame: WorldFrame,
     screen: &SegmentScreen<'_>,
     permuted: &dyn Fn(FourCC, usize) -> usize,

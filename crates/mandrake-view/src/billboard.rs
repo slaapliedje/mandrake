@@ -617,6 +617,32 @@ pub fn select_sprite_view_symmetrical(
     select_sprite_view(unit_yaw, camera_yaw, half_stored)
 }
 
+/// Where each sprite frame is and how big: the GPU atlas on the PC, a plain frame table where
+/// sprites are drawn without one. Everything that places sprites goes through this.
+pub trait SpriteFrames {
+    fn frame(&self, index: usize) -> Option<&AtlasFrame>;
+
+    /// A screen-aligned billboard of frame `index`, `size` in world units.
+    fn create_instance_with_world_size(
+        &self,
+        index: usize,
+        position: [f32; 3],
+        size: [f32; 2],
+        flip_x: bool,
+    ) -> Option<BillboardInstance> {
+        let frame = self.frame(index)?;
+        Some(BillboardInstance::from_atlas_frame(
+            frame, position, size, flip_x,
+        ))
+    }
+}
+
+impl SpriteFrames for [AtlasFrame] {
+    fn frame(&self, index: usize) -> Option<&AtlasFrame> {
+        self.get(index)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AtlasFrame {
     pub index: usize,

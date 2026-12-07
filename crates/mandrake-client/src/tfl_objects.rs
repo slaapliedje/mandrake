@@ -618,7 +618,7 @@ impl ObjectSprites for TflObjectSprites<'_> {
             .unwrap_or(0)
     }
 
-    fn atlas(&self) -> &TextureAtlas {
+    fn atlas(&self) -> &dyn mandrake_view::billboard::SpriteFrames {
         self.atlas
     }
 

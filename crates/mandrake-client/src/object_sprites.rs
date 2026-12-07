@@ -1,9 +1,9 @@
 use mandrake_common::FourCC;
-use mandrake_render::TextureAtlas;
 use mandrake_sim::ProjectileView;
 pub use mandrake_sim::views::ObjectKind;
 use mandrake_tag::MarkerEntry;
 use mandrake_tag::collection::INSTANCE_FLAG_VELOCITY_ALIGNED;
+use mandrake_view::billboard::SpriteFrames;
 use mandrake_view::billboard::{BILLBOARD_FLAG_MIRROR_Y, BillboardInstance};
 use mandrake_view::projectile::{EngineViewRows, InstanceRect, VelocityQuad, bob_offset};
 
@@ -105,9 +105,9 @@ impl From<&ProjectileView> for DrawnObject {
 pub trait ObjectSprites {
     fn sequence(&self, o: &DrawnObject) -> Option<&SequenceVisual>;
     fn instance_flags(&self, o: &DrawnObject, index: usize) -> u32;
-    fn atlas(&self) -> &TextureAtlas;
+    fn atlas(&self) -> &dyn SpriteFrames;
     fn atlas_index(&self, o: &DrawnObject, base: usize) -> usize;
-    fn placed(&self, o: &DrawnObject, base: usize) -> Option<(&TextureAtlas, usize, u32)> {
+    fn placed(&self, o: &DrawnObject, base: usize) -> Option<(&dyn SpriteFrames, usize, u32)> {
         Some((self.atlas(), self.atlas_index(o, base), 0))
     }
     fn size_factor(&self, o: &DrawnObject) -> f32 {
@@ -159,7 +159,7 @@ impl ObjectSprites for ClientSpriteManager {
             .unwrap_or(0)
     }
 
-    fn atlas(&self) -> &TextureAtlas {
+    fn atlas(&self) -> &dyn SpriteFrames {
         &self.atlas
     }
 
@@ -184,7 +184,7 @@ impl ObjectSprites for ClientSpriteManager {
         self.scenery_objects.media.as_deref()
     }
 
-    fn placed(&self, o: &DrawnObject, base: usize) -> Option<(&TextureAtlas, usize, u32)> {
+    fn placed(&self, o: &DrawnObject, base: usize) -> Option<(&dyn SpriteFrames, usize, u32)> {
         let Some(m) = &o.monster else {
             return Some((self.atlas(), self.atlas_index(o, base), 0));
         };

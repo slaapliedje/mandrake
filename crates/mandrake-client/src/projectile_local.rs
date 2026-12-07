@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use mandrake_common::FourCC;
 use mandrake_math::engine::{arctangent, trig_tables};
-use mandrake_render::billboard::TextureAtlas;
 use mandrake_sim::combat::SequenceSound;
 use mandrake_sim::engine_move::signed_angular_difference;
 use mandrake_sim::engine_rng::AnimSounds;
@@ -15,6 +14,7 @@ use mandrake_sim::{CombatEvent, Simulation};
 use mandrake_tag::ProjectileDefinition;
 use mandrake_tag::collection::INSTANCE_FLAG_VELOCITY_ALIGNED;
 use mandrake_tag::mesh::{MarkerEntry, MarkerPaletteEntry};
+use mandrake_view::billboard::SpriteFrames;
 use mandrake_view::billboard::{
     BILLBOARD_FLAG_MEDIA_EFFECT, BILLBOARD_FLAG_MIRROR_Y, BillboardInstance,
 };
@@ -2779,7 +2779,7 @@ impl LocalSprites {
     pub fn instances(
         &self,
         surfaces: &[LocalSurface],
-        atlas: &TextureAtlas,
+        atlas: &dyn SpriteFrames,
         frame: WorldFrame,
         axes: ([f32; 3], [f32; 3], [f32; 3]),
         permuted: &dyn Fn(FourCC, usize, i16) -> usize,
@@ -2792,7 +2792,7 @@ impl LocalSprites {
     pub fn instances_with_fire(
         &self,
         surfaces: &[LocalSurface],
-        atlas: &TextureAtlas,
+        atlas: &dyn SpriteFrames,
         frame: WorldFrame,
         axes: ([f32; 3], [f32; 3], [f32; 3]),
         permuted: &dyn Fn(FourCC, usize, i16) -> usize,
@@ -2817,7 +2817,7 @@ impl LocalSprites {
     pub fn instances_with_fire_into(
         &self,
         surfaces: &[LocalSurface],
-        atlas: &TextureAtlas,
+        atlas: &dyn SpriteFrames,
         frame: WorldFrame,
         axes: ([f32; 3], [f32; 3], [f32; 3]),
         permuted: &dyn Fn(FourCC, usize, i16) -> usize,

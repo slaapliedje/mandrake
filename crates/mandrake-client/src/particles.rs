@@ -1,8 +1,8 @@
 use mandrake_common::FourCC;
 use mandrake_common::LocalRandom;
-use mandrake_render::billboard::TextureAtlas;
 use mandrake_sim::particles::ParticleSystem;
 use mandrake_tag::collection::INSTANCE_FLAG_VELOCITY_ALIGNED;
+use mandrake_view::billboard::SpriteFrames;
 use mandrake_view::billboard::{
     BILLBOARD_FLAG_MIRROR_Y, BILLBOARD_FLAG_PRERENDER_LAYER, BillboardInstance,
 };
@@ -571,7 +571,7 @@ impl ParticleSprites {
     pub fn instances(
         &self,
         surfaces: &[ParticleSurface],
-        atlas: &TextureAtlas,
+        atlas: &dyn SpriteFrames,
         frame: WorldFrame,
         axes: ([f32; 3], [f32; 3], [f32; 3]),
         shade: [u8; 8],

@@ -24,7 +24,10 @@ use mandrake_tag::{
     BoundDetailCollection, ConnectorTag, DetailCollection, InterfaceColorTable, MeshConnectorList,
     MeshTag, MonsterSequenceSlot, TagArchive,
 };
-use mandrake_view::{billboard::BillboardInstance, selection};
+use mandrake_view::{
+    billboard::{BillboardInstance, SpriteFrames},
+    selection,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -1137,7 +1140,7 @@ pub(crate) fn sequence_instance_flags(
         .collect()
 }
 
-pub(crate) fn atlas_anchor(atlas: &mandrake_render::TextureAtlas, index: usize) -> [f32; 2] {
+pub(crate) fn atlas_anchor(atlas: &dyn SpriteFrames, index: usize) -> [f32; 2] {
     atlas
         .create_instance_with_world_size(index, [0.0; 3], [1.0; 2], false)
         .map_or([0.0; 2], |i| i.anchor)
