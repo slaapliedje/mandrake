@@ -9,12 +9,11 @@ use crate::object_sprites::{
 use crate::overlays::{
     object_overlay, object_selection_overlays, unit_overlay, unit_selection_overlays,
 };
-use crate::region_view::point_in_region;
-use crate::scenery_billboards::{ObjectShadow, placed_shadow};
+use crate::region::point_in_region;
 use crate::shadowgen;
-use crate::sprite_manager::ClientSpriteManager;
+use crate::shadows::{ObjectShadow, placed_shadow};
+use crate::sprite_manager::SpriteManager;
 use crate::unit_anim::{SequenceVisual, UnitAnimator, UnitSpriteVisual};
-use crate::world_view::myth2::unit_object;
 use crate::world_view::{ClientRules, UnitPose, ViewUnit, WorldView};
 use mandrake_tag::{MarkerEntry, MeshTag};
 use mandrake_view::projectile::{EngineViewRows, bob_offset, fade_ratio};
@@ -58,7 +57,7 @@ struct ShadowCacheContext {
 }
 
 #[derive(Default)]
-pub(crate) struct UnitShadowCache {
+pub struct UnitShadowCache {
     context: Option<ShadowCacheContext>,
     prev_monsters: Vec<(MonsterShadowKey, Option<ObjectShadow>)>,
     monster_map: HashMap<MonsterShadowKey, Option<ObjectShadow>>,
@@ -70,7 +69,7 @@ impl UnitShadowCache {
     fn begin_frame(
         &mut self,
         mesh_tag: &MeshTag,
-        sprite_mgr: &ClientSpriteManager,
+        sprite_mgr: &SpriteManager,
         media_revision: u64,
         stopped: bool,
     ) {
@@ -108,7 +107,7 @@ impl UnitShadowCache {
         &mut self,
         slot: usize,
         mesh_tag: &MeshTag,
-        sprite_mgr: &ClientSpriteManager,
+        sprite_mgr: &SpriteManager,
         o: &DrawnObject,
     ) -> Option<ObjectShadow> {
         let m = o.monster.as_ref()?;
@@ -203,7 +202,7 @@ impl UnitShadowCache {
     }
 }
 
-pub(crate) fn drawn_surface_position(
+pub fn drawn_surface_position(
     unit: &(impl UnitPose + ?Sized),
     animator: &UnitAnimator,
 ) -> [f32; 3] {
@@ -212,7 +211,7 @@ pub(crate) fn drawn_surface_position(
     position
 }
 
-pub(crate) fn drawn_unit_bounds(
+pub fn drawn_unit_bounds(
     unit: &(impl UnitPose + ?Sized),
     visual: &UnitSpriteVisual,
     sequence: &SequenceVisual,
@@ -229,7 +228,7 @@ pub(crate) fn drawn_unit_bounds(
     object_bounds::interpolated_bounds(of(history), of(live), fraction)
 }
 
-pub(crate) fn unit_object_scale(unit: &(impl UnitPose + ?Sized), visual: &UnitSpriteVisual) -> u16 {
+pub fn unit_object_scale(unit: &(impl UnitPose + ?Sized), visual: &UnitSpriteVisual) -> u16 {
     unit.object().map_or_else(
         || {
             visual
@@ -240,7 +239,7 @@ pub(crate) fn unit_object_scale(unit: &(impl UnitPose + ?Sized), visual: &UnitSp
     )
 }
 
-pub(crate) fn unit_original_vitality(
+pub fn unit_original_vitality(
     unit: &(impl UnitPose + ?Sized),
     def: &mandrake_tag::ObjectDefinition,
 ) -> i16 {
@@ -248,12 +247,12 @@ pub(crate) fn unit_original_vitality(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_unit_billboards_into(
+pub fn generate_unit_billboards_into(
     mesh_tag: &MeshTag,
     view: &WorldView,
     camera: &Camera,
     animator: &UnitAnimator,
-    sprite_mgr: &ClientSpriteManager,
+    sprite_mgr: &SpriteManager,
     viewport: (u32, u32),
     iface: &interface_state::InterfaceView,
     region: Option<&ViewRegion>,
@@ -440,7 +439,7 @@ pub(crate) fn generate_unit_billboards_into(
             instances,
         );
         if fire_enhanced {
-            let fire_flag = crate::fire_fx::classify_drawn_object(
+            let fire_flag = crate::fire_kind::classify_drawn_object(
                 object.collection,
                 object.sequence,
                 object.scale,
@@ -525,7 +524,7 @@ fn object_frame_overlays(
 fn projectile_frame<'a>(
     view: &WorldView,
     camera: &Camera,
-    sprite_mgr: &'a ClientSpriteManager,
+    sprite_mgr: &'a SpriteManager,
 ) -> corpse::ProjectileFrame<'a> {
     let eye = camera.eye_position();
     corpse::ProjectileFrame {
@@ -546,11 +545,11 @@ fn object_kind(object: &DrawnObject) -> u8 {
     }
 }
 
-pub(crate) fn drawn_object_sprites(
+pub fn drawn_object_sprites(
     view: &WorldView,
     camera: &Camera,
     animator: &UnitAnimator,
-    sprite_mgr: &ClientSpriteManager,
+    sprite_mgr: &SpriteManager,
 ) -> Vec<(i32, BillboardInstance)> {
     let frame = projectile_frame(view, camera, sprite_mgr);
     let object_frame = frame.objects();
@@ -592,7 +591,7 @@ fn media_surface_ripple(map: &media::MapMedia, view: &DrawnObject, local_time: i
     )
 }
 
-pub(crate) fn object_shadow(
+pub fn object_shadow(
     mesh_tag: &MeshTag,
     view: &DrawnObject,
     frame: &corpse::ProjectileFrame<'_>,
@@ -688,7 +687,7 @@ fn unit_contact_shadow(
         },
     )?;
     let [x, y, z] = o.world;
-    crate::scenery_billboards::object_shadow(
+    crate::shadows::object_shadow(
         mesh_tag,
         sprite_mgr.scenery_objects.media.as_deref(),
         &shadow,
@@ -697,27 +696,100 @@ fn unit_contact_shadow(
     )
 }
 
-pub(crate) fn drawn_unit_sprite(
+pub fn drawn_unit_sprite(
     unit: &ViewUnit,
     view: &WorldView,
     camera: &Camera,
     animator: &UnitAnimator,
-    sprite_mgr: &ClientSpriteManager,
+    sprite_mgr: &SpriteManager,
 ) -> Option<BillboardInstance> {
     let o = unit_object(unit, &view.game, animator, sprite_mgr)?;
     drawn_monster_sprite(&o, view, camera, sprite_mgr)
 }
 
-pub(crate) fn drawn_monster_sprite(
+pub fn drawn_monster_sprite(
     o: &DrawnObject,
     view: &WorldView,
     camera: &Camera,
-    sprite_mgr: &ClientSpriteManager,
+    sprite_mgr: &SpriteManager,
 ) -> Option<BillboardInstance> {
     let frame = projectile_frame(view, camera, sprite_mgr);
     let frame = frame.objects();
     let rows = EngineViewRows::from_camera_axes(frame.axes.0, frame.axes.1, frame.axes.2);
     object_draw(o, &frame, &rows)?.own
+}
+
+pub fn unit_object(
+    unit: &ViewUnit,
+    game: &crate::world_view::ViewGame,
+    animator: &UnitAnimator,
+    sprite_mgr: &SpriteManager,
+) -> Option<DrawnObject> {
+    let visual = sprite_mgr.unit_visuals.get(&unit.archetype)?;
+    let drawn = animator.drawn(unit);
+    if drawn.hidden {
+        return None;
+    }
+    let index = drawn
+        .shape
+        .map(|s| s.sequence)
+        .filter(|i| visual.sequences.contains_key(i))
+        .or_else(|| {
+            visual
+                .slot_index(unit.state_slot)
+                .filter(|i| visual.sequences.contains_key(i))
+        })?;
+    let sequence = visual.sequences.get(&index)?;
+    let scale = unit_object_scale(unit, visual);
+    let (hist_seq, live_seq, fraction) = drawn.bounds_sequences;
+    let bounds = if hist_seq == live_seq {
+        let s = live_seq
+            .and_then(|i| visual.sequences.get(&i))
+            .unwrap_or(sequence);
+        mandrake_view::selection::ObjectBounds::from_sequence(s.object_bounds, scale as i16)
+    } else {
+        let of = |seq_idx: Option<usize>| {
+            let s = seq_idx
+                .and_then(|i| visual.sequences.get(&i))
+                .unwrap_or(sequence);
+            mandrake_view::selection::ObjectBounds::from_sequence(s.object_bounds, scale as i16)
+        };
+        crate::object_bounds::interpolated_bounds(of(hist_seq), of(live_seq), fraction)
+    };
+    let team = unit.monster.map_or(i16::from(unit.team), |m| m.team);
+    let flags_8 = unit.monster.map_or(0, |m| m.flags_8);
+    Some(DrawnObject {
+        kind: ObjectKind::Dormant,
+        object: unit.id as i32,
+        world: drawn.world,
+        position: drawn.position,
+        velocity: drawn.motion.map_or([0; 3], |m| m.velocity),
+        facing: drawn.facing,
+        collection: unit.archetype,
+        sequence: u8::try_from(index).ok().filter(|&s| s != 0xff)?,
+        frame: drawn.shape.map_or(0, |s| s.frame as i32),
+        view: drawn.shape.map_or(0, |s| s.view),
+        scale: i32::from(scale),
+        flags: drawn.flags,
+        hidden: false,
+        mirror_x: drawn.mirrored,
+        mirror_y: false,
+        permutation: unit.object.map_or(0, |o| o.permutation),
+        player: -1,
+        shading_slot: drawn.shape.map_or(0, |s| s.shading_slot),
+        core: sprite_mgr.unit_core_ids.get(&unit.archetype).copied(),
+        transfer: (0, 0, 0),
+        monster: Some(crate::drawn::MonsterDraw {
+            id: unit.id,
+            bob_height: drawn.bob_height,
+            colour_row: unit.colour_row,
+            bounds,
+            still: drawn.motion.map_or(unit.still, |m| m.velocity == [0; 3]),
+            definition_199: unit.monster.map_or(0, |m| m.definition_199),
+            underwater: game.underwater.monster(team, flags_8),
+            outer_ring: drawn.visibility.is_some_and(|v| !v.full),
+        }),
+    })
 }
 
 #[cfg(test)]

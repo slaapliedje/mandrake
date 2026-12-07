@@ -9,8 +9,7 @@ use mandrake_render::{
 };
 use mandrake_view::billboard::{
     BILLBOARD_FLAG_FIRE_ANY, BillboardInstance, Category4Step, SpritePassOrder, SpritePassScratch,
-    SpriteStep, category4_steps_into, merge_sprite_steps, order_for_sprite_pass_into,
-    place_sprites_in_engine_view, sprite_category_steps,
+    SpriteStep, category4_steps_into, merge_sprite_steps, sprite_category_steps,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -91,6 +90,7 @@ pub(crate) struct WorldTargets<'v> {
     pub(crate) color_texture: Option<&'v wgpu::Texture>,
 }
 
+pub(crate) use mandrake_sprites::frame::finish_sprites_into;
 pub(crate) use mandrake_sprites::rules::PassRule;
 
 pub(crate) type ModelDraw<'r> = (&'r wgpu::BindGroup, &'r ModelMesh);
@@ -137,22 +137,6 @@ impl WorldPasses {
     pub(crate) fn order(&self, water: bool) -> PassRule {
         if water { PassRule::Myth2 } else { self.rule }
     }
-}
-
-pub(crate) fn finish_sprites_into(
-    billboards: &mut Vec<BillboardInstance>,
-    camera: &mandrake_view::camera::Camera,
-    scratch: &mut SpritePassScratch,
-    order: &mut SpritePassOrder,
-) {
-    order_for_sprite_pass_into(
-        billboards,
-        camera.eye_position(),
-        camera.view_axes().2,
-        scratch,
-        order,
-    );
-    place_sprites_in_engine_view(billboards, camera);
 }
 
 pub(crate) fn finish_sprites(

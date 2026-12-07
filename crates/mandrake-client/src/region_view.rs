@@ -3,6 +3,7 @@ use crate::minimap;
 use crate::model_instances::ModelInstance;
 use crate::ui_scale;
 use mandrake_common::FourCC;
+pub(crate) use mandrake_sprites::region::{object_cell_in_region, point_in_region};
 use mandrake_tag::{MeshTag, TagArchive};
 use mandrake_view::{billboard::BillboardInstance, camera::Camera};
 use std::path::Path;
@@ -301,16 +302,6 @@ pub(crate) fn minimap_outline(
     out
 }
 
-pub(crate) fn object_cell_in_region(
-    region: &mandrake_view::view_region::ViewRegion,
-    col: i32,
-    row: i32,
-) -> bool {
-    region
-        .span(row)
-        .is_some_and(|(first, last)| col >= i32::from(first) && col <= i32::from(last))
-}
-
 #[cfg(test)]
 pub(crate) fn retain_region_objects(
     billboards: &mut Vec<BillboardInstance>,
@@ -359,15 +350,6 @@ pub(crate) fn billboard_in_region(
         return true;
     }
     point_in_region(region, frame, b.position)
-}
-
-pub(crate) fn point_in_region(
-    region: &mandrake_view::view_region::ViewRegion,
-    frame: &mandrake_view::model_surfaces::WorldFrame,
-    position: [f32; 3],
-) -> bool {
-    let e = frame.to_engine(position);
-    object_cell_in_region(region, e[0].floor() as i32 >> 9, e[1].floor() as i32 >> 9)
 }
 
 pub(crate) fn mark_region_models(

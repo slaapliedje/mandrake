@@ -195,7 +195,9 @@ choice (`views`), team visibility with the minimap's blips (`visibility`) and sp
 sprites, local projectiles, lightning, mesh effects, object shadows, fire classification, the
 drawing rules (`rules`) and the sprite set itself (`sprite_manager`: `SpriteSet` and `SpriteManager`,
 which holds its atlases as `dyn SpriteAtlas`; the client's `ClientSpriteManager` wraps it with the
-uploaded textures and the world-view cache). The client re-exports
+uploaded textures and the world-view cache), the world view's data (`world_view`), the interface
+state, unit billboards and overlays, the view-region test (`region`) and the sprite order
+(`frame::finish_sprites_into`). The client re-exports
 its modules under their old paths.
 
 **mandrake-render**: the wgpu renderer.

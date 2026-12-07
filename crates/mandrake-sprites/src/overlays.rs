@@ -1,5 +1,5 @@
 use crate::interface_state;
-use crate::sprite_manager::ClientSpriteManager;
+use crate::sprite_manager::SpriteManager;
 use crate::unit_anim::UnitSpriteVisual;
 use crate::unit_billboards::unit_original_vitality;
 use crate::world_view::{ViewGame, ViewUnit, WorldView};
@@ -7,18 +7,18 @@ use mandrake_tag::InterfaceColorTable;
 use mandrake_view::{billboard::BillboardInstance, camera::Camera, selection};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct UnitOverlay {
-    pub(crate) state: selection::state::OverlayState,
-    pub(crate) object_flags: u32,
-    pub(crate) frame_color: usize,
-    pub(crate) outer_frame: bool,
-    pub(crate) submerged: bool,
-    pub(crate) thickness: i32,
-    pub(crate) mana: Option<selection::mana::MonsterMana>,
+pub struct UnitOverlay {
+    pub state: selection::state::OverlayState,
+    pub object_flags: u32,
+    pub frame_color: usize,
+    pub outer_frame: bool,
+    pub submerged: bool,
+    pub thickness: i32,
+    pub mana: Option<selection::mana::MonsterMana>,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn unit_selection_overlays(
+pub fn unit_selection_overlays(
     unit: &ViewUnit,
     position: [f32; 3],
     visual: &UnitSpriteVisual,
@@ -72,23 +72,23 @@ pub(crate) fn unit_selection_overlays(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FrameLook {
-    pub(crate) color: usize,
-    pub(crate) thickness: i32,
-    pub(crate) outer: bool,
+pub struct FrameLook {
+    pub color: usize,
+    pub thickness: i32,
+    pub outer: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ObjectOverlay {
-    pub(crate) rect: selection::PixelRect,
-    pub(crate) depth_anchor: [f32; 3],
-    pub(crate) transparency: u16,
-    pub(crate) frame: Option<FrameLook>,
-    pub(crate) bar: Option<selection::VitalityBar>,
-    pub(crate) mana: Option<selection::mana::MonsterMana>,
+pub struct ObjectOverlay {
+    pub rect: selection::PixelRect,
+    pub depth_anchor: [f32; 3],
+    pub transparency: u16,
+    pub frame: Option<FrameLook>,
+    pub bar: Option<selection::VitalityBar>,
+    pub mana: Option<selection::mana::MonsterMana>,
 }
 
-pub(crate) fn frame_rect(
+pub fn frame_rect(
     position: [f32; 3],
     bounds: selection::ObjectBounds,
     camera: &Camera,
@@ -98,7 +98,7 @@ pub(crate) fn frame_rect(
     selection::selection_frame_rect(bounds, &proj)
 }
 
-pub(crate) fn overlay_rectangles(
+pub fn overlay_rectangles(
     overlay: &ObjectOverlay,
     colors: &InterfaceColorTable,
 ) -> Vec<BillboardInstance> {
@@ -152,18 +152,18 @@ pub(crate) fn overlay_rectangles(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TflMonsterOverlay {
-    pub(crate) eval: u32,
-    pub(crate) flags: u32,
-    pub(crate) vitality: selection::tfl::MonsterVitality,
+pub struct TflMonsterOverlay {
+    pub eval: u32,
+    pub flags: u32,
+    pub vitality: selection::tfl::MonsterVitality,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TflFrameStyle {
-    pub(crate) hovered_only: bool,
-    pub(crate) frame: bool,
-    pub(crate) thick: bool,
-    pub(crate) submerged: bool,
+pub struct TflFrameStyle {
+    pub hovered_only: bool,
+    pub frame: bool,
+    pub thick: bool,
+    pub submerged: bool,
 }
 
 impl TflFrameStyle {
@@ -177,7 +177,7 @@ impl TflFrameStyle {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn tfl_selection_overlays(
+pub fn tfl_selection_overlays(
     position: [f32; 3],
     bounds: selection::ObjectBounds,
     flipped: bool,
@@ -216,7 +216,7 @@ pub(crate) fn tfl_selection_overlays(
     )
 }
 
-pub(crate) fn object_overlay(
+pub fn object_overlay(
     game: &ViewGame,
     index: i32,
     flags: u32,
@@ -247,7 +247,7 @@ pub(crate) fn object_overlay(
     })
 }
 
-pub(crate) fn object_selection_overlays(
+pub fn object_selection_overlays(
     position: [f32; 3],
     bounds: selection::ObjectBounds,
     colors: &InterfaceColorTable,
@@ -302,11 +302,11 @@ fn overlay_monster(
     monster
 }
 
-pub(crate) fn unit_overlay(
+pub fn unit_overlay(
     game: &ViewGame,
     unit: &ViewUnit,
     visual: &UnitSpriteVisual,
-    sprite_mgr: &ClientSpriteManager,
+    sprite_mgr: &SpriteManager,
     iface: &interface_state::InterfaceView,
     submerged: bool,
 ) -> Option<UnitOverlay> {
@@ -351,21 +351,21 @@ fn monster_mana(unit: &ViewUnit, team: i8) -> Option<selection::mana::MonsterMan
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct MoveGesture {
-    pub(crate) origin: [f32; 3],
-    pub(crate) on_selection: bool,
-    pub(crate) facing: Option<f32>,
+pub struct MoveGesture {
+    pub origin: [f32; 3],
+    pub on_selection: bool,
+    pub facing: Option<f32>,
 }
 
 impl MoveGesture {
-    pub(crate) fn drag_to(&mut self, ground: [f32; 3]) {
+    pub fn drag_to(&mut self, ground: [f32; 3]) {
         let dx = ground[0] - self.origin[0];
         let dz = ground[2] - self.origin[2];
         self.facing = Some(dz.atan2(dx));
     }
 }
 
-pub(crate) fn facing_gesture_arrows(
+pub fn facing_gesture_arrows(
     gesture: &MoveGesture,
     view: &WorldView,
     colors: &InterfaceColorTable,
@@ -377,7 +377,7 @@ pub(crate) fn facing_gesture_arrows(
     )
 }
 
-pub(crate) fn facing_arrows_at(
+pub fn facing_arrows_at(
     gesture: &MoveGesture,
     selected: impl IntoIterator<Item = [f32; 3]>,
     colors: &InterfaceColorTable,
@@ -395,7 +395,7 @@ pub(crate) fn facing_arrows_at(
         .collect()
 }
 
-pub(crate) fn band_rectangle_overlays(
+pub fn band_rectangle_overlays(
     bounds: selection::PixelRect,
     colors: &InterfaceColorTable,
     viewport: (u32, u32),

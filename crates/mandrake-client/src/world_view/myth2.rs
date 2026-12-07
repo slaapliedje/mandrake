@@ -12,11 +12,10 @@ use crate::map_load::LOCAL_PLAYER_TEAM;
 use crate::media;
 use crate::minimap;
 use crate::object_history;
-use crate::object_sprites::{DrawnObject, MonsterDraw, ObjectKind};
+use crate::object_sprites::DrawnObject;
 use crate::projfx_log::ProjfxLog;
 use crate::sprite_manager::ClientSpriteManager;
 use crate::unit_anim;
-use crate::unit_billboards;
 
 #[derive(Clone, PartialEq, Eq)]
 struct DrawnWorldCacheKey {
@@ -534,79 +533,6 @@ fn unit_view_with_index(sim: &Simulation, unit: &UnitEntity, index: Option<usize
     }
 }
 
-pub(crate) fn unit_object(
-    unit: &ViewUnit,
-    game: &ViewGame,
-    animator: &unit_anim::UnitAnimator,
-    sprite_mgr: &ClientSpriteManager,
-) -> Option<DrawnObject> {
-    let visual = sprite_mgr.unit_visuals.get(&unit.archetype)?;
-    let drawn = animator.drawn(unit);
-    if drawn.hidden {
-        return None;
-    }
-    let index = drawn
-        .shape
-        .map(|s| s.sequence)
-        .filter(|i| visual.sequences.contains_key(i))
-        .or_else(|| {
-            visual
-                .slot_index(unit.state_slot)
-                .filter(|i| visual.sequences.contains_key(i))
-        })?;
-    let sequence = visual.sequences.get(&index)?;
-    let scale = unit_billboards::unit_object_scale(unit, visual);
-    let (hist_seq, live_seq, fraction) = drawn.bounds_sequences;
-    let bounds = if hist_seq == live_seq {
-        let s = live_seq
-            .and_then(|i| visual.sequences.get(&i))
-            .unwrap_or(sequence);
-        mandrake_view::selection::ObjectBounds::from_sequence(s.object_bounds, scale as i16)
-    } else {
-        let of = |seq_idx: Option<usize>| {
-            let s = seq_idx
-                .and_then(|i| visual.sequences.get(&i))
-                .unwrap_or(sequence);
-            mandrake_view::selection::ObjectBounds::from_sequence(s.object_bounds, scale as i16)
-        };
-        crate::object_bounds::interpolated_bounds(of(hist_seq), of(live_seq), fraction)
-    };
-    let team = unit.monster.map_or(i16::from(unit.team), |m| m.team);
-    let flags_8 = unit.monster.map_or(0, |m| m.flags_8);
-    Some(DrawnObject {
-        kind: ObjectKind::Dormant,
-        object: unit.id as i32,
-        world: drawn.world,
-        position: drawn.position,
-        velocity: drawn.motion.map_or([0; 3], |m| m.velocity),
-        facing: drawn.facing,
-        collection: unit.archetype,
-        sequence: u8::try_from(index).ok().filter(|&s| s != 0xff)?,
-        frame: drawn.shape.map_or(0, |s| s.frame as i32),
-        view: drawn.shape.map_or(0, |s| s.view),
-        scale: i32::from(scale),
-        flags: drawn.flags,
-        hidden: false,
-        mirror_x: drawn.mirrored,
-        mirror_y: false,
-        permutation: unit.object.map_or(0, |o| o.permutation),
-        player: -1,
-        shading_slot: drawn.shape.map_or(0, |s| s.shading_slot),
-        core: sprite_mgr.unit_core_ids.get(&unit.archetype).copied(),
-        transfer: (0, 0, 0),
-        monster: Some(MonsterDraw {
-            id: unit.id,
-            bob_height: drawn.bob_height,
-            colour_row: unit.colour_row,
-            bounds,
-            still: drawn.motion.map_or(unit.still, |m| m.velocity == [0; 3]),
-            definition_199: unit.monster.map_or(0, |m| m.definition_199),
-            underwater: game.underwater.monster(team, flags_8),
-            outer_ring: drawn.visibility.is_some_and(|v| !v.full),
-        }),
-    })
-}
-
 pub(crate) fn minimap_view(sim: &Simulation) -> Option<MinimapView> {
     let world = &sim.engine;
     Some(MinimapView {
@@ -628,6 +554,7 @@ pub(crate) fn scenery_view(
 }
 
 pub(crate) use mandrake_sprites::scenery::scenery_object;
+pub(crate) use mandrake_sprites::unit_billboards::unit_object;
 
 pub(crate) fn minimap_start(sim: &Simulation) -> Option<MinimapStart> {
     let world = &sim.engine;

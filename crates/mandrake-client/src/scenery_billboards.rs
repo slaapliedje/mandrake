@@ -5,7 +5,7 @@ use crate::object_history;
 use crate::scenery;
 use crate::sprite_manager::ClientSpriteManager;
 use crate::unit_anim::ShadowSprite;
-pub(crate) use mandrake_sprites::shadows::{ObjectShadow, object_shadow, placed_shadow};
+pub(crate) use mandrake_sprites::shadows::{ObjectShadow, object_shadow};
 use mandrake_tag::{ConnectorTag, MarkerEntry, MeshConnectorList, MeshTag};
 use mandrake_view::landscape::OverlayMode;
 use mandrake_view::{

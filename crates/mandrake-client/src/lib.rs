@@ -61,7 +61,6 @@ mod model_effects;
 mod model_instances;
 mod myth2_rig;
 mod net_game;
-mod overlays;
 mod picking;
 mod region_view;
 mod render_passes;
@@ -75,7 +74,8 @@ mod sprite_log;
 mod object_sprites_tests;
 pub(crate) use mandrake_sprites::{
     corpse, lightning_draw, media, mesh_effect_sprites, object_bounds, object_history,
-    object_sprites, particles, projectile_local, projfx_log, shadowgen, team_colours, unit_anim,
+    object_sprites, overlays, particles, projectile_local, projfx_log, shadowgen, team_colours,
+    unit_anim, unit_billboards,
 };
 mod sprite_manager;
 mod start_camera;
@@ -99,7 +99,6 @@ mod tfl_net;
 mod tfl_objects;
 mod tfl_sound;
 mod tfl_water;
-mod unit_billboards;
 mod water_bed;
 mod water_config;
 mod water_ripples_input;

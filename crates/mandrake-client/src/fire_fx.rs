@@ -10,7 +10,7 @@ use mandrake_tag::projectile::{DAMAGE_FLAG_AREA, DAMAGE_FLAG_DELAYED_EXPLOSION};
 use mandrake_view::model_surfaces::WorldFrame;
 
 pub(crate) use mandrake_sprites::fire_kind::{
-    classify_drawn_object, classify_scenery, is_continuous_fire_source, is_fiery_explosion,
+    classify_scenery, is_continuous_fire_source, is_fiery_explosion,
 };
 
 const MAX_FIRE_LIGHTS: usize = mandrake_render::MAX_LIGHTS;
@@ -1058,7 +1058,7 @@ mod tests {
     use crate::object_sprites::ObjectKind;
     use mandrake_common::FourCC;
     use mandrake_sim::explosions::Explosion;
-    use mandrake_sprites::fire_kind::{FireKind, classify_local_surface};
+    use mandrake_sprites::fire_kind::{FireKind, classify_drawn_object, classify_local_surface};
     use mandrake_tag::DamageDefinition;
 
     fn dummy_object(collection: FourCC, sequence: u8, scale: i32, pos: [f32; 3]) -> DrawnObject {

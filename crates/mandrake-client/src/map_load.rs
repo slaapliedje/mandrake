@@ -42,7 +42,7 @@ pub(crate) fn resolve_film_path(path: &Path, archive: &Path) -> PathBuf {
     }
 }
 
-pub(crate) const LOCAL_PLAYER_TEAM: i16 = 0;
+pub(crate) use mandrake_sprites::interface_state::LOCAL_PLAYER_TEAM;
 
 pub(crate) const DEFAULT_MESH: &str = "00tm";
 
