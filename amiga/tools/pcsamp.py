@@ -24,6 +24,7 @@ ap.add_argument('--last', type=float, default=0.0)
 ap.add_argument('--top', type=int, default=30)
 ap.add_argument('--hot', type=int, default=3)
 ap.add_argument('--bucket', type=int, default=32)
+ap.add_argument('--rust-o', help='rust.o kept by the linker (AMIGA_LINK_KEEP=1): its local symbols name functions the final link dropped')
 ap.add_argument('--crate', action='store_true', help='also total the samples by crate')
 o = ap.parse_args()
 
@@ -40,10 +41,20 @@ print('%d samples at %d Hz (%.1f s), using %d (%.1f s) from %.1f s' % (n, rate, 
 # code symbols, hunk 0 relative (the map and nm agree: .text starts at 0)
 syms = []
 raw = []
-for line in subprocess.run([TC + 'nm', '-n', o.binary], capture_output=True, text=True).stdout.splitlines():
-    p = line.split(' ', 2)
-    if len(p) == 3 and p[1] in 'tTwW':
-        raw.append((int(p[0], 16), p[2][1:] if p[2].startswith('_') else p[2]))
+def nm(tool, path):
+    out = []
+    for line in subprocess.run([tool, '-n', path], capture_output=True, text=True).stdout.splitlines():
+        p = line.split(' ', 2)
+        if len(p) == 3 and p[0] and p[1] in 'tTwW':
+            out.append((int(p[0], 16), p[2][1:] if p[2].startswith('_') else p[2]))
+    return out
+raw = nm(TC + 'nm', o.binary)
+if o.rust_o:
+    # rust.o is ELF (gcc16 binutils); its .text sits inside hunk 0 at a fixed offset: find it by main.
+    ro = nm(os.path.expanduser('~/dev/toolchains/amigaos-gcc16/bin/m68k-amigaos-nm'), o.rust_o)
+    shift = dict((n, a) for a, n in raw)['main'] - dict((n, a) for a, n in ro)['main']
+    lo, hi = shift, shift + max(a for a, _ in ro)
+    raw = [(a, n) for a, n in raw if not lo <= a < hi] + [(a + shift, n) for a, n in ro]
 names = subprocess.run([FILT], input='\n'.join(n for _, n in raw), capture_output=True, text=True).stdout.splitlines()
 for (a, _), n in zip(raw, names):
     syms.append((a, re.sub(r'\[[0-9a-f]{16}\]', '', n)))

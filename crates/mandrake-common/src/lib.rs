@@ -50,6 +50,7 @@ pub struct FourCC(pub [u8; 4]);
 /// One word, not a length and four bytes: tag ids are hashed on every tag lookup in the sim, and
 /// on 32-bit targets (the Apollo V4 port) each hasher step is a costly 64-bit multiply.
 impl core::hash::Hash for FourCC {
+    #[inline(always)]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         state.write_u32(u32::from_be_bytes(self.0));
     }

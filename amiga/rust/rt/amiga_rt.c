@@ -469,6 +469,16 @@ __asm__(
     "    move.l (sp)+,d2\n"
     "    rts\n");
 
+/* compiler_builtins' __ctzdi2 is a generic loop, and hashbrown calls it on every probe of a table
+ * (its 64-bit group bitmask). The 68080 finds a bit with BFFFO: overrides the weak Rust one. */
+int __ctzdi2(unsigned long long x)
+{
+    unsigned long lo = (unsigned long)x;
+    if (lo)
+        return __builtin_ctz(lo);
+    return 32 + __builtin_ctz((unsigned long)(x >> 32));
+}
+
 #ifdef AMIGA_RT_PROFILE_MEMCPY
 /* ---- memcpy profiling (build with AMIGA_RT_CFLAGS=-DAMIGA_RT_PROFILE_MEMCPY) ----
  * Replaces libc's memcpy with one that totals calls and bytes per return address and prints the

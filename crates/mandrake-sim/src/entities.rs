@@ -35,6 +35,7 @@ pub enum UnitState {
 pub struct UnitIdHasher(u64);
 
 impl Hasher for UnitIdHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
@@ -43,8 +44,16 @@ impl Hasher for UnitIdHasher {
             self.write_u32(u32::from(b));
         }
     }
+    #[cfg(not(target_pointer_width = "32"))]
+    #[inline(always)]
     fn write_u32(&mut self, id: u32) {
         self.0 = (self.0 ^ u64::from(id)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    /// As `TagIdHasher::word`: 32-bit targets mix 32 bits, avoiding a 64-bit multiply call.
+    #[cfg(target_pointer_width = "32")]
+    #[inline(always)]
+    fn write_u32(&mut self, id: u32) {
+        self.0 = u64::from((self.0 as u32 ^ id).wrapping_mul(0x9e37_79b9));
     }
 }
 
@@ -60,6 +69,7 @@ impl TagIdHasher {
     /// 32-bit targets index tables with the hash's low 32 bits, and a 64-bit multiply there is a
     /// library call (the 68k): mix in 32 bits. Hash order is never part of the sim's results.
     #[cfg(target_pointer_width = "32")]
+    #[inline(always)]
     fn word(&mut self, w: u64) {
         let h = self.0 as u32;
         let w = (w as u32) ^ ((w >> 32) as u32);
@@ -68,6 +78,7 @@ impl TagIdHasher {
 }
 
 impl Hasher for TagIdHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0 ^ (self.0 >> 32)
     }
@@ -81,6 +92,7 @@ impl Hasher for TagIdHasher {
     fn write_u8(&mut self, b: u8) {
         self.word(u64::from(b));
     }
+    #[inline(always)]
     fn write_u32(&mut self, n: u32) {
         self.word(u64::from(n));
     }

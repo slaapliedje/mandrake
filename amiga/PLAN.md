@@ -297,3 +297,17 @@ memcpy: 1.56 GB to 0.24 GB per 6,000 ticks; 10.5% of samples to 1.9%. Whole-film
 varies by about 6% from run to run (16.54 and 15.60 ms a tick for the same build), as large as the
 gain, so the profile is the measure here. Next in the profile: projectile flight 15%, mesh height
 lookups 5.6%, animate_object 4%, update_monsters 4%.
+
+### Hashing (2026-12-06)
+
+`pcsamp.py --rust-o PATH` now names samples with the local symbols of the `rust.o` the linker
+keeps (`AMIGA_LINK_KEEP=1`), which the final link drops. With it the profile showed about 7% in
+hashing: hashbrown's 64-bit group bitmask calls `__ctzdi2` (compiler_builtins' generic loop) on
+every probe; `hash_one` and `FourCC::hash` were two nested calls with a stack frame per key; the
+unit table's hasher did a 64-bit multiply (`__muldi3`). Now the runtime has a BFFFO `__ctzdi2`
+(overriding the weak Rust one), the FourCC hash path is `#[inline(always)]` (hash_one is five
+instructions), and `UnitIdHasher` mixes 32 bits on 32-bit targets like `TagIdHasher`. Hash-table
+order on the 68k (and wasm32) now differs from the PC; the V4 draw log is still identical to the PC.
+
+Profile shares: FourCC hashing 3.4% to 0.7%, trailing_zeros 1.0% to 0, __muldi3 1.0% to 0.45%.
+Battle film: 16.01 ms a tick, 155 ticks over 33.3 ms (within the run-to-run noise of ~6%).
