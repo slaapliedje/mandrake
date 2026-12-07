@@ -645,6 +645,16 @@ pub trait SpriteFrames {
     }
 }
 
+/// A sprite atlas as the GPU-free sprite code holds it: its frame table, and (through `Any`) the
+/// concrete atlas for the code that binds it. Thread-safe except in the browser, where wgpu's types
+/// are not (as wgpu's own `WasmNotSendSync`).
+#[cfg(not(target_arch = "wasm32"))]
+pub trait SpriteAtlas: SpriteFrames + std::any::Any + Send + Sync {}
+#[cfg(target_arch = "wasm32")]
+pub trait SpriteAtlas: SpriteFrames + std::any::Any {}
+
+impl SpriteAtlas for Vec<AtlasFrame> {}
+
 impl SpriteFrames for Vec<AtlasFrame> {
     fn frame(&self, index: usize) -> Option<&AtlasFrame> {
         self.get(index)

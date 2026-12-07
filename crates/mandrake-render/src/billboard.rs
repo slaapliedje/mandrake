@@ -159,6 +159,8 @@ pub struct TextureAtlas {
     append_cursor: Option<AtlasAppendCursor>,
 }
 
+impl mandrake_view::billboard::SpriteAtlas for TextureAtlas {}
+
 impl mandrake_view::billboard::SpriteFrames for TextureAtlas {
     fn frame(&self, index: usize) -> Option<&AtlasFrame> {
         self.frames.get(index)

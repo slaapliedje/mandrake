@@ -21,6 +21,7 @@ use mandrake_tag::collection::CollectionTag;
 use mandrake_tag::{
     ConnectorTag, InterfaceColorTable, MeshConnectorList, MeshTag, MonsterSequenceSlot, TagArchive,
 };
+use mandrake_view::billboard::SpriteAtlas;
 use mandrake_view::{billboard::BillboardInstance, selection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,9 +38,9 @@ pub(crate) struct ConnectorVisual {
 /// set.
 pub(crate) struct ClientSpriteManager {
     pub(crate) set: SpriteSet,
-    pub(crate) atlas: TextureAtlas,
+    pub(crate) atlas: Box<dyn SpriteAtlas>,
     /// The team-colour rows first drawn after the map load (`update_team_cache`), uploaded.
-    pub(crate) team_cache_atlas: Option<TextureAtlas>,
+    pub(crate) team_cache_atlas: Option<Box<dyn SpriteAtlas>>,
 }
 
 impl std::ops::Deref for ClientSpriteManager {
@@ -195,7 +196,7 @@ impl ClientSpriteManager {
             atlas.height,
             atlas.layers
         );
-        self.team_cache_atlas = Some(atlas);
+        self.team_cache_atlas = Some(Box::new(atlas));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -320,7 +321,7 @@ impl ClientSpriteManager {
         );
         Self {
             set,
-            atlas,
+            atlas: Box::new(atlas),
             team_cache_atlas: None,
         }
     }
@@ -1158,7 +1159,7 @@ impl ClientSpriteManager {
         };
         Self {
             set,
-            atlas,
+            atlas: Box::new(atlas),
             team_cache_atlas: None,
         }
     }

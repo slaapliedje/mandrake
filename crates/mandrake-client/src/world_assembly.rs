@@ -1073,8 +1073,8 @@ impl<'a> Myth2World<'a> {
                 model_renderer: gpu.model_renderer,
                 billboard_renderer: gpu.billboard_renderer,
                 atlases: SpriteAtlases {
-                    atlas: &sprite_mgr.atlas,
-                    team: sprite_mgr.team_cache_atlas.as_ref(),
+                    atlas: texture_atlas(&*sprite_mgr.atlas),
+                    team: sprite_mgr.team_cache_atlas.as_deref().map(texture_atlas),
                 },
                 category2: gpu.category2_batch,
                 reflections: gpu.reflection_batch,
@@ -1182,6 +1182,16 @@ pub(crate) fn in_water(
     media_pixel: impl FnOnce() -> bool,
 ) -> bool {
     cell_flags.is_some_and(|f| f & rules.water_cells != 0) && media_pixel()
+}
+
+/// The client's sprite atlases are always uploaded `TextureAtlas`es (the sprite set holds them as
+/// `dyn SpriteAtlas` so that its code needs no GPU).
+fn texture_atlas(
+    atlas: &dyn mandrake_view::billboard::SpriteAtlas,
+) -> &mandrake_render::TextureAtlas {
+    let any: &dyn std::any::Any = atlas;
+    any.downcast_ref()
+        .expect("the client's sprite atlases are TextureAtlases")
 }
 
 #[cfg(test)]

@@ -259,7 +259,7 @@ pub(crate) fn local_projectile_billboards_from_surfaces_into(
         .local_projectile_sprites
         .instances_with_fire_into(
             surfaces,
-            &sprite_mgr.atlas,
+            &*sprite_mgr.atlas,
             frame,
             camera.view_axes(),
             &|reference, base, permutation| {
@@ -406,7 +406,7 @@ pub(crate) fn particle_billboards(
         .map_or_else(Default::default, |m| m.global_tint);
     sprites.instances(
         &surfaces,
-        &sprite_mgr.atlas,
+        &*sprite_mgr.atlas,
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height),
         camera.view_axes(),
         sprites.shade(global_tint),
@@ -478,7 +478,7 @@ pub(crate) fn lightning_billboards(
             &sprite_mgr.lightning,
             &surfaces.segments,
             &sprite_mgr.local_projectile_sprites,
-            &sprite_mgr.atlas,
+            &*sprite_mgr.atlas,
             frame,
             axes,
             screen,

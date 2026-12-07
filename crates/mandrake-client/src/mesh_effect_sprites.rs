@@ -284,7 +284,7 @@ pub(crate) fn mesh_effect_billboards(
             draw,
             &quads,
             &sprite_mgr.local_projectile_sprites,
-            &sprite_mgr.atlas,
+            &*sprite_mgr.atlas,
             frame,
             screen,
             &|reference, base| sprite_mgr.permuted(Some(&reference), base, 0),
