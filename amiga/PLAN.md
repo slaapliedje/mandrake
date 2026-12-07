@@ -366,3 +366,26 @@ bounds checks on in m68k builds and to test new code paths in volamos before the
 | Wide | 38.9 ms | 38.5 ms |
 | Mid | 71.7 ms | 70.4 ms |
 | Close-up with horizon | 157.1 ms | 146.8 ms |
+
+### Vertex kernel in assembly (2026-12-07)
+
+The float-heavy part of draw_landscape_fast (the per-vertex transform, clip codes, 1/w and
+screen position) was about 18% of the close-up frame. Vertices are now gathered per tile and
+transformed in one call: `m2soft_vertices` on the 68k (after the vampire-v4-dev skill's
+`xfAsmFull`: all loads, then independent products, then sums; codes as sign bits with
+`fmove.s fp,dN` + `add.l` + `addx.l`, from the stored single-precision values so they equal the
+Rust bits), the unchanged Rust (`transform_vertices_ref`) elsewhere. The fast tables keep a packed
+position array (GridPoint's layout is not fixed). `xftest` compares the two on 20,000 random
+vertices: in volamos all clip codes equal, both within a millionth of the largest term of an f64
+result (the kernel keeps extended precision through the sums). PC pictures identical; the V4 wide
+frame differs from the earlier one in 189 pixels by at most 9 levels.
+
+| V4, 640x480, Maggie | Before | After |
+|---|---|---|
+| Wide | 38.5 ms | 36.8 ms |
+| Mid | 70.4 ms | 67.8 ms |
+| Close-up with horizon | 146.8 ms | 139.5 ms |
+
+Direction (user, 2026-12-07): Amiga-side code (renderer kernels, platform layer) in C or assembly;
+Rust stays where it must match upstream (the sim). A Rust branch with 68080 patches is optional,
+if useful (compiler issues collected in amiga/rust/bugs/).

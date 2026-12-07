@@ -108,6 +108,8 @@ pub struct FastLandscape {
     pad_stride: i32,
     /// `neighbour` as offsets in `padded`.
     pad_neighbour: [i32; 16],
+    /// The grid points' positions, packed (12 bytes each) for the vertex kernel.
+    pos: Vec<[f32; 3]>,
 }
 
 const PAD: i32 = 2;
@@ -135,6 +137,8 @@ pub struct Scratch {
     /// check and one place in memory per corner.
     vtx: Vec<Vtx>,
     frame_no: u32,
+    /// Vertices of the current tile to transform this frame.
+    xf_list: Vec<u32>,
     /// Sort key in the high half, triangle index in the low half.
     /// Triangles to draw: sort keys and triangle indices, sorted together (two u32 arrays: u64
     /// arithmetic in the sort was miscompiled for the 68k, see `radix_sort_pairs`).
@@ -147,6 +151,7 @@ pub struct Scratch {
 /// A grid vertex this frame: clip position, screen position, clip-code bits (`OUT_*`), the depth
 /// sort key (`far_first_key` of w) and the frame it was computed in.
 #[derive(Clone, Copy, Default)]
+#[repr(C)] // shared with m2soft_vertices: keep the layout
 struct Vtx {
     clip: [f32; 4],
     screen: [f32; 2],
@@ -154,6 +159,283 @@ struct Vtx {
     key: u32,
     stamp: u32,
 }
+
+/// Transform the grid vertices in `list` (each listed once): clip position, clip codes, screen
+/// position and depth key into `vtx`. `k` is the guard band in NDC (x, y), half the frame's width
+/// and height, and the smallest w counted as in front.
+fn transform_vertices_ref(
+    list: &[u32],
+    pos: &[[f32; 3]],
+    m: &[[f32; 4]; 4],
+    k: &[f32; 5],
+    vtx: &mut [Vtx],
+) {
+    let [gx, gy, hw, hh, eps] = *k;
+    for &v in list {
+        let v = v as usize;
+        let vx = &mut vtx[v];
+        let [x, y, z] = pos[v];
+        let c: [f32; 4] =
+            core::array::from_fn(|i| m[0][i] * x + m[1][i] * y + m[2][i] * z + m[3][i]);
+        let w = c[3];
+        vx.clip = c;
+        vx.code = neg(w - c[0])
+            | neg(w + c[0]) << 1
+            | neg(w - c[1]) << 2
+            | neg(w + c[1]) << 3
+            | neg(c[2]) << 4
+            | neg(w - c[2]) << 5
+            | neg(w - eps) << 6
+            | (neg(gx * w - c[0].abs()) | neg(gy * w - c[1].abs())) << 7;
+        let inv = 1.0 / w;
+        vx.screen = [(c[0] * inv + 1.0) * hw, (1.0 - c[1] * inv) * hh];
+        vx.key = far_first_key(w) as u32;
+    }
+}
+
+#[cfg(not(target_arch = "m68k"))]
+use transform_vertices_ref as transform_vertices;
+
+/// Compare `transform_vertices` with the Rust reference on random vertices: (vertices, codes that
+/// differ, keys that differ, the largest clip and screen differences in units of the last place).
+pub fn selftest_vertices(n: usize) -> (usize, usize, usize, u32, u32) {
+    let mut seed = 0x1234_5678u32;
+    let mut rnd = |lo: f32, hi: f32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        lo + (hi - lo) * ((seed >> 8) as f32 / (1u32 << 24) as f32)
+    };
+    let pos: Vec<[f32; 3]> = (0..n)
+        .map(|_| [rnd(-80.0, 80.0), rnd(-4.0, 12.0), rnd(-80.0, 80.0)])
+        .collect();
+    let m = [
+        [1.3, 0.1, 0.2, 0.19],
+        [0.05, 1.7, -0.6, -0.59],
+        [-0.4, 0.3, 0.9, 0.91],
+        [2.0, -5.0, 3.0, 4.0],
+    ];
+    let k = [6.0, 8.0, 320.0, 240.0, 1e-6];
+    let list: Vec<u32> = (0..n as u32).collect();
+    let (mut a, mut b) = (vec![Vtx::default(); n], vec![Vtx::default(); n]);
+    transform_vertices_ref(&list, &pos, &m, &k, &mut a);
+    transform_vertices(&list, &pos, &m, &k, &mut b);
+    // Errors against an f64 calculation, in millionths of the largest term (cancellation makes
+    // last-place counts meaningless near zero).
+    let (mut codes, mut keys, mut err_ref, mut err_new) = (0, 0, 0u32, 0u32);
+    for (v, (p, q)) in a.iter().zip(&b).enumerate() {
+        codes += usize::from(p.code != q.code);
+        keys += usize::from(p.key != q.key);
+        let [x, y, z] = pos[v].map(f64::from);
+        for i in 0..4 {
+            let t = [
+                f64::from(m[0][i]) * x,
+                f64::from(m[1][i]) * y,
+                f64::from(m[2][i]) * z,
+                f64::from(m[3][i]),
+            ];
+            let exact = t.iter().sum::<f64>();
+            let scale = t.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+            let e = |c: f32| ((f64::from(c) - exact).abs() / scale * 1e6) as u32;
+            err_ref = err_ref.max(e(p.clip[i]));
+            err_new = err_new.max(e(q.clip[i]));
+        }
+    }
+    (n, codes, keys, err_ref, err_new)
+}
+
+/// `transform_vertices` for the 68080: the arguments of `m2soft_vertices`.
+#[cfg(target_arch = "m68k")]
+#[repr(C)]
+struct XfArgs {
+    list: *const u32,
+    n: u32,
+    pos: *const [f32; 3],
+    m: *const [f32; 4],
+    k: *const f32,
+    vtx: *mut Vtx,
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_vertices(args: *const XfArgs);
+}
+
+#[cfg(target_arch = "m68k")]
+fn transform_vertices(
+    list: &[u32],
+    pos: &[[f32; 3]],
+    m: &[[f32; 4]; 4],
+    k: &[f32; 5],
+    vtx: &mut [Vtx],
+) {
+    // The kernel indexes without checks: check the indices once here.
+    assert!(pos.len() == vtx.len() && list.iter().all(|&v| (v as usize) < vtx.len()));
+    let args = XfArgs {
+        list: list.as_ptr(),
+        n: list.len() as u32,
+        pos: pos.as_ptr(),
+        m: m.as_ptr(),
+        k: k.as_ptr(),
+        vtx: vtx.as_mut_ptr(),
+    };
+    // SAFETY: the indices are checked above; list is not empty (callers check).
+    unsafe { m2soft_vertices(&args) };
+}
+
+// The vertex kernel (after vampire-v4-dev xformbench `xfAsmFull`): loads, then the twelve
+// products and sums ordered so neighbours do not wait on each other (the 68080's FPU takes 5-6
+// cycles a result but one an independent operation). Clip codes come from the stored
+// single-precision clip values (reloaded), as sign bits: `fmove.s fp,dN`, `add.l`, `addx.l`,
+// which gives exactly the Rust version's bits except the guard-band product (extended here).
+// a5 args, a4 list, d4 count, a0 matrix (column-major), a1 point, a2 constants, a3 Vtx (36 bytes:
+// clip 0, screen 16, code 24, key 28).
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_vertices",
+    "m2soft_vertices:",
+    "    fmovem.x %fp2-%fp7,-(%sp)",
+    "    movem.l %d2-%d4/%a2-%a5,-(%sp)",
+    "    move.l 104(%sp),%a5",
+    "    move.l (%a5),%a4",
+    "    move.l 4(%a5),%d4",
+    "    move.l 12(%a5),%a0",
+    "    move.l 16(%a5),%a2",
+    "1:",
+    "    move.l (%a4)+,%d0",
+    "    move.l %d0,%d1",
+    "    add.l %d1,%d1",
+    "    add.l %d0,%d1",
+    "    lsl.l #2,%d1",
+    "    move.l 8(%a5),%a1",
+    "    add.l %d1,%a1",
+    "    move.l %d0,%d1",
+    "    lsl.l #3,%d1",
+    "    add.l %d0,%d1",
+    "    lsl.l #2,%d1",
+    "    move.l 20(%a5),%a3",
+    "    add.l %d1,%a3",
+    // transform
+    "    fmove.s (%a1),%fp0",
+    "    fmove.s 4(%a1),%fp1",
+    "    fmove.s 8(%a1),%fp2",
+    "    fmove.s (%a0),%fp3",
+    "    fmove.s 4(%a0),%fp4",
+    "    fmove.s 8(%a0),%fp5",
+    "    fmove.s 12(%a0),%fp6",
+    "    fmul.x %fp0,%fp3",
+    "    fmul.x %fp0,%fp4",
+    "    fmul.x %fp0,%fp5",
+    "    fmul.x %fp0,%fp6",
+    "    fmove.s 16(%a0),%fp0",
+    "    fmove.s 20(%a0),%fp7",
+    "    fmul.x %fp1,%fp0",
+    "    fmul.x %fp1,%fp7",
+    "    fadd.x %fp0,%fp3",
+    "    fadd.x %fp7,%fp4",
+    "    fmove.s 24(%a0),%fp0",
+    "    fmul.x %fp1,%fp0",
+    "    fmul.s 28(%a0),%fp1",
+    "    fadd.x %fp0,%fp5",
+    "    fadd.x %fp1,%fp6",
+    "    fmove.s 32(%a0),%fp0",
+    "    fmove.s 36(%a0),%fp1",
+    "    fmul.x %fp2,%fp0",
+    "    fmul.x %fp2,%fp1",
+    "    fmove.s 40(%a0),%fp7",
+    "    fmul.x %fp2,%fp7",
+    "    fmul.s 44(%a0),%fp2",
+    "    fadd.s 48(%a0),%fp0",
+    "    fadd.s 52(%a0),%fp1",
+    "    fadd.s 56(%a0),%fp7",
+    "    fadd.s 60(%a0),%fp2",
+    "    fadd.x %fp0,%fp3",
+    "    fadd.x %fp1,%fp4",
+    "    fadd.x %fp7,%fp5",
+    "    fadd.x %fp2,%fp6",
+    "    fmove.s %fp3,(%a3)",
+    "    fmove.s %fp4,4(%a3)",
+    "    fmove.s %fp5,8(%a3)",
+    "    fmove.s %fp6,12(%a3)",
+    // the codes, from the stored values
+    "    fmove.s (%a3),%fp3",
+    "    fmove.s 4(%a3),%fp4",
+    "    fmove.s 8(%a3),%fp5",
+    "    fmove.s 12(%a3),%fp6",
+    "    moveq #0,%d1",
+    "    fmove.s (%a2),%fp0",
+    "    fmul.x %fp6,%fp0",
+    "    fmove.s 4(%a2),%fp1",
+    "    fmul.x %fp6,%fp1",
+    "    fabs.x %fp3,%fp2",
+    "    fabs.x %fp4,%fp7",
+    "    fsub.x %fp2,%fp0",
+    "    fsub.x %fp7,%fp1",
+    "    fmove.s %fp0,%d0",
+    "    fmove.s %fp1,%d2",
+    "    or.l %d2,%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    fmove.x %fp6,%fp0",
+    "    fsub.s 16(%a2),%fp0",
+    "    fmove.x %fp6,%fp1",
+    "    fsub.x %fp5,%fp1",
+    "    fmove.x %fp6,%fp2",
+    "    fadd.x %fp4,%fp2",
+    "    fmove.x %fp6,%fp7",
+    "    fsub.x %fp4,%fp7",
+    "    fmove.s %fp0,%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    fmove.s %fp1,%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    move.l 8(%a3),%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    fmove.s %fp2,%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    fmove.s %fp7,%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    fmove.x %fp6,%fp0",
+    "    fadd.x %fp3,%fp0",
+    "    fmove.x %fp6,%fp1",
+    "    fsub.x %fp3,%fp1",
+    "    fmove.s %fp0,%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    fmove.s %fp1,%d0",
+    "    add.l %d0,%d0",
+    "    addx.l %d1,%d1",
+    "    move.l %d1,24(%a3)",
+    // screen position
+    "    fmove.l #1,%fp0",
+    "    fmove.x %fp0,%fp7",
+    "    fdiv.x %fp6,%fp0",
+    "    fmove.x %fp3,%fp1",
+    "    fmul.x %fp0,%fp1",
+    "    fmove.x %fp4,%fp2",
+    "    fmul.x %fp0,%fp2",
+    "    fadd.x %fp7,%fp1",
+    "    fsub.x %fp2,%fp7",
+    "    fmul.s 8(%a2),%fp1",
+    "    fmul.s 12(%a2),%fp7",
+    "    fmove.s %fp1,16(%a3)",
+    "    fmove.s %fp7,20(%a3)",
+    // depth key: far_first_key of w's bits
+    "    move.l 12(%a3),%d0",
+    "    bmi.s 2f",
+    "    not.l %d0",
+    "    bclr #31,%d0",
+    "2:",
+    "    move.l %d0,28(%a3)",
+    "    subq.l #1,%d4",
+    "    bne.w 1b",
+    "    movem.l (%sp)+,%d2-%d4/%a2-%a5",
+    "    fmovem.x (%sp)+,%fp2-%fp7",
+    "    rts",
+);
 
 /// Clip-code bits. The first seven: outside a plane (a triangle with all three corners outside
 /// the same one is not drawn). `OUT_SLOW`: needs near clipping or is beyond the guard band, so
@@ -240,6 +522,7 @@ impl FastLandscape {
             padded,
             pad_stride,
             pad_neighbour,
+            pos: land.points.iter().map(|p| p.position).collect(),
             tiles,
             tris,
             texels,
@@ -312,32 +595,27 @@ pub fn draw_landscape_fast(
             continue;
         }
         stats.triangles_tested += tile.tris.len() as u32;
+        // The tile's vertices not yet transformed this frame, then all of them in one call.
+        scratch.xf_list.clear();
+        for ti in tile.tris.clone() {
+            for &v in &fast.tris[ti as usize] {
+                let vx = &mut scratch.vtx[v as usize];
+                if vx.stamp != stamp_now {
+                    vx.stamp = stamp_now;
+                    scratch.xf_list.push(v);
+                }
+            }
+        }
+        if !scratch.xf_list.is_empty() {
+            let k = [gx, gy, hw, hh, 1e-6];
+            transform_vertices(&scratch.xf_list, &fast.pos, m, &k, &mut scratch.vtx);
+        }
         for ti in tile.tris.clone() {
             let t = fast.tris[ti as usize];
             let mut code_and = !0u32;
             let mut key = u32::MAX;
             for &v in &t {
-                let v = v as usize;
-                let vx = &mut scratch.vtx[v];
-                if vx.stamp != stamp_now {
-                    let [x, y, z] = land.points[v].position;
-                    let c: [f32; 4] =
-                        core::array::from_fn(|i| m[0][i] * x + m[1][i] * y + m[2][i] * z + m[3][i]);
-                    let w = c[3];
-                    vx.clip = c;
-                    vx.code = neg(w - c[0])
-                        | neg(w + c[0]) << 1
-                        | neg(w - c[1]) << 2
-                        | neg(w + c[1]) << 3
-                        | neg(c[2]) << 4
-                        | neg(w - c[2]) << 5
-                        | neg(w - 1e-6) << 6
-                        | (neg(gx * w - c[0].abs()) | neg(gy * w - c[1].abs())) << 7;
-                    let inv = 1.0 / w;
-                    vx.screen = [(c[0] * inv + 1.0) * hw, (1.0 - c[1] * inv) * hh];
-                    vx.key = far_first_key(w) as u32;
-                    vx.stamp = stamp_now;
-                }
+                let vx = &scratch.vtx[v as usize];
                 code_and &= vx.code;
                 // Farthest first by the nearest corner: the largest key of the three.
                 key = key.min(!vx.key);
