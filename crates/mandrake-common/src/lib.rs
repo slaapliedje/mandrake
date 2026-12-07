@@ -44,10 +44,16 @@ pub enum M2Error {
 }
 
 /// Represents a Bungie 4-character code (FourCC), stored as big-endian bytes.
-#[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct FourCC(pub [u8; 4]);
+
+/// One word, not a length and four bytes: tag ids are hashed on every tag lookup in the sim, and
+/// on 32-bit targets (the Apollo V4 port) each hasher step is a costly 64-bit multiply.
+impl core::hash::Hash for FourCC {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(u32::from_be_bytes(self.0));
+    }
+}
 
 impl FourCC {
     pub const fn new(bytes: [u8; 4]) -> Self {

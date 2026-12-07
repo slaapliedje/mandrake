@@ -52,8 +52,18 @@ impl Hasher for UnitIdHasher {
 pub struct TagIdHasher(u64);
 
 impl TagIdHasher {
+    #[cfg(not(target_pointer_width = "32"))]
     fn word(&mut self, w: u64) {
         self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    /// 32-bit targets index tables with the hash's low 32 bits, and a 64-bit multiply there is a
+    /// library call (the 68k): mix in 32 bits. Hash order is never part of the sim's results.
+    #[cfg(target_pointer_width = "32")]
+    fn word(&mut self, w: u64) {
+        let h = self.0 as u32;
+        let w = (w as u32) ^ ((w >> 32) as u32);
+        self.0 = u64::from((h.rotate_left(5) ^ w).wrapping_mul(0x9e37_79b9));
     }
 }
 

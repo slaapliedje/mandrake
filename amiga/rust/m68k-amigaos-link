@@ -59,6 +59,8 @@ done
 
 "$G/m68k-amigaos-ld" -m m68kelf -r -T "$HERE/merge.ld" --gc-sections -u _main \
     -o "$tmp/rust.o" $objs --start-group $arcs --end-group
+# The C runtime's __muldi3 (68080 MULU.L) replaces compiler_builtins' generic one.
+"$G/m68k-amigaos-objcopy" --weaken-symbol=___muldi3 "$tmp/rust.o"
 
 rt="$tmp/amiga_rt.o"
 "$G/m68k-amigaos-gcc" $CFLAGS_RT -c "$HERE/rt/amiga_rt.c" -o "$rt"

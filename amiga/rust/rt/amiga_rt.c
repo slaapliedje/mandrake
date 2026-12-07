@@ -444,3 +444,27 @@ AT_FETCH(nand, ~(o & v))
 /* The volatile copy keeps gcc from pairing these two calls back into sincos (or cexp). */
 void sincos(double x, double *s, double *c) { volatile double y = x; *s = sin(x); *c = cos(y); }
 void sincosf(float x, float *s, float *c) { volatile float y = x; *s = sinf(x); *c = cosf(y); }
+
+/* ---- 64-bit multiply ----
+ * The target is the 68060 for GCC, which lacks the 32x32->64 MULU.L, so every i64 multiply (the
+ * sim's fixed-point maths) calls __muldi3, and compiler_builtins' generic one costs ~10% of a
+ * battle tick. The 68080 (and 68020-68040) execute MULU.L Dh:Dl at full speed (the knowledge base's
+ * instruction-efficiency page: 33 on the 080, 0.4 on the 060), so this one uses it. Not for a real
+ * 68060. The linker wrapper weakens compiler_builtins' copy so this one is linked.
+ * Stack after the push: d2, return, a_hi, a_lo, b_hi, b_lo. Result in d0 (high) : d1 (low). */
+__asm__(
+    "    .text\n"
+    "    .even\n"
+    "    .globl ___muldi3\n"
+    "___muldi3:\n"
+    "    move.l d2,-(sp)\n"
+    "    move.l 12(sp),d1\n"            /* a_lo */
+    "    .short 0x4c2f,0x1402,20\n"     /* mulu.l 20(sp),d2:d1   a_lo * b_lo, 64-bit */
+    "    move.l 8(sp),d0\n"             /* a_hi */
+    "    mulu.l 20(sp),d0\n"            /* a_hi * b_lo, low 32 */
+    "    add.l d0,d2\n"
+    "    move.l 16(sp),d0\n"            /* b_hi */
+    "    mulu.l 12(sp),d0\n"            /* b_hi * a_lo, low 32 */
+    "    add.l d2,d0\n"
+    "    move.l (sp)+,d2\n"
+    "    rts\n");
