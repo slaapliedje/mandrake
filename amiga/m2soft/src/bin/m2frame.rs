@@ -106,7 +106,7 @@ fn run() -> Result<(), String> {
             cam.fov_y,
             vp.cols
         );
-        let p = land.points[(land.points.len() / 2) as usize];
+        let p = land.points[land.points.len() / 2];
         println!(
             "point {:?} -> {:?}",
             p.position,
