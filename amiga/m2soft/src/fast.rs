@@ -18,6 +18,9 @@ use crate::{ClipVertex, Landscape, Stats, clip_near, signed_area, to_screen};
 
 /// An RGB565 frame, the V4 screen's format. Width must be even: pixels are stored in pairs, so a
 /// 2-pixel span (the original renderer's unit) is one aligned 32-bit store.
+const GUARD_WORDS: usize = 16;
+const GUARD_VALUE: u32 = 0xa5a5_a5a5;
+
 pub struct Frame16 {
     pub width: u32,
     pub height: u32,
@@ -27,27 +30,48 @@ pub struct Frame16 {
 impl Frame16 {
     pub fn new(width: u32, height: u32) -> Self {
         assert!(width.is_multiple_of(2), "Frame16 needs an even width");
+        let n = (width / 2 * height) as usize;
+        let mut pairs = vec![0; n + 2 * GUARD_WORDS];
+        pairs[..GUARD_WORDS].fill(GUARD_VALUE);
+        pairs[GUARD_WORDS + n..].fill(GUARD_VALUE);
         Self {
             width,
             height,
-            pairs: vec![0; (width / 2 * height) as usize],
+            pairs,
         }
+    }
+
+    fn body(&self) -> core::ops::Range<usize> {
+        GUARD_WORDS..self.pairs.len() - GUARD_WORDS
     }
 
     pub fn clear(&mut self) {
-        self.pairs.fill(0);
+        let r = self.body();
+        self.pairs[r].fill(0);
+    }
+
+    /// Whether the guard words around the pixels are untouched (hardware drawing went nowhere
+    /// it should not).
+    pub fn guards_ok(&self) -> bool {
+        let r = self.body();
+        self.pairs[..r.start]
+            .iter()
+            .chain(&self.pairs[r.end..])
+            .all(|&w| w == GUARD_VALUE)
     }
 
     pub fn pixels(&self) -> &[u16] {
+        let r = self.body();
+        let body = &self.pairs[r];
         // SAFETY: a u32 is two u16s, with stricter alignment; the length doubles.
-        unsafe { core::slice::from_raw_parts(self.pairs.as_ptr().cast(), self.pairs.len() * 2) }
+        unsafe { core::slice::from_raw_parts(body.as_ptr().cast(), body.len() * 2) }
     }
 
     pub fn pixels_mut(&mut self) -> &mut [u16] {
+        let r = self.body();
+        let body = &mut self.pairs[r];
         // SAFETY: as in `pixels`.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.pairs.as_mut_ptr().cast(), self.pairs.len() * 2)
-        }
+        unsafe { core::slice::from_raw_parts_mut(body.as_mut_ptr().cast(), body.len() * 2) }
     }
 
     /// Binary PPM (P6), each channel widened by repeating its top bits.
@@ -137,6 +161,11 @@ fn neg(v: f32) -> u32 {
 }
 
 impl FastLandscape {
+    /// The triangles in drawing-table order (the index the Maggie tile table follows).
+    pub fn tris(&self) -> &[[u32; 3]] {
+        &self.tris
+    }
+
     pub fn new(land: &Landscape, cell_cols: u32, cell_rows: u32) -> Self {
         let vw = cell_cols + 1;
         let tiles_x = cell_cols.div_ceil(TILE);
@@ -243,7 +272,11 @@ pub fn draw_landscape_fast(
     view_proj: &Mat4,
     scratch: &mut Scratch,
     frame: &mut Frame16,
+    mag: Option<&crate::maggie::MaggieSpans>,
 ) -> Stats {
+    if let Some(m) = mag {
+        m.begin();
+    }
     let m = &view_proj.cols;
     let planes = frustum(view_proj);
     let n = land.points.len();
@@ -314,7 +347,8 @@ pub fn draw_landscape_fast(
     let skip = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed);
     let todo = core::mem::take(&mut scratch.todo);
     for &key in &todo {
-        let t = fast.tris[key as u32 as usize];
+        let ti = key as u32 as usize;
+        let t = fast.tris[ti];
         let [a, b, c] = t.map(|k| k as usize);
         if (scratch.code[a] | scratch.code[b] | scratch.code[c]) & OUT_SLOW == 0 {
             // Inside the guard band and in front of the near plane: no clipping.
@@ -334,7 +368,8 @@ pub fn draw_landscape_fast(
             };
             stats.triangles_drawn += 1;
             if skip < 2 {
-                stats.pixels += match fill_fixed(fast, frame, &uv, [p, q, r], true) {
+                let mt = mag.map(|m| (m, m.land.tri(ti)));
+                stats.pixels += match fill_fixed(fast, frame, &uv, [p, q, r], true, mt) {
                     Some(n) => n,
                     None => fill(fast, frame, &uv, [p, q, r]),
                 };
@@ -364,7 +399,8 @@ pub fn draw_landscape_fast(
         for k in 1..screen.len() - 1 {
             if skip < 2 {
                 let tri = [screen[0], screen[k], screen[k + 1]];
-                stats.pixels += match fill_fixed(fast, frame, &uv, tri, false) {
+                let mt = mag.map(|m| (m, m.land.tri(ti)));
+                stats.pixels += match fill_fixed(fast, frame, &uv, tri, false, mt) {
                     Some(n) => n,
                     None => fill(fast, frame, &uv, tri),
                 };
@@ -372,6 +408,9 @@ pub fn draw_landscape_fast(
         }
     }
     scratch.todo = todo;
+    if let Some(m) = mag {
+        m.finish();
+    }
     stats
 }
 
@@ -529,6 +568,7 @@ fn fill_fixed(
     uv: &UvGrad,
     t: [[f32; 5]; 3],
     guarded: bool,
+    mag: Option<(&crate::maggie::MaggieSpans, crate::maggie::MagTri)>,
 ) -> Option<u64> {
     if !guarded {
         for c in &t {
@@ -594,6 +634,9 @@ fn fill_fixed(
     let width = frame.width as usize;
 
     let skip_pixels = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed) >= 1;
+    if let Some((m, t)) = &mag {
+        m.triangle(t, dudx, dvdx);
+    }
     let mut n = 0u64;
     let mut py = y_start;
     for half in 0..2 {
@@ -620,25 +663,36 @@ fn fill_fixed(
                 n += (xe - xs) as u64;
                 #[cfg(not(target_arch = "m68k"))]
                 SPANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                // terrain.wgsl samples at the 2-pixel span's left edge: (x & !1, y).
-                let sx = xs & !1;
-                let u = u_row.wrapping_add(dudx.wrapping_mul(sx - xa));
-                let v = v_row.wrapping_add(dvdx.wrapping_mul(sx - xa));
-                let (du, dv) = (dudx.wrapping_mul(2), dvdx.wrapping_mul(2));
-                let pairs = (xe - sx + 1) >> 1;
-                let ul = u.wrapping_add(du.wrapping_mul(pairs - 1));
-                let vl = v.wrapping_add(dv.wrapping_mul(pairs - 1));
-                let r = py as usize * width;
-                let out = &mut frame.pixels_mut()[r + sx as usize..r + xe as usize];
-                if skip_pixels {
-                } else if in_pad(u, ul, hu) && in_pad(v, vl, hv) {
-                    // SAFETY: u and v start and end inside the padding and move linearly, so
-                    // every texel read (and its neighbour, one texel away) is inside `padded`.
-                    unsafe {
-                        span_padded(out, sx < xs, tex, stride, &f.pad_neighbour, u, v, du, dv)
-                    };
+                if let Some((m, t)) = &mag {
+                    if !skip_pixels {
+                        let u = u_row.wrapping_add(dudx.wrapping_mul(xs - xa)) - t.u_origin;
+                        let v = v_row.wrapping_add(dvdx.wrapping_mul(xs - xa)) - t.v_origin;
+                        let r = py as usize * width + xs as usize;
+                        let dest = frame.pixels_mut()[r..r + (xe - xs) as usize].as_mut_ptr();
+                        // SAFETY: dest holds xe - xs pixels (1..=width).
+                        unsafe { m.span(dest, xe - xs, u, v, t, dudx, dvdx) };
+                    }
                 } else {
-                    span_clamped(f, out, sx < xs, u, v, du, dv);
+                    // terrain.wgsl samples at the 2-pixel span's left edge: (x & !1, y).
+                    let sx = xs & !1;
+                    let u = u_row.wrapping_add(dudx.wrapping_mul(sx - xa));
+                    let v = v_row.wrapping_add(dvdx.wrapping_mul(sx - xa));
+                    let (du, dv) = (dudx.wrapping_mul(2), dvdx.wrapping_mul(2));
+                    let pairs = (xe - sx + 1) >> 1;
+                    let ul = u.wrapping_add(du.wrapping_mul(pairs - 1));
+                    let vl = v.wrapping_add(dv.wrapping_mul(pairs - 1));
+                    let r = py as usize * width;
+                    let out = &mut frame.pixels_mut()[r + sx as usize..r + xe as usize];
+                    if skip_pixels {
+                    } else if in_pad(u, ul, hu) && in_pad(v, vl, hv) {
+                        // SAFETY: u and v start and end inside the padding and move linearly, so
+                        // every texel read (and its neighbour, one texel away) is inside `padded`.
+                        unsafe {
+                            span_padded(out, sx < xs, tex, stride, &f.pad_neighbour, u, v, du, dv)
+                        };
+                    } else {
+                        span_clamped(f, out, sx < xs, u, v, du, dv);
+                    }
                 }
             }
             long.x = long.x.wrapping_add(long.dx);

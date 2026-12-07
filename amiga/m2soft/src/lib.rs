@@ -13,6 +13,7 @@
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 pub mod fast;
+pub mod maggie;
 
 use mandrake_tag::MeshTag;
 use mandrake_tag::mesh::MeshLod;

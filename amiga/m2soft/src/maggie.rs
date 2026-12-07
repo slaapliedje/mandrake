@@ -1,0 +1,382 @@
+//! The landscape's pixels through Maggie, the V4's span rasteriser: an optional look for speed
+//! (`m2frame --maggie`), never the original one. The CPU still culls, sorts and walks the edges
+//! (`fast`); Maggie fills each span from a DXT1 copy of the landscape texture with its bilinear
+//! filter, where the software path reproduces the original two-texel filter.
+//!
+//! Maggie takes square power-of-two DXT1 textures, so the landscape texture is cut into 256x256
+//! tiles. Each holds 240 texels of content (a whole number of cells, so a triangle never spans two
+//! tiles) inside an 8-texel border copied from the neighbouring texels, because the bilinear
+//! filter wraps at a texture's edge. Texture positions stay 16.16 texels: for a 256 texture,
+//! Maggie's 8:24 normalised coordinates are the same numbers.
+//!
+//! On the 68k the spans go to Maggie's registers. Elsewhere a software stand-in (DXT1 decode and
+//! a bilinear sample) draws them, to check tiles and coordinates without the hardware.
+
+use crate::Landscape;
+
+pub const TILE: i32 = 256;
+pub const BORDER: i32 = 8;
+pub const CONTENT: i32 = TILE - 2 * BORDER;
+const TILE_BYTES: usize = (TILE * TILE / 2) as usize; // DXT1: 8 bytes a 4x4 block
+
+/// The landscape texture as Maggie tiles.
+pub struct MaggieLandscape {
+    /// All tiles, each `TILE_BYTES`, the first at `base` (32-byte aligned within `store`).
+    store: Vec<u8>,
+    base: usize,
+    tiles_x: i32,
+    /// Grid cells a tile holds along each axis, and the grid's columns plus one (vertex row).
+    cells_per_tile: i32,
+    vertex_cols: u32,
+    /// Texels a cell (the texture is a whole number of texels per cell).
+    texels_per_cell: i32,
+    /// Where the last span's tail goes (Maggie keeps a span's last 8 bytes until another span
+    /// starts, and the next user of Maggie would write them there): allocated at run time (no
+    /// relocated address involved) and never freed.
+    #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+    sink: *mut u32,
+    by_triangle: Vec<MagTri>,
+    #[cfg(not(target_arch = "m68k"))]
+    decoded: Vec<Vec<u16>>,
+}
+
+/// What a triangle's spans need: its tile, and the tile's origin to subtract from texture
+/// positions (16.16 texels).
+#[derive(Clone, Copy)]
+pub struct MagTri {
+    pub tile: u32,
+    pub u_origin: i32,
+    pub v_origin: i32,
+}
+
+impl MaggieLandscape {
+    /// `tris` in the fast path's order (`FastLandscape::tris`): each one's tile is found once
+    /// here, not per frame.
+    pub fn new(land: &Landscape, cell_cols: u32, cell_rows: u32, tris: &[[u32; 3]]) -> Self {
+        let (tw, th) = (land.tex_w as i32, land.tex_h as i32);
+        let texels_per_cell = tw / cell_cols as i32;
+        assert_eq!(
+            texels_per_cell * cell_cols as i32,
+            tw,
+            "texels a cell must be whole"
+        );
+        assert_eq!(
+            th / cell_rows as i32,
+            texels_per_cell,
+            "square cells expected"
+        );
+        let cells_per_tile = CONTENT / texels_per_cell;
+        let tiles_x = (cell_cols as i32 + cells_per_tile - 1) / cells_per_tile;
+        let tiles_y = (cell_rows as i32 + cells_per_tile - 1) / cells_per_tile;
+        let n = (tiles_x * tiles_y) as usize;
+        let mut store = vec![0u8; n * TILE_BYTES + 32];
+        let base = store.as_ptr().align_offset(32);
+        let step = cells_per_tile * texels_per_cell;
+        let texel = |x: i32, y: i32| {
+            let i = ((y.clamp(0, th - 1) * tw + x.clamp(0, tw - 1)) * 4) as usize;
+            [land.texels[i], land.texels[i + 1], land.texels[i + 2]]
+        };
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let (ox, oy) = (tx * step - BORDER, ty * step - BORDER);
+                let at = base + ((ty * tiles_x + tx) as usize) * TILE_BYTES;
+                encode_dxt1(&mut store[at..at + TILE_BYTES], |x, y| {
+                    texel(ox + x, oy + y)
+                });
+            }
+        }
+        #[cfg(not(target_arch = "m68k"))]
+        let decoded = (0..n)
+            .map(|k| decode_dxt1(&store[base + k * TILE_BYTES..base + (k + 1) * TILE_BYTES]))
+            .collect();
+        let mut this = Self {
+            store,
+            base,
+            tiles_x,
+            cells_per_tile,
+            vertex_cols: cell_cols + 1,
+            texels_per_cell,
+            sink: Box::leak(Box::new([0u32; 8])).as_mut_ptr(),
+            by_triangle: Vec::new(),
+            #[cfg(not(target_arch = "m68k"))]
+            decoded,
+        };
+        this.by_triangle = tris.iter().map(|&t| this.triangle(t)).collect();
+        this
+    }
+
+    /// The tile of triangle `ti` (an index into `FastLandscape::tris`).
+    #[inline(always)]
+    pub fn tri(&self, ti: usize) -> MagTri {
+        self.by_triangle[ti]
+    }
+
+    /// The tile of the cell holding the triangle with these grid vertices.
+    fn triangle(&self, t: [u32; 3]) -> MagTri {
+        let col = t
+            .map(|v| v % self.vertex_cols)
+            .into_iter()
+            .min()
+            .unwrap_or(0) as i32;
+        let row = t
+            .map(|v| v / self.vertex_cols)
+            .into_iter()
+            .min()
+            .unwrap_or(0) as i32;
+        let (tx, ty) = (col / self.cells_per_tile, row / self.cells_per_tile);
+        let step = self.cells_per_tile * self.texels_per_cell;
+        MagTri {
+            tile: (ty * self.tiles_x + tx) as u32,
+            u_origin: (tx * step - BORDER) << 16,
+            v_origin: (ty * step - BORDER) << 16,
+        }
+    }
+
+    /// A tile's DXT1 data (32-byte aligned), as Maggie reads it.
+    pub fn tile_ptr(&self, tile: u32) -> *const u8 {
+        self.store[self.base + tile as usize * TILE_BYTES..].as_ptr()
+    }
+}
+
+/// Encode a TILE x TILE RGB texture as DXT1, four-colour blocks (no transparency): for each 4x4
+/// block the corners of the colours' bounding box as end points, each texel the nearest of the
+/// four colours.
+fn encode_dxt1(out: &mut [u8], texel: impl Fn(i32, i32) -> [u8; 3]) {
+    let blocks = TILE / 4;
+    for by in 0..blocks {
+        for bx in 0..blocks {
+            let px: [[u8; 3]; 16] =
+                core::array::from_fn(|i| texel(bx * 4 + (i as i32 & 3), by * 4 + (i as i32 >> 2)));
+            let mut lo = [255u8; 3];
+            let mut hi = [0u8; 3];
+            for p in &px {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let (mut c0, mut c1) = (to565(hi), to565(lo));
+            if c0 < c1 {
+                core::mem::swap(&mut c0, &mut c1);
+            }
+            let palette = dxt1_palette(c0, c1);
+            let mut bits = 0u32;
+            if c0 != c1 {
+                for (i, p) in px.iter().enumerate() {
+                    let best = (0..4)
+                        .min_by_key(|&k| {
+                            (0..3)
+                                .map(|c| {
+                                    let d = i32::from(palette[k][c]) - i32::from(p[c]);
+                                    d * d
+                                })
+                                .sum::<i32>()
+                        })
+                        .unwrap_or(0);
+                    bits |= (best as u32) << (2 * i);
+                }
+            }
+            let at = ((by * blocks + bx) * 8) as usize;
+            out[at..at + 2].copy_from_slice(&c0.to_le_bytes());
+            out[at + 2..at + 4].copy_from_slice(&c1.to_le_bytes());
+            out[at + 4..at + 8].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+}
+
+fn to565(c: [u8; 3]) -> u16 {
+    crate::fast::rgb565(c[0], c[1], c[2])
+}
+
+fn from565(c: u16) -> [u8; 3] {
+    let (r, g, b) = ((c >> 11) as u8, (c >> 5 & 63) as u8, (c & 31) as u8);
+    [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
+}
+
+/// The four colours of a four-colour DXT1 block (c0 > c1), or c0 four times when equal.
+fn dxt1_palette(c0: u16, c1: u16) -> [[u8; 3]; 4] {
+    let (a, b) = (from565(c0), from565(c1));
+    let mix = |wa: u16, wb: u16| {
+        core::array::from_fn(|k| ((u16::from(a[k]) * wa + u16::from(b[k]) * wb) / 3) as u8)
+    };
+    [a, b, mix(2, 1), mix(1, 2)]
+}
+
+#[cfg(not(target_arch = "m68k"))]
+fn decode_dxt1(tile: &[u8]) -> Vec<u16> {
+    let blocks = (TILE / 4) as usize;
+    let mut out = vec![0u16; (TILE * TILE) as usize];
+    for (b, blk) in tile.as_chunks::<8>().0.iter().enumerate() {
+        let c0 = u16::from_le_bytes([blk[0], blk[1]]);
+        let c1 = u16::from_le_bytes([blk[2], blk[3]]);
+        let bits = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let pal = dxt1_palette(c0, c1);
+        let (bx, by) = (b % blocks, b / blocks);
+        for i in 0..16 {
+            let p = pal[(bits >> (2 * i) & 3) as usize];
+            out[(by * 4 + i / 4) * TILE as usize + bx * 4 + i % 4] = to565(p);
+        }
+    }
+    out
+}
+
+/// Spans for one frame. On the 68k: Maggie's registers (one user at a time; the caller holds the
+/// V4's Maggie by agreement). Elsewhere: the software stand-in, into `pixels`.
+pub struct MaggieSpans<'a> {
+    pub land: &'a MaggieLandscape,
+}
+
+#[cfg(target_arch = "m68k")]
+mod regs {
+    //! Maggie's registers at $DFF250 (maggie.library's `maggie_internal.h`). Write-only.
+    pub const BASE: usize = 0xdff250;
+    pub const TEXTURE: usize = 0;
+    pub const PIX_DEST: usize = 4;
+    pub const START_LENGTH: usize = 14;
+    pub const TEX_SIZE: usize = 16;
+    pub const MODE: usize = 18;
+    pub const MODULO: usize = 22;
+    pub const U_DELTA_DELTA: usize = 24;
+    pub const V_DELTA_DELTA: usize = 28;
+    pub const U_COORD: usize = 32;
+    pub const V_COORD: usize = 36;
+    pub const U_DELTA: usize = 40;
+    pub const V_DELTA: usize = 44;
+    pub const LIGHT: usize = 48;
+    pub const LIGHT_DELTA: usize = 50;
+    pub const LIGHT_RGBA: usize = 52;
+
+    #[inline(always)]
+    pub fn w32(off: usize, v: u32) {
+        // SAFETY: a Maggie register on the V4 (fixed I/O address, always mapped).
+        unsafe { core::ptr::write_volatile((BASE + off) as *mut u32, v) }
+    }
+
+    #[inline(always)]
+    pub fn w16(off: usize, v: u16) {
+        // SAFETY: as in `w32`.
+        unsafe { core::ptr::write_volatile((BASE + off) as *mut u16, v) }
+    }
+}
+
+impl MaggieSpans<'_> {
+    /// Per-frame state: 16-bit output, bilinear, no depth, full light.
+    pub fn begin(&self) {
+        #[cfg(target_arch = "m68k")]
+        {
+            use regs::*;
+            w16(MODE, 0x0005);
+            w16(MODULO, 2);
+            w16(TEX_SIZE, 8);
+            w32(U_DELTA_DELTA, 0);
+            w32(V_DELTA_DELTA, 0);
+            w16(LIGHT, 0xffff);
+            w16(LIGHT_DELTA, 0);
+            w32(LIGHT_RGBA, 0x00ff_ffff);
+        }
+    }
+
+    /// Per-triangle state: its tile and texture steps (16.16 texels a pixel).
+    #[inline(always)]
+    pub fn triangle(&self, t: &MagTri, _dudx: i32, _dvdx: i32) {
+        #[cfg(target_arch = "m68k")]
+        {
+            use regs::*;
+            w32(TEXTURE, self.land.tile_ptr(t.tile) as u32);
+            w32(U_DELTA, _dudx as u32);
+            w32(V_DELTA, _dvdx as u32);
+        }
+        #[cfg(not(target_arch = "m68k"))]
+        let _ = t;
+    }
+
+    /// One span of `len` (1..=2047) pixels from `dest`, texture position (u, v) in the tile.
+    ///
+    /// # Safety
+    /// `dest` must hold `len` pixels.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub unsafe fn span(
+        &self,
+        dest: *mut u16,
+        len: i32,
+        u: i32,
+        v: i32,
+        _t: &MagTri,
+        _dudx: i32,
+        _dvdx: i32,
+    ) {
+        #[cfg(target_arch = "m68k")]
+        {
+            use regs::*;
+            w32(PIX_DEST, dest as u32);
+            w32(U_COORD, u as u32);
+            w32(V_COORD, v as u32);
+            w16(START_LENGTH, len as u16);
+        }
+        #[cfg(not(target_arch = "m68k"))]
+        {
+            let tex = &self.land.decoded[_t.tile as usize];
+            let (mut u, mut v) = (u, v);
+            for i in 0..len as usize {
+                // SAFETY: the caller's contract.
+                unsafe { *dest.add(i) = bilinear(tex, u, v) };
+                u = u.wrapping_add(_dudx);
+                v = v.wrapping_add(_dvdx);
+            }
+        }
+    }
+
+    /// Send the last span's tail to the sink: before the CPU reads the frame, and before exit.
+    pub fn finish(&self) {
+        #[cfg(target_arch = "m68k")]
+        {
+            use regs::*;
+            w32(PIX_DEST, self.land.sink as u32);
+            w16(START_LENGTH, 1);
+            // A second span makes the first one's writes land (only one span is ever in flight).
+            w16(START_LENGTH, 1);
+        }
+    }
+}
+
+/// The stand-in's bilinear sample: texel corners at whole coordinates, wrapping as Maggie does.
+#[cfg(not(target_arch = "m68k"))]
+fn bilinear(tex: &[u16], u: i32, v: i32) -> u16 {
+    let m = TILE - 1;
+    let (x, y) = ((u >> 16) & m, (v >> 16) & m);
+    let (fx, fy) = ((u >> 8) & 0xff, (v >> 8) & 0xff);
+    let at = |x: i32, y: i32| from565(tex[((y & m) * TILE + (x & m)) as usize]);
+    let (a, b, c, d) = (at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1));
+    let px: [u8; 3] = core::array::from_fn(|k| {
+        let top = i32::from(a[k]) * (256 - fx) + i32::from(b[k]) * fx;
+        let bot = i32::from(c[k]) * (256 - fx) + i32::from(d[k]) * fx;
+        ((top * (256 - fy) + bot * fy) >> 16) as u8
+    });
+    to565(px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxt1_round_trip_is_close() {
+        let mut out = vec![0u8; TILE_BYTES];
+        let f = |x: i32, y: i32| [(x / 2) as u8, (y / 2) as u8, ((x + y) / 4) as u8];
+        encode_dxt1(&mut out, f);
+        let back = decode_dxt1(&out);
+        let mut worst = 0;
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let a = f(x, y);
+                let b = from565(back[(y * TILE + x) as usize]);
+                for k in 0..3 {
+                    worst = worst.max((i32::from(a[k]) - i32::from(b[k])).abs());
+                }
+            }
+        }
+        // Smooth gradients: a block's colours lie close to its line between the end points.
+        assert!(worst <= 24, "worst channel error {worst}");
+    }
+}

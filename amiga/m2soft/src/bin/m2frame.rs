@@ -19,6 +19,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut pos = Vec::new();
     let mut fast = false;
+    let mut maggie = false;
     let (mut camera, mut size, mut order, mut repeat) =
         (None, (640u32, 480u32), DepthOrder::Painter, 1u32);
     while let Some(a) = args.next() {
@@ -42,6 +43,10 @@ fn run() -> Result<(), String> {
             }
             "--zbuffer" => order = DepthOrder::ZBuffer,
             "--fast" => fast = true,
+            "--maggie" => {
+                fast = true;
+                maggie = true;
+            }
             "--skip-stage" => m2soft::fast::SKIP_STAGE.store(
                 args.next()
                     .and_then(|v| v.parse().ok())
@@ -128,6 +133,17 @@ fn run() -> Result<(), String> {
     let fl = fast.then(|| {
         m2soft::fast::FastLandscape::new(&land, mesh.cell_width.into(), mesh.cell_height.into())
     });
+    let mag_land = maggie.then(|| {
+        m2soft::maggie::MaggieLandscape::new(
+            &land,
+            mesh.cell_width.into(),
+            mesh.cell_height.into(),
+            fl.as_ref().map_or(&[][..], |f| f.tris()),
+        )
+    });
+    let mag = mag_land
+        .as_ref()
+        .map(|land| m2soft::maggie::MaggieSpans { land });
     if fast {
         println!("fast tables built in {} ms", t_fast.elapsed().as_millis());
     }
@@ -138,7 +154,14 @@ fn run() -> Result<(), String> {
         stats = match &fl {
             Some(fl) => {
                 frame16.clear();
-                m2soft::fast::draw_landscape_fast(&land, fl, &vp, &mut scratch, &mut frame16)
+                m2soft::fast::draw_landscape_fast(
+                    &land,
+                    fl,
+                    &vp,
+                    &mut scratch,
+                    &mut frame16,
+                    mag.as_ref(),
+                )
             }
             None => {
                 frame.clear();
@@ -149,6 +172,9 @@ fn run() -> Result<(), String> {
     let ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(repeat);
     stats.spans = m2soft::fast::SPANS.load(core::sync::atomic::Ordering::Relaxed) / repeat.max(1);
     println!("{stats:?}; {ms:.2} ms a frame");
+    if fast && !frame16.guards_ok() {
+        return Err("the frame's guard words were overwritten".into());
+    }
     let ppm = if fast { frame16.ppm() } else { frame.ppm() };
     std::fs::write(&out, ppm).map_err(|e| format!("{out}: {e}"))
 }

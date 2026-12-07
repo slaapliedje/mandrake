@@ -237,3 +237,26 @@ thousand a frame, 9-17 pixels on average), so per-span set-up (~200-300 cycles, 
 costs about as much as the pixels; moving whole rows or triangles into assembly is what is left.
 V4 frames differ from the PC in ~90 pixels by a step: float rounding in set-up (the 68080 keeps
 extended precision in registers), with or without the assembly.
+
+### Maggie terrain prototype (2026-12-06)
+
+`m2frame --maggie` (`m2soft::maggie`): the CPU culls, sorts and walks edges as in the fast path;
+Maggie fills each span. An optional look, never the original: the landscape texture as 256x256
+DXT1 tiles (240 texels of content, a whole number of cells, inside an 8-texel border because
+bilinear wraps at a texture's edge), Maggie's bilinear filter instead of the two-texel one. Spans
+go straight to the registers ($DFF250: pixDest, u, v, then startLength); one flush span into a
+never-freed heap block at the end of each frame; guard words around the frame checked. On the PC
+a stand-in (DXT1 decode, bilinear) draws the same spans. V4 vs stand-in: mean channel difference
+4, at most 20 (Maggie's own bilinear arithmetic). DXT1 loses some of the texture's fine pattern
+(soft, a few blocky patches in dark grass).
+
+| V4, 640x480 | Set-up, cull | Edge walk | Maggie spans | Frame | Software frame |
+|---|---|---|---|---|---|
+| Wide | 21 ms | 18 ms | 9 ms | 49 ms | 103 ms |
+| Mid | 39 ms | 38 ms | 16 ms | 94 ms | 170 ms |
+| Close-up with horizon | 101 ms | 62 ms | 18 ms | 182 ms | 233 ms |
+
+Open: the CPU side (shared by both paths) is now the frame. The shipping question: Apollo asks
+that released code draw through maggie.library, whose ~26 us a polygon would cost more than this
+whole frame at these triangle counts; the direct path needs their agreement or a library call
+that takes ready spans. Building the tiles takes 8.6 s on the V4 (cache them per map).
