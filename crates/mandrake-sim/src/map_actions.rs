@@ -203,6 +203,10 @@ pub struct MapActions {
     /// changes or an action is added (`forget_identifiers`); a hit is also checked against the
     /// action's identifier. Lookups follow links through it many times a tick.
     id_index: std::cell::RefCell<Vec<u16>>,
+    /// Each action's own index followed by the actions its links reach, in the order `find` and
+    /// `iterate` visit them (`links_from`); empty until first asked for. Cleared with
+    /// `id_index` and whenever a `link` parameter is written (`forget_links`).
+    link_order: std::cell::RefCell<Vec<Vec<u16>>>,
     pub sound_plays: Vec<SoundActionPlay>,
     pub camera_actions: Vec<crate::camera_actions::CameraAction>,
     pub local_group_actions: Vec<LocalGroupAction>,
@@ -508,6 +512,65 @@ impl MapActions {
     /// Call after changing an action's identifier or adding an action.
     pub fn forget_identifiers(&mut self) {
         self.id_index.get_mut().clear();
+        self.link_order.get_mut().clear();
+    }
+
+    /// Call after writing a parameter that is, or was, a link (kind 3, `link`).
+    pub fn forget_links(&mut self) {
+        self.link_order.get_mut().clear();
+    }
+
+    pub(crate) fn is_link(param: &MapActionParameter) -> bool {
+        param.kind == 3 && param.name.0 == *b"link"
+    }
+
+    /// The actions `find` and `iterate` search from `action`, in their order: `action`, then each
+    /// link's target in turn, skipping targets already searched (but not ones only queued), at
+    /// most 64 in all. Copied into `out`; returns how many.
+    fn links_from(&self, action: usize, out: &mut [usize; 64]) -> usize {
+        let cacheable = self.actions.len() < usize::from(u16::MAX);
+        if cacheable {
+            let cache = self.link_order.borrow();
+            if let Some(order) = cache.get(action).filter(|o| !o.is_empty()) {
+                for (o, &a) in out.iter_mut().zip(order) {
+                    *o = usize::from(a);
+                }
+                return order.len();
+            }
+        }
+        out[0] = action;
+        let mut len = 1usize;
+        let mut cur = 0usize;
+        while cur < len {
+            let a = out[cur];
+            for param in &self.actions[a].parameters {
+                if !Self::is_link(param) || param.count <= 0 {
+                    continue;
+                }
+                for &id in &param.values {
+                    let Some(ai) = self.index_of(id) else {
+                        continue;
+                    };
+                    if cur > 0 && out[..cur].contains(&ai) {
+                        continue;
+                    }
+                    if len < 64 {
+                        out[len] = ai;
+                        len += 1;
+                    }
+                }
+            }
+            cur += 1;
+        }
+        if cacheable {
+            let mut cache = self.link_order.borrow_mut();
+            if cache.len() != self.actions.len() {
+                cache.clear();
+                cache.resize(self.actions.len(), Vec::new());
+            }
+            cache[action] = out[..len].iter().map(|&a| a as u16).collect();
+        }
+        len
     }
 
     fn iterate(
@@ -518,25 +581,17 @@ impl MapActions {
         kind: Option<i16>,
     ) -> Vec<ParamRef> {
         let mut out = Vec::new();
-        let mut stack: Vec<usize> = vec![action];
-        let mut cur = 0;
-        while cur < stack.len() {
-            let a = stack[cur];
+        let mut stack = [0usize; 64];
+        let no_links = flags & ITER_NO_LINKS != 0;
+        let len = if no_links {
+            stack[0] = action;
+            1
+        } else {
+            self.links_from(action, &mut stack)
+        };
+        for &a in &stack[..len] {
             for (p, param) in self.actions[a].parameters.iter().enumerate() {
-                if flags & ITER_NO_LINKS == 0 && param.kind == 3 && param.name.0 == *b"link" {
-                    if param.count > 0 {
-                        for &id in &param.values {
-                            let Some(ai) = self.index_of(id) else {
-                                continue;
-                            };
-                            if cur > 0 && stack[..cur].contains(&ai) {
-                                continue;
-                            }
-                            if stack.len() <= 0x3f {
-                                stack.push(ai);
-                            }
-                        }
-                    }
+                if !no_links && Self::is_link(param) {
                     continue;
                 }
                 if kind.is_some_and(|k| k != param.kind) {
@@ -554,7 +609,6 @@ impl MapActions {
                 }
                 out.push((a, p));
             }
-            cur += 1;
         }
         out
     }
@@ -575,27 +629,15 @@ impl MapActions {
         let allow_empty = flags & 2 != 0;
         let not_single = flags & 4 != 0;
         let mut stack = [0usize; 64];
-        stack[0] = action;
-        let mut len = 1usize;
-        let mut cur = 0usize;
-        while cur < len {
-            let a = stack[cur];
+        let len = if no_links {
+            stack[0] = action;
+            1
+        } else {
+            self.links_from(action, &mut stack)
+        };
+        for &a in &stack[..len] {
             for param in &self.actions[a].parameters {
-                if !no_links && param.kind == 3 && param.name.0 == *b"link" {
-                    if param.count > 0 {
-                        for &id in &param.values {
-                            let Some(ai) = self.index_of(id) else {
-                                continue;
-                            };
-                            if cur > 0 && stack[..cur].contains(&ai) {
-                                continue;
-                            }
-                            if len < 64 {
-                                stack[len] = ai;
-                                len += 1;
-                            }
-                        }
-                    }
+                if !no_links && Self::is_link(param) {
                     continue;
                 }
                 if kind.is_some_and(|k| k != param.kind) {
@@ -614,7 +656,6 @@ impl MapActions {
                     return Some(param);
                 }
             }
-            cur += 1;
         }
         None
     }

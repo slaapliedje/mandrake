@@ -9,9 +9,13 @@ impl MapActions {
             name: FourCC::new(*name),
             values,
         };
+        let link = Self::is_link(&p);
         let params = &mut self.actions[i].parameters;
         params.retain(|q| !(q.name.0 == *name && q.kind == kind));
         params.push(p);
+        if link {
+            self.forget_links();
+        }
     }
 
     pub(crate) fn find_ref(

@@ -266,6 +266,9 @@ impl MapActions {
             name: FourCC::new(name.to_be_bytes()),
             values: Vec::new(),
         });
+        if Self::is_link(self.actions[action].parameters.last().expect("pushed")) {
+            self.forget_links();
+        }
         true
     }
 
@@ -285,6 +288,9 @@ impl MapActions {
         let p = self.actions[action].parameters.last_mut().expect("checked");
         p.count += 1;
         p.values.extend_from_slice(element);
+        if Self::is_link(p) {
+            self.forget_links();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
