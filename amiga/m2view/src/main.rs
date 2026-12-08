@@ -489,6 +489,8 @@ fn run(o: Opts) -> Result<(), String> {
     }
     let mut back = 0;
     let (mut land_pixels, mut land_tris) = (0u64, 0u64);
+    // CPU cycles (68k only): tiles, sort, triangles, and the frame clear.
+    let mut land_cycles = [0u64; 4];
     let mut scratch = Scratch::default();
     let mut follow = Follow { team, target: None };
     let mut cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
@@ -583,9 +585,14 @@ fn run(o: Opts) -> Result<(), String> {
         ftrace("ticks stepped; drawing the landscape");
         let td = Instant::now();
         let frame = &mut bufs[back];
+        let cc = m2soft::cycle_count();
         frame.clear();
+        land_cycles[3] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
         let vp = cam.view_proj_matrix(aspect);
         let ls = draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
+        for (t, c) in land_cycles.iter_mut().zip(ls.cycles) {
+            *t += u64::from(c);
+        }
         land_pixels += ls.pixels;
         land_tris += u64::from(ls.triangles_drawn);
         draw_time += td.elapsed();
@@ -781,6 +788,16 @@ fn run(o: Opts) -> Result<(), String> {
         land_pixels as f64 / f64::from(frames.max(1)) / f64::from(w * view_h),
         land_tris as f64 / f64::from(frames.max(1))
     );
+    if land_cycles[0] > 0 {
+        let ms = |c: u64| c as f64 / 99_200.0 / f64::from(frames.max(1));
+        println!(
+            "landscape phases per frame: clear {:.2} ms, tiles {:.2}, sort {:.2}, triangles {:.2}",
+            ms(land_cycles[3]),
+            ms(land_cycles[0]),
+            ms(land_cycles[1]),
+            ms(land_cycles[2])
+        );
+    }
     let ticks = f64::from(game.sim.current_tick.max(1) as u32);
     let per_tick = |d: Duration| d.as_secs_f64() * 1000.0 / ticks;
     println!(

@@ -145,6 +145,24 @@ pub struct Stats {
     /// Fast path: spans (row pieces) filled.
     pub spans: u32,
     pub pixels: u64,
+    /// Fast path on the 68k: CPU cycles spent culling and transforming the tiles, sorting, and
+    /// setting up and drawing the triangles (0 elsewhere).
+    pub cycles: [u32; 3],
+}
+
+/// The 68080's cycle counter (CCC, about 99 MHz); 0 elsewhere.
+#[inline]
+pub fn cycle_count() -> u32 {
+    #[cfg(target_arch = "m68k")]
+    {
+        let c: u32;
+        // SAFETY: movec from CCC ($809) is readable in user mode on the 68080 and has no
+        // side effects.
+        unsafe { core::arch::asm!(".short 0x4e7a,0x0809", out("d0") c, options(nomem, nostack)) };
+        c
+    }
+    #[cfg(not(target_arch = "m68k"))]
+    0
 }
 
 pub fn draw_landscape(

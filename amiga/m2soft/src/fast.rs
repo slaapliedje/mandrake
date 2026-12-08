@@ -227,6 +227,143 @@ struct Vtx {
     key: u32,
 }
 
+/// Appends each triangle in `range` that is not wholly outside one frustum plane to `tri`, with
+/// its sort key in `key`: farthest first by the nearest corner, the largest key of the three.
+#[cfg(not(target_arch = "m68k"))]
+fn classify(
+    tris: &[[u32; 3]],
+    range: Range<u32>,
+    vtx: &[Vtx],
+    key: &mut Vec<u32>,
+    tri: &mut Vec<u32>,
+) {
+    for ti in range {
+        let t = tris[ti as usize];
+        let mut code_and = !0u32;
+        let mut k = 0u32;
+        for &v in &t {
+            let vx = &vtx[v as usize];
+            code_and &= vx.code;
+            k = k.max(vx.key);
+        }
+        if code_and & OUT_PLANES != 0 {
+            continue;
+        }
+        key.push(k);
+        tri.push(ti);
+    }
+}
+
+// The Rust loop compiled to about 140 cycles a triangle on the 68k.
+#[cfg(target_arch = "m68k")]
+fn classify(
+    tris: &[[u32; 3]],
+    range: Range<u32>,
+    vtx: &[Vtx],
+    key: &mut Vec<u32>,
+    tri: &mut Vec<u32>,
+) {
+    let n = range.len();
+    if n == 0 {
+        return;
+    }
+    assert!(range.end as usize <= tris.len());
+    // FastLandscape::new checked every corner index against the grid's points, and the
+    // caller sizes `vtx` to them.
+    debug_assert!(
+        tris[range.start as usize..range.end as usize]
+            .iter()
+            .flatten()
+            .all(|&v| (v as usize) < vtx.len())
+    );
+    key.reserve(n);
+    tri.reserve(n);
+    let (k0, t0) = (key.len(), tri.len());
+    assert_eq!(k0, t0);
+    // SAFETY: the indices are in range (above); both vectors have room for n more, and the kernel
+    // writes exactly the count it returns into each.
+    unsafe {
+        let got = m2soft_classify(
+            tris.as_ptr(),
+            range.start,
+            n as u32,
+            vtx.as_ptr(),
+            key.as_mut_ptr().add(k0),
+            tri.as_mut_ptr().add(t0),
+        ) as usize;
+        key.set_len(k0 + got);
+        tri.set_len(t0 + got);
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_classify(
+        tris: *const [u32; 3],
+        first: u32,
+        n: u32,
+        vtx: *const Vtx,
+        key: *mut u32,
+        tri: *mut u32,
+    ) -> u32;
+}
+
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2soft_classify",
+    "m2soft_classify:",
+    "    movem.l %d2-%d7/%a2-%a4,-(%sp)",
+    "    move.l 40(%sp),%a0",
+    "    move.l 44(%sp),%d6",
+    "    move.l 48(%sp),%d7",
+    "    move.l 52(%sp),%a1",
+    "    move.l 56(%sp),%a2",
+    "    move.l 60(%sp),%a3",
+    "    moveq #0,%d5",
+    "    move.l %d6,%d0",
+    "    mulu.l #12,%d0",
+    "    add.l %d0,%a0",
+    "1:",
+    "    move.l (%a0)+,%d0",
+    "    lsl.l #5,%d0",
+    "    lea (%a1,%d0.l),%a4",
+    "    move.l 24(%a4),%d1",
+    "    move.l 28(%a4),%d2",
+    "    move.l (%a0)+,%d0",
+    "    lsl.l #5,%d0",
+    "    lea (%a1,%d0.l),%a4",
+    "    and.l 24(%a4),%d1",
+    "    move.l 28(%a4),%d3",
+    "    cmp.l %d3,%d2",
+    "    bcc.s 2f",
+    "    move.l %d3,%d2",
+    "2:",
+    "    move.l (%a0)+,%d0",
+    "    lsl.l #5,%d0",
+    "    lea (%a1,%d0.l),%a4",
+    "    and.l 24(%a4),%d1",
+    "    move.l 28(%a4),%d3",
+    "    cmp.l %d3,%d2",
+    "    bcc.s 3f",
+    "    move.l %d3,%d2",
+    "3:",
+    "    andi.l #{planes},%d1",
+    "    bne.s 4f",
+    "    move.l %d2,(%a2)+",
+    "    move.l %d6,(%a3)+",
+    "    addq.l #1,%d5",
+    "4:",
+    "    addq.l #1,%d6",
+    "    subq.l #1,%d7",
+    "    bne.s 1b",
+    "    move.l %d5,%d0",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a4",
+    "    rts",
+    planes = const OUT_PLANES,
+);
+
 /// Transform the grid vertices in `list` (each listed once): clip position, clip codes, screen
 /// position and depth key into `vtx`. `k` is the guard band in NDC (x, y), half the frame's width
 /// and height, and the smallest w counted as in front.
@@ -809,12 +946,16 @@ pub fn draw_landscape_fast(
     if scratch.vtx.len() != n {
         scratch.vtx = vec![Vtx::default(); n];
     }
+    // The triangles' corner indices were checked against `fast`'s grid (FastLandscape::new);
+    // `classify` and the draw kernels index `vtx` with them.
+    assert_eq!(fast.uv.len(), n, "landscape and fast landscape differ");
     scratch.todo_key.clear();
     scratch.todo_tri.clear();
     let mut stats = Stats {
         triangles_in: fast.tris.len() as u32,
         ..Stats::default()
     };
+    let c0 = crate::cycle_count();
     let (hw, hh) = (0.5 * frame.width as f32, 0.5 * frame.height as f32);
     // The guard band in NDC units (|x / w| <= g), kept inside GUARD pixels.
     let (gx, gy) = ((GUARD - 64.0) / hw - 1.0, (GUARD - 64.0) / hh - 1.0);
@@ -841,23 +982,15 @@ pub fn draw_landscape_fast(
             let k = [gx, gy, hw, hh, 1e-6];
             transform_vertices(verts, &fast.pos, m, &k, &mut scratch.vtx);
         }
-        for ti in tris {
-            let t = fast.tris[ti as usize];
-            let mut code_and = !0u32;
-            let mut key = u32::MAX;
-            for &v in &t {
-                let vx = &scratch.vtx[v as usize];
-                code_and &= vx.code;
-                // Farthest first by the nearest corner: the largest key of the three.
-                key = key.min(!vx.key);
-            }
-            if code_and & OUT_PLANES != 0 {
-                continue;
-            }
-            scratch.todo_key.push(!key);
-            scratch.todo_tri.push(ti);
-        }
+        classify(
+            &fast.tris,
+            tris,
+            &scratch.vtx,
+            &mut scratch.todo_key,
+            &mut scratch.todo_tri,
+        );
     }
+    let c1 = crate::cycle_count();
     // Farthest first (the original's painter's order).
     // A radix sort: the GCC backend makes every swap in core's sorts a memmove call on the 68k.
     radix_sort_pairs(
@@ -869,6 +1002,7 @@ pub fn draw_landscape_fast(
     );
 
     stats.triangles_sorted = scratch.todo_tri.len() as u32;
+    let c2 = crate::cycle_count();
     let skip = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed);
     let todo = core::mem::take(&mut scratch.todo_tri);
     // The set-up kernel's frame and output, filled per triangle.
@@ -1027,6 +1161,12 @@ pub fn draw_landscape_fast(
     if let Some(m) = mag {
         m.finish();
     }
+    let c3 = crate::cycle_count();
+    stats.cycles = [
+        c1.wrapping_sub(c0),
+        c2.wrapping_sub(c1),
+        c3.wrapping_sub(c2),
+    ];
     stats
 }
 
@@ -2747,6 +2887,148 @@ fn far_first_key(w: f32) -> u64 {
 /// hundred keys cost about 1000 counters, not the 5000 of three 11-bit passes. All u32: the same
 /// sort over u64 (key << 32 | value) ran correctly on the PC but was miscompiled for the 68k when
 /// its digit function was inlined (counts past the end).
+/// Each key's four bytes counted into `counts` (four tables of 257, one in from the start).
+#[cfg(not(target_arch = "m68k"))]
+fn radix_histogram(keys: &[u32], counts: &mut [u32]) {
+    for &k in keys {
+        counts[(k & 0xff) as usize + 1] += 1;
+        counts[((k >> 8) & 0xff) as usize + 258] += 1;
+        counts[((k >> 16) & 0xff) as usize + 515] += 1;
+        counts[(k >> 24) as usize + 772] += 1;
+    }
+}
+
+/// One pass: each pair to `tk`/`tv` at the place `count` gives for its byte at `shift`.
+#[cfg(not(target_arch = "m68k"))]
+fn radix_scatter(
+    keys: &[u32],
+    vals: &[u32],
+    tk: &mut [u32],
+    tv: &mut [u32],
+    count: &mut [u32],
+    shift: u32,
+) {
+    for (&k, &v) in keys.iter().zip(vals.iter()) {
+        let b = ((k >> shift) & 0xff) as usize;
+        let at = count[b] as usize;
+        tk[at] = k;
+        tv[at] = v;
+        count[b] += 1;
+    }
+}
+
+// Both loops compiled with bounds checks and spills on the 68k.
+#[cfg(target_arch = "m68k")]
+fn radix_histogram(keys: &[u32], counts: &mut [u32]) {
+    assert!(counts.len() >= 4 * 257);
+    if !keys.is_empty() {
+        // SAFETY: every index the kernel writes is below 4 * 257.
+        unsafe { m2soft_radix_hist(keys.as_ptr(), keys.len() as u32, counts.as_mut_ptr()) };
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+fn radix_scatter(
+    keys: &[u32],
+    vals: &[u32],
+    tk: &mut [u32],
+    tv: &mut [u32],
+    count: &mut [u32],
+    shift: u32,
+) {
+    let n = keys.len();
+    assert!(vals.len() == n && tk.len() == n && tv.len() == n && count.len() >= 256);
+    assert!(shift <= 24);
+    if n > 0 {
+        // SAFETY: `count` holds the prefix sums of this byte's histogram of `keys`, so every
+        // place written is below n.
+        unsafe {
+            m2soft_radix_scatter(
+                keys.as_ptr(),
+                vals.as_ptr(),
+                n as u32,
+                tk.as_mut_ptr(),
+                tv.as_mut_ptr(),
+                count.as_mut_ptr(),
+                shift,
+            )
+        };
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_radix_hist(keys: *const u32, n: u32, counts: *mut u32);
+    fn m2soft_radix_scatter(
+        keys: *const u32,
+        vals: *const u32,
+        n: u32,
+        tk: *mut u32,
+        tv: *mut u32,
+        count: *mut u32,
+        shift: u32,
+    );
+}
+
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2soft_radix_hist",
+    "m2soft_radix_hist:",
+    "    movem.l %d2/%d5,-(%sp)",
+    "    move.l 12(%sp),%a0",
+    "    move.l 16(%sp),%d2",
+    "    move.l 20(%sp),%a1",
+    "    move.l #255,%d5",
+    "1:",
+    "    move.l (%a0)+,%d0",
+    "    move.l %d0,%d1",
+    "    and.l %d5,%d1",
+    "    addq.l #1,4(%a1,%d1.l*4)",
+    "    move.l %d0,%d1",
+    "    lsr.l #8,%d1",
+    "    and.l %d5,%d1",
+    "    addq.l #1,1032(%a1,%d1.l*4)",
+    "    move.l %d0,%d1",
+    "    swap %d1",
+    "    and.l %d5,%d1",
+    "    addq.l #1,2060(%a1,%d1.l*4)",
+    "    rol.l #8,%d0",
+    "    and.l %d5,%d0",
+    "    addq.l #1,3088(%a1,%d0.l*4)",
+    "    subq.l #1,%d2",
+    "    bne.s 1b",
+    "    movem.l (%sp)+,%d2/%d5",
+    "    rts",
+    ".globl m2soft_radix_scatter",
+    "m2soft_radix_scatter:",
+    "    movem.l %d2-%d7/%a2-%a5,-(%sp)",
+    "    move.l 44(%sp),%a0",
+    "    move.l 48(%sp),%a1",
+    "    move.l 52(%sp),%d6",
+    "    move.l 56(%sp),%a2",
+    "    move.l 60(%sp),%a3",
+    "    move.l 64(%sp),%a4",
+    "    move.l 68(%sp),%d7",
+    "    move.l #255,%d5",
+    "1:",
+    "    move.l (%a0)+,%d0",
+    "    move.l (%a1)+,%d1",
+    "    move.l %d0,%d2",
+    "    lsr.l %d7,%d2",
+    "    and.l %d5,%d2",
+    "    lea (%a4,%d2.l*4),%a5",
+    "    move.l (%a5),%d3",
+    "    addq.l #1,(%a5)",
+    "    move.l %d0,(%a2,%d3.l*4)",
+    "    move.l %d1,(%a3,%d3.l*4)",
+    "    subq.l #1,%d6",
+    "    bne.s 1b",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a5",
+    "    rts",
+);
+
 fn radix_sort_pairs(
     keys: &mut Vec<u32>,
     vals: &mut Vec<u32>,
@@ -2765,12 +3047,7 @@ fn radix_sort_pairs(
     tv.resize(n, 0);
     counts.clear();
     counts.resize(4 * 257, 0);
-    for &k in keys.iter() {
-        counts[(k & 0xff) as usize + 1] += 1;
-        counts[((k >> 8) & 0xff) as usize + 258] += 1;
-        counts[((k >> 16) & 0xff) as usize + 515] += 1;
-        counts[(k >> 24) as usize + 772] += 1;
-    }
+    radix_histogram(keys, counts);
     for pass in 0..4u32 {
         let base = pass as usize * 257;
         let shift = pass * 8;
@@ -2782,13 +3059,7 @@ fn radix_sort_pairs(
         for i in 1..257 {
             count[i] += count[i - 1];
         }
-        for (&k, &v) in keys.iter().zip(vals.iter()) {
-            let b = ((k >> shift) & 0xff) as usize;
-            let at = count[b] as usize;
-            tk[at] = k;
-            tv[at] = v;
-            count[b] += 1;
-        }
+        radix_scatter(keys, vals, tk, tv, count, shift);
         core::mem::swap(keys, tk);
         core::mem::swap(vals, tv);
     }
