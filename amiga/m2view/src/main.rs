@@ -481,6 +481,7 @@ fn run(o: Opts) -> Result<(), String> {
         b.set_view(view_top, view_h);
     }
     let mut back = 0;
+    let (mut land_pixels, mut land_tris) = (0u64, 0u64);
     let mut scratch = Scratch::default();
     let mut follow = Follow { team, target: None };
     let mut cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
@@ -573,7 +574,9 @@ fn run(o: Opts) -> Result<(), String> {
         let frame = &mut bufs[back];
         frame.clear();
         let vp = cam.view_proj_matrix(aspect);
-        draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
+        let ls = draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
+        land_pixels += ls.pixels;
+        land_tris += u64::from(ls.triangles_drawn);
         draw_time += td.elapsed();
         ftrace("landscape drawn");
         let tsp = Instant::now();
@@ -704,6 +707,12 @@ fn run(o: Opts) -> Result<(), String> {
         per(map_time),
         per(show_time),
         game.sim.current_tick
+    );
+    println!(
+        "landscape per frame: {:.0} pixels ({:.2} times the view), {:.0} triangles",
+        land_pixels as f64 / f64::from(frames.max(1)),
+        land_pixels as f64 / f64::from(frames.max(1)) / f64::from(w * view_h),
+        land_tris as f64 / f64::from(frames.max(1))
     );
     let ticks = f64::from(game.sim.current_tick.max(1) as u32);
     let per_tick = |d: Duration| d.as_secs_f64() * 1000.0 / ticks;
