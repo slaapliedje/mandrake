@@ -682,5 +682,15 @@ converted to RGB565 when its revision changes and copied into every frame (`--hu
 world is drawn only between the bars, as the client's view region (`Frame16::set_view`; the
 screen, screenshots and the bar copy use the whole frame). On the V4, cr01 `--lod 18`: 31.5 fps
 with the status bar, against 30.9 without bars and full-height drawing; the bars cost 0.45 ms a
-frame. Still to draw: the console lines and chat, the score table, the overhead map, the unit
-selection's status and portraits (no selection in a film).
+frame.
+
+Then the see-through parts, blended by the CPU in RGB565 with a 5-bit alpha (`overlay.rs`,
+`map.rs`): the score table and the console lines (narrator subtitles from the sim's sound plays;
+`--scores on` holds the table up), and the overhead map, moved whole into `mandrake-hud`
+(`minimap`; the client keeps `MinimapImages`). The map reuses the tick's visibility view for its
+frames and makes its blips once a tick. Fixed on the way: the screen took the view's height, so
+SAGA's 640x400 mode (70 Hz, which some monitors cannot hold) instead of 640x480. V4, cr01
+`--lod 18`, 60 s: 29.4 fps with console and scores (interface 1.7 ms); 25.8 fps with the map too
+(interface 5.4 ms, the map 3.7 ms, plus its visibility each tick). Still to do: make the map
+cheaper; the unit selection's status and portraits (no selection in a film); narrator subtitles
+filtered by visibility as the client does.

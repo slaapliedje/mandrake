@@ -8,13 +8,15 @@
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
 //!   --team     the team whose units the camera follows (default 0, the film's player's)
-//!   --hud      the interface: the bars, the console lines and the score table (default on)
+//!   --hud      the interface: the bars, the console lines, the score table and the overhead
+//!              map (default on)
 //!   --scores   show the score table all the time, as holding its key (default off: only when
 //!              the game shows it itself)
 //!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
 //!              made if missing)
 
 mod bars;
+mod map;
 mod overlay;
 
 use std::path::Path;
@@ -422,6 +424,42 @@ fn run(o: Opts) -> Result<(), String> {
         .map(mandrake_session::films::player_names)
         .unwrap_or_default();
     let mut overlays = overlay::Overlays::default();
+    let mut map = if o.hud {
+        let t = Instant::now();
+        let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
+        let mesh_flags = game
+            .mesh_data
+            .get(0x4c..0x50)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let mm = mandrake_sprites::drawn_world::minimap_start(&game.sim).and_then(|start| {
+            mandrake_hud::minimap::Minimap::load_with_options(
+                Path::new(&o.data),
+                &plugins,
+                None,
+                None,
+                &game.mesh,
+                mesh_flags,
+                &start,
+                (w as i32, h as i32),
+            )
+        });
+        println!(
+            "overhead map {} ms{}",
+            t.elapsed().as_millis(),
+            if mm.is_some() { "" } else { ": not loaded" }
+        );
+        mm.map(|mut mm| {
+            if mesh_flags & mandrake_hud::hud::MESH_FLAG_MAP_HIDDEN_AT_START == 0 {
+                mm.set_visible(true, 1);
+            }
+            map::Map::new(mm)
+        })
+    } else {
+        None
+    };
+    let world_frame =
+        mandrake_view::model_surfaces::WorldFrame::new(game.mesh.cell_width, game.mesh.cell_height);
+    let mut map_time = Duration::ZERO;
     println!(
         "sprites {} ms (decoding {t_decode} ms): {}",
         t2.elapsed().as_millis(),
@@ -500,6 +538,9 @@ fn run(o: Opts) -> Result<(), String> {
                 break;
             }
             let mut t = Instant::now();
+            if let Some(m) = map.as_mut() {
+                m.before_tick(&game.sim);
+            }
             m2replay::step(&mut game.sim);
             lap(&mut t, &mut tick_parts[0]);
             animator.observe(&game.sim);
@@ -607,6 +648,20 @@ fn run(o: Opts) -> Result<(), String> {
             hud.update_scores(&game.sim, &names, o.scores);
             overlays.update(hud);
             overlays.draw(hud, frame);
+            if let Some(m) = map.as_mut() {
+                let tm = Instant::now();
+                let vf = hud.view_frame();
+                m.update(&game.sim, (vf.right - vf.left, vf.bottom - vf.top));
+                let eye = world_frame.to_engine(cam.eye_position());
+                let target = world_frame.to_engine(cam.target);
+                m.draw(
+                    frame,
+                    vf,
+                    (eye[0] as i32, eye[1] as i32),
+                    (target[0] as i32, target[1] as i32),
+                );
+                map_time += tm.elapsed();
+            }
             b.update();
             b.draw(frame);
         }
@@ -638,7 +693,7 @@ fn run(o: Opts) -> Result<(), String> {
     let per = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(frames.max(1));
     println!(
         "{frames} frames in {secs:.1} s: {:.1} fps; per frame sim {:.1} ms, draw {:.1} ms, \
-         sprites {:.1} ms ({:.0} drawn of {:.0}), bars {:.2} ms, show {:.1} ms; {} ticks, {late_ticks} times behind",
+         sprites {:.1} ms ({:.0} drawn of {:.0}), interface {:.2} ms (map {:.2}), show {:.1} ms; {} ticks, {late_ticks} times behind",
         f64::from(frames) / secs,
         per(sim_time),
         per(draw_time),
@@ -646,6 +701,7 @@ fn run(o: Opts) -> Result<(), String> {
         sprite_count as f64 / f64::from(frames.max(1)),
         billboard_count as f64 / f64::from(frames.max(1)),
         per(bar_time),
+        per(map_time),
         per(show_time),
         game.sim.current_tick
     );

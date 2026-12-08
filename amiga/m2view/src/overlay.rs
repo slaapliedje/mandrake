@@ -10,13 +10,13 @@ use mandrake_tag::Rect;
 
 /// 0..=32 from the engine's 16-bit transparency (0 opaque), as the client's
 /// `transparency_alpha`.
-fn alpha5(transparency: u16) -> u32 {
+pub(crate) fn alpha5(transparency: u16) -> u32 {
     ((0xffff - u32::from(transparency)) >> 8) * 32 / 255
 }
 
 /// `d` moved towards `s` by `a`/32 (0..=32), all three channels at once.
 #[inline]
-fn blend(d: u16, s: u16, a: u32) -> u16 {
+pub(crate) fn blend(d: u16, s: u16, a: u32) -> u16 {
     const M: u32 = 0x07E0_F81F;
     let d = (u32::from(d) | u32::from(d) << 16) & M;
     let s = (u32::from(s) | u32::from(s) << 16) & M;
@@ -81,7 +81,7 @@ impl Text {
 }
 
 /// A band filled with one colour at a 5-bit alpha.
-fn fill(dst: &mut [u16], (fw, fh): (i32, i32), r: Rect, colour: u16, a: u32) {
+pub(crate) fn fill(dst: &mut [u16], (fw, fh): (i32, i32), r: Rect, colour: u16, a: u32) {
     if a == 0 {
         return;
     }
