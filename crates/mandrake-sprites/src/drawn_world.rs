@@ -486,7 +486,7 @@ pub fn underwater_game(sim: &Simulation) -> media::UnderwaterGame {
 
 fn live_unit_views(sim: &Simulation) -> Vec<ViewUnit> {
     let mut units: Vec<&UnitEntity> = sim.units.values().filter(|u| u.is_alive()).collect();
-    units.sort_by_key(|u| u.id);
+    crate::idmap::sort_by_id(&mut units, |u| u.id);
     let mut by_id: crate::fasthash::FastMap<u16, usize> =
         crate::fasthash::FastMap::with_capacity_and_hasher(
             sim.engine.monsters.len(),

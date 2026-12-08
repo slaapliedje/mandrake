@@ -657,7 +657,11 @@ fn run(o: Opts) -> Result<(), String> {
             if let Some(m) = map.as_mut() {
                 let tm = Instant::now();
                 let vf = hud.view_frame();
-                m.update(&game.sim, (vf.right - vf.left, vf.bottom - vf.top));
+                m.update(
+                    &game.sim,
+                    &world.blips,
+                    (vf.right - vf.left, vf.bottom - vf.top),
+                );
                 let eye = world_frame.to_engine(cam.eye_position());
                 let target = world_frame.to_engine(cam.target);
                 m.draw(

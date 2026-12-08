@@ -860,7 +860,7 @@ impl UnitAnimator {
         let mut seen = Vec::new();
         let running = self.engine.as_ref().is_some_and(EngineIdleModel::running);
         let mut units_vec: Vec<(u32, FourCC, UnitState)> = units.collect();
-        units_vec.sort_by_key(|&(id, ..)| id);
+        crate::idmap::sort_by_id(&mut units_vec, |&(id, ..)| id);
         for (id, archetype, state) in units_vec {
             seen.push(id);
             let Some(visual) = visuals.get(&archetype) else {

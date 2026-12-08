@@ -249,10 +249,57 @@ impl<V> std::ops::Index<&u32> for IdMap<V> {
     }
 }
 
+/// Sorts `v` by a unit id, stably: the same order as `sort_by_key(id)`. Two 8-bit radix passes
+/// when every id is below 65536 (unit ids are 16-bit), else `sort_by_key`. On the 68k the GCC
+/// backend turns each swap in core's sorts into a memmove call.
+pub fn sort_by_id<T: Copy>(v: &mut Vec<T>, id: impl Fn(&T) -> u32) {
+    if v.len() < 2 {
+        return;
+    }
+    if v.iter().any(|t| id(t) >= DENSE) {
+        v.sort_by_key(|t| id(t));
+        return;
+    }
+    let mut tmp = v.clone();
+    for shift in [0u32, 8] {
+        let mut count = [0u32; 257];
+        for t in v.iter() {
+            count[((id(t) >> shift) & 0xff) as usize + 1] += 1;
+        }
+        for i in 0..256 {
+            count[i + 1] += count[i];
+        }
+        for t in v.iter() {
+            let b = ((id(t) >> shift) & 0xff) as usize;
+            tmp[count[b] as usize] = *t;
+            count[b] += 1;
+        }
+        core::mem::swap(v, &mut tmp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn sort_by_id_matches_a_stable_sort() {
+        let mut x = 99u32;
+        let mut v: Vec<(u32, u32)> = (0..300)
+            .map(|n| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                ((x >> 8) % 700, n)
+            })
+            .collect();
+        let mut want = v.clone();
+        want.sort_by_key(|t| t.0);
+        sort_by_id(&mut v, |t| t.0);
+        assert_eq!(v, want);
+        let mut big = vec![(70_000u32, 0u32), (5, 1), (70_000, 2), (5, 3)];
+        sort_by_id(&mut big, |t| t.0);
+        assert_eq!(big, vec![(5, 1), (5, 3), (70_000, 0), (70_000, 2)]);
+    }
 
     #[test]
     fn unsorted_inserts_then_sort_match_ordered_inserts() {

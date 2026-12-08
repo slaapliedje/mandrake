@@ -77,11 +77,18 @@ impl Map {
     /// Each frame: the fade, the bitmap (every 15 ticks) and the blips (once a tick). The map
     /// reads only the tick, the blip rules and the blips, so the tick's view is reused and the
     /// blips are made only when the tick has moved.
-    pub fn update(&mut self, sim: &m2replay::Simulation, size: (i32, i32)) {
+    /// `blips` are the frame's drawn world's (`blip_monsters` of the same tick), copied only when
+    /// the tick has moved.
+    pub fn update(
+        &mut self,
+        sim: &m2replay::Simulation,
+        blips: &[mandrake_sprites::visibility::BlipMonster],
+        size: (i32, i32),
+    ) {
         let tick = sim.current_tick;
         let blips = if self.blip_tick != Some(tick) {
             self.blip_tick = Some(tick);
-            mandrake_sprites::drawn_world::blip_monsters(&sim.engine)
+            blips.to_vec()
         } else {
             Vec::new()
         };
