@@ -11,7 +11,7 @@ use crate::overlay::fill;
 
 pub struct Map {
     pub mm: Minimap,
-    /// The map view of the last tick (`before_tick`), reused for the frames until the next.
+    /// The map view of the last tick (`after_tick`), reused for the frames until the next.
     tick_view: Option<MinimapView>,
     blip_tick: Option<u32>,
     key: Option<(u64, bool, i32, i32)>,
@@ -51,11 +51,27 @@ impl Map {
         }
     }
 
-    /// Before each tick, as the client: the visibility the map reveals from.
-    pub fn before_tick(&mut self, sim: &m2replay::Simulation) {
-        self.tick_view = mandrake_sprites::drawn_world::minimap_view(sim);
-        self.mm
-            .before_tick(sim.current_tick, self.tick_view.as_ref());
+    /// After each tick: the team visibility the map reveals from. The client updates the map's
+    /// own `Visibility` before each tick (`Minimap::before_tick`); the unit animator keeps an
+    /// identical one up from the same monsters at the same time (checked tick by tick on cr01),
+    /// so the map takes the parts it reads from there instead of computing them again. The map
+    /// view then needs only the blip rules.
+    pub fn after_tick(
+        &mut self,
+        sim: &m2replay::Simulation,
+        seen: &mandrake_sprites::visibility::Visibility,
+    ) {
+        let vis = &mut self.mm.vis;
+        vis.visible.clone_from(&seen.visible);
+        vis.explored.clone_from(&seen.explored);
+        vis.center = seen.center;
+        let world = &sim.engine;
+        self.tick_view = Some(MinimapView {
+            visibility: Vec::new(),
+            rules: mandrake_sprites::drawn_world::game_blip_rules(world),
+            local_team: mandrake_sprites::visibility::local_team(world),
+            game_options: world.game_options,
+        });
     }
 
     /// Each frame: the fade, the bitmap (every 15 ticks) and the blips (once a tick). The map

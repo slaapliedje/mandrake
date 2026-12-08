@@ -539,12 +539,15 @@ fn run(o: Opts) -> Result<(), String> {
                 break;
             }
             let mut t = Instant::now();
-            if let Some(m) = map.as_mut() {
-                m.before_tick(&game.sim);
-            }
             m2replay::step(&mut game.sim);
             lap(&mut t, &mut tick_parts[0]);
             animator.observe(&game.sim);
+            if let (Some(m), Some(seen)) = (
+                map.as_mut(),
+                animator.engine_idle().and_then(|e| e.visibility_buffers()),
+            ) {
+                m.after_tick(&game.sim, seen);
+            }
             lap(&mut t, &mut tick_parts[1]);
             animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
             lap(&mut t, &mut tick_parts[2]);

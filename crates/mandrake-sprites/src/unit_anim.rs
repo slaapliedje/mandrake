@@ -297,6 +297,12 @@ impl EngineIdleModel {
         )
     }
 
+    /// The team visibility the model keeps up each tick (the minimap's `Visibility`, from the
+    /// same monsters at the same time), for a caller that would otherwise make its own.
+    pub fn visibility_buffers(&self) -> Option<&visibility::Visibility> {
+        self.visibility.as_deref().map(|v| &v.buffers)
+    }
+
     pub fn cell_bits(&self, x: i32, y: i32) -> u32 {
         visibility::visible_cell_bits(&self.visible, self.mesh_cells, x >> 9, y >> 9) & 3
     }
@@ -565,6 +571,10 @@ impl UnitAnimator {
     #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn engine_idle(&self) -> Option<&EngineIdleModel> {
+        self.engine.as_ref()
     }
 
     pub fn with_engine_idle(engine: Option<EngineIdleModel>) -> Self {
