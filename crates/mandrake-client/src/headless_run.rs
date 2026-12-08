@@ -547,7 +547,7 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
                 || (args.caps_lock
                     && run_controls.options.caps_lock == controls::CapsLock::PlayerStats);
             hud.update_scores(&sim, &film_names, keyed);
-            hud.set_key_bindings(args.key_bindings.then_some(&run_controls));
+            crate::key_bindings::set_myth2_rows(hud, args.key_bindings.then_some(&run_controls));
             for row in hud.key_rows().unwrap_or_default() {
                 info!(
                     "Key binding: {:?} {:?}",

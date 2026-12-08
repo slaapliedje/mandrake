@@ -758,7 +758,10 @@ pub(crate) fn run_myth2_video_capture(
                     || (args.caps_lock
                         && run_controls.options.caps_lock == controls::CapsLock::PlayerStats);
                 hud.update_scores(&sim, &film_names, keyed);
-                hud.set_key_bindings(args.key_bindings.then_some(&run_controls));
+                crate::key_bindings::set_myth2_rows(
+                    hud,
+                    args.key_bindings.then_some(&run_controls),
+                );
                 let ids = args.select_ids.clone().unwrap_or_else(|| {
                     let mut ids: Vec<u32> = sim
                         .units

@@ -316,7 +316,7 @@ impl ClientApp {
                 crate::controls::ControlAction::ShowKeyBindings,
                 &self.held_keys,
             );
-            hud.set_key_bindings(keys.then_some(&self.controls));
+            crate::key_bindings::set_myth2_rows(hud, keys.then_some(&self.controls));
             gpu.hud_images
                 .update(&gpu.overlay, &gpu.rig.device, &gpu.rig.queue, hud);
             let now_ms = self.machine_clock.elapsed().as_millis() as i32;

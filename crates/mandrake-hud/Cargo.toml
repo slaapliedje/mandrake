@@ -16,3 +16,4 @@ mandrake-view.workspace = true
 mandrake-sprites.workspace = true
 mandrake-session.workspace = true
 tracing.workspace = true
+anyhow.workspace = true
