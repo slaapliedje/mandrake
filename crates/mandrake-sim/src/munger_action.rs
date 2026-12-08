@@ -98,6 +98,7 @@ impl MapActions {
                             ));
                         }
                         self.actions[target].identifier = 0;
+                        self.forget_identifiers();
                     }
                     ASUC if open => self.succeed(target, ctx)?,
                     AREB if gameplay > game_options::GAMEPLAY_1_7_2 => self.reboot(target, ctx)?,

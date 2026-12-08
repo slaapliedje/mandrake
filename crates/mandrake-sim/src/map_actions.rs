@@ -198,6 +198,11 @@ pub struct MapActions {
     pub skipped: Vec<(i32, usize, String)>,
     pub bridged: std::collections::HashMap<usize, Vec<u32>>,
     pub after_trigger: Option<AfterTrigger>,
+    /// `index_of`'s answers by identifier (index + 1, 0 for none), built on first use in the
+    /// order `position` scans, so the first match wins. Cleared wherever an action's identifier
+    /// changes or an action is added (`forget_identifiers`); a hit is also checked against the
+    /// action's identifier. Lookups follow links through it many times a tick.
+    id_index: std::cell::RefCell<Vec<u16>>,
     pub sound_plays: Vec<SoundActionPlay>,
     pub camera_actions: Vec<crate::camera_actions::CameraAction>,
     pub local_group_actions: Vec<LocalGroupAction>,
@@ -431,10 +436,12 @@ impl MapActions {
             Some(slot) => {
                 self.forget_structures(slot);
                 self.actions[slot] = record;
+                self.forget_identifiers();
                 slot
             }
             None => {
                 self.actions.push(record);
+                self.forget_identifiers();
                 self.actions.len() - 1
             }
         }
@@ -473,7 +480,34 @@ impl MapActions {
         if id == 0 {
             return None;
         }
+        if self.actions.len() < usize::from(u16::MAX) {
+            let mut table = self.id_index.borrow_mut();
+            if table.is_empty() {
+                let top = self.actions.iter().map(|a| a.identifier).max().unwrap_or(0);
+                table.resize(usize::from(top) + 1, 0);
+                for (k, a) in self.actions.iter().enumerate() {
+                    let slot = &mut table[usize::from(a.identifier)];
+                    if a.identifier != 0 && *slot == 0 {
+                        *slot = k as u16 + 1;
+                    }
+                }
+            }
+            let at = table.get(usize::from(id)).copied().unwrap_or(0);
+            if at == 0 {
+                return None;
+            }
+            let k = usize::from(at - 1);
+            if self.actions.get(k).is_some_and(|a| a.identifier == id) {
+                return Some(k);
+            }
+            table.clear();
+        }
         self.actions.iter().position(|a| a.identifier == id)
+    }
+
+    /// Call after changing an action's identifier or adding an action.
+    pub fn forget_identifiers(&mut self) {
+        self.id_index.get_mut().clear();
     }
 
     fn iterate(
@@ -737,6 +771,7 @@ impl MapActions {
         a.flags &= !FLAG_ACTIVE;
         if a.flags & FLAG_DELETE_ON_DEACTIVATION != 0 {
             a.identifier = 0;
+            self.forget_identifiers();
         }
         Ok(())
     }

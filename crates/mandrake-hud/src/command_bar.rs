@@ -643,20 +643,86 @@ pub fn prompt_rgba(tags: &PromptTags, prompts: &ConsolePrompts, band: Rect) -> (
     )
 }
 
+/// The colour and alpha that give `black` over black and `white` over white. Written out per
+/// channel: the array maps it had compiled to slow code on the 68k.
 pub fn coverage_rgba(black: &Bitmap32, white: &Bitmap32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(black.pixels.len() * 4);
-    for (&b, &wh) in black.pixels.iter().zip(&white.pixels) {
-        let ch = |p: u32, s: u32| ((p >> s) & 0xff) as i32;
-        let diff = [16, 8, 0].map(|s| ch(wh, s) - ch(b, s));
-        let a = (255 - diff.iter().copied().max().unwrap_or(255)).clamp(0, 255);
-        let c = [16, 8, 0].map(|s| {
-            if a == 0 {
-                0
-            } else {
-                ((ch(b, s) * 255 + a / 2) / a).min(255) as u8
-            }
-        });
-        out.extend_from_slice(&[c[0], c[1], c[2], a as u8]);
+    let n = black.pixels.len().min(white.pixels.len());
+    let mut out = vec![0u8; n * 4];
+    for ((o, &b), &wh) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&black.pixels)
+        .zip(&white.pixels)
+    {
+        let (br, bg, bb) = ((b >> 16) & 0xff, (b >> 8) & 0xff, b & 0xff);
+        if b & 0xff_ffff == wh & 0xff_ffff {
+            // Drawn alike on both: opaque, and (x * 255 + 127) / 255 is x.
+            *o = [br as u8, bg as u8, bb as u8, 0xff];
+            continue;
+        }
+        let d = |s: u32, bc: u32| ((wh >> s) & 0xff) as i32 - bc as i32;
+        let m = d(16, br).max(d(8, bg)).max(d(0, bb));
+        let a = (255 - m).clamp(0, 255);
+        if a == 0 {
+            continue;
+        }
+        let c = |x: u32| ((x as i32 * 255 + a / 2) / a).min(255) as u8;
+        *o = [c(br), c(bg), c(bb), a as u8];
     }
     out
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    /// The formula as first written, to check the faster one against.
+    fn reference(black: &Bitmap32, white: &Bitmap32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (&b, &wh) in black.pixels.iter().zip(&white.pixels) {
+            let ch = |p: u32, s: u32| ((p >> s) & 0xff) as i32;
+            let diff = [16, 8, 0].map(|s| ch(wh, s) - ch(b, s));
+            let a = (255 - diff.iter().copied().max().unwrap_or(255)).clamp(0, 255);
+            let c = [16, 8, 0].map(|s| {
+                if a == 0 {
+                    0
+                } else {
+                    ((ch(b, s) * 255 + a / 2) / a).min(255) as u8
+                }
+            });
+            out.extend_from_slice(&[c[0], c[1], c[2], a as u8]);
+        }
+        out
+    }
+
+    #[test]
+    fn coverage_matches_the_reference() {
+        let mut black = Bitmap32::new(64, 64, 0xff00_0000);
+        let mut white = Bitmap32::new(64, 64, 0xffff_ffff);
+        let mut x = 0x1234_5678u32;
+        for (k, (b, w)) in black
+            .pixels
+            .iter_mut()
+            .zip(white.pixels.iter_mut())
+            .enumerate()
+        {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            match k % 4 {
+                0 => {}
+                1 => *w = *b | (x & 0xff_ffff),
+                2 => {
+                    *b = 0xff00_0000 | (x & 0xff_ffff);
+                    *w = *b;
+                }
+                _ => {
+                    *b = x;
+                    *w = x.rotate_left(7);
+                }
+            }
+        }
+        assert_eq!(coverage_rgba(&black, &white), reference(&black, &white));
+    }
 }

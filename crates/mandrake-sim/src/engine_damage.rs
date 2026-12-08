@@ -2351,6 +2351,7 @@ impl WorldHooks<'_, '_> {
                 ));
             };
             actions.actions[action].identifier = 0;
+            actions.forget_identifiers();
         }
         self.world.turn_off_monster_local_group(v);
         self.world.unlink_monster_from_index(v);

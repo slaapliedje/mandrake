@@ -6,7 +6,8 @@ binutils 2.45's c++filt, and generic hashes are dropped; --crate groups by crate
 
     pcsamp.py SAMPLES BINARY.debug [--skip SEC] [--last SEC] [--top N] [--hot N] [--bucket B]
 
---skip drops the first SEC seconds (loading), --last keeps only the final SEC seconds.
+--skip drops the first SEC seconds (loading), --last keeps only the final SEC seconds, --span keeps
+only SEC seconds from there.
 --hot N lists, for the N heaviest functions, their heaviest B-byte address buckets (default 32)
 with the disassembly of each, which separates inlined code inside a big function.
 Samples outside the program's segments are counted as "outside" (ROM, libraries, interrupts).
@@ -21,6 +22,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('samples'); ap.add_argument('binary')
 ap.add_argument('--skip', type=float, default=0.0)
 ap.add_argument('--last', type=float, default=0.0)
+ap.add_argument('--span', type=float, default=0.0, help='keep only SEC seconds from where the window starts')
 ap.add_argument('--top', type=int, default=30)
 ap.add_argument('--hot', type=int, default=3)
 ap.add_argument('--bucket', type=int, default=32)
@@ -35,7 +37,7 @@ segs = [struct.unpack('>2I', data[16 + 8 * i: 24 + 8 * i]) for i in range(nsegs)
 pcs = struct.unpack('>%dI' % n, data[16 + 8 * nsegs: 16 + 8 * nsegs + 4 * n])
 first = int(o.skip * rate)
 if o.last: first = max(first, n - int(o.last * rate))
-pcs = pcs[first:]
+pcs = pcs[first:first + int(o.span * rate)] if o.span else pcs[first:]
 print('%d samples at %d Hz (%.1f s), using %d (%.1f s) from %.1f s' % (n, rate, n / rate, len(pcs), len(pcs) / rate, first / rate))
 
 # code symbols, hunk 0 relative (the map and nm agree: .text starts at 0)

@@ -14,6 +14,7 @@
 //!              the game shows it itself)
 //!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
 //!              made if missing)
+#![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod bars;
 mod map;
@@ -461,6 +462,11 @@ fn run(o: Opts) -> Result<(), String> {
         mandrake_view::model_surfaces::WorldFrame::new(game.mesh.cell_width, game.mesh.cell_height);
     let mut map_time = Duration::ZERO;
     let mut map_worst = Duration::ZERO;
+    // The slowest frame after the first 30, and the frames over 50 ms (a visible hitch).
+    let (mut frame_worst, mut slow_frames) = (Duration::ZERO, 0u32);
+    let mut frame_start = Instant::now();
+    let mut at_start = [Duration::ZERO; 4];
+    let mut ticks_at_start = 0u32;
     println!(
         "sprites {} ms (decoding {t_decode} ms): {}",
         t2.elapsed().as_millis(),
@@ -655,13 +661,24 @@ fn run(o: Opts) -> Result<(), String> {
         sprite_time += tsp.elapsed();
         ftrace("sprites drawn");
         let tb = Instant::now();
+        // The interface's steps this frame, for the slow-frame report: console and scores,
+        // overlay update, overlay draw, map, bars update, bars draw.
+        let mut ui_ms = [0f32; 6];
+        let mut ti = Instant::now();
+        let mut step = |k: usize| {
+            ui_ms[k] = ti.elapsed().as_secs_f32() * 1000.0;
+            ti = Instant::now();
+        };
         if let Some(b) = bars.as_mut() {
             let hud = &mut b.hud;
             hud.update_console(mandrake_sprites::media::local_time(game.sim.current_tick));
             hud.stop_line = mandrake_hud::console::stop_text(&game.sim);
             hud.update_scores(&game.sim, &names, o.scores);
+            step(0);
             overlays.update(hud);
+            step(1);
             overlays.draw(hud, frame);
+            step(2);
             if let Some(m) = map.as_mut() {
                 let tm = Instant::now();
                 let vf = hud.view_frame();
@@ -684,14 +701,40 @@ fn run(o: Opts) -> Result<(), String> {
                     map_worst = map_worst.max(t);
                 }
             }
+            step(3);
             b.update();
+            step(4);
             b.draw(frame, back);
+            step(5);
         }
         bar_time += tb.elapsed();
         let tp = Instant::now();
         screen.present(frame);
         ftrace("frame shown");
         show_time += tp.elapsed();
+        let now = [sim_time, draw_time, sprite_time, bar_time];
+        if frames >= 30 {
+            let t = frame_start.elapsed();
+            frame_worst = frame_worst.max(t);
+            if t > Duration::from_millis(50) {
+                slow_frames += 1;
+                let ms = |k: usize| (now[k] - at_start[k]).as_secs_f64() * 1000.0;
+                println!(
+                    "slow frame {frames} (tick {}): {:.1} ms; {} ticks {:.1}, landscape {:.1}, \
+                     sprites {:.1}, interface {:.1} {ui_ms:.1?}",
+                    game.sim.current_tick,
+                    t.as_secs_f64() * 1000.0,
+                    game.sim.current_tick - ticks_at_start,
+                    ms(0),
+                    ms(1),
+                    ms(2),
+                    ms(3)
+                );
+            }
+        }
+        at_start = now;
+        ticks_at_start = game.sim.current_tick;
+        frame_start = Instant::now();
         frames += 1;
         if input & 2 != 0 {
             write_shot(&o.shot, frame)?;
@@ -727,6 +770,10 @@ fn run(o: Opts) -> Result<(), String> {
         map_worst.as_secs_f64() * 1000.0,
         per(show_time),
         game.sim.current_tick
+    );
+    println!(
+        "slowest frame {:.1} ms; {slow_frames} frames over 50 ms",
+        frame_worst.as_secs_f64() * 1000.0
     );
     println!(
         "landscape per frame: {:.0} pixels ({:.2} times the view), {:.0} triangles",

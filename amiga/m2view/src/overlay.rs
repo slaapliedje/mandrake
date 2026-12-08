@@ -4,7 +4,7 @@
 //! changes, and blended over every frame by the CPU (`blend`).
 
 use m2soft::fast::{Frame16, rgb565};
-use mandrake_hud::hud::Hud;
+use mandrake_hud::hud::{ConsoleRow, Hud};
 use mandrake_hud::{console, scores};
 use mandrake_tag::Rect;
 
@@ -111,6 +111,163 @@ pub(crate) fn fill(dst: &mut [u16], (fw, fh): (i32, i32), r: Rect, colour: u16, 
     }
 }
 
+const SPREAD: u32 = 0x07E0_F81F;
+/// Half of 1/32 in each spread channel: added before a shift by 5 to round to nearest.
+const HALF: u32 = 16 << 21 | 16 << 11 | 16;
+
+fn spread(c: u16) -> u32 {
+    (u32::from(c) | u32::from(c) << 16) & SPREAD
+}
+
+/// A band and the text over it as one layer. Each pixel's result is `dst * k / 32 + c`, the
+/// channels spread as in `blend` and `c` premultiplied, so drawing it is one multiply and one add
+/// a pixel instead of a pass for the band and one for the text. (Within a step of each channel of
+/// blending the two in turn.)
+struct Layer {
+    rect: Rect,
+    width: usize,
+    k: Vec<u8>,
+    c: Vec<u32>,
+}
+
+impl Layer {
+    fn new(band: Rect, fill: Option<(u16, u32)>, text: &Text, m: u32) -> Self {
+        let width = (band.right - band.left).max(0) as usize;
+        let height = (band.bottom - band.top).max(0) as usize;
+        let mut k = vec![32u8; width * height];
+        let mut c = vec![0u32; width * height];
+        // Over what is there: result * (32 - a) / 32 + s * a / 32.
+        let over = |k: &mut u8, c: &mut u32, s: u16, a: u32| {
+            let a = a.min(32);
+            *k = ((u32::from(*k) * (32 - a) + 16) >> 5) as u8;
+            *c = ((*c * (32 - a) + spread(s) * a + HALF) >> 5) & SPREAD;
+        };
+        if let Some((colour, a)) = fill
+            && a > 0
+        {
+            for (k, c) in k.iter_mut().zip(c.iter_mut()) {
+                over(k, c, colour, a);
+            }
+        }
+        if text.width > 0 && m > 0 {
+            for (row, (tc, ta)) in text
+                .colour
+                .chunks_exact(text.width)
+                .zip(text.alpha.chunks_exact(text.width))
+                .enumerate()
+            {
+                let y = text.top + row as i32 - band.top;
+                if !(0..height as i32).contains(&y) {
+                    continue;
+                }
+                for (x, (&s, &a)) in tc.iter().zip(ta).enumerate() {
+                    let bx = text.left + x as i32 - band.left;
+                    if a == 0 || !(0..width as i32).contains(&bx) {
+                        continue;
+                    }
+                    let i = y as usize * width + bx as usize;
+                    over(&mut k[i], &mut c[i], s, (u32::from(a) * m + 1024) >> 11);
+                }
+            }
+        }
+        // `draw` adds floor(dst * k / 32) to c: cap each channel of c at max * (32 - k) / 32 so
+        // the sum stays inside its channel (the rounding above can overshoot by one).
+        for (&k, c) in k.iter().zip(c.iter_mut()) {
+            let cap = |v: u32, max: u32| v.min((max * (32 - u32::from(k))) >> 5);
+            let (r, g, b) = ((*c >> 11) & 31, (*c >> 21) & 63, *c & 31);
+            *c = cap(g, 63) << 21 | cap(r, 31) << 11 | cap(b, 31);
+        }
+        Layer {
+            rect: band,
+            width,
+            k,
+            c,
+        }
+    }
+
+    fn draw(&self, dst: &mut [u16], (fw, fh): (i32, i32)) {
+        let r = self.rect;
+        let (x0, x1) = (r.left.max(0), r.right.min(fw));
+        let (y0, y1) = (r.top.max(0), r.bottom.min(fh));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (s, n) = ((x0 - r.left) as usize, (x1 - x0) as usize);
+        for y in y0..y1 {
+            let at = (y - r.top) as usize * self.width + s;
+            let d = &mut dst[(y * fw + x0) as usize..][..n];
+            layer_row(d, &self.k[at..at + n], &self.c[at..at + n]);
+        }
+    }
+}
+
+/// One row of a layer over `d` (all three the same length).
+#[cfg(not(target_arch = "m68k"))]
+fn layer_row(d: &mut [u16], k: &[u8], c: &[u32]) {
+    for ((p, &k), &c) in d.iter_mut().zip(k).zip(c) {
+        if k == 32 {
+            continue;
+        }
+        let v = (((spread(*p) * u32::from(k)) >> 5) & SPREAD) + c;
+        *p = (v | v >> 16) as u16;
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+fn layer_row(d: &mut [u16], k: &[u8], c: &[u32]) {
+    let n = d.len().min(k.len()).min(c.len());
+    if n > 0 {
+        // SAFETY: the kernel reads n of `k` and `c` and rewrites n of `d`.
+        unsafe { m2view_layer_row(d.as_mut_ptr(), k.as_ptr(), c.as_ptr(), n as u32) };
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2view_layer_row(d: *mut u16, k: *const u8, c: *const u32, n: u32);
+}
+
+// The compiler kept this loop's values on the stack (about 350 ns a pixel on the V4).
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2view_layer_row",
+    "m2view_layer_row:",
+    "    movem.l %d2-%d6/%a2,-(%sp)",
+    "    move.l 28(%sp),%a0",
+    "    move.l 32(%sp),%a1",
+    "    move.l 36(%sp),%a2",
+    "    move.l 40(%sp),%d6",
+    "    move.l #0x07E0F81F,%d5",
+    "    moveq #0,%d1",
+    "    moveq #0,%d0",
+    "1:",
+    "    move.b (%a1)+,%d1",
+    "    move.l (%a2)+,%d2",
+    "    cmp.b #32,%d1",
+    "    beq.s 2f",
+    "    move.w (%a0),%d0",
+    "    move.l %d0,%d3",
+    "    swap %d3",
+    "    move.w %d0,%d3",
+    "    and.l %d5,%d3",
+    "    mulu.l %d1,%d3",
+    "    lsr.l #5,%d3",
+    "    and.l %d5,%d3",
+    "    add.l %d2,%d3",
+    "    move.l %d3,%d4",
+    "    swap %d4",
+    "    or.w %d4,%d3",
+    "    move.w %d3,(%a0)",
+    "2:",
+    "    addq.l #2,%a0",
+    "    subq.l #1,%d6",
+    "    bne.s 1b",
+    "    movem.l (%sp)+,%d2-%d6/%a2",
+    "    rts",
+);
+
 /// 0..=256, the multiplier `Text::draw` takes, from a 16-bit transparency.
 fn mult(transparency: u32) -> u32 {
     ((0xffff - transparency.min(0xffff)) >> 8) * 256 / 255
@@ -121,10 +278,7 @@ fn colour565(c: [u16; 3]) -> u16 {
 }
 
 struct ScoreItem {
-    band: Rect,
-    fill: Option<(u16, u32)>,
-    text: Text,
-    text_m: u32,
+    layer: Layer,
 }
 
 /// A chat line's name tag: its fade changes every frame, so it is applied when drawing.
@@ -137,19 +291,50 @@ struct ChatTag {
 
 struct LineItem {
     band: Rect,
-    band_a: u32,
-    text: Text,
+    layer: Layer,
     tag: Option<ChatTag>,
+}
+
+fn shifted(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
+impl LineItem {
+    /// The same line drawn at `band` (of the same size).
+    fn move_to(&mut self, band: Rect) {
+        let (dx, dy) = (band.left - self.band.left, band.top - self.band.top);
+        self.band = band;
+        self.layer.rect = shifted(self.layer.rect, dx, dy);
+        if let Some(t) = &mut self.tag {
+            t.rect = shifted(t.rect, dx, dy);
+            t.name.left += dx;
+            t.name.top += dy;
+        }
+    }
 }
 
 type LinesKey = (u64, bool, Rect, bool, Option<Vec<u8>>);
 
+/// Each item is kept with the line it was made from, and made again only when that line changes:
+/// drawing a line's text takes milliseconds on the V4, and a score table of a dozen lines used to
+/// be redrawn whole whenever one score changed.
 #[derive(Default)]
 pub struct Overlays {
     scores_key: Option<(Vec<scores::ScoreLine>, i32, Rect)>,
-    scores: Vec<ScoreItem>,
+    scores: Vec<(scores::ScoreLine, ScoreItem)>,
     lines_key: Option<LinesKey>,
-    lines: Vec<LineItem>,
+    lines: Vec<(Option<ConsoleRow>, LineItem)>,
+}
+
+/// The item made from `key` before, if any, taken out of `old`.
+fn reuse<K: PartialEq, T>(old: &mut Vec<(K, T)>, key: &K) -> Option<T> {
+    let at = old.iter().position(|(k, _)| k == key)?;
+    Some(old.swap_remove(at).1)
 }
 
 impl Overlays {
@@ -159,16 +344,29 @@ impl Overlays {
         let Some(tags) = hud.prompt_tags() else {
             self.scores.clear();
             self.lines.clear();
+            self.scores_key = None;
+            self.lines_key = None;
             return;
         };
         if !self.scores_key.as_ref().is_some_and(|(l, w, f)| {
             *w == hud.score_width && *f == frame && l.as_slice() == hud.score_lines.as_slice()
         }) {
+            let same_layout = self
+                .scores_key
+                .as_ref()
+                .is_some_and(|(_, w, f)| *w == hud.score_width && *f == frame);
+            let mut old = std::mem::take(&mut self.scores);
+            if !same_layout {
+                old.clear();
+            }
             self.scores_key = Some((hud.score_lines.clone(), hud.score_width, frame));
             self.scores = hud
                 .score_lines
                 .iter()
                 .map(|line| {
+                    if let Some(item) = reuse(&mut old, line) {
+                        return (line.clone(), item);
+                    }
                     let band = scores::line_rect(frame, line, hud.score_width);
                     let (fill_t, text_t) = if line.active {
                         (scores::FILL_TRANSPARENCY, 0)
@@ -178,16 +376,20 @@ impl Overlays {
                             scores::FADED_TEXT_TRANSPARENCY,
                         )
                     };
-                    ScoreItem {
-                        band,
-                        fill: line.fill.map(|c| (colour565(c), alpha5(fill_t))),
-                        text: Text::new(
-                            band.left,
-                            band.top,
-                            scores::line_rgba(tags, line, hud.score_width),
+                    let text = Text::new(
+                        band.left,
+                        band.top,
+                        scores::line_rgba(tags, line, hud.score_width),
+                    );
+                    let item = ScoreItem {
+                        layer: Layer::new(
+                            band,
+                            line.fill.map(|c| (colour565(c), alpha5(fill_t))),
+                            &text,
+                            mult(u32::from(text_t)),
                         ),
-                        text_m: mult(u32::from(text_t)),
-                    }
+                    };
+                    (line.clone(), item)
                 })
                 .collect();
         }
@@ -204,7 +406,7 @@ impl Overlays {
             return;
         }
         self.lines_key = Some(key);
-        self.lines.clear();
+        let mut old = std::mem::take(&mut self.lines);
         let rows = hud.console_rows();
         let k = rows.len();
         for row in rows {
@@ -212,47 +414,75 @@ impl Overlays {
             if band.right <= band.left || band.bottom <= band.top {
                 continue;
             }
-            let Some((name, colour, _)) = row.chat else {
-                self.lines.push(LineItem {
+            // Keyed by the band's size, not its place: a new line moves the others.
+            let mut key = row.clone();
+            key.band = Rect {
+                left: 0,
+                top: 0,
+                right: band.right - band.left,
+                bottom: band.bottom - band.top,
+            };
+            let key = Some(key);
+            if let Some(mut item) = reuse(&mut old, &key) {
+                item.move_to(band);
+                self.lines.push((key, item));
+                continue;
+            }
+            let Some((name, colour, _)) = row.chat.clone() else {
+                let text = Text::new(
+                    band.left,
+                    band.top,
+                    console::line_rgba(tags, &row.row.text, band),
+                );
+                let item = LineItem {
                     band,
-                    band_a: alpha5(console::LINE_BAND_TRANSPARENCY),
-                    text: Text::new(
-                        band.left,
-                        band.top,
-                        console::line_rgba(tags, &row.row.text, band),
+                    layer: Layer::new(
+                        band,
+                        Some((0, alpha5(console::LINE_BAND_TRANSPARENCY))),
+                        &text,
+                        256,
                     ),
                     tag: None,
-                });
+                };
+                self.lines.push((key, item));
                 continue;
             };
             let (tag, rest) = console::chat_rects(band);
             let text = console::text_rgba(tags, &row.row.text, rest, console::LINE_TEXT_FLAGS);
             let name = console::text_rgba(tags, &name, tag, console::CHAT_NAME_FLAGS);
-            self.lines.push(LineItem {
+            let band_a = alpha5(if row.row.team {
+                console::TEAM_LINE_BAND_TRANSPARENCY
+            } else {
+                console::LINE_BAND_TRANSPARENCY
+            });
+            let text = Text::new(rest.left, rest.top, text);
+            let item = LineItem {
                 band,
-                band_a: alpha5(if row.row.team {
-                    console::TEAM_LINE_BAND_TRANSPARENCY
-                } else {
-                    console::LINE_BAND_TRANSPARENCY
-                }),
-                text: Text::new(rest.left, rest.top, text),
+                layer: Layer::new(band, Some((0, band_a)), &text, 256),
                 tag: Some(ChatTag {
                     rect: tag,
                     colour: colour565(colour),
                     name: Text::new(tag.left, tag.top, name),
                     stamp: row.row.stamp,
                 }),
-            });
+            };
+            self.lines.push((key, item));
         }
         if let Some(text) = &hud.stop_line {
             let band = console::line_band(frame, k, shown);
             if band.right > band.left && band.bottom > band.top {
-                self.lines.push(LineItem {
+                let text = Text::new(band.left, band.top, console::line_rgba(tags, text, band));
+                let item = LineItem {
                     band,
-                    band_a: alpha5(console::LINE_BAND_TRANSPARENCY),
-                    text: Text::new(band.left, band.top, console::line_rgba(tags, text, band)),
+                    layer: Layer::new(
+                        band,
+                        Some((0, alpha5(console::LINE_BAND_TRANSPARENCY))),
+                        &text,
+                        256,
+                    ),
                     tag: None,
-                });
+                };
+                self.lines.push((None, item));
             }
         }
     }
@@ -261,14 +491,13 @@ impl Overlays {
     pub fn draw(&self, hud: &Hud, frame: &mut Frame16) {
         let size = (frame.width as i32, frame.screen_height() as i32);
         let dst = frame.screen_pixels_mut();
-        for s in &self.scores {
-            if let Some((c, a)) = s.fill {
-                fill(dst, size, s.band, c, a);
-            }
-            s.text.draw(dst, size, s.text_m);
+        for (_, s) in &self.scores {
+            s.layer.draw(dst, size);
         }
-        for l in &self.lines {
-            fill(dst, size, l.band, 0, l.band_a);
+        // Each line's band and text, then its chat tag over the band (the text is beside the tag,
+        // so this is the client's order: band, tag, name, text).
+        for (_, l) in &self.lines {
+            l.layer.draw(dst, size);
             if let Some(t) = &l.tag {
                 let fade = if hud.back_log {
                     0
@@ -279,7 +508,6 @@ impl Overlays {
                 fill(dst, size, t.rect, t.colour, alpha5(tag_t));
                 t.name.draw(dst, size, mult(fade));
             }
-            l.text.draw(dst, size, 256);
         }
     }
 }
