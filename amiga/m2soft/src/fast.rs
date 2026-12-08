@@ -150,10 +150,15 @@ pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
 }
 
 const TILE: u32 = 8;
+/// Tiles a culling group holds (`FastLandscape::groups`).
+const GROUP: usize = 8;
 
 /// Tiles and packed texels, built once per map.
 pub struct FastLandscape {
     tiles: Vec<Tile>,
+    /// Runs of `GROUP` consecutive tiles and the box around them: a run outside the view is
+    /// skipped whole, and the tiles keep their order (equal sort keys keep it).
+    groups: Vec<(Range<u32>, [f32; 3], [f32; 3])>,
     tris: Vec<[u32; 3]>,
     texels: Vec<u16>,
     tex_w: i32,
@@ -884,7 +889,23 @@ impl FastLandscape {
                 .all(|&v| (v as usize) < land.points.len())
         );
         let pad_neighbour = neighbour.map(|(dx, dy)| dy * pad_stride + dx);
+        let groups = (0..tiles.len())
+            .step_by(GROUP)
+            .map(|a| {
+                let b = (a + GROUP).min(tiles.len());
+                let mut min = [f32::INFINITY; 3];
+                let mut max = [f32::NEG_INFINITY; 3];
+                for t in &tiles[a..b] {
+                    for k in 0..3 {
+                        min[k] = min[k].min(t.min[k]);
+                        max[k] = max[k].max(t.max[k]);
+                    }
+                }
+                (a as u32..b as u32, min, max)
+            })
+            .collect();
         Self {
+            groups,
             padded,
             pad_stride,
             pad_neighbour,
@@ -919,14 +940,30 @@ fn frustum(m: &Mat4) -> [[f32; 4]; 6] {
     ]
 }
 
-fn box_outside(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool {
-    planes.iter().any(|p| {
-        // The box corner furthest along the plane's normal.
-        let x = if p[0] >= 0.0 { max[0] } else { min[0] };
-        let y = if p[1] >= 0.0 { max[1] } else { min[1] };
-        let z = if p[2] >= 0.0 { max[2] } else { min[2] };
-        p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0
-    })
+/// The frustum's planes with, for each, which of a box's corners is furthest along its normal
+/// (per axis: true for the box's max), chosen once a frame instead of per box.
+struct Cull {
+    planes: [[f32; 4]; 6],
+    far: [[bool; 3]; 6],
+}
+
+impl Cull {
+    fn new(planes: [[f32; 4]; 6]) -> Self {
+        Cull {
+            far: planes.map(|p| [p[0] >= 0.0, p[1] >= 0.0, p[2] >= 0.0]),
+            planes,
+        }
+    }
+
+    /// Whether the box is wholly outside one of the planes (its furthest corner behind it).
+    fn outside(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        self.planes.iter().zip(&self.far).any(|(p, f)| {
+            let x = if f[0] { max[0] } else { min[0] };
+            let y = if f[1] { max[1] } else { min[1] };
+            let z = if f[2] { max[2] } else { min[2] };
+            p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0
+        })
+    }
 }
 
 pub fn draw_landscape_fast(
@@ -960,8 +997,14 @@ pub fn draw_landscape_fast(
     // The guard band in NDC units (|x / w| <= g), kept inside GUARD pixels.
     let (gx, gy) = ((GUARD - 64.0) / hw - 1.0, (GUARD - 64.0) / hh - 1.0);
 
-    for tile in &fast.tiles {
-        if box_outside(&planes, tile.min, tile.max) {
+    let cull = Cull::new(planes);
+    let visible = fast
+        .groups
+        .iter()
+        .filter(|(_, min, max)| !cull.outside(*min, *max))
+        .flat_map(|(r, _, _)| &fast.tiles[r.start as usize..r.end as usize]);
+    for tile in visible {
+        if cull.outside(tile.min, tile.max) {
             continue;
         }
         // Deep enough, and it has one: the tile's fan (`FastLandscape::with_lod`).
@@ -3067,6 +3110,34 @@ fn radix_sort_pairs(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cull_matches_per_box_corner_choice() {
+        let mut x = 0x2468_ace1u32;
+        let mut f = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x % 2001) as f32 / 100.0 - 10.0
+        };
+        for _ in 0..200 {
+            let planes: [[f32; 4]; 6] = core::array::from_fn(|_| [f(), f(), f(), f()]);
+            let cull = super::Cull::new(planes);
+            for _ in 0..50 {
+                let (a, b): ([f32; 3], [f32; 3]) =
+                    (core::array::from_fn(|_| f()), core::array::from_fn(|_| f()));
+                let min = core::array::from_fn(|k| a[k].min(b[k]));
+                let max = core::array::from_fn(|k| a[k].max(b[k]));
+                let reference = planes.iter().any(|p| {
+                    let x = if p[0] >= 0.0 { max[0] } else { min[0] };
+                    let y = if p[1] >= 0.0 { max[1] } else { min[1] };
+                    let z = if p[2] >= 0.0 { max[2] } else { min[2] };
+                    p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0
+                });
+                assert_eq!(cull.outside(min, max), reference);
+            }
+        }
+    }
+
     #[test]
     fn radix_sort_matches_sort() {
         let mut seed = 12345u32;
