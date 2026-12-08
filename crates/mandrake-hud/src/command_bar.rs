@@ -655,6 +655,10 @@ pub fn coverage_rgba(black: &Bitmap32, white: &Bitmap32) -> Vec<u8> {
         .zip(&black.pixels)
         .zip(&white.pixels)
     {
+        if b & 0xff_ffff == 0 && wh & 0xff_ffff == 0xff_ffff {
+            // Untouched background: transparent, as zeroed.
+            continue;
+        }
         let (br, bg, bb) = ((b >> 16) & 0xff, (b >> 8) & 0xff, b & 0xff);
         if b & 0xff_ffff == wh & 0xff_ffff {
             // Drawn alike on both: opaque, and (x * 255 + 127) / 255 is x.

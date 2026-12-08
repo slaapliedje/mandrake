@@ -455,7 +455,10 @@ pub fn wrap_string(
 }
 
 pub fn transparency_table_entry(level: u32, a: u32, b: u32) -> u32 {
-    (a * level + b * (15 - level) + 7) / 15
+    let x = a * level + b * (15 - level) + 7;
+    // x / 15 without a divide (about 20 cycles on the 68080): exact for x below 4694, which
+    // covers every 5-bit channel at every level.
+    if x < 4694 { (x * 2185) >> 15 } else { x / 15 }
 }
 
 pub const TEXT_COLOR_CODES: [u32; 36] = [
@@ -1069,6 +1072,16 @@ mod tests {
 
     #[test]
     fn transparency_table_matches_the_engine_corners() {
+        for level in 0..=15 {
+            for x in 0..=31 {
+                for y in 0..=31 {
+                    assert_eq!(
+                        transparency_table_entry(level, x, y),
+                        (x * level + y * (15 - level) + 7) / 15
+                    );
+                }
+            }
+        }
         assert_eq!(transparency_table_entry(15, 31, 0), 31);
         assert_eq!(transparency_table_entry(0, 31, 7), 7);
         assert_eq!(transparency_table_entry(8, 0, 31), 14);
