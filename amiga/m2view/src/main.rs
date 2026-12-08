@@ -666,7 +666,7 @@ fn run(o: Opts) -> Result<(), String> {
                 map_time += tm.elapsed();
             }
             b.update();
-            b.draw(frame);
+            b.draw(frame, back);
         }
         bar_time += tb.elapsed();
         let tp = Instant::now();

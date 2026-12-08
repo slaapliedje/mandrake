@@ -16,6 +16,9 @@ struct BarImage {
 pub struct Bars {
     pub hud: Hud,
     images: [Option<BarImage>; 2],
+    /// Per frame buffer, the revision of each bar it holds: drawing touches only the rows
+    /// between the bars, so a buffer keeps its bars until they change.
+    held: [[Option<u64>; 2]; 3],
 }
 
 impl Bars {
@@ -23,6 +26,7 @@ impl Bars {
         Bars {
             hud,
             images: [None, None],
+            held: [[None; 2]; 3],
         }
     }
 
@@ -77,14 +81,19 @@ impl Bars {
         (top, bottom - top)
     }
 
-    /// Copies the bars over the frame (clipped to it).
-    pub fn draw(&self, frame: &mut Frame16) {
+    /// Copies the bars that changed since frame buffer `buf` (0..3) last had them over it
+    /// (clipped to it).
+    pub fn draw(&mut self, frame: &mut Frame16, buf: usize) {
         let (fw, fh) = (frame.width as i32, frame.screen_height() as i32);
         let dst = frame.screen_pixels_mut();
-        for img in self.images.iter().flatten() {
-            if img.width == 0 {
+        for (slot, img) in self.images.iter().enumerate() {
+            let Some(img) = img else {
+                continue;
+            };
+            if img.width == 0 || self.held[buf][slot] == Some(img.revision) {
                 continue;
             }
+            self.held[buf][slot] = Some(img.revision);
             let x0 = img.left.max(0);
             let x1 = (img.left + img.width as i32).min(fw);
             if x0 >= x1 {

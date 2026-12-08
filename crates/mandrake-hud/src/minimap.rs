@@ -405,11 +405,20 @@ impl OverheadMap {
             for row in 0..copy_h {
                 let cell_y = acc_y >> 16;
                 let mut acc_x = (mw << 16) - 1 - sx * step_x;
+                // A cell spans several bitmap pixels: ask once per cell along the row.
+                let mut last: Option<(i32, bool)> = None;
                 for x in 0..copy_w.max(0) {
                     let cell_x = acc_x >> 16;
                     let src = ((row + sy) * map_w + sx + x) as usize;
                     let dst = (row * ow + x) as usize;
-                    let explored = explored(cell_x, cell_y);
+                    let explored = match last {
+                        Some((c, e)) if c == cell_x => e,
+                        _ => {
+                            let e = explored(cell_x, cell_y);
+                            last = Some((cell_x, e));
+                            e
+                        }
+                    };
                     if let (Some(d), true) = (self.overlay.get_mut(dst), explored) {
                         let px = self.map.get(src).copied().unwrap_or(0);
                         if *d != px {
