@@ -62,7 +62,12 @@ impl Simulation {
         }
         let monsters = &self.engine.monsters;
         // For each id: its first monster, and its first monster that is modelled.
-        let mut found: crate::entities::UnitIdMap<(usize, Option<usize>)> = Default::default();
+        // Sized up front: grown from empty, its resizes were a measurable share of the 68k's tick.
+        let mut found: crate::entities::UnitIdMap<(usize, Option<usize>)> =
+            crate::entities::UnitIdMap::with_capacity_and_hasher(
+                monsters.len(),
+                Default::default(),
+            );
         for (i, m) in monsters.iter().enumerate() {
             let Some(id) = m.unit_key() else {
                 continue;

@@ -84,9 +84,30 @@ impl<V> IdMap<V> {
         old
     }
 
-    /// Puts the id list back in ascending order after `insert_unsorted`.
+    /// Puts the id list back in ascending order after `insert_unsorted`. Two 8-bit radix passes
+    /// (ids are below 65536): the GCC backend turns each swap in core's sorts into a memmove call
+    /// on the 68k, which made a sort of a few dozen ids cost thousands of cycles.
     pub fn sort_keys(&mut self) {
-        self.keys.sort_unstable();
+        let n = self.keys.len();
+        if n < 2 {
+            return;
+        }
+        let mut tmp = vec![0u32; n];
+        for shift in [0u32, 8] {
+            let mut count = [0u32; 257];
+            for &k in &self.keys {
+                count[((k >> shift) & 0xff) as usize + 1] += 1;
+            }
+            for i in 0..256 {
+                count[i + 1] += count[i];
+            }
+            for &k in &self.keys {
+                let b = ((k >> shift) & 0xff) as usize;
+                tmp[count[b] as usize] = k;
+                count[b] += 1;
+            }
+            core::mem::swap(&mut self.keys, &mut tmp);
+        }
     }
 
     pub fn remove(&mut self, id: &u32) -> Option<V> {
