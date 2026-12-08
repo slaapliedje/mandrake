@@ -767,3 +767,15 @@ pending); the rest goes before that triangle's texture is set. Picture identical
 went from 17.9 to 17.6 ms, 30.5 fps over the 60 s (32.6 later in the run). The gain is small
 because the set-up is only part of the idle time; the vertex stage, the sort and the clear still
 run with Maggie idle.
+
+### Copies and counters (2026-12-08)
+
+`memcpy` (2.9% of a run) comes mostly from struct copies the GCC backend makes into calls:
+112-byte `ViewUnit`s and `BillboardInstance`s, and the per-frame `WorldView` clone.
+`drawn_world_kept_into` now refills a `WorldView` that `m2view` keeps, and the landscape sort
+uses four 8-bit passes that skip a digit all keys share. 31.0 fps over the 60 s, same picture.
+
+What is left on the sprite side is flat: the animator's per-tick observe (2.1 ms a tick) and the
+drawn world's per-tick rebuild are each a dozen pieces of 0.15-0.6% (map refills, small sorts,
+per-unit views for about 100 units). Per frame now: landscape 17.2 ms (Maggie busy about 10 of
+it), sim 6.8, sprites 4.8, interface 3.0.
