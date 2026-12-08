@@ -131,51 +131,56 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(band: Rect, fill: Option<(u16, u32)>, text: &Text, m: u32) -> Self {
+    /// `band` filled with `fill`, then the text image `rgba` (at `left`, `top`) over it with its
+    /// alpha scaled by `m`/256.
+    fn new(
+        band: Rect,
+        fill: Option<(u16, u32)>,
+        (left, top, (tw, _th, rgba)): (i32, i32, &(u32, u32, Vec<u8>)),
+        m: u32,
+    ) -> Self {
         let width = (band.right - band.left).max(0) as usize;
         let height = (band.bottom - band.top).max(0) as usize;
-        let mut k = vec![32u8; width * height];
-        let mut c = vec![0u32; width * height];
         // Over what is there: result * (32 - a) / 32 + s * a / 32.
-        let over = |k: &mut u8, c: &mut u32, s: u16, a: u32| {
+        let over = |(k, c): (u32, u32), s: u16, a: u32| {
             let a = a.min(32);
-            *k = ((u32::from(*k) * (32 - a) + 16) >> 5) as u8;
-            *c = ((*c * (32 - a) + spread(s) * a + HALF) >> 5) & SPREAD;
+            (
+                (k * (32 - a) + 16) >> 5,
+                ((c * (32 - a) + spread(s) * a + HALF) >> 5) & SPREAD,
+            )
         };
-        if let Some((colour, a)) = fill
-            && a > 0
-        {
-            for (k, c) in k.iter_mut().zip(c.iter_mut()) {
-                over(k, c, colour, a);
-            }
-        }
-        if text.width > 0 && m > 0 {
-            for (row, (tc, ta)) in text
-                .colour
-                .chunks_exact(text.width)
-                .zip(text.alpha.chunks_exact(text.width))
-                .enumerate()
-            {
-                let y = text.top + row as i32 - band.top;
+        // `draw` adds floor(dst * k / 32) to c: cap each channel of c at max * (32 - k) / 32 so
+        // the sum stays inside its channel (the rounding above can overshoot by one).
+        let cap = |(k, c): (u32, u32)| {
+            let cap = |v: u32, max: u32| v.min((max * (32 - k)) >> 5);
+            let (r, g, b) = ((c >> 11) & 31, (c >> 21) & 63, c & 31);
+            (k as u8, cap(g, 63) << 21 | cap(r, 31) << 11 | cap(b, 31))
+        };
+        // Every pixel starts as the band's fill; only the text's pixels differ.
+        let base = match fill {
+            Some((colour, a)) if a > 0 => over((32, 0), colour, a),
+            _ => (32, 0),
+        };
+        let (k0, c0) = cap(base);
+        let mut k = vec![k0; width * height];
+        let mut c = vec![c0; width * height];
+        let tw = *tw as usize;
+        if tw > 0 && m > 0 {
+            for (row, line) in rgba.chunks_exact(tw * 4).enumerate() {
+                let y = top + row as i32 - band.top;
                 if !(0..height as i32).contains(&y) {
                     continue;
                 }
-                for (x, (&s, &a)) in tc.iter().zip(ta).enumerate() {
-                    let bx = text.left + x as i32 - band.left;
-                    if a == 0 || !(0..width as i32).contains(&bx) {
+                for (x, p) in line.as_chunks::<4>().0.iter().enumerate() {
+                    let bx = left + x as i32 - band.left;
+                    if p[3] == 0 || !(0..width as i32).contains(&bx) {
                         continue;
                     }
+                    let a5 = (u32::from(p[3]) * m + 1024) >> 11;
                     let i = y as usize * width + bx as usize;
-                    over(&mut k[i], &mut c[i], s, (u32::from(a) * m + 1024) >> 11);
+                    (k[i], c[i]) = cap(over(base, rgb565(p[0], p[1], p[2]), a5));
                 }
             }
-        }
-        // `draw` adds floor(dst * k / 32) to c: cap each channel of c at max * (32 - k) / 32 so
-        // the sum stays inside its channel (the rounding above can overshoot by one).
-        for (&k, c) in k.iter().zip(c.iter_mut()) {
-            let cap = |v: u32, max: u32| v.min((max * (32 - u32::from(k))) >> 5);
-            let (r, g, b) = ((*c >> 11) & 31, (*c >> 21) & 63, *c & 31);
-            *c = cap(g, 63) << 21 | cap(r, 31) << 11 | cap(b, 31);
         }
         Layer {
             rect: band,
@@ -376,16 +381,12 @@ impl Overlays {
                             scores::FADED_TEXT_TRANSPARENCY,
                         )
                     };
-                    let text = Text::new(
-                        band.left,
-                        band.top,
-                        scores::line_rgba(tags, line, hud.score_width),
-                    );
+                    let text = scores::line_rgba(tags, line, hud.score_width);
                     let item = ScoreItem {
                         layer: Layer::new(
                             band,
                             line.fill.map(|c| (colour565(c), alpha5(fill_t))),
-                            &text,
+                            (band.left, band.top, &text),
                             mult(u32::from(text_t)),
                         ),
                     };
@@ -429,17 +430,13 @@ impl Overlays {
                 continue;
             }
             let Some((name, colour, _)) = row.chat.clone() else {
-                let text = Text::new(
-                    band.left,
-                    band.top,
-                    console::line_rgba(tags, &row.row.text, band),
-                );
+                let text = console::line_rgba(tags, &row.row.text, band);
                 let item = LineItem {
                     band,
                     layer: Layer::new(
                         band,
                         Some((0, alpha5(console::LINE_BAND_TRANSPARENCY))),
-                        &text,
+                        (band.left, band.top, &text),
                         256,
                     ),
                     tag: None,
@@ -455,10 +452,9 @@ impl Overlays {
             } else {
                 console::LINE_BAND_TRANSPARENCY
             });
-            let text = Text::new(rest.left, rest.top, text);
             let item = LineItem {
                 band,
-                layer: Layer::new(band, Some((0, band_a)), &text, 256),
+                layer: Layer::new(band, Some((0, band_a)), (rest.left, rest.top, &text), 256),
                 tag: Some(ChatTag {
                     rect: tag,
                     colour: colour565(colour),
@@ -471,13 +467,13 @@ impl Overlays {
         if let Some(text) = &hud.stop_line {
             let band = console::line_band(frame, k, shown);
             if band.right > band.left && band.bottom > band.top {
-                let text = Text::new(band.left, band.top, console::line_rgba(tags, text, band));
+                let text = console::line_rgba(tags, text, band);
                 let item = LineItem {
                     band,
                     layer: Layer::new(
                         band,
                         Some((0, alpha5(console::LINE_BAND_TRANSPARENCY))),
-                        &text,
+                        (band.left, band.top, &text),
                         256,
                     ),
                     tag: None,

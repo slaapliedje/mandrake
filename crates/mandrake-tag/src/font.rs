@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::dialog::Rect;
 use mandrake_common::{FourCC, M2Error};
@@ -43,7 +44,28 @@ pub struct FontTag {
     pub leading: i16,
     pub style_fonts: [Option<FourCC>; FONT_STYLE_COUNT],
     pub glyphs: Vec<Glyph>,
-    index: HashMap<u16, usize>,
+    index: HashMap<u16, usize, BuildHasherDefault<CodeHasher>>,
+}
+
+/// The glyph index's hasher: the codes are small integers, and the default SipHash was a
+/// measurable part of drawing text on the V4. The index is only looked up, never iterated.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CodeHasher(u64);
+
+impl Hasher for CodeHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8 | u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u16(&mut self, v: u16) {
+        self.0 = u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
 }
 
 fn be16(d: &[u8], o: usize) -> i16 {
@@ -72,7 +94,7 @@ impl FontTag {
             (b != [0xff; 4]).then_some(FourCC(b))
         });
         let mut glyphs = Vec::new();
-        let mut index = HashMap::new();
+        let mut index = HashMap::default();
         let mut o = 0usize;
         for _ in 0..count.max(0) {
             let hdr_end = o
