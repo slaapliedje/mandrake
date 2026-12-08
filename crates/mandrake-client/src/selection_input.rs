@@ -169,9 +169,7 @@ pub enum State {
     Consumed = 6,
 }
 
-pub const EVAL_CONTROLLED: u8 = 1;
-pub const EVAL_ALLIED: u8 = 2;
-pub const EVAL_OWNED: u8 = 4;
+pub use mandrake_hud::selection::{EVAL_ALLIED, EVAL_CONTROLLED, EVAL_OWNED};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MonsterPick {

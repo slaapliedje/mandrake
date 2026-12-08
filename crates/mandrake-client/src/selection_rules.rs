@@ -4,7 +4,7 @@ use mandrake_sim::engine_rng::{EngineMonster, EngineWorld, MonsterDefinition};
 
 use crate::selection_input::{EVAL_ALLIED, EVAL_CONTROLLED, MonsterPick, SELECTION_LIMIT};
 
-const PALETTE_ALLY: u32 = 0x1000_0000;
+pub use mandrake_hud::selection::{PALETTE_ALLY, evaluate_monster};
 const TARGET_HIGHLIGHT: u32 = 0x4000_0000;
 
 fn definition_collection(d: &MonsterDefinition) -> [u8; 4] {
@@ -13,23 +13,6 @@ fn definition_collection(d: &MonsterDefinition) -> [u8; 4] {
         return [0; 4];
     }
     [r[4], r[5], r[6], r[7]]
-}
-
-pub fn evaluate_monster(w: &EngineWorld, i: usize) -> u8 {
-    let m = &w.monsters[i];
-    if !w.teams_are_allied(w.local_team(), m.team) {
-        return 0;
-    }
-    let o = u8::from(m.owner == w.local_player);
-    let mut e = if w.players.local_without_team(w.local_player) {
-        4 * o + 1
-    } else {
-        5 * o
-    };
-    if m.flags & PALETTE_ALLY != 0 || w.mode == 0 {
-        e &= !1;
-    }
-    e | EVAL_ALLIED
 }
 
 pub fn under_media(w: &EngineWorld, i: usize, margin: i32) -> bool {

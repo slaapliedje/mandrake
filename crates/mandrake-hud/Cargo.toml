@@ -1,0 +1,18 @@
+[package]
+name = "mandrake-hud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Myth II's in-game bars, console lines, score table and prompts, drawn in software from the game's
+# interface tags. Used by the wgpu client (which uploads the bitmaps) and by the Apollo V4 port, so
+# it keeps no GPU, window or thread code.
+[dependencies]
+mandrake-common.workspace = true
+mandrake-math.workspace = true
+mandrake-tag.workspace = true
+mandrake-sim.workspace = true
+mandrake-view.workspace = true
+mandrake-sprites.workspace = true
+mandrake-session.workspace = true
+tracing.workspace = true

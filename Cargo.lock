@@ -1657,6 +1657,7 @@ dependencies = [
  "mandrake-common",
  "mandrake-conf",
  "mandrake-dialogs",
+ "mandrake-hud",
  "mandrake-m3-render",
  "mandrake-m3-sim",
  "mandrake-math",
@@ -1711,6 +1712,20 @@ dependencies = [
  "mandrake-math",
  "mandrake-net",
  "mandrake-session",
+ "mandrake-tag",
+ "mandrake-view",
+ "tracing",
+]
+
+[[package]]
+name = "mandrake-hud"
+version = "0.1.0"
+dependencies = [
+ "mandrake-common",
+ "mandrake-math",
+ "mandrake-session",
+ "mandrake-sim",
+ "mandrake-sprites",
  "mandrake-tag",
  "mandrake-view",
  "tracing",
