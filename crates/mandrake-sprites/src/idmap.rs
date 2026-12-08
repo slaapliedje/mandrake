@@ -68,6 +68,27 @@ impl<V> IdMap<V> {
         old
     }
 
+    /// `insert` without keeping the id list in order, for filling a cleared map from an unordered
+    /// source (a hash map's values); call `sort_keys` once after the last before the map is
+    /// read. Each out-of-order `insert` searches and shifts the list.
+    pub fn insert_unsorted(&mut self, id: u32, value: V) -> Option<V> {
+        assert!(id < DENSE, "unit id {id} out of range");
+        let at = id as usize;
+        if at >= self.slots.len() {
+            self.slots.resize_with(at + 1, || None);
+        }
+        let old = self.slots[at].replace(value);
+        if old.is_none() {
+            self.keys.push(id);
+        }
+        old
+    }
+
+    /// Puts the id list back in ascending order after `insert_unsorted`.
+    pub fn sort_keys(&mut self) {
+        self.keys.sort_unstable();
+    }
+
     pub fn remove(&mut self, id: &u32) -> Option<V> {
         let old = self.slots.get_mut(*id as usize)?.take();
         if old.is_some() {
@@ -211,6 +232,19 @@ impl<V> std::ops::Index<&u32> for IdMap<V> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn unsorted_inserts_then_sort_match_ordered_inserts() {
+        let ids = [40u32, 7, 300, 7, 12, 65535, 0];
+        let (mut a, mut b) = (IdMap::new(), IdMap::new());
+        for (n, &id) in ids.iter().enumerate() {
+            a.insert(id, n);
+            b.insert_unsorted(id, n);
+        }
+        b.sort_keys();
+        assert_eq!(a, b);
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    }
 
     #[test]
     fn behaves_as_a_btree_map_under_mixed_operations() {

@@ -305,8 +305,9 @@ impl EngineIdleModel {
         self.shapes.clear();
         let shapes = &mut self.shapes;
         sim.unit_shapes(|id, shape| {
-            shapes.insert(id, shape);
+            shapes.insert_unsorted(id, shape);
         });
+        self.shapes.sort_keys();
     }
 
     pub fn shape(&self, id: u32) -> Option<&ObjectShape> {
@@ -504,9 +505,11 @@ fn fill_unit_motions(sim: &Simulation, engine: Option<&EngineIdleModel>, out: &m
             elevation: 0,
             scale,
         };
-        out.units.insert(u.id, motion);
-        out.ticks_per_frame.insert(u.id, tpf);
+        out.units.insert_unsorted(u.id, motion);
+        out.ticks_per_frame.insert_unsorted(u.id, tpf);
     }
+    out.units.sort_keys();
+    out.ticks_per_frame.sort_keys();
     out.origin = [zero.x.to_f32(), zero.z.to_f32()];
     out.tick = sim.current_tick as i32;
 }
