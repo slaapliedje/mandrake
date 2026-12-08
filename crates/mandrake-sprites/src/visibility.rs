@@ -138,6 +138,7 @@ impl Visibility {
         visible_cell_bits(&self.visible, (self.width, self.height), x, y) & 1 != 0
     }
 
+    #[inline]
     pub fn is_explored(&self, x: i32, y: i32) -> bool {
         visible_cell_bits(&self.explored, (self.width, self.height), x, y) & 1 != 0
     }
@@ -293,6 +294,7 @@ impl Visibility {
     }
 }
 
+#[inline]
 pub fn visible_cell_bits(visible: &[u32], mesh: (i32, i32), col: i32, row: i32) -> u32 {
     if col < 0 || row < 0 || col >= mesh.0 || row >= mesh.1 {
         return 0;

@@ -409,11 +409,29 @@ void __amiga_rt_monotonic(unsigned long *secs, unsigned long *nanos)
         }
     }
     if (rt_timer_state == 1) {
+        /* Three 64-bit divisions per call were measurable (software divide; m2view reads the
+         * clock a few dozen times a frame). Keep the EClock value at the start of the current
+         * second instead: the remainder is then below the frequency (32 bits), and nanoseconds
+         * come from a 20.12 fixed-point multiply. Monotonic, and below 1e9 at freq - 1. */
+        static unsigned long long base_t;
+        static unsigned long base_s, base_freq, mult;
         struct EClockVal ev;
         unsigned long freq = ReadEClock(&ev);
         unsigned long long t = ((unsigned long long)ev.ev_hi << 32) | ev.ev_lo;
-        *secs = (unsigned long)(t / freq);
-        *nanos = (unsigned long)((t % freq) * 1000000000ULL / freq);
+        if (freq != base_freq) {
+            base_freq = freq;
+            base_s = (unsigned long)(t / freq);
+            base_t = (unsigned long long)base_s * freq;
+            mult = (unsigned long)((1000000000ULL << 12) / freq);
+        }
+        unsigned long long d = t - base_t;
+        while (d >= freq) {
+            d -= freq;
+            base_t += freq;
+            base_s++;
+        }
+        *secs = base_s;
+        *nanos = (unsigned long)(((unsigned long long)(unsigned long)d * mult) >> 12);
         return;
     }
     struct timeval tv;
