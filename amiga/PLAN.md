@@ -779,3 +779,11 @@ What is left on the sprite side is flat: the animator's per-tick observe (2.1 ms
 drawn world's per-tick rebuild are each a dozen pieces of 0.15-0.6% (map refills, small sorts,
 per-unit views for about 100 units). Per frame now: landscape 17.2 ms (Maggie busy about 10 of
 it), sim 6.8, sprites 4.8, interface 3.0.
+
+### The map's hitch (2026-12-08)
+
+The explored overlay is rebuilt every 15 ticks, one cell lookup per pixel of the 128x128 window,
+all in one frame: the slowest map update was 10.2 ms. `OverheadMap::rebuild_rows` (0 by default:
+the whole rebuild at once, as before) lets `m2view` do 24 rows an update; the map changes when
+the rebuild is complete. Slowest map update 3.3 ms, the average unchanged; a test checks that the
+spread rebuild ends exactly as the whole one does. `m2view` now prints the slowest map update.

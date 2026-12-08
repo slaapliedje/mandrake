@@ -460,6 +460,7 @@ fn run(o: Opts) -> Result<(), String> {
     let world_frame =
         mandrake_view::model_surfaces::WorldFrame::new(game.mesh.cell_width, game.mesh.cell_height);
     let mut map_time = Duration::ZERO;
+    let mut map_worst = Duration::ZERO;
     println!(
         "sprites {} ms (decoding {t_decode} ms): {}",
         t2.elapsed().as_millis(),
@@ -677,7 +678,11 @@ fn run(o: Opts) -> Result<(), String> {
                     (eye[0] as i32, eye[1] as i32),
                     (target[0] as i32, target[1] as i32),
                 );
-                map_time += tm.elapsed();
+                let t = tm.elapsed();
+                map_time += t;
+                if frames >= 30 {
+                    map_worst = map_worst.max(t);
+                }
             }
             b.update();
             b.draw(frame, back);
@@ -710,7 +715,7 @@ fn run(o: Opts) -> Result<(), String> {
     let per = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(frames.max(1));
     println!(
         "{frames} frames in {secs:.1} s: {:.1} fps; per frame sim {:.1} ms, draw {:.1} ms, \
-         sprites {:.1} ms ({:.0} drawn of {:.0}), interface {:.2} ms (map {:.2}), show {:.1} ms; {} ticks, {late_ticks} times behind",
+         sprites {:.1} ms ({:.0} drawn of {:.0}), interface {:.2} ms (map {:.2}, at most {:.1}), show {:.1} ms; {} ticks, {late_ticks} times behind",
         f64::from(frames) / secs,
         per(sim_time),
         per(draw_time),
@@ -719,6 +724,7 @@ fn run(o: Opts) -> Result<(), String> {
         billboard_count as f64 / f64::from(frames.max(1)),
         per(bar_time),
         per(map_time),
+        map_worst.as_secs_f64() * 1000.0,
         per(show_time),
         game.sim.current_tick
     );

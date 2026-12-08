@@ -100,6 +100,24 @@ pub struct OverheadMap {
     pub resize_start_top: i16,
     pub last_frame: Option<(i32, i32)>,
     pub overlay_rev: u64,
+    /// Rows of the explored overlay rebuilt per update; 0 rebuilds it whole when due, as the
+    /// original does. A slow machine spreads the rebuild over a few frames instead.
+    pub rebuild_rows: i32,
+    pub rebuild_job: Option<RebuildJob>,
+}
+
+/// A rebuild of the explored overlay in progress (see `OverheadMap::rebuild_rows`).
+#[derive(Debug, Clone, Copy)]
+pub struct RebuildJob {
+    sx: i32,
+    sy: i32,
+    copy_w: i32,
+    copy_h: i32,
+    step_x: i32,
+    step_y: i32,
+    row: i32,
+    bbox: (i16, i16, i16, i16),
+    changed: bool,
 }
 
 const MIN_ZOOM: f32 = 0.5;
@@ -207,6 +225,8 @@ impl OverheadMap {
             resize_start_top: 0,
             last_frame: None,
             overlay_rev: 0,
+            rebuild_rows: 0,
+            rebuild_job: None,
         };
         m.set_zoom(m.base_scale() * m.relative_zoom);
         m
@@ -356,17 +376,26 @@ impl OverheadMap {
     }
 
     fn rebuild_with(&mut self, center: (i16, i16), explored: impl Fn(i32, i32) -> bool) {
+        if let Some(mut job) = self.begin_rebuild(center) {
+            self.rebuild_some_rows(&mut job, i32::MAX, &explored);
+            self.finish_rebuild(&job);
+        }
+    }
+
+    /// Starts a rebuild of the explored overlay: works out the window's scroll and returns the
+    /// rows to do, or None when there are none (a map shown whole, or no map).
+    fn begin_rebuild(&mut self, center: (i16, i16)) -> Option<RebuildJob> {
         if !self.explored_only {
             if self.overlay_rev == 0 {
                 self.overlay.copy_from_slice(&self.map);
                 self.overlay_rev = 1;
             }
-            return;
+            return None;
         }
         let (mw, mh) = self.mesh;
         let (map_w, map_h) = (self.map_w, self.map_h);
         if mw <= 0 || mh <= 0 || map_w <= 0 || map_h <= 0 {
-            return;
+            return None;
         }
         let (win_w, win_h) = self.window;
         let step_x = (mw << 16) / map_w;
@@ -397,50 +426,89 @@ impl OverheadMap {
             copy_h = map_h - sy;
         }
         self.scroll = (sx as i16, sy as i16);
-        let (mut x0, mut x1, mut y0, mut y1) = (0x7fffi16, -0x8000i16, 0x7fffi16, -0x8000i16);
+        Some(RebuildJob {
+            sx,
+            sy,
+            copy_w,
+            copy_h,
+            step_x,
+            step_y,
+            row: 0,
+            bbox: (0x7fff, -0x8000, 0x7fff, -0x8000),
+            changed: self.overlay_rev == 0,
+        })
+    }
+
+    /// Rebuilds up to `rows` more rows of the job; true when all are done.
+    fn rebuild_some_rows(
+        &mut self,
+        job: &mut RebuildJob,
+        rows: i32,
+        explored: &impl Fn(i32, i32) -> bool,
+    ) -> bool {
+        let (mw, _) = self.mesh;
+        let map_w = self.map_w;
+        let RebuildJob {
+            sx,
+            sy,
+            copy_w,
+            copy_h,
+            step_x,
+            step_y,
+            ..
+        } = *job;
+        let (mut x0, mut x1, mut y0, mut y1) = job.bbox;
         let ow = self.overlay_w;
-        let mut changed = self.overlay_rev == 0;
-        if copy_h > 0 {
-            let mut acc_y = step_y * sy;
-            for row in 0..copy_h {
-                let cell_y = acc_y >> 16;
-                let mut acc_x = (mw << 16) - 1 - sx * step_x;
-                // A cell spans several bitmap pixels: ask once per cell along the row.
-                let mut last: Option<(i32, bool)> = None;
-                for x in 0..copy_w.max(0) {
-                    let cell_x = acc_x >> 16;
-                    let src = ((row + sy) * map_w + sx + x) as usize;
-                    let dst = (row * ow + x) as usize;
-                    let explored = match last {
-                        Some((c, e)) if c == cell_x => e,
-                        _ => {
-                            let e = explored(cell_x, cell_y);
-                            last = Some((cell_x, e));
-                            e
-                        }
-                    };
-                    if let (Some(d), true) = (self.overlay.get_mut(dst), explored) {
-                        let px = self.map.get(src).copied().unwrap_or(0);
-                        if *d != px {
-                            *d = px;
-                            changed = true;
-                        }
-                        let (xi, ri) = (x as i16, row as i16);
-                        x0 = x0.min(xi);
-                        x1 = x1.max(xi);
-                        y0 = y0.min(ri);
-                        y1 = y1.max(ri);
-                    } else if let Some(d) = self.overlay.get_mut(dst)
-                        && *d != 0
-                    {
-                        *d = 0;
+        let mut changed = job.changed;
+        let end = copy_h.min(job.row.saturating_add(rows));
+        let mut acc_y = step_y * (sy + job.row);
+        for row in job.row..end {
+            let cell_y = acc_y >> 16;
+            let mut acc_x = (mw << 16) - 1 - sx * step_x;
+            // A cell spans several bitmap pixels: ask once per cell along the row.
+            let mut last: Option<(i32, bool)> = None;
+            for x in 0..copy_w.max(0) {
+                let cell_x = acc_x >> 16;
+                let src = ((row + sy) * map_w + sx + x) as usize;
+                let dst = (row * ow + x) as usize;
+                let explored = match last {
+                    Some((c, e)) if c == cell_x => e,
+                    _ => {
+                        let e = explored(cell_x, cell_y);
+                        last = Some((cell_x, e));
+                        e
+                    }
+                };
+                if let (Some(d), true) = (self.overlay.get_mut(dst), explored) {
+                    let px = self.map.get(src).copied().unwrap_or(0);
+                    if *d != px {
+                        *d = px;
                         changed = true;
                     }
-                    acc_x -= step_x;
+                    let (xi, ri) = (x as i16, row as i16);
+                    x0 = x0.min(xi);
+                    x1 = x1.max(xi);
+                    y0 = y0.min(ri);
+                    y1 = y1.max(ri);
+                } else if let Some(d) = self.overlay.get_mut(dst)
+                    && *d != 0
+                {
+                    *d = 0;
+                    changed = true;
                 }
-                acc_y += step_y;
+                acc_x -= step_x;
             }
+            acc_y += step_y;
         }
+        job.row = end.max(job.row);
+        job.bbox = (x0, x1, y0, y1);
+        job.changed = changed;
+        job.row >= copy_h
+    }
+
+    /// Ends a rebuild: the rounded corners, the revision, the centring offset.
+    fn finish_rebuild(&mut self, job: &RebuildJob) {
+        let mut changed = job.changed;
         let (w, h) = (self.overlay_w as usize, self.overlay_h as usize);
         if w >= 8 && h >= 8 {
             for (k, &n) in CORNER_ROWS.iter().enumerate() {
@@ -459,7 +527,8 @@ impl OverheadMap {
         if changed {
             self.overlay_rev += 1;
         }
-        self.offset = centring_offset(copy_w, copy_h, (x0, x1), (y0, y1));
+        let (x0, x1, y0, y1) = job.bbox;
+        self.offset = centring_offset(job.copy_w, job.copy_h, (x0, x1), (y0, y1));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -526,7 +595,19 @@ impl OverheadMap {
                 self.stamp_local = local;
             }
             self.stamp_tick = tick;
-            self.rebuild_with(center, explored);
+            if self.rebuild_rows <= 0 {
+                self.rebuild_job = None;
+                self.rebuild_with(center, &explored);
+            } else {
+                self.rebuild_job = self.begin_rebuild(center);
+            }
+        }
+        if let Some(mut job) = self.rebuild_job.take() {
+            if self.rebuild_some_rows(&mut job, self.rebuild_rows, &explored) {
+                self.finish_rebuild(&job);
+            } else {
+                self.rebuild_job = Some(job);
+            }
         }
         let (dw, dh) = if self.explored_only {
             (
@@ -1156,6 +1237,45 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_spread_over_updates_matches_a_whole_rebuild() {
+        let table = BlipTable {
+            shading: vec![0; 256],
+            index: [0; 20],
+        };
+        let make = || {
+            let map: Vec<u8> = (0..300u32 * 260).map(|i| (i * 7 % 251) as u8).collect();
+            OverheadMap::from_map(
+                map,
+                300,
+                260,
+                [table.clone(), table.clone()],
+                (96, 80),
+                MESH_FLAG_EXPLORED_MAP,
+                (640, 480),
+                false,
+            )
+        };
+        let explored = |x: i32, y: i32| (x * 3 + y * 5) % 7 < 4;
+        let mut whole = make();
+        whole.rebuild_with((40, 30), explored);
+        let mut spread = make();
+        let mut job = spread
+            .begin_rebuild((40, 30))
+            .expect("an explored map has rows");
+        let mut updates = 0;
+        while !spread.rebuild_some_rows(&mut job, 24, &explored) {
+            updates += 1;
+        }
+        spread.finish_rebuild(&job);
+        assert!(updates >= 4, "the window's rows took {updates} updates");
+        assert!(spread.overlay == whole.overlay);
+        assert_eq!(
+            (spread.overlay_rev, spread.offset, spread.scroll),
+            (whole.overlay_rev, whole.offset, whole.scroll)
+        );
+    }
+
+    #[test]
     fn rebuild_handles_tiny_map_without_underflow_or_div_zero() {
         let tables = [
             BlipTable {
@@ -1278,6 +1398,8 @@ mod tests {
             resize_start_top: 0,
             last_frame: None,
             overlay_rev: 0,
+            rebuild_rows: 0,
+            rebuild_job: None,
         };
         m.set_zoom(1.026_667);
         assert_eq!(m.scaled, (154, 154));

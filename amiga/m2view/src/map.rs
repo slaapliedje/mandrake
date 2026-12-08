@@ -40,7 +40,10 @@ fn spread(c: u16) -> u32 {
 }
 
 impl Map {
-    pub fn new(mm: Minimap) -> Self {
+    pub fn new(mut mm: Minimap) -> Self {
+        // The explored overlay's rebuild (every 15 ticks, about 16,000 cell lookups) spread over
+        // a few frames instead of one: the map changes when it is complete.
+        mm.map.rebuild_rows = 24;
         Map {
             mm,
             tick_view: None,
