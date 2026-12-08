@@ -2527,45 +2527,48 @@ unsafe fn mag_rows(
 
 // The loop of `mag_rows` for the 68080, with Maggie's registers ($DFF250 + offset) written
 // directly: pixDest (4), uCoord (32), vCoord (36), then startLength (14), which starts the span.
-// a0 = state, a1 = row, a2 = Maggie, a4 = pixel count; d0 xl, d1 xr, d2 ur, d3 vr, d4 dudx,
-// d5 dvdx; d6, d7, a3, a5 scratch. (x + 0x7fff) >> 16 is add, swap, ext.l (ext sets N for the
-// clamp at 0).
+// a0 = state, a1 = row, a2 = Maggie, a4 = pixel count, a6 = the frame's width; d0 xl, d1 xr
+// (both plus 0x7fff while looping, so rounding is swap, ext.l; ext sets N for the clamp at 0),
+// d2 ur, d3 vr, d4 dudx, d5 dvdx; d6, d7, a3, a5 scratch. The left and right edges are worked
+// side by side for the 68080's two pipes.
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
     ".globl m2soft_mag_rows",
     "m2soft_mag_rows:",
-    "    movem.l %d2-%d7/%a2-%a5,-(%sp)",
-    "    move.l 44(%sp),%a0",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    move.l 48(%sp),%a0",
     "    movem.l 28(%a0),%d0-%d5",
     "    move.l 52(%a0),%a1",
+    "    move.l 24(%a0),%a6",
     "    lea 0xdff250,%a2",
     "    sub.l %a4,%a4",
+    // Both edges kept biased by 0x7fff while looping: (x + 0x7fff) >> 16 is then swap, ext.l.
+    "    add.l #0x7fff,%d0",
+    "    add.l #0x7fff,%d1",
     "1:",
     "    move.l %d0,%d6",
-    "    add.l #0x7fff,%d6",
+    "    move.l %d1,%d7",
     "    swap %d6",
+    "    swap %d7",
+    "    ext.l %d7",
     "    ext.l %d6",
     "    bpl.s 2f",
     "    moveq #0,%d6",
     "2:",
-    "    move.l %d1,%d7",
-    "    add.l #0x7fff,%d7",
-    "    swap %d7",
-    "    ext.l %d7",
-    "    cmp.l 24(%a0),%d7",
+    "    cmp.l %a6,%d7",
     "    ble.s 3f",
-    "    move.l 24(%a0),%d7",
+    "    move.l %a6,%d7",
     "3:",
     "    sub.l %d6,%d7",
     "    ble.s 4f",
-    "    add.l %d7,%a4",
-    "    move.l %d7,%a5",
     "    lea (%a1,%d6.l*2),%a3",
+    "    move.l %d7,%a5",
     "    move.l %d4,%d7",
     "    muls.l %d6,%d7",
-    "    add.l %d2,%d7",
     "    muls.l %d5,%d6",
+    "    add.l %a5,%a4",
+    "    add.l %d2,%d7",
     "    add.l %d3,%d6",
     "    move.l %a3,4(%a2)",
     "    move.l %d7,32(%a2)",
@@ -2579,10 +2582,12 @@ core::arch::global_asm!(
     "    add.l 16(%a0),%a1",
     "    cmp.l 20(%a0),%a1",
     "    bne.w 1b",
+    "    sub.l #0x7fff,%d0",
+    "    sub.l #0x7fff,%d1",
     "    movem.l %d0-%d3,28(%a0)",
     "    move.l %a1,52(%a0)",
     "    move.l %a4,%d0",
-    "    movem.l (%sp)+,%d2-%d7/%a2-%a5",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
     "    rts",
 );
 
