@@ -787,3 +787,23 @@ all in one frame: the slowest map update was 10.2 ms. `OverheadMap::rebuild_rows
 the whole rebuild at once, as before) lets `m2view` do 24 rows an update; the map changes when
 the rebuild is complete. Slowest map update 3.3 ms, the average unchanged; a test checks that the
 spread rebuild ends exactly as the whole one does. `m2view` now prints the slowest map update.
+
+## Landscape budget (2026-12-08, V4, cr01 at 640x480, --lod 18)
+
+Per frame: 266,000 pixels (one pass over the view), about 360 triangles, roughly 17,000 rows.
+m2view prints the phases from the 68080's cycle counter:
+
+| Phase | ms |
+|---|---|
+| frame clear | 0.75 |
+| tiles (cull, vertex transforms, classify) | 2.37 |
+| sort | 0.46 |
+| triangles (set-up and Maggie rows) | 12.71 |
+
+With every span forced to one pixel (a throwaway build) the triangle phase took 9.6 ms, so that
+phase is close to Maggie's own drawing (about 31 ns a pixel plus a fixed cost per span) plus
+the set-up that does not overlap it. A faster row loop barely moved it: the CPU waits at each
+span start. What is left to gain: the clear (when the view provably sees no map edge), more of
+the set-up hidden behind Maggie, and the tile phase before the first span. Maggie alone needs
+about 9-10 ms a frame at this resolution, and the sim, sprites and interface (about 13 ms) do not
+overlap it, so 60 fps would need that CPU work to run while Maggie draws.
