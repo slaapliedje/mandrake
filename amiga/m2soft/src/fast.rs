@@ -23,7 +23,11 @@ const GUARD_VALUE: u32 = 0xa5a5_a5a5;
 
 pub struct Frame16 {
     pub width: u32,
+    /// The rows drawing sees: the view window (`set_view`), the whole frame by default.
     pub height: u32,
+    /// The whole frame's rows, and the window's first row.
+    full_height: u32,
+    view_top: u32,
     pairs: Vec<u32>,
     /// Where the leading guard words start, so that the pixels start on a 64-byte boundary
     /// (SAGA shows a frame buffer from such an address).
@@ -42,18 +46,36 @@ impl Frame16 {
         Self {
             width,
             height,
+            full_height: height,
+            view_top: 0,
             pairs,
             lead,
         }
     }
 
+    /// The whole frame's pixel pairs.
     fn body(&self) -> core::ops::Range<usize> {
         let start = self.lead + GUARD_WORDS;
+        start..start + (self.width / 2 * self.full_height) as usize
+    }
+
+    /// The view window's pixel pairs.
+    fn view(&self) -> core::ops::Range<usize> {
+        let start = self.lead + GUARD_WORDS + (self.width / 2 * self.view_top) as usize;
         start..start + (self.width / 2 * self.height) as usize
     }
 
+    /// Limits drawing (`height`, `pixels`, `clear`) to `rows` rows from `top`, as the client's
+    /// world view between the bars. The screen and screenshots still take the whole frame.
+    pub fn set_view(&mut self, top: u32, rows: u32) {
+        let top = top.min(self.full_height);
+        self.view_top = top;
+        self.height = rows.min(self.full_height - top);
+    }
+
+    /// Clears the view window.
     pub fn clear(&mut self) {
-        let r = self.body();
+        let r = self.view();
         let body = &mut self.pairs[r];
         #[cfg(target_arch = "m68k")]
         let body = {
@@ -76,25 +98,45 @@ impl Frame16 {
             .all(|&w| w == GUARD_VALUE)
     }
 
-    pub fn pixels(&self) -> &[u16] {
-        let r = self.body();
-        let body = &self.pairs[r];
+    fn as_u16(pairs: &[u32]) -> &[u16] {
         // SAFETY: a u32 is two u16s, with stricter alignment; the length doubles.
-        unsafe { core::slice::from_raw_parts(body.as_ptr().cast(), body.len() * 2) }
+        unsafe { core::slice::from_raw_parts(pairs.as_ptr().cast(), pairs.len() * 2) }
+    }
+
+    fn as_u16_mut(pairs: &mut [u32]) -> &mut [u16] {
+        // SAFETY: as in `as_u16`.
+        unsafe { core::slice::from_raw_parts_mut(pairs.as_mut_ptr().cast(), pairs.len() * 2) }
+    }
+
+    /// The view window's pixels.
+    pub fn pixels(&self) -> &[u16] {
+        Self::as_u16(&self.pairs[self.view()])
     }
 
     pub fn pixels_mut(&mut self) -> &mut [u16] {
-        let r = self.body();
-        let body = &mut self.pairs[r];
-        // SAFETY: as in `pixels`.
-        unsafe { core::slice::from_raw_parts_mut(body.as_mut_ptr().cast(), body.len() * 2) }
+        let r = self.view();
+        Self::as_u16_mut(&mut self.pairs[r])
     }
 
-    /// Binary PPM (P6), each channel widened by repeating its top bits.
+    /// The whole frame's pixels (what the screen shows) and its rows.
+    pub fn screen_pixels(&self) -> &[u16] {
+        Self::as_u16(&self.pairs[self.body()])
+    }
+
+    pub fn screen_pixels_mut(&mut self) -> &mut [u16] {
+        let r = self.body();
+        Self::as_u16_mut(&mut self.pairs[r])
+    }
+
+    pub fn screen_height(&self) -> u32 {
+        self.full_height
+    }
+
+    /// Binary PPM (P6) of the whole frame, each channel widened by repeating its top bits.
     pub fn ppm(&self) -> Vec<u8> {
-        let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
-        out.reserve(self.pixels().len() * 3);
-        for &p in self.pixels() {
+        let mut out = format!("P6\n{} {}\n255\n", self.width, self.full_height).into_bytes();
+        out.reserve(self.screen_pixels().len() * 3);
+        for &p in self.screen_pixels() {
             let (r, g, b) = ((p >> 11) as u8, (p >> 5 & 63) as u8, (p & 31) as u8);
             out.extend_from_slice(&[r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]);
         }

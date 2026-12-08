@@ -666,3 +666,21 @@ Stages, each leaving the PC client byte-identical:
 Check per stage: `mandrake --archive ... --replay cr01 --headless --ticks 300 --screenshot X.png
 --frame-fraction 0.5 --unit-draw-log U --sprite-log S`, all three byte-identical to before;
 tests, clippy, the web build (nightly toolchain in ~/dev/toolchains/rust-m68k has wasm32).
+
+## The interface: `mandrake-hud` (2026-12-08)
+
+The in-game bars move out of the client into `mandrake-hud` (no GPU, window or thread code), in
+two byte-checked stages: unit info, console, scores, game speed, the control bar's display half
+and the monster evaluation; then `Hud` itself and the key-binding table's drawing. The client
+keeps the GPU upload (`HudImages`) and the key names that read its controls, and calls
+`mandrake_hud::hud::load_for_game` for the bar setup. Check per stage: the headless world
+screenshot as before, plus `--hud --scores` (tick 900) and `--hud --key-bindings` (tick 2400)
+screenshots, byte-identical.
+
+`m2view` draws the status bar (and the control bar when shown) with that code: each bar is
+converted to RGB565 when its revision changes and copied into every frame (`--hud on|off`). The
+world is drawn only between the bars, as the client's view region (`Frame16::set_view`; the
+screen, screenshots and the bar copy use the whole frame). On the V4, cr01 `--lod 18`: 31.5 fps
+with the status bar, against 30.9 without bars and full-height drawing; the bars cost 0.45 ms a
+frame. Still to draw: the console lines and chat, the score table, the overhead map, the unit
+selection's status and portraits (no selection in a film).

@@ -57,10 +57,30 @@ impl Bars {
         }
     }
 
+    /// The rows between the bars, as the client's world view: (first row, rows).
+    pub fn view_rows(&self, height: u32) -> (u32, u32) {
+        let top = self
+            .hud
+            .bar(BarId::Status)
+            .rect
+            .bottom
+            .clamp(0, height as i32) as u32;
+        let bottom = if self.hud.control_bar_shown {
+            self.hud
+                .bar(BarId::Control)
+                .rect
+                .top
+                .clamp(top as i32, height as i32) as u32
+        } else {
+            height
+        };
+        (top, bottom - top)
+    }
+
     /// Copies the bars over the frame (clipped to it).
     pub fn draw(&self, frame: &mut Frame16) {
-        let (fw, fh) = (frame.width as i32, frame.height as i32);
-        let dst = frame.pixels_mut();
+        let (fw, fh) = (frame.width as i32, frame.screen_height() as i32);
+        let dst = frame.screen_pixels_mut();
         for img in self.images.iter().flatten() {
             if img.width == 0 {
                 continue;

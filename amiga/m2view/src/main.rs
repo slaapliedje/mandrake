@@ -163,7 +163,7 @@ mod screen {
         pub fn open(first: &Frame16) -> Result<Self, String> {
             let (w, h) = (first.width, first.height);
             // SAFETY: plain calls into v4screen.c; the frame outlives the screen (`run`).
-            match unsafe { v4_screen_open(w as i32, h as i32, 0, first.pixels().as_ptr()) } {
+            match unsafe { v4_screen_open(w as i32, h as i32, 0, first.screen_pixels().as_ptr()) } {
                 0 => Ok(Self),
                 e => Err(format!("no {w}x{h} 16-bit screen (step {e})")),
             }
@@ -173,7 +173,7 @@ mod screen {
         /// drawn into until two other frames have been presented after it.
         pub fn present(&mut self, frame: &Frame16) {
             // SAFETY: as in `open`.
-            unsafe { v4_screen_show(frame.pixels().as_ptr()) }
+            unsafe { v4_screen_show(frame.screen_pixels().as_ptr()) }
         }
 
         /// Bit 0: quit; bit 1: screenshot.
@@ -420,6 +420,11 @@ fn run(o: Opts) -> Result<(), String> {
 
     // Declared before the screen, so they are dropped after it closes.
     let mut bufs = [0; 3].map(|_| Frame16::new(w, h));
+    // The world is drawn between the bars, as the client's view region.
+    let (view_top, view_h) = bars.as_ref().map_or((0, h), |b| b.view_rows(h));
+    for b in &mut bufs {
+        b.set_view(view_top, view_h);
+    }
     let mut back = 0;
     let mut scratch = Scratch::default();
     let mut follow = Follow { team, target: None };
@@ -427,7 +432,7 @@ fn run(o: Opts) -> Result<(), String> {
     cam.distance = 24.0;
     cam.yaw = 2.2;
     cam.pitch = 0.75;
-    let aspect = w as f32 / h as f32;
+    let aspect = w as f32 / view_h as f32;
 
     trace("frame buffers allocated; opening the screen");
     let mut screen = Screen::open(&bufs[2])?;
@@ -544,7 +549,7 @@ fn run(o: Opts) -> Result<(), String> {
             &cam,
             &animator,
             &sprites,
-            (w, h),
+            (w, view_h),
             &iface,
             None,
             false,
