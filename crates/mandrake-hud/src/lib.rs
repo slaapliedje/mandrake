@@ -7,6 +7,7 @@ pub mod console;
 pub mod game_speed;
 pub mod hud;
 pub mod key_bindings;
+pub mod minimap;
 pub mod scores;
 pub mod selection;
 pub mod unit_info;

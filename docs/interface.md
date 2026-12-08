@@ -233,7 +233,10 @@ pause overlay itself.
 
 ## In-game bars, overhead map and console (outside the boundary)
 
-These are drawn by the client into overlay layers, using the original game's interface tags:
+These are drawn by the client into overlay layers, using the original game's interface tags. The
+modules below except `interface_setup.rs` and `interface_state.rs` live in `mandrake-hud` (no GPU;
+shared with the Apollo V4 port); the client keeps re-exports of the same names and the parts that
+upload the bitmaps to the GPU (`HudImages`, `MinimapImages`):
 
 - **`hud.rs`**: `Hud`, the status bar at the top and the control bar at the bottom. `BarId`,
   `Button` and `HudEvent` (`Pause`, `Help`, `OverheadMap`, `Command`) describe them. The module also

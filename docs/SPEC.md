@@ -64,6 +64,8 @@ mandrake-mov        (none)
 mandrake-audio      -> mandrake-common, mandrake-math, mandrake-tag
 mandrake-view       -> mandrake-common, mandrake-math, mandrake-tag
 mandrake-sprites    -> mandrake-common, mandrake-math, mandrake-tag, mandrake-sim, mandrake-view
+mandrake-hud        -> mandrake-common, mandrake-math, mandrake-tag, mandrake-sim, mandrake-view, mandrake-sprites,
+                       mandrake-session
 mandrake-net        -> mandrake-common, mandrake-rec
 mandrake-sim        -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
 mandrake-tfl-sim    -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
@@ -78,7 +80,7 @@ mandrake-server     -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim
 mandrake-reports    -> mandrake-common
 mandrake-client     -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
                        mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-render, mandrake-m3-render,
-                       mandrake-view, mandrake-sprites, mandrake-audio, mandrake-dialogs, mandrake-smacker,
+                       mandrake-view, mandrake-sprites, mandrake-hud, mandrake-audio, mandrake-dialogs, mandrake-smacker,
                        mandrake-mov
 mandrake-web        -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim (+ mandrake-client on wasm32)
 m2-tag-dump         -> mandrake-common, mandrake-tag, mandrake-sim, mandrake-rec
@@ -90,7 +92,7 @@ The graph keeps some boundaries, so keep them when you change code:
 - The simulations (`mandrake-sim`, `mandrake-tfl-sim`, `mandrake-m3-sim`) have no window, GPU, audio
   or network code.
 - `mandrake-session` knows only the data types of `mandrake-net`, never its sockets.
-- `mandrake-view`, `mandrake-sprites` and `mandrake-dialogs` have no wgpu. They describe pictures as
+- `mandrake-view`, `mandrake-sprites`, `mandrake-hud` and `mandrake-dialogs` have no wgpu. They describe pictures as
   data, and `mandrake-render` / `mandrake-m3-render` draw them.
 - `mandrake-audio` has no device. It owns the software mixer and `SoundManager`; the client opens the
   output device.
@@ -200,6 +202,13 @@ state, unit billboards and overlays, the view-region test (`region`) and the spr
 (`frame::finish_sprites_into`), and the drawn world read from the sim once a frame (`drawn_world`,
 with its per-tick cache). The client re-exports
 its modules under their old paths.
+
+**mandrake-hud**: Myth II's in-game interface without a GPU, shared by the wgpu client and the
+Apollo V4 port: the status and control bars (`hud`, `command_bar`), the console lines and
+subtitles (`console`), the score table (`scores`), the key-binding table (`key_bindings`), the
+selected units' status (`unit_info`), the game-speed popup (`game_speed`) and the overhead map
+(`minimap`). It draws into 32-bit bitmaps; the client uploads them to the GPU, the V4 port blends
+them on the CPU. See [interface.md](interface.md).
 
 **mandrake-render**: the wgpu renderer.
 - Renderers: `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `OverlayRenderer`, `FireShading`

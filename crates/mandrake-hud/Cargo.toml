@@ -17,3 +17,6 @@ mandrake-sprites.workspace = true
 mandrake-session.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+
+[features]
+slow-tests = ["mandrake-sprites/slow-tests"]

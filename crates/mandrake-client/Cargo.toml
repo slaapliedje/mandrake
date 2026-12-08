@@ -10,7 +10,7 @@ license.workspace = true
 doctest = false
 
 [features]
-slow-tests = ["mandrake-sprites/slow-tests"]
+slow-tests = ["mandrake-sprites/slow-tests", "mandrake-hud/slow-tests"]
 
 # The binary is named `mandrake`; the package remains `mandrake-client`.
 [[bin]]
