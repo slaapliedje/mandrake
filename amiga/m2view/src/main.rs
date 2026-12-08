@@ -29,7 +29,7 @@ use m2soft::maggie::{MaggieLandscape, MaggieSpans};
 use m2soft::sprites::{SpritePages, SpriteStore, Sprites, draw_sprites};
 use mandrake_sprites::corpse::EngineDeathGroups;
 use mandrake_sprites::decode::SpriteAtlasBuilder;
-use mandrake_sprites::drawn_world::drawn_world_kept;
+use mandrake_sprites::drawn_world::drawn_world_kept_into;
 use mandrake_sprites::frame::finish_sprites_into;
 use mandrake_sprites::interface_state::InterfaceView;
 use mandrake_sprites::object_bounds::mons_postprocess_of;
@@ -499,6 +499,7 @@ fn run(o: Opts) -> Result<(), String> {
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let mut window = (Instant::now(), 0u32);
     let mut billboards = Vec::new();
+    let mut world = mandrake_sprites::world_view::WorldView::default();
     let (mut pass_scratch, mut order) = (SpritePassScratch::default(), SpritePassOrder::default());
     let iface = InterfaceView::default();
     let mut sprite_time = Duration::ZERO;
@@ -609,7 +610,13 @@ fn run(o: Opts) -> Result<(), String> {
             let w = c(3);
             w > 0.0 && c(0).abs() <= 2.0 * w && c(1).abs() <= 2.0 * w
         };
-        let world = drawn_world_kept(&game.sim, &animator, &sprites, cull.then_some(&on_screen));
+        drawn_world_kept_into(
+            &game.sim,
+            &animator,
+            &sprites,
+            cull.then_some(&on_screen),
+            &mut world,
+        );
         lap(&mut t, &mut frame_parts[0]);
         ftrace("drawn world built");
         billboards.clear();

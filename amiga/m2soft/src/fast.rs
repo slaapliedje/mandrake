@@ -2743,8 +2743,10 @@ fn far_first_key(w: f32) -> u64 {
 }
 
 /// Sort `keys` ascending, moving `vals` with them; ties keep their input order. Four 8-bit
-/// passes. All u32: the same sort over u64 (key << 32 | value) ran correctly on the PC but was
-/// miscompiled for the 68k when its digit function was inlined (counts past the end).
+/// passes, each skipped when every key has the same digit (the high bytes usually do), so a few
+/// hundred keys cost about 1000 counters, not the 5000 of three 11-bit passes. All u32: the same
+/// sort over u64 (key << 32 | value) ran correctly on the PC but was miscompiled for the 68k when
+/// its digit function was inlined (counts past the end).
 fn radix_sort_pairs(
     keys: &mut Vec<u32>,
     vals: &mut Vec<u32>,
@@ -2752,28 +2754,36 @@ fn radix_sort_pairs(
     tv: &mut Vec<u32>,
     counts: &mut Vec<u32>,
 ) {
-    // Three passes of 11, 11 and 10 bits; the three histograms counted in one pass over the keys.
-    const DIGITS: [(u32, u32, usize); 3] = [(0, 0x7ff, 0), (11, 0x7ff, 2049), (22, 0x3ff, 4098)];
     let n = keys.len();
     assert_eq!(vals.len(), n);
+    if n < 2 {
+        return;
+    }
     tk.clear();
     tk.resize(n, 0);
     tv.clear();
     tv.resize(n, 0);
     counts.clear();
-    counts.resize(2049 + 2049 + 1025, 0);
+    counts.resize(4 * 257, 0);
     for &k in keys.iter() {
-        counts[(k & 0x7ff) as usize + 1] += 1;
-        counts[((k >> 11) & 0x7ff) as usize + 2050] += 1;
-        counts[(k >> 22) as usize + 4099] += 1;
+        counts[(k & 0xff) as usize + 1] += 1;
+        counts[((k >> 8) & 0xff) as usize + 258] += 1;
+        counts[((k >> 16) & 0xff) as usize + 515] += 1;
+        counts[(k >> 24) as usize + 772] += 1;
     }
-    for (shift, mask, base) in DIGITS {
-        let count = &mut counts[base..base + mask as usize + 2];
-        for i in 1..count.len() {
+    for pass in 0..4u32 {
+        let base = pass as usize * 257;
+        let shift = pass * 8;
+        let count = &mut counts[base..base + 257];
+        let first = ((keys[0] >> shift) & 0xff) as usize;
+        if count[first + 1] as usize == n {
+            continue;
+        }
+        for i in 1..257 {
             count[i] += count[i - 1];
         }
         for (&k, &v) in keys.iter().zip(vals.iter()) {
-            let b = ((k >> shift) & mask) as usize;
+            let b = ((k >> shift) & 0xff) as usize;
             let at = count[b] as usize;
             tk[at] = k;
             tv[at] = v;

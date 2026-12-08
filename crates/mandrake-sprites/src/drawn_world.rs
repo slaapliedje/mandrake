@@ -264,7 +264,8 @@ impl DrawnWorldCache {
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &SpriteManager,
         keep: Option<&dyn Fn(&ViewUnit) -> bool>,
-    ) -> WorldView {
+        out: &mut WorldView,
+    ) {
         let fraction = animator.fraction();
         let history_shape = object_history::shows_history_shape(fraction);
         let fade_copies = if history_shape {
@@ -272,7 +273,8 @@ impl DrawnWorldCache {
         } else {
             &self.fade_copies_live
         };
-        let mut objects = Vec::with_capacity(self.base_objects.len() + fade_copies.len());
+        let objects = &mut out.objects;
+        objects.clear();
         objects.extend_from_slice(&self.base_objects);
         for entry in &self.moving_objects {
             let obj = &mut objects[entry.index];
@@ -306,14 +308,17 @@ impl DrawnWorldCache {
         }
         objects.extend_from_slice(fade_copies);
 
-        let mut units = self.units.clone();
-        for u in &mut units {
+        let units = &mut out.units;
+        units.clear();
+        units.extend_from_slice(&self.units);
+        for u in units.iter_mut() {
             if let Some(su) = sim.units.get(&u.id) {
                 u.selected = su.selected;
             }
         }
 
-        let mut monsters = Vec::with_capacity(self.monster_slots.len());
+        let monsters = &mut out.monsters;
+        monsters.clear();
         for slot in &self.monster_slots {
             let idx = match slot {
                 MonsterTickSlot::Static(idx, _) | MonsterTickSlot::Dynamic(idx) => *idx,
@@ -336,19 +341,16 @@ impl DrawnWorldCache {
             }
         }
 
-        WorldView {
-            tick: self.tick,
-            engine_stopped: self.engine_stopped,
-            game: self.game.clone(),
-            units,
-            objects,
-            parasites: self.parasites.clone(),
-            monsters,
-            origin: self.origin,
-            minimap: self.minimap.clone(),
-            blips: self.blips.clone(),
-            sight: None,
-        }
+        out.tick = self.tick;
+        out.engine_stopped = self.engine_stopped;
+        out.game.clone_from(&self.game);
+        out.parasites.clear();
+        out.parasites.extend_from_slice(&self.parasites);
+        out.origin = self.origin;
+        out.minimap.clone_from(&self.minimap);
+        out.blips.clear();
+        out.blips.extend_from_slice(&self.blips);
+        out.sight = None;
     }
 }
 
@@ -368,13 +370,27 @@ pub fn drawn_world_kept(
     sprite_mgr: &SpriteManager,
     keep: Option<&dyn Fn(&ViewUnit) -> bool>,
 ) -> WorldView {
+    let mut out = WorldView::default();
+    drawn_world_kept_into(sim, animator, sprite_mgr, keep, &mut out);
+    out
+}
+
+/// As [`drawn_world_kept`], but refilling `out`, whose lists keep their allocations from frame to
+/// frame (a client that keeps one `WorldView`: no allocation, one block copy a list).
+pub fn drawn_world_kept_into(
+    sim: &Simulation,
+    animator: &unit_anim::UnitAnimator,
+    sprite_mgr: &SpriteManager,
+    keep: Option<&dyn Fn(&ViewUnit) -> bool>,
+    out: &mut WorldView,
+) {
     let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr);
     let mut cache = sprite_mgr.drawn_world_cache.borrow_mut();
     let entry = match cache.as_ref() {
         Some(c) if c.key == key => c,
         _ => cache.insert(DrawnWorldCache::build(key, sim, animator, sprite_mgr)),
     };
-    entry.materialize(sim, animator, sprite_mgr, keep)
+    entry.materialize(sim, animator, sprite_mgr, keep, out);
 }
 
 pub fn drawn_units(
