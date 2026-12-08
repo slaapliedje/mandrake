@@ -697,3 +697,17 @@ gone), the map 2.1 ms. What is left of it is mostly the bitmap rebuild every 15 
 (`rebuild_with` asks `is_explored` per pixel through a closure: a spike every half second). Still
 to do: that rebuild; the unit selection's status and portraits (no selection in a film); narrator subtitles
 filtered by visibility as the client does.
+
+### Small-block allocator (2026-12-08)
+
+The runtime's allocations went straight to newlib's malloc, whose tree of free blocks
+(`MemMap::put/alloc/free`, `Tree::fixRemove`) took about 2.5% of `m2view`'s samples. `amiga_rt.c`
+now serves blocks of up to 256 bytes from free lists per 8-byte class, carved from 16 KB chunks
+and kept; an 8-byte header holds the class. V4, cr01, 60 s: 27.5 to 28.1 fps (29.5 later in the
+film), the sim step 4.83 to 4.47 ms a tick, setup 5.8 to 5.1 s. `m2replay` to tick 3000 on the V4
+still matches the PC's (rng, checksum, 35680 draws).
+
+Where a frame goes now (cr01, `--lod 18`): the landscape 17.8 ms, of which Maggie's fill about
+10.6 (266,000 pixels, no overdraw, mipmaps make no difference) and the CPU's transform, setup
+and sort the rest; the sim 8.3; sprites 5.3; the interface 3.7 (map 2.0).
+

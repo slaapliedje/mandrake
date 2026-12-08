@@ -75,14 +75,66 @@ void *__amiga_rt_realloc(void *p, unsigned long new_size)
     return q;
 }
 #else
-/* newlib's malloc aligns to 8. Larger alignments (rare in Rust) over-allocate and keep the
- * pointer malloc returned just below the aligned block; free those with __amiga_rt_free_aligned. */
+/* Blocks of up to POOL_CLASSES * 8 bytes come from free lists per 8-byte size class, carved from
+ * 16 KB chunks of newlib's malloc and never given back to it; larger ones from malloc. newlib's
+ * malloc (a tree of free blocks) cost about 2.5% of m2view's run on the V4, mostly in the
+ * small, short-lived allocations of the sim and the sprite list. Every block has an 8-byte
+ * header holding its class (0: from malloc), so free needs no size, and keeps malloc's 8-byte
+ * alignment. No threads use it (none exist on this target). */
+#define POOL_CLASSES 32
+#define POOL_CHUNK 16384
+static void *pool_free[POOL_CLASSES + 1];
+
+static void *blk_alloc(unsigned long size)
+{
+    unsigned long c = (size + 7) >> 3;
+    unsigned char *raw;
+    if (!c)
+        c = 1;
+    if (c <= POOL_CLASSES) {
+        raw = pool_free[c];
+        if (!raw) {
+            unsigned long slot = c * 8 + 8, n = POOL_CHUNK / slot, i;
+            unsigned char *chunk = malloc(n * slot);
+            if (!chunk)
+                return 0;
+            for (i = n; i-- > 0;) {
+                *(void **)(chunk + i * slot) = pool_free[c];
+                pool_free[c] = chunk + i * slot;
+            }
+            raw = pool_free[c];
+        }
+        pool_free[c] = *(void **)raw;
+    } else {
+        raw = malloc(size + 8);
+        if (!raw)
+            return 0;
+        c = 0;
+    }
+    *(unsigned long *)raw = c;
+    return raw + 8;
+}
+
+static void blk_free(void *p)
+{
+    unsigned char *raw = (unsigned char *)p - 8;
+    unsigned long c = *(unsigned long *)raw;
+    if (c) {
+        *(void **)raw = pool_free[c];
+        pool_free[c] = raw;
+    } else {
+        free(raw);
+    }
+}
+
+/* Larger alignments (rare in Rust) over-allocate and keep the block's own pointer just below
+ * the aligned one; free those with __amiga_rt_free_aligned. */
 void *__amiga_rt_alloc(unsigned long size, unsigned long align)
 {
     unsigned char *raw, *p;
     if (align <= 8)
-        return malloc(size ? size : 1);
-    raw = malloc(size + align + sizeof(void *));
+        return blk_alloc(size);
+    raw = blk_alloc(size + align + sizeof(void *));
     if (!raw)
         return 0;
     p = (unsigned char *)(((unsigned long)raw + sizeof(void *) + align - 1) & ~(align - 1));
@@ -93,7 +145,7 @@ void *__amiga_rt_alloc(unsigned long size, unsigned long align)
 void __amiga_rt_free_aligned(void *p)
 {
     if (p)
-        free(((void **)p)[-1]);
+        blk_free(((void **)p)[-1]);
 }
 
 void *__amiga_rt_alloc_zeroed(unsigned long size, unsigned long align)
@@ -104,12 +156,30 @@ void *__amiga_rt_alloc_zeroed(unsigned long size, unsigned long align)
     return p;
 }
 
-void __amiga_rt_free(void *p) { free(p); }
+void __amiga_rt_free(void *p)
+{
+    if (p)
+        blk_free(p);
+}
 
 /* Only for align <= 8; Rust falls back to alloc + copy + free above that. */
 void *__amiga_rt_realloc(void *p, unsigned long new_size)
 {
-    return realloc(p, new_size ? new_size : 1);
+    unsigned char *raw = (unsigned char *)p - 8;
+    unsigned long c = *(unsigned long *)raw;
+    if (c) {
+        void *q;
+        if (new_size <= c * 8)
+            return p;
+        q = blk_alloc(new_size);
+        if (q) {
+            memcpy(q, p, c * 8);
+            blk_free(p);
+        }
+        return q;
+    }
+    raw = realloc(raw, new_size + 8);
+    return raw ? raw + 8 : 0;
 }
 
 #endif

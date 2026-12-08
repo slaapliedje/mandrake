@@ -17,10 +17,11 @@ NEED_MB=700
 T=$(mktemp -d)
 
 guard() {
-    if R 'List RAM:v4-busy QUICK' 2>/dev/null | grep -q v4-busy; then
+    # Coffin's "not found" message also names the file, so look for the error, not the name.
+    if ! R 'List RAM:v4-busy QUICK' 2>&1 | grep -q 'not found'; then
         echo "V4 busy: $(R 'Type RAM:v4-busy')" >&2; exit 1
     fi
-    others=$(R 'Status' | grep -vE 'ConClip|amigasshd|PatchASL|Workbench|AROSTCP|rshd|Status|IPrefs|Shell' || true)
+    others=$(R 'Status' | grep -vE 'ConClip|amigasshd|PatchASL|Workbench|AROSTCP|rshd|Status|IPrefs|Shell|TitleShadow|VisualPrefs|Birdie|XpkMasterPrefs|bebbosshd|NetLogViewer|ToolsDaemon|TCP/IP Superserver' || true)
     if [ -n "$others" ]; then echo "V4 running something:" >&2; echo "$others" >&2; exit 1; fi
     R 'Echo >RAM:v4-busy "mandrake m2replay"'
     trap 'R "Delete RAM:v4-busy QUIET" || true' EXIT
