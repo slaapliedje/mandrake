@@ -355,7 +355,7 @@ impl OverheadMap {
         self.state != MapState::Hidden
     }
 
-    fn rebuild_with(&mut self, center: (i16, i16), explored: &dyn Fn(i32, i32) -> bool) {
+    fn rebuild_with(&mut self, center: (i16, i16), explored: impl Fn(i32, i32) -> bool) {
         if !self.explored_only {
             if self.overlay_rev == 0 {
                 self.overlay.copy_from_slice(&self.map);
@@ -473,15 +473,14 @@ impl OverheadMap {
         rules: &BlipRules,
         vis: &Visibility,
     ) {
-        let explored = |cell_x: i32, cell_y: i32| vis.is_explored(cell_x, cell_y);
-        self.update_with(
+        // Not through `update_with`'s `&dyn`: the rebuild asks for every bitmap pixel, and a
+        // direct closure lets the lookup be inlined.
+        self.update_sight(
             tick,
             local,
             (frame_w, frame_h),
-            MapSight {
-                center: vis.center,
-                explored: &explored,
-            },
+            vis.center,
+            |cell_x, cell_y| vis.is_explored(cell_x, cell_y),
             |m| m.update_blips(monsters, rules, vis),
         );
     }
@@ -490,8 +489,20 @@ impl OverheadMap {
         &mut self,
         tick: i32,
         local: i32,
-        (frame_w, frame_h): (i32, i32),
+        frame: (i32, i32),
         sight: MapSight<'_>,
+        blips: impl FnOnce(&mut Self),
+    ) -> bool {
+        self.update_sight(tick, local, frame, sight.center, sight.explored, blips)
+    }
+
+    fn update_sight(
+        &mut self,
+        tick: i32,
+        local: i32,
+        (frame_w, frame_h): (i32, i32),
+        center: (i16, i16),
+        explored: impl Fn(i32, i32) -> bool,
         blips: impl FnOnce(&mut Self),
     ) -> bool {
         if !self.drawn() {
@@ -515,7 +526,7 @@ impl OverheadMap {
                 self.stamp_local = local;
             }
             self.stamp_tick = tick;
-            self.rebuild_with(sight.center, sight.explored);
+            self.rebuild_with(center, explored);
         }
         let (dw, dh) = if self.explored_only {
             (
@@ -1166,7 +1177,7 @@ mod tests {
             (800, 600),
             false,
         );
-        tiny.rebuild_with((0, 0), &|_, _| true);
+        tiny.rebuild_with((0, 0), |_, _| true);
         let mut small = OverheadMap::from_map(
             vec![1; 9],
             3,
@@ -1177,9 +1188,9 @@ mod tests {
             (800, 600),
             false,
         );
-        small.rebuild_with((8, 8), &|_, _| true);
+        small.rebuild_with((8, 8), |_, _| true);
         assert_eq!(small.overlay_rev, 1);
-        small.rebuild_with((8, 8), &|_, _| true);
+        small.rebuild_with((8, 8), |_, _| true);
         assert_eq!(small.overlay_rev, 1);
     }
 
