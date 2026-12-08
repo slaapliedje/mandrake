@@ -618,6 +618,13 @@ Toward 30 fps (2026-12-07), m2view on cr01 at --lod 18: 25.2 to 26.2 fps (27.7 a
   spans (~15 pixels) leave the CPU only ~250 ns idle per span, so the two barely overlap: the
   fill is a floor at 640x480.
 
+30 fps reached (2026-12-07): m2view on cr01 at --lod 18 runs at 30.9 fps on the V4 (26.0 without
+the new culling). `drawn_world_kept` takes a filter of units; m2view keeps the units whose feet
+project within twice the screen's extent, so the 54 of 68 units off screen get no drawn object and
+no billboard work. Static monsters' drawn objects are now made lazily (the PC client, which passes
+no filter, gets the same objects in the same order: headless output identical). Sprite list 9.9 to
+5.3 ms a frame. `--cull off` keeps the old path.
+
 Merged upstream v0.5.1 (2026-12-07). Five conflicts: the sim's mover boxing against upstream's
 temporary mover for retargeting (taken from upstream, boxed); upstream's sprite-decoding changes
 (palette-aware image dedup, parallel decode) applied to `mandrake-sprites/src/decode.rs`, where

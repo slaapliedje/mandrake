@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--log FILE]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -21,7 +21,7 @@ use m2soft::maggie::{MaggieLandscape, MaggieSpans};
 use m2soft::sprites::{SpritePages, SpriteStore, Sprites, draw_sprites};
 use mandrake_sprites::corpse::EngineDeathGroups;
 use mandrake_sprites::decode::SpriteAtlasBuilder;
-use mandrake_sprites::drawn_world::drawn_world;
+use mandrake_sprites::drawn_world::drawn_world_kept;
 use mandrake_sprites::frame::finish_sprites_into;
 use mandrake_sprites::interface_state::InterfaceView;
 use mandrake_sprites::object_bounds::mons_postprocess_of;
@@ -54,6 +54,8 @@ struct Opts {
     /// Tiles deeper than this many cells drawn simply (`--lod`); None: all in full.
     lod: Option<f32>,
     log: Option<String>,
+    /// Skip off-screen units before making their drawn objects.
+    cull: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -71,6 +73,7 @@ fn parse_args() -> Result<Opts, String> {
         mip: false,
         lod: None,
         log: None,
+        cull: true,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -86,7 +89,14 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--shot" => o.shot = val("--shot")?,
             "--cache" => o.cache = Some(val("--cache")?),
-            "--log" => o.log = Some(args.next().ok_or("--log FILE")?),
+            "--cull" => {
+                o.cull = match val("--cull")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--cull on|off".into()),
+                }
+            }
+            "--log" => o.log = Some(val("--log")?),
             "--lod" => {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
@@ -113,7 +123,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--log FILE]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--log FILE]",
     )?;
     o.data = data;
     o.film = film;
@@ -403,6 +413,7 @@ fn run(o: Opts) -> Result<(), String> {
     let mut sprite_count = 0u64;
     let mut billboard_count = 0u64;
     let mut ended = false;
+    let cull = o.cull;
     let mut played = Duration::ZERO;
     loop {
         let input = screen.poll();
@@ -473,7 +484,17 @@ fn run(o: Opts) -> Result<(), String> {
         let ahead = (start.elapsed().saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
         animator.set_fraction(frame_fraction(if ended { 1.0 } else { ahead }));
         let mut t = Instant::now();
-        let world = drawn_world(&game.sim, &animator, &sprites);
+        // Units whose feet project well outside the screen are not drawn: their drawn objects
+        // are not made (a margin of half the screen each way, for sprites standing up from
+        // their feet and for wide ones).
+        let on_screen = |u: &mandrake_sprites::world_view::ViewUnit| {
+            let p = u.position;
+            let m = &vp.cols;
+            let c = |r: usize| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r];
+            let w = c(3);
+            w > 0.0 && c(0).abs() <= 2.0 * w && c(1).abs() <= 2.0 * w
+        };
+        let world = drawn_world_kept(&game.sim, &animator, &sprites, cull.then_some(&on_screen));
         lap(&mut t, &mut frame_parts[0]);
         ftrace("drawn world built");
         billboards.clear();

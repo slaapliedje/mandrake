@@ -93,7 +93,9 @@ struct MovingProjectileEntry {
 }
 
 enum MonsterTickSlot {
-    Static(Option<DrawnObject>),
+    /// The same for the whole tick: made at the first frame that draws it (from the cache's own
+    /// copy of the unit), then reused.
+    Static(usize, std::cell::OnceCell<Option<DrawnObject>>),
     Dynamic(usize),
 }
 
@@ -234,7 +236,7 @@ impl DrawnWorldCache {
                 if animator.varies_with_fraction(u.id) {
                     MonsterTickSlot::Dynamic(idx)
                 } else {
-                    MonsterTickSlot::Static(unit_object(u, &hdr.game, animator, sprite_mgr))
+                    MonsterTickSlot::Static(idx, std::cell::OnceCell::new())
                 }
             })
             .collect();
@@ -261,6 +263,7 @@ impl DrawnWorldCache {
         sim: &Simulation,
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &SpriteManager,
+        keep: Option<&dyn Fn(&ViewUnit) -> bool>,
     ) -> WorldView {
         let fraction = animator.fraction();
         let history_shape = object_history::shows_history_shape(fraction);
@@ -312,9 +315,19 @@ impl DrawnWorldCache {
 
         let mut monsters = Vec::with_capacity(self.monster_slots.len());
         for slot in &self.monster_slots {
+            let idx = match slot {
+                MonsterTickSlot::Static(idx, _) | MonsterTickSlot::Dynamic(idx) => *idx,
+            };
+            if keep.is_some_and(|k| !k(&units[idx])) {
+                continue;
+            }
             match slot {
-                MonsterTickSlot::Static(Some(obj)) => monsters.push(*obj),
-                MonsterTickSlot::Static(None) => {}
+                MonsterTickSlot::Static(idx, obj) => {
+                    let obj = obj.get_or_init(|| {
+                        unit_object(&self.units[*idx], &self.game, animator, sprite_mgr)
+                    });
+                    monsters.extend(obj.iter().copied());
+                }
                 MonsterTickSlot::Dynamic(idx) => {
                     if let Some(obj) = unit_object(&units[*idx], &self.game, animator, sprite_mgr) {
                         monsters.push(obj);
@@ -344,13 +357,24 @@ pub fn drawn_world(
     animator: &unit_anim::UnitAnimator,
     sprite_mgr: &SpriteManager,
 ) -> WorldView {
+    drawn_world_kept(sim, animator, sprite_mgr, None)
+}
+
+/// As [`drawn_world`], but with only the monsters of units `keep` accepts (a client that culls
+/// off-screen units before drawing them: their drawn objects are then not made at all).
+pub fn drawn_world_kept(
+    sim: &Simulation,
+    animator: &unit_anim::UnitAnimator,
+    sprite_mgr: &SpriteManager,
+    keep: Option<&dyn Fn(&ViewUnit) -> bool>,
+) -> WorldView {
     let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr);
     let mut cache = sprite_mgr.drawn_world_cache.borrow_mut();
     let entry = match cache.as_ref() {
         Some(c) if c.key == key => c,
         _ => cache.insert(DrawnWorldCache::build(key, sim, animator, sprite_mgr)),
     };
-    entry.materialize(sim, animator, sprite_mgr)
+    entry.materialize(sim, animator, sprite_mgr, keep)
 }
 
 pub fn drawn_units(
