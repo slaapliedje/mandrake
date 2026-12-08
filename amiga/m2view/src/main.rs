@@ -3,16 +3,19 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--log FILE]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
 //!   --team     the team whose units the camera follows (default 0, the film's player's)
-//!   --hud      the status and control bars (default on)
+//!   --hud      the interface: the bars, the console lines and the score table (default on)
+//!   --scores   show the score table all the time, as holding its key (default off: only when
+//!              the game shows it itself)
 //!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
 //!              made if missing)
 
 mod bars;
+mod overlay;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -59,8 +62,10 @@ struct Opts {
     log: Option<String>,
     /// Skip off-screen units before making their drawn objects.
     cull: bool,
-    /// Draw the status and control bars.
+    /// Draw the interface.
     hud: bool,
+    /// The score table as if its key were held.
+    scores: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -80,6 +85,7 @@ fn parse_args() -> Result<Opts, String> {
         log: None,
         cull: true,
         hud: true,
+        scores: false,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -109,6 +115,13 @@ fn parse_args() -> Result<Opts, String> {
                     _ => return Err("--hud on|off".into()),
                 }
             }
+            "--scores" => {
+                o.scores = match val("--scores")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--scores on|off".into()),
+                }
+            }
             "--log" => o.log = Some(val("--log")?),
             "--lod" => {
                 let v = val("--lod")?;
@@ -136,7 +149,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--log FILE]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]",
     )?;
     o.data = data;
     o.film = film;
@@ -161,7 +174,7 @@ mod screen {
     impl Screen {
         /// `first` is shown until the first `present` (and must outlive the screen).
         pub fn open(first: &Frame16) -> Result<Self, String> {
-            let (w, h) = (first.width, first.height);
+            let (w, h) = (first.width, first.screen_height());
             // SAFETY: plain calls into v4screen.c; the frame outlives the screen (`run`).
             match unsafe { v4_screen_open(w as i32, h as i32, 0, first.screen_pixels().as_ptr()) } {
                 0 => Ok(Self),
@@ -405,6 +418,10 @@ fn run(o: Opts) -> Result<(), String> {
         None
     };
     trace("bars ready");
+    let names = mandrake_session::films::read_header(&film)
+        .map(mandrake_session::films::player_names)
+        .unwrap_or_default();
+    let mut overlays = overlay::Overlays::default();
     println!(
         "sprites {} ms (decoding {t_decode} ms): {}",
         t2.elapsed().as_millis(),
@@ -489,6 +506,12 @@ fn run(o: Opts) -> Result<(), String> {
             lap(&mut t, &mut tick_parts[1]);
             animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
             lap(&mut t, &mut tick_parts[2]);
+            // The narrator's subtitles. Without the client's visibility buffers, a sound placed
+            // at the nearest visible subject prints whether or not one is seen.
+            let plays = mandrake_hud::console::take_sound_plays(&mut game.sim);
+            if let Some(b) = bars.as_mut() {
+                b.hud.print_sound_plays(&plays);
+            }
             played += TICK;
             stepped += 1;
         }
@@ -578,6 +601,12 @@ fn run(o: Opts) -> Result<(), String> {
         ftrace("sprites drawn");
         let tb = Instant::now();
         if let Some(b) = bars.as_mut() {
+            let hud = &mut b.hud;
+            hud.update_console(mandrake_sprites::media::local_time(game.sim.current_tick));
+            hud.stop_line = mandrake_hud::console::stop_text(&game.sim);
+            hud.update_scores(&game.sim, &names, o.scores);
+            overlays.update(hud);
+            overlays.draw(hud, frame);
             b.update();
             b.draw(frame);
         }

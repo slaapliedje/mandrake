@@ -1602,7 +1602,9 @@ dependencies = [
  "m2replay",
  "m2soft",
  "mandrake-hud",
+ "mandrake-session",
  "mandrake-sprites",
+ "mandrake-tag",
  "mandrake-view",
 ]
 
