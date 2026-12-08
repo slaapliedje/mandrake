@@ -394,14 +394,10 @@ impl Simulation {
             self.apply_engine_orders();
             return;
         }
-        let probe_t0 = std::time::Instant::now();
         self.sync_engine_positions();
-        let probe_sync = probe_t0.elapsed().as_secs_f32() * 1000.0;
-        let probe_t1 = std::time::Instant::now();
         let before_ids = self.snapshot_live_monster_ids();
         self.lend_movers();
         self.lend_objects();
-        let probe_lend = probe_t1.elapsed().as_secs_f32() * 1000.0;
         let mut selection: Vec<i16> = self
             .units
             .values()
@@ -417,19 +413,11 @@ impl Simulation {
             rng: &mut self.rng,
             sites: &mut self.engine_sites,
         };
-        let probe_t1 = std::time::Instant::now();
         let r = Some(self.engine.update_map_actions(time as i32, &mut rng));
-        let probe_upd = probe_t1.elapsed().as_secs_f32() * 1000.0;
-        let probe_t1 = std::time::Instant::now();
         self.return_objects();
         self.drain_engine_launched_groups(time);
         self.return_movers();
         self.prune_deleted_units(&before_ids);
-        eprintln!(
-            "PROBE tick {time}: total {:.1} sync {probe_sync:.1} lend {probe_lend:.1} update {probe_upd:.1} return {:.1}",
-            probe_t0.elapsed().as_secs_f32() * 1000.0,
-            probe_t1.elapsed().as_secs_f32() * 1000.0
-        );
         if let Some(Err(e)) = r {
             self.engine_stop = Some(e);
         }

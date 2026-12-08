@@ -994,10 +994,7 @@ impl MapActions {
         if ctx.time & 0x1f != 0 {
             return Ok(());
         }
-        let probe_t0 = std::time::Instant::now();
-        let mut probe_actions: Vec<(f32, String)> = Vec::new();
         self.adopt_monster_actions(ctx)?;
-        let probe_adopt = probe_t0.elapsed().as_secs_f32() * 1000.0;
         if !self.started {
             for i in 0..self.actions.len() {
                 if self.actions[i].identifier != 0
@@ -1008,12 +1005,8 @@ impl MapActions {
             }
             self.started = true;
         }
-        let probe_t1 = std::time::Instant::now();
         ctx.world.spatial_groups = crate::spatial_groups::build_spatial_groups(ctx.world);
-        let probe_groups = probe_t1.elapsed().as_secs_f32() * 1000.0;
-        let probe_t1 = std::time::Instant::now();
         crate::map_attacks::reset_attack_ai(ctx.world);
-        let probe_reset = probe_t1.elapsed().as_secs_f32() * 1000.0;
         if ctx.world.mode == 3 {
             return Err(Unmodelled::new(
                 draw_site::MAP_ACTIONS_GAME_MODE_3,
@@ -1027,9 +1020,7 @@ impl MapActions {
                 i += 1;
                 continue;
             }
-            let probe_ta = std::time::Instant::now();
             let r = self.trigger(i, ctx)?;
-            probe_actions.push((probe_ta.elapsed().as_secs_f32() * 1000.0, self.actions[i].tag_name()));
             if let Some(f) = self.after_trigger {
                 f(i, ctx)?;
             }
@@ -1082,19 +1073,7 @@ impl MapActions {
             }
             i += 1;
         }
-        let probe_t1 = std::time::Instant::now();
-        let r = crate::map_attacks::update_attack_ai(ctx.world);
-        let probe_attack = probe_t1.elapsed().as_secs_f32() * 1000.0;
-        let probe_sum: f32 = probe_actions.iter().map(|a| a.0).sum();
-        probe_actions.sort_by(|a, b| b.0.total_cmp(&a.0));
-        eprintln!(
-            "PROBE actions t={} total {:.1}: adopt {probe_adopt:.1} groups {probe_groups:.1} reset {probe_reset:.1} triggers {probe_sum:.1} ({} run) attack_ai {probe_attack:.1}; top {:?}",
-            ctx.time,
-            probe_t0.elapsed().as_secs_f32() * 1000.0,
-            probe_actions.len(),
-            &probe_actions[..probe_actions.len().min(5)]
-        );
-        r
+        crate::map_attacks::update_attack_ai(ctx.world)
     }
 }
 
