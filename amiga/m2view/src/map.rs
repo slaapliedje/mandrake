@@ -7,7 +7,7 @@ use mandrake_hud::minimap::{Minimap, OutlineView};
 use mandrake_sprites::world_view::{MinimapView, WorldView};
 use mandrake_tag::Rect;
 
-use crate::overlay::{blend, fill};
+use crate::overlay::fill;
 
 pub struct Map {
     pub mm: Minimap,
@@ -17,6 +17,26 @@ pub struct Map {
     key: Option<(u64, bool, i32, i32)>,
     /// RGB565 per bitmap pixel; `None` where the bitmap is empty (index 0).
     pixels: Vec<Option<u16>>,
+    scaled: Scaled,
+}
+
+/// The bitmap scaled to its window and premultiplied by its alpha, as runs of non-empty pixels;
+/// rebuilt when the bitmap, the window's size or the alpha changes (the alpha only while the map
+/// fades).
+#[derive(Default)]
+struct Scaled {
+    key: Option<(u64, bool, i32, i32, i32, i32, u32)>,
+    /// (row, first column, index of its first pixel in `px`, length) in window coordinates.
+    runs: Vec<(i32, i32, usize, usize)>,
+    /// Each channel times alpha/32, spread out as `blend` does (`0x07E0F81F` fields); the plain
+    /// RGB565 colour when the map is opaque.
+    px: Vec<u32>,
+}
+
+const SPREAD: u32 = 0x07E0_F81F;
+
+fn spread(c: u16) -> u32 {
+    (u32::from(c) | u32::from(c) << 16) & SPREAD
 }
 
 impl Map {
@@ -27,6 +47,7 @@ impl Map {
             blip_tick: None,
             key: None,
             pixels: Vec::new(),
+            scaled: Scaled::default(),
         }
     }
 
@@ -94,20 +115,66 @@ impl Map {
         let a = u32::from(f.map_alpha) * 32 / 255;
         let (ow, oh) = (map.overlay_w, map.overlay_h);
         let [dx, dy, dw, dh] = f.dst;
-        if a > 0 && ow > 0 && oh > 0 && dw > 0 && dh > 0 {
-            // 16.16 steps through the bitmap: no divide per pixel.
-            let (stx, sty) = ((ow << 16) / dw, (oh << 16) / dh);
-            let (x0, x1) = (dx.max(0), (dx + dw).min(fw));
-            for y in dy.max(0)..(dy + dh).min(fh) {
-                let sy = (((y - dy) * sty) >> 16) as usize;
-                let src = &self.pixels[sy * ow as usize..][..ow as usize];
-                let row = &mut dst[(y * fw) as usize..][..fw as usize];
-                let mut sx = (x0 - dx) * stx;
-                for p in &mut row[x0 as usize..x1.max(x0) as usize] {
-                    if let Some(c) = src[(sx >> 16) as usize] {
-                        *p = if a >= 32 { c } else { blend(*p, c, a) };
+        let skey = (map.overlay_rev, map.team_mode, ow, oh, dw, dh, a);
+        if self.scaled.key != Some(skey) {
+            self.scaled.key = Some(skey);
+            self.scaled.runs.clear();
+            self.scaled.px.clear();
+            if a > 0 && ow > 0 && oh > 0 && dw > 0 && dh > 0 {
+                let (stx, sty) = ((ow << 16) / dw, (oh << 16) / dh);
+                for y in 0..dh {
+                    let sy = ((y * sty) >> 16) as usize;
+                    let src = &self.pixels[sy * ow as usize..][..ow as usize];
+                    let mut run: Option<(i32, usize)> = None;
+                    for x in 0..dw {
+                        match src[((x * stx) >> 16) as usize] {
+                            Some(c) => {
+                                if run.is_none() {
+                                    run = Some((x, self.scaled.px.len()));
+                                }
+                                self.scaled.px.push(if a >= 32 {
+                                    u32::from(c)
+                                } else {
+                                    ((spread(c) * a) >> 5) & SPREAD
+                                });
+                            }
+                            None => {
+                                if let Some((x0, at)) = run.take() {
+                                    self.scaled
+                                        .runs
+                                        .push((y, x0, at, self.scaled.px.len() - at));
+                                }
+                            }
+                        }
                     }
-                    sx += stx;
+                    if let Some((x0, at)) = run {
+                        self.scaled
+                            .runs
+                            .push((y, x0, at, self.scaled.px.len() - at));
+                    }
+                }
+            }
+        }
+        let keep = 32 - a.min(32);
+        for &(row, x0, at, n) in &self.scaled.runs {
+            let y = dy + row;
+            if !(0..fh).contains(&y) {
+                continue;
+            }
+            let (xa, xb) = ((dx + x0).max(0), (dx + x0 + n as i32).min(fw));
+            if xa >= xb {
+                continue;
+            }
+            let src = &self.scaled.px[at + (xa - dx - x0) as usize..][..(xb - xa) as usize];
+            let out = &mut dst[(y * fw + xa) as usize..][..(xb - xa) as usize];
+            if keep == 0 {
+                for (p, &c) in out.iter_mut().zip(src) {
+                    *p = c as u16;
+                }
+            } else {
+                for (p, &c) in out.iter_mut().zip(src) {
+                    let r = (((spread(*p) * keep) >> 5) & SPREAD) + c;
+                    *p = (r | r >> 16) as u16;
                 }
             }
         }

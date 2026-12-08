@@ -691,6 +691,9 @@ Then the see-through parts, blended by the CPU in RGB565 with a 5-bit alpha (`ov
 frames and makes its blips once a tick. Fixed on the way: the screen took the view's height, so
 SAGA's 640x400 mode (70 Hz, which some monitors cannot hold) instead of 640x480. V4, cr01
 `--lod 18`, 60 s: 29.4 fps with console and scores (interface 1.7 ms); 25.8 fps with the map too
-(interface 5.4 ms, the map 3.7 ms, plus its visibility each tick). Still to do: make the map
-cheaper; the unit selection's status and portraits (no selection in a film); narrator subtitles
+(interface 5.4 ms, the map 3.7 ms, plus its visibility each tick). With the bitmap scaled and
+premultiplied once and drawn as runs of solid pixels: 27.5 fps (29 once the score table has
+gone), the map 2.1 ms. What is left of it is mostly the bitmap rebuild every 15 ticks
+(`rebuild_with` asks `is_explored` per pixel through a closure: a spike every half second). Still
+to do: that rebuild; the unit selection's status and portraits (no selection in a film); narrator subtitles
 filtered by visibility as the client does.
