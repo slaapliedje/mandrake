@@ -22,6 +22,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument('samples'); ap.add_argument('binary')
 ap.add_argument('--skip', type=float, default=0.0)
 ap.add_argument('--last', type=float, default=0.0)
+ap.add_argument('--near', help='keep only samples within --radius samples of one in a function matching this regex')
+ap.add_argument('--radius', type=int, default=40)
 ap.add_argument('--span', type=float, default=0.0, help='keep only SEC seconds from where the window starts')
 ap.add_argument('--top', type=int, default=30)
 ap.add_argument('--hot', type=int, default=3)
@@ -63,6 +65,22 @@ for (a, _), n in zip(raw, names):
 syms.sort()
 addrs = [a for a, _ in syms]
 text0, size0 = segs[0]
+
+def fname(pc):
+    off = pc - text0
+    if not 0 <= off < size0: return None
+    i = bisect.bisect_right(addrs, off) - 1
+    return syms[i][1] if i >= 0 else '?'
+
+if o.near:
+    pat = re.compile(o.near)
+    keep = [False] * len(pcs)
+    for k, pc in enumerate(pcs):
+        nm_ = fname(pc)
+        if nm_ and pat.search(nm_):
+            for j in range(max(0, k - o.radius), min(len(pcs), k + o.radius + 1)): keep[j] = True
+    pcs = [pc for pc, kp in zip(pcs, keep) if kp]
+    print('near /%s/: %d samples kept' % (o.near, len(pcs)))
 
 byfn, outside, offs = {}, 0, []
 for pc in pcs:
