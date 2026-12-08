@@ -752,3 +752,18 @@ since she holds one span and the set-up of the next triangle takes far longer th
 of the one before. Overlapping them needs a queue of spans that the set-up code feeds Maggie from
 as she finishes each one; the 68080's cycle counter (`movec $809`, readable in user mode) can tell
 when she is done without stalling. That is the next big step: up to a few milliseconds a frame.
+
+### CPU and Maggie overlap (2026-12-08)
+
+First try, a queue of every span (16-byte entries; a pump called from the set-up and row code
+starting the next one when the cycle counter said Maggie was done): the picture was identical,
+but 24.2 fps against 30.0. The queue was almost always full, and its bookkeeping (emit, pump and
+reserve, 22% of the samples) cost about as much per span as Maggie takes to draw one: spans
+average about 15 pixels, under 50 cycles of her time. Reverted.
+
+Kept: `m2soft_draw_run` leaves each triangle's last half pending, and the next triangle's set-up
+sends one of its rows at each of ten points (`m2soft_pend_row`, a three-cycle test when nothing is
+pending); the rest goes before that triangle's texture is set. Picture identical; the landscape
+went from 17.9 to 17.6 ms, 30.5 fps over the 60 s (32.6 later in the run). The gain is small
+because the set-up is only part of the idle time; the vertex stage, the sort and the clear still
+run with Maggie idle.
