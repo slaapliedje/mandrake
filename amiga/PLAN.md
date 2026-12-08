@@ -711,3 +711,44 @@ Where a frame goes now (cr01, `--lod 18`): the landscape 17.8 ms, of which Maggi
 10.6 (266,000 pixels, no overdraw, mipmaps make no difference) and the CPU's transform, setup
 and sort the rest; the sim 8.3; sprites 5.3; the interface 3.7 (map 2.0).
 
+
+### Many small things: 30 fps (2026-12-08)
+
+Profile-led, each checked on the PC (screenshots identical) and timed on the V4 (cr01,
+`--lod 18`, 60 s):
+
+- The bars are pasted into each of the three frame buffers only when they change (80 KB a frame
+  no longer copied).
+- The map: its rebuild takes the explored test as a generic closure, so `is_explored` inlines
+  (it was a `&dyn` call per bitmap pixel); it takes its visibility from the unit animator, which
+  keeps an identical one up from the same monsters (checked equal every tick of cr01), and its
+  blips from the frame's drawn world. Map 2.0 to 1.6 ms.
+- The runtime's monotonic clock no longer divides 64-bit numbers (three software divides per
+  `Instant::now`): it keeps the EClock value at the start of the current second and turns the
+  remainder into nanoseconds with a 20.12 multiply.
+- Sorting: core's sorts make every swap a memmove call through the GCC backend, so a sort of a few
+  dozen ids cost thousands of cycles. `IdMap` refills from the sim's hash map unsorted and orders
+  its keys with two 8-bit radix passes; `idmap::sort_by_id` (stable, same order as
+  `sort_by_key`) sorts the animator's and the drawn world's unit lists.
+- `Simulation::unit_shapes` sizes its per-tick map for the monster count (it grew from empty:
+  about 145 element copies a tick in hashbrown resizes). Film check: cr01 and 23b1 to 18000 ticks,
+  identical draw logs and `.end` files.
+
+Result: 30.0 fps over the 60 s (31.8 later in the run). Per frame: the landscape 17.9 ms, the sim
+7.2 (a tick: step 4.4, the animator's observe 1.8-2.1, tick_units 0.7), sprites 4.7, the
+interface 3.0 (map 1.6).
+
+Tried and dropped: telling Maggie the texture is 64x64 (cache-resident; wrong picture) took the
+landscape from 17.9 to 17.6 ms only, so the 256 tiles' texture cache misses are not what limits
+it. Remember when profiling: `pcsamp.py` reads the symbol layout from the binary it is given, so
+keep a copy of the exact binary (and its `rust.o`) with each sample file; analysing an old sample
+file against a rebuilt binary gives wrong names.
+
+What is left is spread thin (no function outside the landscape kernels above 1.7%), except one
+structural cost: the CPU and Maggie take turns. In `m2soft_mag_rows` about 8 ms a frame is the
+CPU stalled on the span start while Maggie draws, and another 7-8 ms (vertex transform, cull and
+sort, the triangle set-up at about 550 cycles a triangle, the clear) runs while Maggie is idle,
+since she holds one span and the set-up of the next triangle takes far longer than the last span
+of the one before. Overlapping them needs a queue of spans that the set-up code feeds Maggie from
+as she finishes each one; the 68080's cycle counter (`movec $809`, readable in user mode) can tell
+when she is done without stalling. That is the next big step: up to a few milliseconds a frame.
