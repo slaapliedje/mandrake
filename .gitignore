@@ -27,3 +27,4 @@ __pycache__/
 /amiga/spike/*/rtest*
 /amiga/rust/*/target/
 /amiga/target/
+/amiga/tools/rcp/rcp
