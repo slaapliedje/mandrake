@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use tracing::{info, warn};
+
 use mandrake_common::FourCC;
 use mandrake_common::game_options;
 use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, TextLocale, text_flags};
@@ -1640,6 +1642,88 @@ pub fn preset_popup_of(
         text: body[..body.len().min(0x7f)].to_vec(),
         stamp,
     }
+}
+
+const SHOW_VERSION: bool = false;
+
+/// The bars for a game: the interface tags (with these plugins), the map's title and rules, the
+/// teams, the score strings and the overhead map's start. `bars` is (control bar shown, film).
+#[allow(clippy::too_many_arguments)]
+pub fn load_for_game(
+    game_dir: &Path,
+    plugins: &[&str],
+    interface: Option<&str>,
+    metaserver: Option<&str>,
+    mesh_data: Option<&[u8]>,
+    mesh_tag: &mandrake_tag::MeshTag,
+    sim: &mandrake_sim::Simulation,
+    map_load_seed: Option<mandrake_math::BungieRng>,
+    (width, height): (u32, u32),
+    (control_bar, film): (bool, bool),
+) -> Option<Hud> {
+    let tags = match HudTags::load_with_options(game_dir, plugins, interface, metaserver) {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("HUD tags not loaded ({e}); no status or control bar");
+            return None;
+        }
+    };
+    let difficulty = sim.engine.difficulty;
+    let game_type = sim.engine.game_type;
+    let mesh_flags = mesh_data
+        .and_then(|d| d.get(0x4c..0x50))
+        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let game_options = sim
+        .game_setup
+        .as_ref()
+        .map_or(mandrake_sim::players::COMMAND_LINE_GAME_OPTIONS, |s| {
+            s.options
+        });
+    let setup = HudSetup {
+        title: tags.title(mesh_tag.string_list_tag, game_type, difficulty),
+        mesh_flags,
+        network_game: sim.is_network_game(),
+        game_options,
+    };
+    let title = String::from_utf8_lossy(&setup.title).into_owned();
+    let rules = tags.rules(mesh_tag.string_list_tag, game_type);
+    let mut hud = Hud::new(tags, setup, width, height);
+    hud.set_rules(rules);
+    {
+        let world = &sim.engine;
+        hud.set_bar_teams(BarTeams::of(world));
+        hud.set_chat_players(&world.players);
+        hud.set_network_replay(
+            world.mode == 0 && world.replay.as_ref().is_some_and(|r| r.mode == 1),
+        );
+        if SHOW_VERSION {
+            hud.set_version(version_text(
+                world.formation_globals.gameplay_version as i16,
+                game_options,
+                plugins,
+            ));
+        }
+    }
+    hud.set_score_strings(
+        mesh_tag.string_list_tag,
+        mesh_data
+            .and_then(mandrake_tag::mesh_links::MeshLinks::from_header)
+            .is_some_and(|l| l.alternate.is_some()),
+    );
+    hud.set_control_bar_shown(control_bar);
+    hud.set_control_bar_fixed(film);
+    if let (world, Some(seed)) = (&sim.engine, map_load_seed) {
+        hud.set_map_load(world, seed);
+    }
+    info!(
+        "HUD: title {title:?}, mesh flags {mesh_flags:#x}, overhead map {}",
+        if hud.overhead_map_shown() {
+            "shown"
+        } else {
+            "hidden"
+        }
+    );
+    Some(hud)
 }
 
 #[cfg(test)]

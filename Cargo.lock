@@ -1601,6 +1601,7 @@ version = "0.1.0"
 dependencies = [
  "m2replay",
  "m2soft",
+ "mandrake-hud",
  "mandrake-sprites",
  "mandrake-view",
 ]

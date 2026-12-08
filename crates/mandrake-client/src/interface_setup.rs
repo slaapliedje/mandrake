@@ -10,8 +10,6 @@ use mandrake_tag::{InterfaceColorTable, MeshTag, TagArchive};
 use std::path::Path;
 use tracing::{info, warn};
 
-const SHOW_VERSION: bool = false;
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_hud_with_metaserver(
     archive_path: &Path,
@@ -24,74 +22,18 @@ pub(crate) fn load_hud_with_metaserver(
     ((width, height), interface): ((u32, u32), InterfaceConfig),
 ) -> Option<hud::Hud> {
     let game_dir = archive_path.parent().and_then(Path::parent)?;
-    let tags = match hud::HudTags::load_with_options(
+    hud::load_for_game(
         game_dir,
         plugins,
         interface.menu_art.plugin_name(),
         metaserver,
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            warn!("HUD tags not loaded ({e}); no status or control bar");
-            return None;
-        }
-    };
-    let difficulty = sim.engine.difficulty;
-    let game_type = sim.engine.game_type;
-    let mesh_flags = mesh_data
-        .and_then(|d| d.get(0x4c..0x50))
-        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-    let game_options = sim
-        .game_setup
-        .as_ref()
-        .map_or(mandrake_sim::players::COMMAND_LINE_GAME_OPTIONS, |s| {
-            s.options
-        });
-    let setup = hud::HudSetup {
-        title: tags.title(mesh_tag.string_list_tag, game_type, difficulty),
-        mesh_flags,
-        network_game: sim.is_network_game(),
-        game_options,
-    };
-    let title = String::from_utf8_lossy(&setup.title).into_owned();
-    let rules = tags.rules(mesh_tag.string_list_tag, game_type);
-    let mut hud = hud::Hud::new(tags, setup, width, height);
-    hud.set_rules(rules);
-    {
-        let world = &sim.engine;
-        hud.set_bar_teams(hud::BarTeams::of(world));
-        hud.set_chat_players(&world.players);
-        hud.set_network_replay(
-            world.mode == 0 && world.replay.as_ref().is_some_and(|r| r.mode == 1),
-        );
-        if SHOW_VERSION {
-            hud.set_version(hud::version_text(
-                world.formation_globals.gameplay_version as i16,
-                game_options,
-                plugins,
-            ));
-        }
-    }
-    hud.set_score_strings(
-        mesh_tag.string_list_tag,
-        mesh_data
-            .and_then(mandrake_tag::mesh_links::MeshLinks::from_header)
-            .is_some_and(|l| l.alternate.is_some()),
-    );
-    hud.set_control_bar_shown(interface.control_bar);
-    hud.set_control_bar_fixed(interface.film);
-    if let (world, Some(seed)) = (&sim.engine, map_load_seed) {
-        hud.set_map_load(world, seed);
-    }
-    info!(
-        "HUD: title {title:?}, mesh flags {mesh_flags:#x}, overhead map {}",
-        if hud.overhead_map_shown() {
-            "shown"
-        } else {
-            "hidden"
-        }
-    );
-    Some(hud)
+        mesh_data,
+        mesh_tag,
+        sim,
+        map_load_seed,
+        (width, height),
+        (interface.control_bar, interface.film),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

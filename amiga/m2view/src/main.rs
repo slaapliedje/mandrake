@@ -3,13 +3,16 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--log FILE]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
 //!   --team     the team whose units the camera follows (default 0, the film's player's)
+//!   --hud      the status and control bars (default on)
 //!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
 //!              made if missing)
+
+mod bars;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -56,6 +59,8 @@ struct Opts {
     log: Option<String>,
     /// Skip off-screen units before making their drawn objects.
     cull: bool,
+    /// Draw the status and control bars.
+    hud: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -74,6 +79,7 @@ fn parse_args() -> Result<Opts, String> {
         lod: None,
         log: None,
         cull: true,
+        hud: true,
     };
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -94,6 +100,13 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--cull on|off".into()),
+                }
+            }
+            "--hud" => {
+                o.hud = match val("--hud")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--hud on|off".into()),
                 }
             }
             "--log" => o.log = Some(val("--log")?),
@@ -123,7 +136,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--log FILE]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--log FILE]",
     )?;
     o.data = data;
     o.film = film;
@@ -365,6 +378,33 @@ fn run(o: Opts) -> Result<(), String> {
     let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
     animator.seed_motions(unit_motions(&game.sim, None));
     trace("animator ready");
+    let (w, h) = o.size;
+    let mut bars = if o.hud {
+        let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
+        let t = Instant::now();
+        let hud = mandrake_hud::hud::load_for_game(
+            Path::new(&o.data),
+            &plugins,
+            None,
+            None,
+            Some(&game.mesh_data),
+            &game.mesh,
+            &game.sim,
+            None,
+            (w, h),
+            // No control bar, as the client's default for a film.
+            (false, true),
+        );
+        println!(
+            "bars {} ms{}",
+            t.elapsed().as_millis(),
+            if hud.is_some() { "" } else { ": not loaded" }
+        );
+        hud.map(bars::Bars::new)
+    } else {
+        None
+    };
+    trace("bars ready");
     println!(
         "sprites {} ms (decoding {t_decode} ms): {}",
         t2.elapsed().as_millis(),
@@ -378,7 +418,6 @@ fn run(o: Opts) -> Result<(), String> {
         game.sim.units.len()
     );
 
-    let (w, h) = o.size;
     // Declared before the screen, so they are dropped after it closes.
     let mut bufs = [0; 3].map(|_| Frame16::new(w, h));
     let mut back = 0;
@@ -402,6 +441,7 @@ fn run(o: Opts) -> Result<(), String> {
     let (mut pass_scratch, mut order) = (SpritePassScratch::default(), SpritePassOrder::default());
     let iface = InterfaceView::default();
     let mut sprite_time = Duration::ZERO;
+    let mut bar_time = Duration::ZERO;
     // Where the per-tick and per-frame sprite work goes: [step, observe, tick_units] a tick,
     // [drawn_world, billboards, sort, draw] a frame.
     let (mut tick_parts, mut frame_parts) = ([Duration::ZERO; 3], [Duration::ZERO; 4]);
@@ -531,6 +571,12 @@ fn run(o: Opts) -> Result<(), String> {
         lap(&mut t, &mut frame_parts[3]);
         sprite_time += tsp.elapsed();
         ftrace("sprites drawn");
+        let tb = Instant::now();
+        if let Some(b) = bars.as_mut() {
+            b.update();
+            b.draw(frame);
+        }
+        bar_time += tb.elapsed();
         let tp = Instant::now();
         screen.present(frame);
         ftrace("frame shown");
@@ -558,13 +604,14 @@ fn run(o: Opts) -> Result<(), String> {
     let per = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(frames.max(1));
     println!(
         "{frames} frames in {secs:.1} s: {:.1} fps; per frame sim {:.1} ms, draw {:.1} ms, \
-         sprites {:.1} ms ({:.0} drawn of {:.0}), show {:.1} ms; {} ticks, {late_ticks} times behind",
+         sprites {:.1} ms ({:.0} drawn of {:.0}), bars {:.2} ms, show {:.1} ms; {} ticks, {late_ticks} times behind",
         f64::from(frames) / secs,
         per(sim_time),
         per(draw_time),
         per(sprite_time),
         sprite_count as f64 / f64::from(frames.max(1)),
         billboard_count as f64 / f64::from(frames.max(1)),
+        per(bar_time),
         per(show_time),
         game.sim.current_tick
     );

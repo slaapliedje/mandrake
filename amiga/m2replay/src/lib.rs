@@ -26,6 +26,8 @@ pub struct Game {
     /// The scenery as the map load left it, with the team colours (scenery.rs `client_game_on`).
     pub scenery: SceneryObjects,
     pub setup_ms: u128,
+    /// The film's plugins, in its order.
+    pub plugins: Vec<String>,
 }
 
 impl Game {
@@ -129,6 +131,7 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
         connectors,
         scenery,
         setup_ms,
+        plugins: plugins.iter().map(|p| p.to_string()).collect(),
     })
 }
 
