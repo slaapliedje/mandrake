@@ -190,10 +190,24 @@ impl TeamColours {
         if self.rows.is_empty() {
             return false;
         }
-        (0..world.monsters.len())
-            .filter(|&i| world.monsters[i].identifier != 0)
-            .filter_map(|i| self.row_of_index(world, i))
-            .any(&mut pred)
+        // Monsters of one unit type and player tend to sit next to each other: a row answered
+        // for the previous monster is not looked up again (runs every frame on the V4).
+        let mut last = None;
+        for i in 0..world.monsters.len() {
+            if world.monsters[i].identifier == 0 {
+                continue;
+            }
+            let unit = world.combat(i).unit;
+            if last == Some(unit) {
+                continue;
+            }
+            last = Some(unit);
+            let row = (FourCC::new(unit.0.to_be_bytes()), unit.1);
+            if self.rows.contains_key(&row) && pred(row) {
+                return true;
+            }
+        }
+        false
     }
 }
 

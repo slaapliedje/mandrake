@@ -537,7 +537,7 @@ impl SpriteSet {
             let Some(coll) = get_collection(coll_id) else {
                 continue;
             };
-            for &index in visual.sequences.keys() {
+            for index in visual.sequences.keys() {
                 let Ok(sequence) = u8::try_from(index) else {
                     continue;
                 };

@@ -26,6 +26,7 @@ pub mod projfx_log;
 pub mod region;
 pub mod rules;
 pub mod scenery;
+pub mod seqmap;
 pub mod shadowgen;
 pub mod shadows;
 pub mod sprite_manager;

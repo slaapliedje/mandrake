@@ -206,10 +206,7 @@ impl Map {
                     *p = c as u16;
                 }
             } else {
-                for (p, &c) in out.iter_mut().zip(src) {
-                    let r = (((spread(*p) * keep) >> 5) & SPREAD) + c;
-                    *p = (r | r >> 16) as u16;
-                }
+                blend(out, src, keep);
             }
         }
         let fa = u32::from(f.fill_alpha) * 32 / 255;
@@ -226,3 +223,61 @@ impl Map {
         }
     }
 }
+
+/// `out = out * keep / 32 + src` per pixel, `src` already scaled and spread.
+#[cfg(not(target_arch = "m68k"))]
+fn blend(out: &mut [u16], src: &[u32], keep: u32) {
+    for (p, &c) in out.iter_mut().zip(src) {
+        let r = (((spread(*p) * keep) >> 5) & SPREAD) + c;
+        *p = (r | r >> 16) as u16;
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+fn blend(out: &mut [u16], src: &[u32], keep: u32) {
+    let n = out.len().min(src.len());
+    if n > 0 {
+        // SAFETY: the kernel reads `n` u32s from `src` and rewrites `n` u16s of `out`.
+        unsafe { m2view_map_blend(out.as_mut_ptr(), src.as_ptr(), n as u32, keep) };
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2view_map_blend(out: *mut u16, src: *const u32, n: u32, keep: u32);
+}
+
+// The same arithmetic as the Rust loop, with everything in registers: gcc spilled the loop's
+// end to the stack and spread each pixel with a multiply.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2view_map_blend",
+    "m2view_map_blend:",
+    "    movem.l %d2-%d4,-(%sp)",
+    "    move.l 16(%sp),%a0",
+    "    move.l 20(%sp),%a1",
+    "    move.l 24(%sp),%d4",
+    "    move.l 28(%sp),%d3",
+    "    move.l #0x07e0f81f,%d2",
+    "1:",
+    "    moveq #0,%d0",
+    "    move.w (%a0),%d0",
+    "    move.l %d0,%d1",
+    "    swap %d1",
+    "    or.l %d1,%d0",
+    "    and.l %d2,%d0",
+    "    mulu.l %d3,%d0",
+    "    lsr.l #5,%d0",
+    "    and.l %d2,%d0",
+    "    add.l (%a1)+,%d0",
+    "    move.l %d0,%d1",
+    "    swap %d1",
+    "    or.w %d1,%d0",
+    "    move.w %d0,(%a0)+",
+    "    subq.l #1,%d4",
+    "    bne.s 1b",
+    "    movem.l (%sp)+,%d2-%d4",
+    "    rts",
+);

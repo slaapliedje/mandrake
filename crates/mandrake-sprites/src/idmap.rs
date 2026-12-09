@@ -279,7 +279,7 @@ impl<V> std::ops::Index<&u32> for IdMap<V> {
 /// when every id is below 65536 (unit ids are 16-bit), else `sort_by_key`. On the 68k the GCC
 /// backend turns each swap in core's sorts into a memmove call.
 pub fn sort_by_id<T: Copy>(v: &mut Vec<T>, id: impl Fn(&T) -> u32) {
-    if v.len() < 2 {
+    if v.len() < 2 || v.windows(2).all(|w| id(&w[0]) <= id(&w[1])) {
         return;
     }
     if v.iter().any(|t| id(t) >= DENSE) {

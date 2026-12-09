@@ -90,7 +90,7 @@ pub struct SequenceVisual {
 #[derive(Clone, Debug, Default)]
 pub struct UnitSpriteVisual {
     pub slots: [Option<usize>; MONSTER_SEQUENCE_SLOTS],
-    pub sequences: BTreeMap<usize, SequenceVisual>,
+    pub sequences: crate::seqmap::SeqMap<SequenceVisual>,
     pub instance_flags: BTreeMap<usize, Vec<u32>>,
     pub object: Option<mandrake_tag::ObjectDefinition>,
     pub definition: (u32, i16),
@@ -861,9 +861,19 @@ impl UnitAnimator {
         let running = self.engine.as_ref().is_some_and(EngineIdleModel::running);
         let mut units_vec: Vec<(u32, FourCC, UnitState)> = units.collect();
         crate::idmap::sort_by_id(&mut units_vec, |&(id, ..)| id);
+        // Units sorted by id come in runs of one archetype: reuse the previous lookup.
+        let mut last: Option<(FourCC, Option<&UnitSpriteVisual>)> = None;
         for (id, archetype, state) in units_vec {
             seen.push(id);
-            let Some(visual) = visuals.get(&archetype) else {
+            let visual = match last {
+                Some((a, v)) if a == archetype => v,
+                _ => {
+                    let v = visuals.get(&archetype);
+                    last = Some((archetype, v));
+                    v
+                }
+            };
+            let Some(visual) = visual else {
                 continue;
             };
             if let Some(shape) = self.engine.as_ref().and_then(|e| e.shape(id))
