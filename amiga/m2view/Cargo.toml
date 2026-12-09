@@ -12,6 +12,7 @@ mandrake-view.workspace = true
 mandrake-sprites.workspace = true
 mandrake-audio.workspace = true
 mandrake-common.workspace = true
+mandrake-dialogs.workspace = true
 mandrake-sim.workspace = true
 mandrake-hud.workspace = true
 mandrake-conf.workspace = true

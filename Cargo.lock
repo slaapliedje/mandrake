@@ -1604,6 +1604,7 @@ dependencies = [
  "mandrake-audio",
  "mandrake-common",
  "mandrake-conf",
+ "mandrake-dialogs",
  "mandrake-hud",
  "mandrake-session",
  "mandrake-sim",

@@ -1,0 +1,285 @@
+//! The game's own menus on the V4 (`--menu`): the session's screen flow (`mandrake-session`)
+//! with the original dialogs (`mandrake-dialogs`), as the client's `app/shell_menu.rs` runs them,
+//! drawn by copying the dialogs' 640x480 picture to the screen. The menus end when the session
+//! asks for a level to be loaded, or for the program to quit.
+//!
+//! Not yet: the menus' music and narration, cutscenes (each is reported over at once), films,
+//! saved games and network games.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use m2soft::fast::Frame16;
+use mandrake_common::FourCC;
+use mandrake_dialogs::{EngineDialogs, InterfacePicture};
+use mandrake_session::{
+    Action, Catalog, FrameInput, FrontEnd, GameEvent, Progress, Request, Screen, Session, UiEvent,
+    UiKey,
+};
+use mandrake_tag::TagLookup;
+use mandrake_tag::mesh_links::CampaignTags;
+
+use crate::input::{BUTTON_DOWN, BUTTON_UP, Event, KEY_DOWN, KEY_UP, MOVED};
+use crate::screen::Screen as Display;
+use crate::trace;
+
+/// What the menus ended with.
+pub enum Exit {
+    Play { mesh: FourCC, difficulty: i16 },
+    Quit,
+}
+
+const SIZE: (u32, u32) = (640, 480);
+
+/// The dialogs' keys for Amiga raw key codes.
+fn ui_key(code: u8) -> Option<UiKey> {
+    Some(match code {
+        0x44 | 0x43 => UiKey::Return,
+        0x45 => UiKey::Escape,
+        0x40 => UiKey::Space,
+        0x42 => UiKey::Tab,
+        0x41 => UiKey::Backspace,
+        0x46 => UiKey::Delete,
+        0x4c => UiKey::Up,
+        0x4d => UiKey::Down,
+        0x4e => UiKey::Right,
+        0x4f => UiKey::Left,
+        _ => UiKey::Char(char_of(code, false)?.to_ascii_lowercase()),
+    })
+}
+
+/// The character a key types (US layout).
+fn char_of(code: u8, shift: bool) -> Option<char> {
+    const ROWS: [(u8, &str, &str); 4] = [
+        (0x00, "`1234567890-=\\", "~!@#$%^&*()_+|"),
+        (0x10, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (0x20, "asdfghjkl;'", "ASDFGHJKL:\""),
+        (0x31, "zxcvbnm,./", "ZXCVBNM<>?"),
+    ];
+    if code == 0x40 {
+        return Some(' ');
+    }
+    ROWS.iter().find_map(|&(first, plain, shifted)| {
+        let i = usize::from(code.checked_sub(first)?);
+        (if shift { shifted } else { plain }).chars().nth(i)
+    })
+}
+
+struct Keys {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+}
+
+impl Keys {
+    fn event(&mut self, e: &Event, out: &mut Vec<UiEvent>) {
+        match e.kind {
+            MOVED => out.push(UiEvent::PointerMoved {
+                x: i32::from(e.x),
+                y: i32::from(e.y),
+            }),
+            BUTTON_DOWN | BUTTON_UP if e.code == 0 => out.push(UiEvent::Button {
+                left: true,
+                pressed: e.kind == BUTTON_DOWN,
+            }),
+            KEY_DOWN | KEY_UP => {
+                let down = e.kind == KEY_DOWN;
+                match e.code {
+                    0x60 | 0x61 => self.shift = down,
+                    0x63 => self.ctrl = down,
+                    0x64 | 0x65 => self.alt = down,
+                    _ => {}
+                }
+                if let Some(key) = ui_key(e.code) {
+                    out.push(UiEvent::Key {
+                        key,
+                        pressed: down,
+                        repeat: false,
+                        shift: self.shift,
+                        alt: self.alt,
+                    });
+                }
+                if down
+                    && !self.alt
+                    && let Some(c) = char_of(e.code, self.shift)
+                {
+                    out.push(UiEvent::Text(c));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The dialogs' tags and the campaign catalog, as the client builds them.
+fn dialogs(data: &Path, seed: u32) -> Result<(EngineDialogs, Catalog), String> {
+    let files = mandrake_tag::tag_files::dialog_tag_files(data, None);
+    if !files.complete() {
+        return Err(format!(
+            "menus: the tags of {} are incomplete",
+            data.display()
+        ));
+    }
+    let mut res = mandrake_dialogs::resources::Resources::new(TagLookup::open(&files));
+    res.set_random_seed(seed);
+    let catalog = Catalog::from_tags(&CampaignTags::open(data));
+    Ok((EngineDialogs::with_resources(res), catalog))
+}
+
+/// Copies the menu canvas (0x00RRGGBB) into the frame as RGB565, centred.
+fn show_canvas(canvas: &mandrake_tag::font::Bitmap32, frame: &mut Frame16) {
+    let (fw, fh) = (frame.width as usize, frame.screen_height() as usize);
+    let (cw, ch) = (canvas.width.max(0) as usize, canvas.height.max(0) as usize);
+    let (ox, oy) = (fw.saturating_sub(cw) / 2, fh.saturating_sub(ch) / 2);
+    let px = frame.screen_pixels_mut();
+    px.fill(0);
+    for y in 0..ch.min(fh) {
+        let src = &canvas.pixels[y * cw..y * cw + cw.min(fw)];
+        let dst = &mut px[(y + oy) * fw + ox..(y + oy) * fw + ox + src.len()];
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = ((s >> 8) & 0xf800 | (s >> 5) & 0x07e0 | (s >> 3) & 0x001f) as u16;
+        }
+    }
+}
+
+/// Runs the menus until a level is chosen or the player quits (Esc in a dialog is the dialog's;
+/// F10 or `RAM:m2quit` quits); `shot` gets the last picture on quitting. `demo`: click New Game,
+/// then press Return every two seconds (each screen's default button), for testing without a
+/// keyboard.
+pub fn run(
+    data: &Path,
+    demo: bool,
+    headless: bool,
+    seconds: Option<f32>,
+    shot: &str,
+) -> Result<Exit, String> {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.subsec_nanos());
+    let t0 = Instant::now();
+    trace("menu: dialog tags");
+    let (mut front, catalog) = dialogs(data, seed)?;
+    trace("menu: session");
+    let mut session = Session::new(catalog, Progress::default());
+    println!("menus loaded in {} ms", t0.elapsed().as_millis());
+
+    let mut frames: [Frame16; 3] = [0; 3].map(|_| Frame16::new(SIZE.0, SIZE.1));
+    // `--menu-headless`: no screen (the emulator has none), for finding where the menus stop.
+    let mut display = if headless {
+        None
+    } else {
+        Some(Display::open(&frames[2])?)
+    };
+    if let Some(d) = &mut display {
+        d.show_pointer();
+    }
+    trace("menu: screen open");
+    let start = Instant::now();
+    let mut keys = Keys {
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    let mut events = Vec::new();
+    let mut shown: Option<u64> = None;
+    let mut back = 0;
+    let mut next_demo = 2.0f32;
+    let exit = loop {
+        let now = start.elapsed();
+        if seconds.is_some_and(|s| now.as_secs_f32() >= s) {
+            break Exit::Quit;
+        }
+        let poll = display.as_mut().map_or(0, Display::poll);
+        if poll & 1 != 0 {
+            break Exit::Quit;
+        }
+        events.clear();
+        while let Some(e) = display.as_mut().and_then(Display::event) {
+            keys.event(&e, &mut events);
+        }
+        if demo && now.as_secs_f32() >= next_demo {
+            // First New Game (the main menu has no default button), then each screen's default.
+            if next_demo == 2.0 {
+                events.push(UiEvent::PointerMoved { x: 213, y: 235 });
+                events.push(UiEvent::Button {
+                    left: true,
+                    pressed: true,
+                });
+                events.push(UiEvent::Button {
+                    left: true,
+                    pressed: false,
+                });
+            } else {
+                for pressed in [true, false] {
+                    events.push(UiEvent::Key {
+                        key: UiKey::Return,
+                        pressed,
+                        repeat: false,
+                        shift: false,
+                        alt: false,
+                    });
+                }
+            }
+            next_demo += 2.0;
+        }
+        let input = FrameInput {
+            now_ms: now.as_millis() as u64,
+            size: SIZE,
+            events: &events,
+            sound_busy: false,
+            shift_held: keys.shift,
+            ctrl_held: keys.ctrl,
+        };
+        let screen = session.screen();
+        trace("menu: frame");
+        let out = front.frame(&screen, &input);
+        let unbuilt = matches!(screen, Screen::CampaignEnd(_)) && out.actions.is_empty();
+        for action in out.actions {
+            println!("menu: {action:?}");
+            session.act(action);
+        }
+        if unbuilt {
+            session.act(Action::NarrationDone);
+        }
+        let mut chosen = None;
+        for request in session.take_requests() {
+            match request {
+                Request::LoadGame(game) => {
+                    chosen = Some(Exit::Play {
+                        mesh: game.mesh,
+                        difficulty: game.difficulty,
+                    });
+                }
+                Request::PlayCutscene { name } => {
+                    println!("menu: cutscene {name} (not played)");
+                    session.game_event(GameEvent::CutsceneOver);
+                }
+                Request::Exit => chosen = Some(Exit::Quit),
+                other => println!("menu: {other:?} not handled"),
+            }
+        }
+        if let Some(exit) = chosen {
+            break exit;
+        }
+        if let InterfacePicture::Menu(m) = front.picture(SIZE)
+            && shown != Some(m.revision)
+        {
+            shown = Some(m.revision);
+            back = (back + 1) % 3;
+            trace("menu: picture");
+            show_canvas(m.canvas, &mut frames[back]);
+            if let Some(d) = &mut display {
+                d.present(&frames[back]);
+            }
+        }
+        if poll & 2 != 0 {
+            let _ = std::fs::write(shot, frames[back].ppm());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(display);
+    if matches!(exit, Exit::Quit) {
+        std::fs::write(shot, frames[back].ppm()).map_err(|e| format!("{shot}: {e}"))?;
+    }
+    Ok(exit)
+}

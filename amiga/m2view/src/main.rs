@@ -3,12 +3,15 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR (FILM | --play MAP [--difficulty N]) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
+//! m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
 //!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
 //!              --difficulty 0-4 (default 2)
+//!   --menu     the game's own menus (main menu, New Game, briefing); the level chosen is then
+//!              played as with --play. --menu-demo clicks New Game and presses Return every
+//!              2 s; --menu-headless does that without a screen (for the emulator)
 //!   --team     the team whose units the camera follows (default 0, the film's player's) until
 //!              the camera is moved: the bound keys (keypad or W/A/S/D-style, as the client's
 //!              controls) or the pointer at a screen edge
@@ -27,6 +30,7 @@ mod arne;
 mod bars;
 mod input;
 mod map;
+mod menu;
 mod overlay;
 mod play;
 mod sound;
@@ -90,6 +94,10 @@ struct Opts {
     scores: bool,
     /// The map's sounds on Arne (`--no-sound` for none).
     sound: bool,
+    /// `--menu`: the game's menus first; `--menu-demo` presses Return every two seconds.
+    menu: bool,
+    menu_demo: bool,
+    menu_headless: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -111,6 +119,9 @@ fn parse_args() -> Result<Opts, String> {
         // on cr01 for a picture that differs from it by under 1 level on average.
         lod: Some(12.0),
         sound: true,
+        menu: false,
+        menu_demo: false,
+        menu_headless: false,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -159,6 +170,16 @@ fn parse_args() -> Result<Opts, String> {
             "--camera-demo" => o.camera_demo = true,
             "--play-demo" => o.play_demo = true,
             "--no-sound" => o.sound = false,
+            "--menu" => o.menu = true,
+            "--menu-headless" => {
+                o.menu = true;
+                o.menu_demo = true;
+                o.menu_headless = true;
+            }
+            "--menu-demo" => {
+                o.menu = true;
+                o.menu_demo = true;
+            }
             "--lod" => {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
@@ -190,8 +211,8 @@ fn parse_args() -> Result<Opts, String> {
             _ => pos.push(a),
         }
     }
-    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N]) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
-    let want = if o.play.is_some() { 1 } else { 2 };
+    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
+    let want = if o.play.is_some() || o.menu { 1 } else { 2 };
     if pos.len() != want {
         return Err(usage.into());
     }
@@ -236,7 +257,7 @@ mod screen {
             unsafe { v4_screen_show(frame.screen_pixels().as_ptr()) }
         }
 
-        /// Bit 0: quit; bit 1: screenshot.
+        /// Bit 0: quit (F10, RAM:m2quit); bit 1: screenshot; bit 2: Esc.
         pub fn poll(&mut self) -> u32 {
             // SAFETY: as in `open`.
             unsafe { v4_screen_poll() }
@@ -393,7 +414,10 @@ fn trace(step: &str) {
 }
 
 fn run(o: Opts) -> Result<(), String> {
-    if let Some(path) = &o.log {
+    // After the menus the log is already open: keep their steps.
+    if let Some(path) = &o.log
+        && TRACE.get().is_none()
+    {
         let _ = std::fs::remove_file(path);
         let _ = TRACE.set(path.clone());
     }
@@ -722,7 +746,7 @@ fn run(o: Opts) -> Result<(), String> {
                 inp.handle(e);
             }
         }
-        if input & 1 != 0
+        if input & 5 != 0
             || o.seconds
                 .is_some_and(|s| start.elapsed().as_secs_f32() >= s)
         {
@@ -1165,7 +1189,30 @@ use screen::Screen;
 const MAGENTA: u16 = 0xf81f;
 
 fn main() -> ExitCode {
-    match parse_args().and_then(run) {
+    match parse_args().and_then(|mut o| {
+        if !o.menu {
+            return run(o);
+        }
+        if let Some(path) = &o.log {
+            let _ = std::fs::remove_file(path);
+            let _ = TRACE.set(path.clone());
+        }
+        match menu::run(
+            Path::new(&o.data),
+            o.menu_demo,
+            o.menu_headless,
+            o.seconds,
+            &o.shot,
+        )? {
+            menu::Exit::Play { mesh, difficulty } => {
+                println!("menu: level {mesh}, difficulty {difficulty}");
+                o.play = Some(mesh.to_string());
+                o.difficulty = difficulty;
+                run(o)
+            }
+            menu::Exit::Quit => Ok(()),
+        }
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("m2view: {e}");

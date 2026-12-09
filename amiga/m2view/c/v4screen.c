@@ -123,7 +123,7 @@ void v4_screen_show(UWORD *frame)
         *SAGA_PTR = (ULONG)frame;
 }
 
-/* Bit 0: quit asked for; bit 1: a screenshot asked for. */
+/* Bit 0: quit asked for (F10, RAM:m2quit); bit 1: a screenshot asked for; bit 2: Esc pressed. */
 unsigned long v4_screen_poll(void)
 {
     unsigned long r = 0;
@@ -132,8 +132,10 @@ unsigned long v4_screen_poll(void)
         WORD x = m->MouseX, y = m->MouseY;
         UWORD code = m->Code;
         if (m->Class == IDCMP_RAWKEY) {
-            if (!(code & 0x80) && (code == 0x45 || code == 0x59))
+            if (!(code & 0x80) && code == 0x59)
                 r |= 1;
+            if (!(code & 0x80) && code == 0x45)
+                r |= 4;
             /* Key codes are below 0x78 (higher ones are not keys); skip auto-repeats. */
             if ((code & 0x7f) < 0x78 && !(m->Qualifier & IEQUALIFIER_REPEAT))
                 push_event(code & 0x80 ? 2 : 1, code & 0x7f, x, y);
