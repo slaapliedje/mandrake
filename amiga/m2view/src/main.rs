@@ -3,10 +3,12 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
+//! m2view DATA_DIR (FILM | --play MAP [--difficulty N]) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
+//!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
+//!              --difficulty 0-4 (default 2)
 //!   --team     the team whose units the camera follows (default 0, the film's player's) until
 //!              the camera is moved: the bound keys (keypad or W/A/S/D-style, as the client's
 //!              controls) or the pointer at a screen edge
@@ -56,6 +58,9 @@ const MAX_CATCH_UP: u32 = 4;
 struct Opts {
     data: String,
     film: String,
+    /// `--play`: a solo game of this map (tag id or part of its name) instead of a film.
+    play: Option<String>,
+    difficulty: i16,
     seconds: Option<f32>,
     size: (u32, u32),
     shot: String,
@@ -86,6 +91,8 @@ fn parse_args() -> Result<Opts, String> {
     let mut o = Opts {
         data: String::new(),
         film: String::new(),
+        play: None,
+        difficulty: 2,
         seconds: None,
         size: (640, 480),
         shot: "m2view.ppm".into(),
@@ -163,14 +170,23 @@ fn parse_args() -> Result<Opts, String> {
                 }
             }
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
+            "--play" => o.play = Some(val("--play")?),
+            "--difficulty" => {
+                o.difficulty = val("--difficulty")?
+                    .parse()
+                    .map_err(|_| "--difficulty 0-4")?
+            }
             _ => pos.push(a),
         }
     }
-    let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]",
-    )?;
-    o.data = data;
-    o.film = film;
+    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N]) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
+    let want = if o.play.is_some() { 1 } else { 2 };
+    if pos.len() != want {
+        return Err(usage.into());
+    }
+    let mut pos = pos.into_iter();
+    o.data = pos.next().unwrap_or_default();
+    o.film = pos.next().unwrap_or_default();
     Ok(o)
 }
 
@@ -363,9 +379,36 @@ fn run(o: Opts) -> Result<(), String> {
         let _ = TRACE.set(path.clone());
     }
     trace("start");
-    let film = std::fs::read(&o.film).map_err(|e| format!("{}: {e}", o.film))?;
+    let film = if o.play.is_some() {
+        Vec::new()
+    } else {
+        std::fs::read(&o.film).map_err(|e| format!("{}: {e}", o.film))?
+    };
     trace("film read");
-    let mut game = m2replay::load(Path::new(&o.data), &film)?;
+    let mut game = match &o.play {
+        Some(map) => {
+            let data = Path::new(&o.data);
+            let maps = m2replay::maps(data);
+            let wanted = map.to_lowercase();
+            let found = maps
+                .iter()
+                .find(|(id, _)| id.to_string() == *map)
+                .or_else(|| {
+                    maps.iter()
+                        .find(|(_, name)| name.to_lowercase().contains(&wanted))
+                });
+            let Some((mesh, name)) = found else {
+                let list: Vec<String> = maps.iter().map(|(id, n)| format!("{id} {n}")).collect();
+                return Err(format!("no map {map:?}; the maps:\n{}", list.join("\n")));
+            };
+            println!("map {mesh} \"{name}\"");
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_millis() as u32);
+            m2replay::load_solo(data, *mesh, o.difficulty, seed)?
+        }
+        None => m2replay::load(Path::new(&o.data), &film)?,
+    };
     trace("game loaded");
     let tex = game
         .tag(*b".256", game.mesh.landscape_tag)

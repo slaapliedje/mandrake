@@ -8,6 +8,7 @@ use mandrake_common::{FourCC, NativeVfs};
 use mandrake_rec::Recording;
 pub use mandrake_sim::Simulation;
 use mandrake_sim::engine_rng::GameParameters;
+use mandrake_sim::players::{SoloGame, SoloStart, solo_game_options};
 use mandrake_sim::{MapSource, SetupRole};
 use mandrake_sprites::scenery::{SceneryObjects, scenery_objects};
 use mandrake_sprites::team_colours::{TeamColours, core_permutations, with_custom_core_draws};
@@ -62,7 +63,60 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
         rec.tick_commands.len()
     );
 
-    let files = engine_tag_files(data, &plugins);
+    let params = GameParameters::from_film(film).unwrap_or(GameParameters::COMMAND_LINE);
+    let sim = Simulation::from_film(film).map_err(|e| format!("film setup: {e}"))?;
+    set_up(data, &plugins, sim, rec.header.mesh_tag_id, params)
+}
+
+/// Set a solo game of the map whose mesh tag is `mesh` up, as `mandrake-client --play` does
+/// (startup.rs `solo_simulation`): no plugins, the player's own units to command.
+pub fn load_solo(data: &Path, mesh: FourCC, difficulty: i16, seed: u32) -> Result<Game, String> {
+    let game = SoloGame {
+        seed,
+        difficulty,
+        options: solo_game_options(SoloStart::Map { restart: false }, mesh.0),
+    };
+    println!(
+        "solo mission {mesh}: difficulty {difficulty}, seed {seed}, options {:#x}",
+        game.options
+    );
+    let mut g = set_up(
+        data,
+        &[],
+        Simulation::solo_game(game),
+        mesh,
+        GameParameters::solo(difficulty),
+    )?;
+    g.sim.halt_on_stop = true;
+    Ok(g)
+}
+
+/// The maps (mesh tags) of the Myth II 1.8.5 folder `data`, with their names.
+pub fn maps(data: &Path) -> Vec<(FourCC, String)> {
+    let files = engine_tag_files(data, &[]);
+    let vfs = NativeVfs::default_cwd();
+    let mut out: Vec<(FourCC, String)> = Vec::new();
+    for p in &files.paths {
+        let Ok(a) = TagArchive::open(&vfs, &p.to_string_lossy()) else {
+            continue;
+        };
+        for e in a.find_tags_by_type(FourCC::new(*b"mesh")) {
+            if !out.iter().any(|(id, _)| *id == e.tag_id) {
+                out.push((e.tag_id, e.name.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn set_up(
+    data: &Path,
+    plugins: &[&str],
+    mut sim: Simulation,
+    mesh_id: FourCC,
+    params: GameParameters,
+) -> Result<Game, String> {
+    let files = engine_tag_files(data, plugins);
     if !files.complete() {
         println!(
             "warning: not the engine's tag set (missing patches {:?}, plugins {:?})",
@@ -79,13 +133,10 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
     );
     let tags = |g: [u8; 4], id: FourCC| find_tag(&archives, g, id);
 
-    let mesh_data =
-        tags(*b"mesh", rec.header.mesh_tag_id).ok_or("the film's mesh tag is missing")?;
+    let mesh_data = tags(*b"mesh", mesh_id).ok_or(format!("the mesh tag {mesh_id} is missing"))?;
     let mesh = MeshTag::from_bytes(&mesh_data).map_err(|e| format!("mesh: {e}"))?;
-    let params = GameParameters::from_film(film).unwrap_or(GameParameters::COMMAND_LINE);
 
     let t0 = std::time::Instant::now();
-    let mut sim = Simulation::from_film(film).map_err(|e| format!("film setup: {e}"))?;
     let map = MapSource {
         mesh_data: &mesh_data,
         mesh: &mesh,
