@@ -36,9 +36,12 @@ struct DrawnWorldCacheKey {
     mode: i16,
     game_type: i16,
     game_options: u32,
-    alliances: mandrake_view::selection::state::Alliances,
+    // The sim's own alliance rows: comparing them needs no table (`game_alliances` built one
+    // for every frame's key).
+    alliances: mandrake_sim::ally::AllianceView,
     animator_ptr: usize,
     animator_gen: u64,
+    culled: bool,
 }
 
 impl DrawnWorldCacheKey {
@@ -46,6 +49,7 @@ impl DrawnWorldCacheKey {
         sim: &Simulation,
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &SpriteManager,
+        culled: bool,
     ) -> Self {
         let w = &sim.engine;
         Self {
@@ -65,9 +69,10 @@ impl DrawnWorldCacheKey {
             mode: w.mode,
             game_type: w.game_type,
             game_options: w.game_options,
-            alliances: interface_state::game_alliances(w),
+            alliances: w.alliance_view(),
             animator_ptr: animator as *const unit_anim::UnitAnimator as usize,
             animator_gen: animator.generation(),
+            culled,
         }
     }
 }
@@ -92,6 +97,16 @@ struct MovingProjectileEntry {
     shape_differs: bool,
 }
 
+/// A live unit in a culled build (`drawn_world_kept_into` with a filter): its view and drawn
+/// object are made only on frames that keep it.
+struct CulledUnit {
+    id: u32,
+    position: [f32; 3],
+    /// Whether its drawn object changes within the tick, and that object when it does not.
+    varies: std::cell::OnceCell<bool>,
+    object: std::cell::OnceCell<Option<DrawnObject>>,
+}
+
 enum MonsterTickSlot {
     /// The same for the whole tick: made at the first frame that draws it (from the cache's own
     /// copy of the unit), then reused.
@@ -114,6 +129,8 @@ pub struct DrawnWorldCache {
     fade_copies_history: Vec<DrawnObject>,
     fade_copies_live: Vec<DrawnObject>,
     monster_slots: Vec<MonsterTickSlot>,
+    /// In a culled build, every live unit in id order; `units` and `monster_slots` are empty.
+    culled: Vec<CulledUnit>,
 }
 
 impl DrawnWorldCache {
@@ -225,7 +242,22 @@ impl DrawnWorldCache {
                     )
                 }
             };
-        let units = live_unit_views(sim);
+        let (units, culled) = if key.culled {
+            let mut live: Vec<&UnitEntity> = sim.units.values().filter(|u| u.is_alive()).collect();
+            crate::idmap::sort_by_id(&mut live, |u| u.id);
+            let culled = live
+                .iter()
+                .map(|u| CulledUnit {
+                    id: u.id,
+                    position: u.position(),
+                    varies: std::cell::OnceCell::new(),
+                    object: std::cell::OnceCell::new(),
+                })
+                .collect();
+            (Vec::new(), culled)
+        } else {
+            (live_unit_views(sim), Vec::new())
+        };
         let minimap = minimap_view(sim);
         let blips = blip_monsters(&sim.engine);
         let hdr = header(sim);
@@ -255,6 +287,7 @@ impl DrawnWorldCache {
             fade_copies_history,
             fade_copies_live,
             monster_slots,
+            culled,
         }
     }
 
@@ -263,7 +296,7 @@ impl DrawnWorldCache {
         sim: &Simulation,
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &SpriteManager,
-        keep: Option<&dyn Fn(&ViewUnit) -> bool>,
+        keep: Option<&dyn Fn([f32; 3]) -> bool>,
         out: &mut WorldView,
     ) {
         let fraction = animator.fraction();
@@ -319,11 +352,35 @@ impl DrawnWorldCache {
 
         let monsters = &mut out.monsters;
         monsters.clear();
+        if let Some(keep) = keep.filter(|_| self.key.culled) {
+            for c in &self.culled {
+                if !keep(c.position) {
+                    continue;
+                }
+                let Some(su) = sim.units.get(&c.id) else {
+                    continue;
+                };
+                let id = c.id as u16;
+                let index = (id != 0)
+                    .then(|| sim.engine.monster_index_by_identifier(id))
+                    .flatten();
+                let u = unit_view_with_index(sim, su, index);
+                units.push(u);
+                if *c.varies.get_or_init(|| animator.varies_with_fraction(c.id)) {
+                    monsters.extend(unit_object(&u, &self.game, animator, sprite_mgr));
+                } else {
+                    let obj = c
+                        .object
+                        .get_or_init(|| unit_object(&u, &self.game, animator, sprite_mgr));
+                    monsters.extend(obj.iter().copied());
+                }
+            }
+        }
         for slot in &self.monster_slots {
             let idx = match slot {
                 MonsterTickSlot::Static(idx, _) | MonsterTickSlot::Dynamic(idx) => *idx,
             };
-            if keep.is_some_and(|k| !k(&units[idx])) {
+            if keep.is_some_and(|k| !k(units[idx].position)) {
                 continue;
             }
             match slot {
@@ -362,13 +419,14 @@ pub fn drawn_world(
     drawn_world_kept(sim, animator, sprite_mgr, None)
 }
 
-/// As [`drawn_world`], but with only the monsters of units `keep` accepts (a client that culls
-/// off-screen units before drawing them: their drawn objects are then not made at all).
+/// As [`drawn_world`], but with only the units whose position `keep` accepts, and their
+/// monsters (a client that culls off-screen units before drawing them: their views and drawn
+/// objects are then not made at all).
 pub fn drawn_world_kept(
     sim: &Simulation,
     animator: &unit_anim::UnitAnimator,
     sprite_mgr: &SpriteManager,
-    keep: Option<&dyn Fn(&ViewUnit) -> bool>,
+    keep: Option<&dyn Fn([f32; 3]) -> bool>,
 ) -> WorldView {
     let mut out = WorldView::default();
     drawn_world_kept_into(sim, animator, sprite_mgr, keep, &mut out);
@@ -381,10 +439,10 @@ pub fn drawn_world_kept_into(
     sim: &Simulation,
     animator: &unit_anim::UnitAnimator,
     sprite_mgr: &SpriteManager,
-    keep: Option<&dyn Fn(&ViewUnit) -> bool>,
+    keep: Option<&dyn Fn([f32; 3]) -> bool>,
     out: &mut WorldView,
 ) {
-    let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr);
+    let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr, keep.is_some());
     let mut cache = sprite_mgr.drawn_world_cache.borrow_mut();
     let entry = match cache.as_ref() {
         Some(c) if c.key == key => c,

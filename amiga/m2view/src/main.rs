@@ -669,8 +669,7 @@ fn run(o: Opts) -> Result<(), String> {
         // Units whose feet project well outside the screen are not drawn: their drawn objects
         // are not made (a margin of half the screen each way, for sprites standing up from
         // their feet and for wide ones).
-        let on_screen = |u: &mandrake_sprites::world_view::ViewUnit| {
-            let p = u.position;
+        let on_screen = |p: [f32; 3]| {
             let m = &vp.cols;
             let c = |r: usize| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r];
             let w = c(3);
