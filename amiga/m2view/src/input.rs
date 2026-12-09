@@ -2,7 +2,8 @@
 //! keys and the pointer, and the camera's axes from them (the client's controls, from
 //! mandrake-hud).
 
-use mandrake_conf::controls::{Controls, HeldKeys, MythKey};
+use mandrake_conf::controls::{ControlAction, Controls, HeldKeys, MythKey};
+use mandrake_hud::selection_input::PollState;
 use mandrake_view::camera::myth_observer::ObserverAxes;
 
 /// One queued event from the screen (v4screen.c's `v4_event`).
@@ -119,6 +120,8 @@ pub struct Input {
     /// The pointer, once it has moved (none before: no edge scrolling from a pointer never seen).
     pub pointer: Option<(f32, f32)>,
     pub buttons: u8,
+    /// Buttons pressed since the last `poll_state`: a click shorter than a tick still counts.
+    pressed: u8,
 }
 
 impl Input {
@@ -128,6 +131,7 @@ impl Input {
             keys: HeldKeys::default(),
             pointer: None,
             buttons: 0,
+            pressed: 0,
         }
     }
 
@@ -147,6 +151,7 @@ impl Input {
                 self.pointer = Some((e.x.into(), e.y.into()));
                 if e.kind == BUTTON_DOWN {
                     self.buttons |= 1 << e.code;
+                    self.pressed |= 1 << e.code;
                 } else {
                     self.buttons &= !(1 << e.code);
                 }
@@ -173,6 +178,53 @@ impl Input {
         };
         mandrake_hud::observer_input::sum_axes(&[keys, edge])
     }
+}
+
+impl Input {
+    /// The selection machine's input this tick, as the client's `poll_action`: the pointer in
+    /// the view window `(top, width, rows)`, the buttons held or pressed since the last poll, the
+    /// modifiers and the bound clear-selection and attack-ground keys.
+    pub fn poll_state(&mut self, (top, width, rows): (u32, u32, u32)) -> PollState {
+        let pressed = core::mem::take(&mut self.pressed);
+        let (x, y) = self
+            .pointer
+            .unwrap_or((width as f32 / 2.0, (top + rows / 2) as f32));
+        let clamp = |v: f32, size: u32| v.clamp(0.0, size.saturating_sub(1) as f32) as i16;
+        let keys = &self.keys;
+        PollState {
+            cursor: (clamp(x, width), clamp(y - top as f32, rows)),
+            left: (self.buttons | pressed) & 1 != 0,
+            right: (self.buttons | pressed) & 2 != 0,
+            alt: keys.is_down(MythKey::ALT_COMMAND),
+            option: keys.is_down(MythKey::OPTION),
+            control: keys.is_down(MythKey::CONTROL),
+            shift: keys.is_down(MythKey::SHIFT),
+            clear_selection: self.controls.is_held(ControlAction::ClearSelection, keys),
+            attack_ground: self.controls.is_held(ControlAction::AttackGround, keys),
+        }
+    }
+}
+
+/// `--play-demo`: a box dragged around the middle of the view at 2 s, then a click on the ground
+/// below it at 4 s (the default controls move the selection there).
+pub fn demo_clicks(width: i16, height: i16) -> Vec<(f32, Event)> {
+    let e = |kind, x: i16, y: i16| Event {
+        kind,
+        code: 0,
+        x,
+        y,
+    };
+    let (w, h) = (width, height);
+    vec![
+        (2.0, e(MOVED, w / 8, h / 4)),
+        (2.05, e(BUTTON_DOWN, w / 8, h / 4)),
+        (2.3, e(MOVED, w / 2, h / 2)),
+        (2.5, e(MOVED, w * 7 / 8, h * 3 / 4)),
+        (2.7, e(BUTTON_UP, w * 7 / 8, h * 3 / 4)),
+        (4.0, e(MOVED, w / 2, h * 7 / 8)),
+        (4.05, e(BUTTON_DOWN, w / 2, h * 7 / 8)),
+        (4.15, e(BUTTON_UP, w / 2, h * 7 / 8)),
+    ]
 }
 
 /// Whether any axis is moving.

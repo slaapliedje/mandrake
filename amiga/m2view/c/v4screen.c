@@ -104,6 +104,17 @@ int v4_screen_open(int w, int h, unsigned long mode, UWORD *first)
     return 0;
 }
 
+/* Show the system's pointer (visible) or hide it. */
+void v4_screen_pointer(int visible)
+{
+    if (!win)
+        return;
+    if (visible)
+        ClearPointer(win);
+    else if (blank)
+        SetPointer(win, blank, 1, 16, 0, 0);
+}
+
 /* Show a frame (64-byte aligned, w x h) from the next vertical blank; only while our screen is in
  * front. The caller keeps three frames, so the one it draws into next is never on display. */
 void v4_screen_show(UWORD *frame)

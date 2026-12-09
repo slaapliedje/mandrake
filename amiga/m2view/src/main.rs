@@ -14,6 +14,7 @@
 //!              controls) or the pointer at a screen edge
 //!   --camera-demo  move the camera by itself (turn, forward, zoom, orbit from 2 s to 10 s), to
 //!              test it without a keyboard
+//!   --play-demo  with --play: drag a box around the units at 2 s and click the ground at 4 s
 //!   --hud      the interface: the bars, the console lines, the score table and the overhead
 //!              map (default on)
 //!   --scores   show the score table all the time, as holding its key (default off: only when
@@ -26,6 +27,7 @@ mod bars;
 mod input;
 mod map;
 mod overlay;
+mod play;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -76,6 +78,7 @@ struct Opts {
     /// cleared to magenta and read back.
     cover_check: bool,
     camera_demo: bool,
+    play_demo: bool,
     log: Option<String>,
     /// Skip off-screen units before making their drawn objects.
     cull: bool,
@@ -105,6 +108,7 @@ fn parse_args() -> Result<Opts, String> {
         lod: Some(12.0),
         cover_check: false,
         camera_demo: false,
+        play_demo: false,
         log: None,
         cull: true,
         hud: true,
@@ -148,6 +152,7 @@ fn parse_args() -> Result<Opts, String> {
             "--log" => o.log = Some(val("--log")?),
             "--cover-check" => o.cover_check = true,
             "--camera-demo" => o.camera_demo = true,
+            "--play-demo" => o.play_demo = true,
             "--lod" => {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
@@ -202,6 +207,7 @@ mod screen {
         fn v4_screen_poll() -> u32;
         fn v4_screen_event(e: *mut crate::input::Event) -> i32;
         fn v4_screen_close();
+        fn v4_screen_pointer(visible: i32);
     }
 
     pub struct Screen;
@@ -228,6 +234,12 @@ mod screen {
         pub fn poll(&mut self) -> u32 {
             // SAFETY: as in `open`.
             unsafe { v4_screen_poll() }
+        }
+
+        /// Shows the system's pointer (hidden by default).
+        pub fn show_pointer(&mut self) {
+            // SAFETY: as in `open`.
+            unsafe { v4_screen_pointer(1) }
         }
 
         /// The next key, pointer or button event queued by `poll`.
@@ -263,6 +275,7 @@ mod screen {
         pub fn event(&mut self) -> Option<crate::input::Event> {
             None
         }
+        pub fn show_pointer(&mut self) {}
     }
 
     // As the 68k's, so that closing the screen reads the same in `run`.
@@ -466,6 +479,18 @@ fn run(o: Opts) -> Result<(), String> {
         team_cache_atlas: None,
     };
     sprites.set.scenery_objects = std::mem::take(&mut game.scenery);
+    if o.play.is_some() {
+        // Picking the ground needs the map's media, as the client loads it (startup.rs).
+        let t = Instant::now();
+        sprites.set.scenery_objects.media = Some(std::sync::Arc::new(
+            mandrake_sprites::media::MapMedia::load(
+                &game.mesh_data,
+                &game.mesh,
+                &[&game.large, &game.small],
+            ),
+        ));
+        println!("map media {} ms", t.elapsed().as_millis());
+    }
     drop(builder);
     let mut team_store: Option<SpriteSource> = None;
     let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
@@ -584,6 +609,13 @@ fn run(o: Opts) -> Result<(), String> {
     // The player's camera: the film's follow camera until a key or the screen edge moves it, then
     // the client's observer, stepped 30 times a second and drawn between its last two steps.
     let mut inp = input::Input::new();
+    let mut play = o.play.is_some().then(|| play::Play::new(&inp.controls));
+    let mut demo_clicks = if o.play_demo {
+        input::demo_clicks(w as i16, h as i16)
+    } else {
+        Vec::new()
+    };
+    demo_clicks.reverse();
     let mut cam_control = mandrake_hud::camera_control::CameraControl::new_for_map(0, false);
     cam_control.set_mesh_limits(
         &game.mesh_data,
@@ -614,6 +646,10 @@ fn run(o: Opts) -> Result<(), String> {
 
     trace("frame buffers allocated; opening the screen");
     let mut screen = Screen::open(&bufs[2])?;
+    if play.is_some() {
+        screen.show_pointer();
+    }
+    let mut last_view = cam.clone();
     trace("screen open");
     let start = Instant::now();
     let (mut frames, mut late_ticks) = (0u32, 0u32);
@@ -643,6 +679,14 @@ fn run(o: Opts) -> Result<(), String> {
         let input = screen.poll();
         while let Some(e) = screen.event() {
             inp.handle(e);
+        }
+        while demo_clicks
+            .last()
+            .is_some_and(|(t, _)| *t <= start.elapsed().as_secs_f32())
+        {
+            if let Some((_, e)) = demo_clicks.pop() {
+                inp.handle(e);
+            }
         }
         if input & 1 != 0
             || o.seconds
@@ -677,6 +721,16 @@ fn run(o: Opts) -> Result<(), String> {
             }
             let mut t = Instant::now();
             let tick_parts_before = tick_parts;
+            if let Some(p) = play.as_mut() {
+                let scene = play::Scene {
+                    mesh: &game.mesh,
+                    camera: &last_view,
+                    window: (view_top, w, view_h),
+                    sprites: &sprites,
+                    animator: &animator,
+                };
+                p.tick(&mut inp, &mut game.sim, &scene);
+            }
             m2replay::step(&mut game.sim);
             lap(&mut t, &mut tick_parts[0]);
             animator.observe(&game.sim);
@@ -752,6 +806,7 @@ fn run(o: Opts) -> Result<(), String> {
         } else {
             cam.clone()
         };
+        last_view.clone_from(&view);
         let cam = &view;
         let early = frames < 2;
         let ftrace = |step: &str| {

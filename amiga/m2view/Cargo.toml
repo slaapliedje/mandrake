@@ -10,6 +10,7 @@ m2replay = { path = "../m2replay" }
 m2soft = { path = "../m2soft" }
 mandrake-view.workspace = true
 mandrake-sprites.workspace = true
+mandrake-sim.workspace = true
 mandrake-hud.workspace = true
 mandrake-conf.workspace = true
 mandrake-session.workspace = true
