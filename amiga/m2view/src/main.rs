@@ -9,6 +9,8 @@
 //!              the end); default m2view.ppm
 //!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
 //!              --difficulty 0-4 (default 2)
+//!   --cutscene NAME  play one cutscene (DATA_DIR/cutscenes/NAME.smk, from the Windows CD) and
+//!              stop; any key or click skips it
 //!   --menu     the game's own menus (main menu, New Game, briefing); the level chosen is then
 //!              played as with --play. --menu-demo clicks New Game and presses Return every
 //!              2 s; --menu-headless does that without a screen (for the emulator)
@@ -30,6 +32,7 @@
 
 mod arne;
 mod bars;
+mod cutscene;
 mod input;
 mod map;
 mod menu;
@@ -101,6 +104,7 @@ struct Opts {
     menu: bool,
     menu_demo: bool,
     menu_headless: bool,
+    cutscene: Option<String>,
     /// The map's 3D models (`--models off` for none).
     models: bool,
 }
@@ -127,6 +131,7 @@ fn parse_args() -> Result<Opts, String> {
         menu: false,
         menu_demo: false,
         menu_headless: false,
+        cutscene: None,
         models: true,
         cover_check: false,
         camera_demo: false,
@@ -184,6 +189,7 @@ fn parse_args() -> Result<Opts, String> {
                 }
             }
             "--menu" => o.menu = true,
+            "--cutscene" => o.cutscene = Some(val("--cutscene")?),
             "--menu-headless" => {
                 o.menu = true;
                 o.menu_demo = true;
@@ -224,8 +230,12 @@ fn parse_args() -> Result<Opts, String> {
             _ => pos.push(a),
         }
     }
-    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
-    let want = if o.play.is_some() || o.menu { 1 } else { 2 };
+    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
+    let want = if o.play.is_some() || o.menu || o.cutscene.is_some() {
+        1
+    } else {
+        2
+    };
     if pos.len() != want {
         return Err(usage.into());
     }
@@ -1251,8 +1261,42 @@ use screen::Screen;
 /// over-count, never an under-count).
 const MAGENTA: u16 = 0xf81f;
 
+/// `--cutscene NAME`: one cutscene on its own screen.
+fn play_cutscene(data: &Path, name: &str, sound: bool) -> Result<(), String> {
+    let mut frames: [Frame16; 3] = [0; 3].map(|_| Frame16::new(640, 480));
+    let mut display = Screen::open(&frames[2])?;
+    let arne = sound.then(arne::ArneDevice::new);
+    let mut back = 0;
+    let t = Instant::now();
+    let played = cutscene::play(
+        data,
+        name,
+        Some(&mut display),
+        &mut frames,
+        &mut back,
+        arne.as_ref(),
+    )?;
+    drop(display);
+    match played {
+        None => println!("cutscene {name}: no film in {}/cutscenes", data.display()),
+        Some(p) => println!(
+            "cutscene {name}: {} frames, {} shown, in {:.1} s{}; per frame decode {:.2} ms, convert {:.2} ms",
+            p.frames,
+            p.shown,
+            t.elapsed().as_secs_f32(),
+            if p.skipped { " (skipped)" } else { "" },
+            p.decode.as_secs_f64() * 1000.0 / f64::from(p.frames.max(1)),
+            p.convert.as_secs_f64() * 1000.0 / f64::from(p.shown.max(1)),
+        ),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match parse_args().and_then(|mut o| {
+        if let Some(name) = &o.cutscene {
+            return play_cutscene(Path::new(&o.data), name, o.sound);
+        }
         if !o.menu {
             return run(o);
         }

@@ -4,8 +4,8 @@
 //! asks for a level to be loaded, or for the program to quit.
 //!
 //! The menus' music, narration and ambient loops play on an Arne voice (the client's
-//! `MenuSound`, from `mandrake-hud`). Not yet: cutscenes (each is reported over at once), films,
-//! saved games and network games.
+//! `MenuSound`, from `mandrake-hud`); cutscenes play as `--cutscene` does (`cutscene.rs`). Not yet:
+//! films, saved games and network games.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use mandrake_tag::TagLookup;
 use mandrake_tag::mesh_links::CampaignTags;
 
 use crate::arne::ArneDevice;
+use crate::cutscene;
 use crate::input::{BUTTON_DOWN, BUTTON_UP, Event, KEY_DOWN, KEY_UP, MOVED};
 use crate::screen::Screen as Display;
 use crate::trace;
@@ -277,7 +278,24 @@ pub fn run(
                 }
                 Request::PlayCutscene { name } => {
                     sound.stop();
-                    println!("menu: cutscene {name} (not played)");
+                    match cutscene::play(
+                        data,
+                        &name,
+                        display.as_mut(),
+                        &mut frames,
+                        &mut back,
+                        arne.as_ref(),
+                    ) {
+                        Ok(Some(p)) => println!(
+                            "menu: cutscene {name}: {} frames, {} shown{}",
+                            p.frames,
+                            p.shown,
+                            if p.skipped { " (skipped)" } else { "" }
+                        ),
+                        Ok(None) => println!("menu: cutscene {name}: no film"),
+                        Err(e) => println!("menu: cutscene {name}: {e}"),
+                    }
+                    shown = None;
                     session.game_event(GameEvent::CutsceneOver);
                 }
                 Request::Exit => chosen = Some(Exit::Quit),

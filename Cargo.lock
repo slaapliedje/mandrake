@@ -1608,6 +1608,7 @@ dependencies = [
  "mandrake-hud",
  "mandrake-session",
  "mandrake-sim",
+ "mandrake-smacker",
  "mandrake-sprites",
  "mandrake-tag",
  "mandrake-view",

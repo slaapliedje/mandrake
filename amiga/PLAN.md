@@ -866,6 +866,10 @@ halved the load: the main menu's music starts after 1.2 s and a briefing's narra
 1.8 s on the V4, the menu waiting meanwhile (mostly IMA4 decoding of the whole track; decoding
 it in pieces would hide that).
 
-Cutscenes: the Loki Linux CD's are MPEG-1 video with MP2 sound (`cutscenes/*.mpg`, 320x128 at
-29.97 fps). Neither `mandrake-smacker` nor `mandrake-mov` reads them, so the PC client cannot play
-them either; `m2view` still reports each one over at once.
+Cutscenes: the Loki Linux CD's are MPEG-1 video with MP2 sound, which no Mandrake decoder reads.
+The Windows CD (here from the Total Codex set) has the same films as Smacker (`cutscenes/*.smk`,
+640x264 at 15 fps, 22 kHz stereo), which `mandrake-smacker` reads. Copy them to
+`DATA_DIR/cutscenes/` (lower-case names). `m2view --cutscene NAME` plays one; the menus play them
+when the session asks (`cutscene.rs`). On the V4: decode 34-37 ms, palette conversion 11 ms a frame
+of a 66 ms budget; 252 of 273 frames of 01 shown, 329 of 332 of 04 (a frame already a frame late is
+decoded but not shown). The film's sound plays on the last of the game's 8 sound channels.
