@@ -157,6 +157,7 @@ pub fn run(
     seconds: Option<f32>,
     shot: &str,
     sound_on: bool,
+    progress_file: Option<&Path>,
 ) -> Result<Exit, String> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -165,7 +166,8 @@ pub fn run(
     trace("menu: dialog tags");
     let (mut front, catalog) = dialogs(data, seed)?;
     trace("menu: session");
-    let mut session = Session::new(catalog, Progress::default());
+    let progress = read_progress(data, progress_file);
+    let mut session = Session::new(catalog, progress);
     println!("menus loaded in {} ms", t0.elapsed().as_millis());
     let arne = (sound_on && !headless).then(ArneDevice::new);
     let mut sound = MenuSound::new(arne.clone(), data.to_path_buf(), None, seed);
@@ -299,6 +301,13 @@ pub fn run(
                     session.game_event(GameEvent::CutsceneOver);
                 }
                 Request::Exit => chosen = Some(Exit::Quit),
+                Request::SaveProgress(p) => match progress_file {
+                    Some(file) => match write_progress(file, &p.to_text()) {
+                        Ok(()) => println!("menu: progress saved to {}", file.display()),
+                        Err(e) => println!("menu: progress not saved: {}: {e}", file.display()),
+                    },
+                    None => println!("menu: progress not saved (no --progress, --cache off)"),
+                },
                 other => println!("menu: {other:?} not handled"),
             }
         }
@@ -336,4 +345,30 @@ pub fn run(
         std::fs::write(shot, frames[back].ppm()).map_err(|e| format!("{shot}: {e}"))?;
     }
     Ok(exit)
+}
+
+/// The player's progress: our own file, else the original game's `preferences/game 2` (read only),
+/// else a fresh start. A file that cannot be read starts fresh (and is overwritten on the next save).
+fn read_progress(data: &Path, file: Option<&Path>) -> Progress {
+    let read = match file.map(std::fs::read_to_string) {
+        Some(Ok(text)) => Progress::from_text(&text),
+        _ => match std::fs::read(data.join("preferences").join("game 2")) {
+            Ok(bytes) => Progress::import_game2(&bytes),
+            Err(_) => Ok(Progress::default()),
+        },
+    };
+    read.unwrap_or_else(|e| {
+        println!("menu: progress: {e}; starting fresh");
+        Progress::default()
+    })
+}
+
+/// Writes through a temporary file so a crash mid-write keeps the old progress.
+fn write_progress(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension("txt.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, file)
 }

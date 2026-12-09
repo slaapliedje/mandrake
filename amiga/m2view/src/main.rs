@@ -9,6 +9,8 @@
 //!              the end); default m2view.ppm
 //!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
 //!              --difficulty 0-4 (default 2)
+//!   --progress FILE  where the campaign progress is read and saved (default CACHE/progress.txt;
+//!              the first time, the original game's `preferences/game 2` is imported if present)
 //!   --cutscene NAME  play one cutscene (DATA_DIR/cutscenes/NAME.smk, from the Windows CD) and
 //!              stop; any key or click skips it
 //!   --menu     the game's own menus (main menu, New Game, briefing); the level chosen is then
@@ -105,6 +107,7 @@ struct Opts {
     menu_demo: bool,
     menu_headless: bool,
     cutscene: Option<String>,
+    progress: Option<String>,
     /// The map's 3D models (`--models off` for none).
     models: bool,
 }
@@ -132,6 +135,7 @@ fn parse_args() -> Result<Opts, String> {
         menu_demo: false,
         menu_headless: false,
         cutscene: None,
+        progress: None,
         models: true,
         cover_check: false,
         camera_demo: false,
@@ -190,6 +194,7 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--menu" => o.menu = true,
             "--cutscene" => o.cutscene = Some(val("--cutscene")?),
+            "--progress" => o.progress = Some(val("--progress")?),
             "--menu-headless" => {
                 o.menu = true;
                 o.menu_demo = true;
@@ -1261,6 +1266,19 @@ use screen::Screen;
 /// over-count, never an under-count).
 const MAGENTA: u16 = 0xf81f;
 
+/// Where the campaign progress is kept: `--progress FILE`, else beside the tile cache (never in the
+/// game's own folders, as the client), none with `--cache off` and no `--progress`.
+fn progress_path(o: &Opts) -> Option<std::path::PathBuf> {
+    if let Some(p) = &o.progress {
+        return Some(p.into());
+    }
+    match o.cache.as_deref() {
+        Some("off") => None,
+        Some(dir) => Some(Path::new(dir).join("progress.txt")),
+        None => Some(Path::new(&o.data).join("m2cache").join("progress.txt")),
+    }
+}
+
 /// `--cutscene NAME`: one cutscene on its own screen.
 fn play_cutscene(data: &Path, name: &str, sound: bool) -> Result<(), String> {
     let mut frames: [Frame16; 3] = [0; 3].map(|_| Frame16::new(640, 480));
@@ -1311,6 +1329,7 @@ fn main() -> ExitCode {
             o.seconds,
             &o.shot,
             o.sound,
+            progress_path(&o).as_deref(),
         )? {
             menu::Exit::Play { mesh, difficulty } => {
                 println!("menu: level {mesh}, difficulty {difficulty}");

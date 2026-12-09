@@ -873,3 +873,12 @@ The Windows CD (here from the Total Codex set) has the same films as Smacker (`c
 when the session asks (`cutscene.rs`). On the V4: decode 34-37 ms, palette conversion 11 ms a frame
 of a 66 ms budget; 252 of 273 frames of 01 shown, 329 of 332 of 04 (a frame already a frame late is
 decoded but not shown). The film's sound plays on the last of the game's 8 sound channels.
+
+## Campaign progress (2026-12-09)
+
+`m2view --menu` reads the player's progress at start and writes it when the session asks
+(`Request::SaveProgress`), in the client's text format, to `--progress FILE` or by default
+`m2cache/progress.txt` beside the tile cache (never the game's own folders). With no file yet,
+the original game's `preferences/game 2` is imported, read only. The save goes through a
+temporary file and a rename. AmigaDOS `Rename()` refuses an existing target, so the runtime's
+rename (`amiga_rt.c`) now deletes the target and retries, as `std::fs::rename` promises.

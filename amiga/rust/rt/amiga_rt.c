@@ -315,7 +315,15 @@ int __amiga_rt_unlink(const char *p) { char b[RT_PATH_MAX]; return unlink(amiga_
 int __amiga_rt_rename(const char *a, const char *b)
 {
     char ba[RT_PATH_MAX], bb[RT_PATH_MAX];
-    return rename(amiga_path(a, ba), amiga_path(b, bb));
+    const char *pa = amiga_path(a, ba), *pb = amiga_path(b, bb);
+    if (rename(pa, pb) == 0)
+        return 0;
+    /* AmigaDOS Rename() refuses an existing target; Rust's rename replaces it (as POSIX). Not
+     * atomic: between the two calls only the source exists, so a write-then-rename save still
+     * leaves one whole copy. */
+    if (errno != EEXIST || remove(pb) != 0)
+        return -1;
+    return rename(pa, pb);
 }
 int __amiga_rt_mkdir(const char *p) { char b[RT_PATH_MAX]; return mkdir(amiga_path(p, b), 0777); }
 int __amiga_rt_rmdir(const char *p) { char b[RT_PATH_MAX]; return rmdir(amiga_path(p, b)); }
