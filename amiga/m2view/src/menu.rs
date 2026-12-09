@@ -26,10 +26,16 @@ use crate::cutscene;
 use crate::input::{BUTTON_DOWN, BUTTON_UP, Event, KEY_DOWN, KEY_UP, MOVED};
 use crate::screen::Screen as Display;
 use crate::trace;
+use mandrake_session::films;
 
 /// What the menus ended with.
 pub enum Exit {
-    Play { mesh: FourCC, difficulty: i16 },
+    Play {
+        mesh: FourCC,
+        difficulty: i16,
+    },
+    /// A film chosen from the Replay list.
+    Film(std::path::PathBuf),
     Quit,
 }
 
@@ -116,7 +122,7 @@ impl Keys {
 }
 
 /// The dialogs' tags and the campaign catalog, as the client builds them.
-fn dialogs(data: &Path, seed: u32) -> Result<(EngineDialogs, Catalog), String> {
+fn dialogs(data: &Path, seed: u32) -> Result<(EngineDialogs, Catalog, CampaignTags), String> {
     let files = mandrake_tag::tag_files::dialog_tag_files(data, None);
     if !files.complete() {
         return Err(format!(
@@ -126,8 +132,9 @@ fn dialogs(data: &Path, seed: u32) -> Result<(EngineDialogs, Catalog), String> {
     }
     let mut res = mandrake_dialogs::resources::Resources::new(TagLookup::open(&files));
     res.set_random_seed(seed);
-    let catalog = Catalog::from_tags(&CampaignTags::open(data));
-    Ok((EngineDialogs::with_resources(res), catalog))
+    let tags = CampaignTags::open(data);
+    let catalog = Catalog::from_tags(&tags);
+    Ok((EngineDialogs::with_resources(res), catalog, tags))
 }
 
 /// Copies the menu canvas (0x00RRGGBB) into the frame as RGB565, centred.
@@ -152,7 +159,8 @@ fn show_canvas(canvas: &mandrake_tag::font::Bitmap32, frame: &mut Frame16) {
 /// keyboard.
 pub fn run(
     data: &Path,
-    demo: bool,
+    // `--menu-demo`: where the first click goes (then Return every 2 s).
+    demo: Option<(i16, i16)>,
     headless: bool,
     seconds: Option<f32>,
     shot: &str,
@@ -164,7 +172,7 @@ pub fn run(
         .map_or(1, |d| d.subsec_nanos());
     let t0 = Instant::now();
     trace("menu: dialog tags");
-    let (mut front, catalog) = dialogs(data, seed)?;
+    let (mut front, catalog, tags) = dialogs(data, seed)?;
     trace("menu: session");
     let progress = read_progress(data, progress_file);
     let mut session = Session::new(catalog, progress);
@@ -193,7 +201,18 @@ pub fn run(
     let mut shown: Option<u64> = None;
     let mut back = 0;
     let mut next_demo = 2.0f32;
+    let mut on_menu = false;
     let exit = loop {
+        // Entering the main menu: the films, the saved games and whether the intro is there (as
+        // the client's `after_session`).
+        let at_menu = matches!(session.screen(), Screen::MainMenu(_));
+        if at_menu && !on_menu {
+            list_films(&mut session, data, &tags);
+            list_saves(&mut session, data, &tags);
+            let intro = cutscene::path(data, mandrake_session::INTRO_CUTSCENE).is_some();
+            session.game_event(GameEvent::IntroFound(intro));
+        }
+        on_menu = at_menu;
         let now = start.elapsed();
         if seconds.is_some_and(|s| now.as_secs_f32() >= s) {
             break Exit::Quit;
@@ -206,10 +225,13 @@ pub fn run(
         while let Some(e) = display.as_mut().and_then(Display::event) {
             keys.event(&e, &mut events);
         }
-        if demo && now.as_secs_f32() >= next_demo {
+        if let Some(first_click) = demo.filter(|_| now.as_secs_f32() >= next_demo) {
             // First New Game (the main menu has no default button), then each screen's default.
             if next_demo == 2.0 {
-                events.push(UiEvent::PointerMoved { x: 213, y: 235 });
+                events.push(UiEvent::PointerMoved {
+                    x: first_click.0.into(),
+                    y: first_click.1.into(),
+                });
                 events.push(UiEvent::Button {
                     left: true,
                     pressed: true,
@@ -273,10 +295,36 @@ pub fn run(
         for request in session.take_requests() {
             match request {
                 Request::LoadGame(game) => {
-                    chosen = Some(Exit::Play {
-                        mesh: game.mesh,
-                        difficulty: game.difficulty,
+                    chosen = Some(match game.film {
+                        Some(film) if !game.restore => Exit::Film(film),
+                        Some(_) => {
+                            println!("menu: loading a saved game is not supported yet");
+                            continue;
+                        }
+                        None => Exit::Play {
+                            mesh: game.mesh,
+                            difficulty: game.difficulty,
+                        },
                     });
+                }
+                Request::ListFilms => list_films(&mut session, data, &tags),
+                Request::ListSaves => list_saves(&mut session, data, &tags),
+                Request::DeleteFilm { file_name } => {
+                    if let Err(e) = films::delete_film(data, &file_name) {
+                        println!("menu: film not deleted: {e}");
+                    }
+                }
+                Request::DeleteSave { file_name } => {
+                    if let Err(e) = mandrake_session::saves::delete_save(data, &file_name) {
+                        println!("menu: saved game not deleted: {e}");
+                    }
+                }
+                Request::RenameFilm { file_name, name } => {
+                    let now = films::rename_film(data, &file_name, &name.0).unwrap_or_else(|e| {
+                        println!("menu: film not renamed: {e}");
+                        file_name.clone()
+                    });
+                    session.game_event(GameEvent::FilmRenamed(now));
                 }
                 Request::PlayCutscene { name } => {
                     sound.stop();
@@ -371,4 +419,16 @@ fn write_progress(file: &Path, text: &str) -> std::io::Result<()> {
     let tmp = file.with_extension("txt.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, file)
+}
+
+fn list_films(session: &mut Session, data: &Path, tags: &CampaignTags) {
+    let folder = films::list_folder(data, tags);
+    println!("menu: {} films", folder.films.len());
+    session.game_event(GameEvent::FilmsListed(folder));
+}
+
+fn list_saves(session: &mut Session, data: &Path, tags: &CampaignTags) {
+    let folder = mandrake_session::saves::list_folder(data, tags);
+    println!("menu: {} saved games", folder.saves.len());
+    session.game_event(GameEvent::SavesListed(folder));
 }

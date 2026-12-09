@@ -882,3 +882,11 @@ decoded but not shown). The film's sound plays on the last of the game's 8 sound
 the original game's `preferences/game 2` is imported, read only. The save goes through a
 temporary file and a rename. AmigaDOS `Rename()` refuses an existing target, so the runtime's
 rename (`amiga_rt.c`) now deletes the target and retries, as `std::fs::rename` promises.
+
+## Films and saved games in the menus (2026-12-09)
+
+Entering the main menu lists `recordings/` and `saved games/` (`mandrake_session::films` and
+`saves`, as the client) and tells the session whether the intro film is there, so Saved Films and
+Replay Intro work. Choosing a film replays it in `m2view`; delete and rename work. Loading a saved
+game is not supported yet: it needs the menus to stay alive through play (next step).
+`--menu-click X,Y` makes the scripted demo's first click somewhere other than New Game.

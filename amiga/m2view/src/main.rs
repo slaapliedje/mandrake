@@ -11,6 +11,8 @@
 //!              --difficulty 0-4 (default 2)
 //!   --progress FILE  where the campaign progress is read and saved (default CACHE/progress.txt;
 //!              the first time, the original game's `preferences/game 2` is imported if present)
+//!   --menu-click X,Y  as --menu-demo, but the first click is at X,Y of the 640x480 menu
+//!              (New Game is 213,235; Saved Films 213,345; Replay Intro 213,400)
 //!   --cutscene NAME  play one cutscene (DATA_DIR/cutscenes/NAME.smk, from the Windows CD) and
 //!              stop; any key or click skips it
 //!   --menu     the game's own menus (main menu, New Game, briefing); the level chosen is then
@@ -108,6 +110,7 @@ struct Opts {
     menu_headless: bool,
     cutscene: Option<String>,
     progress: Option<String>,
+    menu_click: (i16, i16),
     /// The map's 3D models (`--models off` for none).
     models: bool,
 }
@@ -136,6 +139,7 @@ fn parse_args() -> Result<Opts, String> {
         menu_headless: false,
         cutscene: None,
         progress: None,
+        menu_click: (213, 235),
         models: true,
         cover_check: false,
         camera_demo: false,
@@ -195,6 +199,16 @@ fn parse_args() -> Result<Opts, String> {
             "--menu" => o.menu = true,
             "--cutscene" => o.cutscene = Some(val("--cutscene")?),
             "--progress" => o.progress = Some(val("--progress")?),
+            "--menu-click" => {
+                let v = val("--menu-click")?;
+                let (x, y) = v.split_once(',').ok_or("--menu-click X,Y")?;
+                o.menu_click = (
+                    x.parse().map_err(|_| "--menu-click X,Y")?,
+                    y.parse().map_err(|_| "--menu-click X,Y")?,
+                );
+                o.menu = true;
+                o.menu_demo = true;
+            }
             "--menu-headless" => {
                 o.menu = true;
                 o.menu_demo = true;
@@ -1324,7 +1338,7 @@ fn main() -> ExitCode {
         }
         match menu::run(
             Path::new(&o.data),
-            o.menu_demo,
+            o.menu_demo.then_some(o.menu_click),
             o.menu_headless,
             o.seconds,
             &o.shot,
@@ -1335,6 +1349,11 @@ fn main() -> ExitCode {
                 println!("menu: level {mesh}, difficulty {difficulty}");
                 o.play = Some(mesh.to_string());
                 o.difficulty = difficulty;
+                run(o)
+            }
+            menu::Exit::Film(film) => {
+                println!("menu: film {}", film.display());
+                o.film = film.to_string_lossy().into_owned();
                 run(o)
             }
             menu::Exit::Quit => Ok(()),
