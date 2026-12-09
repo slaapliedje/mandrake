@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -62,6 +62,9 @@ struct Opts {
     mip: bool,
     /// Tiles deeper than this many cells drawn simply (`--lod`); None: all in full.
     lod: Option<f32>,
+    /// Count the view's pixels the landscape leaves undrawn (`--cover-check`): the frame is
+    /// cleared to magenta and read back.
+    cover_check: bool,
     log: Option<String>,
     /// Skip off-screen units before making their drawn objects.
     cull: bool,
@@ -85,6 +88,7 @@ fn parse_args() -> Result<Opts, String> {
         cpu_sprites: false,
         mip: false,
         lod: None,
+        cover_check: false,
         log: None,
         cull: true,
         hud: true,
@@ -126,6 +130,7 @@ fn parse_args() -> Result<Opts, String> {
                 }
             }
             "--log" => o.log = Some(val("--log")?),
+            "--cover-check" => o.cover_check = true,
             "--lod" => {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
@@ -152,7 +157,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]",
     )?;
     o.data = data;
     o.film = film;
@@ -491,6 +496,12 @@ fn run(o: Opts) -> Result<(), String> {
     let (mut land_pixels, mut land_tris) = (0u64, 0u64);
     // CPU cycles (68k only): tiles, sort, triangles, and the frame clear.
     let mut land_cycles = [0u64; 4];
+    // --cover-check: frames with undrawn pixels, their total and the most in one frame.
+    let mut uncovered = (0u32, 0u64, 0usize);
+    // Frames whose clear was skipped (`covers_view`), and of those (--cover-check) how many had
+    // undrawn pixels.
+    let mut covered_frames = 0u32;
+    let mut covered_but_undrawn = 0u32;
     let mut scratch = Scratch::default();
     let mut follow = Follow { team, target: None };
     let mut cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
@@ -585,11 +596,39 @@ fn run(o: Opts) -> Result<(), String> {
         ftrace("ticks stepped; drawing the landscape");
         let td = Instant::now();
         let frame = &mut bufs[back];
-        let cc = m2soft::cycle_count();
-        frame.clear();
-        land_cycles[3] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
         let vp = cam.view_proj_matrix(aspect);
+        let cc = m2soft::cycle_count();
+        let covered = fast.covers_view(&vp, cam.eye_position());
+        if o.cover_check {
+            frame.pixels_mut().fill(MAGENTA);
+        } else if !covered {
+            frame.clear();
+        }
+        land_cycles[3] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
+        covered_frames += u32::from(covered);
         let ls = draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
+        if o.cover_check {
+            // Maggie's last span tail first, or its last pixels read as undrawn.
+            mag.finish();
+            let n = frame.pixels().iter().filter(|&&p| p == MAGENTA).count();
+            if n > 0 && uncovered.0 < 8 {
+                let fw = frame.width as usize;
+                let at: Vec<_> = (frame.pixels().iter().enumerate())
+                    .filter(|(_, p)| **p == MAGENTA)
+                    .take(8)
+                    .map(|(i, _)| (i % fw, i / fw))
+                    .collect();
+                eprintln!("frame {frames}: {n} undrawn at {at:?}");
+            }
+            if n > 0 && covered {
+                covered_but_undrawn += 1;
+            }
+            if n > 0 {
+                uncovered.0 += 1;
+                uncovered.1 += n as u64;
+                uncovered.2 = uncovered.2.max(n);
+            }
+        }
         for (t, c) in land_cycles.iter_mut().zip(ls.cycles) {
             *t += u64::from(c);
         }
@@ -788,6 +827,14 @@ fn run(o: Opts) -> Result<(), String> {
         land_pixels as f64 / f64::from(frames.max(1)) / f64::from(w * view_h),
         land_tris as f64 / f64::from(frames.max(1))
     );
+    println!("clear skipped in {covered_frames} frames of {frames}");
+    if o.cover_check {
+        println!("covered frames with undrawn pixels: {covered_but_undrawn}");
+        println!(
+            "cover check: {} frames with undrawn pixels, {} in all, at most {} in one",
+            uncovered.0, uncovered.1, uncovered.2
+        );
+    }
     if land_cycles[0] > 0 {
         let ms = |c: u64| c as f64 / 99_200.0 / f64::from(frames.max(1));
         println!(
@@ -820,6 +867,10 @@ fn write_shot(path: &str, frame: &Frame16) -> Result<(), String> {
 }
 
 use screen::Screen;
+
+/// RGB565 magenta for `--cover-check` (a texel of exactly this colour would be counted too: an
+/// over-count, never an under-count).
+const MAGENTA: u16 = 0xf81f;
 
 fn main() -> ExitCode {
     match parse_args().and_then(run) {

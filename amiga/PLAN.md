@@ -803,7 +803,15 @@ m2view prints the phases from the 68080's cycle counter:
 With every span forced to one pixel (a throwaway build) the triangle phase took 9.6 ms, so that
 phase is close to Maggie's own drawing (about 31 ns a pixel plus a fixed cost per span) plus
 the set-up that does not overlap it. A faster row loop barely moved it: the CPU waits at each
-span start. What is left to gain: the clear (when the view provably sees no map edge), more of
-the set-up hidden behind Maggie, and the tile phase before the first span. Maggie alone needs
+span start. What is left to gain: more of the set-up hidden behind Maggie, and the tile phase
+before the first span.
+
+The clear is skipped when `FastLandscape::covers_view` proves the landscape fills the view
+(every frame of both test films). `m2view --cover-check` clears to magenta and counts what the
+landscape leaves undrawn, after flushing Maggie's span tail: none on the PC; on the V4 one
+3-pixel run at the top of the view in one frame of about 3,000, a crack in the 68k's
+fixed-point edges in the far landscape, which now keeps the buffer's earlier pixels instead of
+black. The maps' meshes have holes (blocks of cells no triangle covers, probably water), so the
+test refuses any view over one. Maggie alone needs
 about 9-10 ms a frame at this resolution, and the sim, sprites and interface (about 13 ms) do not
 overlap it, so 60 fps would need that CPU work to run while Maggie draws.

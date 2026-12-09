@@ -159,6 +159,7 @@ pub struct FastLandscape {
     /// Runs of `GROUP` consecutive tiles and the box around them: a run outside the view is
     /// skipped whole, and the tiles keep their order (equal sort keys keep it).
     groups: Vec<(Range<u32>, [f32; 3], [f32; 3])>,
+    grid: Grid,
     tris: Vec<[u32; 3]>,
     texels: Vec<u16>,
     tex_w: i32,
@@ -699,6 +700,73 @@ fn neg(v: f32) -> u32 {
 }
 
 impl FastLandscape {
+    /// Whether the landscape is sure to cover every pixel of the view, so the frame needs no
+    /// clear. It needs the eye over the map (a cell in from its edge) and above the ground near
+    /// it, and a height m with the near plane above it, the far plane below it, the rays
+    /// through the view's corners meeting y = m inside the map, and no ground lower than m
+    /// under the quad they meet it in (`Grid::block_low` gives a lower bound). Every pixel's ray
+    /// meets y = m inside that quad, at or below the ground, having started above it over the
+    /// map, so it crosses the landscape. m starts at the map's lowest height and is raised to
+    /// the bound found under the last quad. False when unsure. A one-pixel crack between
+    /// triangles (rare in the 68k's fixed point) then keeps the buffer's earlier pixel.
+    pub fn covers_view(&self, view_proj: &Mat4, eye: [f32; 3]) -> bool {
+        let g = &self.grid;
+        if !g.inside(eye[0], eye[2]) {
+            return false;
+        }
+        let eye_ground = match g.high_near(&self.pos, eye[0], eye[2]) {
+            Some(h) if eye[1] > h => h,
+            _ => return false,
+        };
+        let Some(inv) = view_proj.inverse() else {
+            return false;
+        };
+        let rays = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]].map(|[x, y]| {
+            (
+                inv.transform_point3([x, y, 0.0]),
+                inv.transform_point3([x, y, 1.0]),
+            )
+        });
+        let mut m = g.min_y;
+        for _ in 0..4 {
+            let mut lo = [f32::INFINITY; 2];
+            let mut hi = [f32::NEG_INFINITY; 2];
+            let mut all_inside = true;
+            for (n, f) in &rays {
+                if !(n[1] > m && f[1] < m) {
+                    return false;
+                }
+                let t = (n[1] - m) / (n[1] - f[1]);
+                let (x, z) = (n[0] + t * (f[0] - n[0]), n[2] + t * (f[2] - n[2]));
+                if !g.inside(x, z) {
+                    all_inside = false;
+                    break;
+                }
+                lo = [lo[0].min(x), lo[1].min(z)];
+                hi = [hi[0].max(x), hi[1].max(z)];
+            }
+            if all_inside {
+                let ground = g.lowest_under(lo, hi);
+                if ground >= m {
+                    return true;
+                }
+                if lo[0] < hi[0] && ground > g.min_y {
+                    // Not proven at m: retry with the bound found (a higher m gives a nearer,
+                    // smaller quad).
+                    m = ground;
+                    continue;
+                }
+                return false;
+            }
+            // A corner missed the map at m: try halfway to the eye's ground.
+            if eye_ground <= m {
+                return false;
+            }
+            m = 0.5 * (m + eye_ground);
+        }
+        false
+    }
+
     /// The triangles in drawing-table order (the index the Maggie tile table follows).
     pub fn tris(&self) -> &[[u32; 3]] {
         &self.tris
@@ -749,6 +817,71 @@ impl FastLandscape {
             let (c, r) = (c.min(cell_cols - 1), r.min(cell_rows - 1));
             buckets[((r / tile) * tiles_x + c / tile) as usize].push(*t);
         }
+        // Per block of the tile grid: a lower bound of the ground in it, or minus infinity when
+        // it has a cell no triangle covers (its centre in none) or no triangles at all.
+        let block_low = {
+            let mut hit = vec![false; (cell_cols * cell_rows) as usize];
+            for t in &land.triangles {
+                let p = t.map(|v| (i64::from(v % vw), i64::from(v / vw)));
+                let lo = (p.iter().map(|q| q.0).min(), p.iter().map(|q| q.1).min());
+                let hi = (p.iter().map(|q| q.0).max(), p.iter().map(|q| q.1).max());
+                let (Some(c0), Some(r0), Some(c1), Some(r1)) = (lo.0, lo.1, hi.0, hi.1) else {
+                    continue;
+                };
+                for r in r0..r1.min(i64::from(cell_rows)) {
+                    for c in c0..c1.min(i64::from(cell_cols)) {
+                        // Doubled coordinates: the centre (2c + 1, 2r + 1) exactly.
+                        let (x, y) = (2 * c + 1, 2 * r + 1);
+                        let e = |a: (i64, i64), b: (i64, i64)| {
+                            (2 * b.0 - 2 * a.0) * (y - 2 * a.1)
+                                - (2 * b.1 - 2 * a.1) * (x - 2 * a.0)
+                        };
+                        let d = [e(p[0], p[1]), e(p[1], p[2]), e(p[2], p[0])];
+                        if d.iter().all(|&v| v >= 0) || d.iter().all(|&v| v <= 0) {
+                            hit[(r * i64::from(cell_cols) + c) as usize] = true;
+                        }
+                    }
+                }
+            }
+            // The lowest vertex of the triangles meeting each block bounds the ground there.
+            let mut low = vec![f32::INFINITY; buckets.len()];
+            for t in &land.triangles {
+                let y = t
+                    .iter()
+                    .map(|&v| land.points[v as usize].position[1])
+                    .fold(f32::INFINITY, f32::min);
+                let cs = t.map(|v| v % vw);
+                let rs = t.map(|v| v / vw);
+                let block = |v: u32, n: u32| v.min(n - 1) / tile;
+                let (bc0, bc1) = (block(cs.into_iter().min().unwrap_or(0), cell_cols), {
+                    // A vertex on a block's far edge does not enter the next block.
+                    let m = cs.into_iter().max().unwrap_or(0);
+                    block(m.saturating_sub(1), cell_cols)
+                });
+                let (br0, br1) = (block(rs.into_iter().min().unwrap_or(0), cell_rows), {
+                    let m = rs.into_iter().max().unwrap_or(0);
+                    block(m.saturating_sub(1), cell_rows)
+                });
+                for br in br0..=br1.max(br0) {
+                    for bc in bc0..=bc1.max(bc0) {
+                        let b = (br * tiles_x + bc) as usize;
+                        low[b] = low[b].min(y);
+                    }
+                }
+            }
+            for (i, &h) in hit.iter().enumerate() {
+                if !h {
+                    let (c, r) = (i as u32 % cell_cols, i as u32 / cell_cols);
+                    low[((r / tile) * tiles_x + c / tile) as usize] = f32::NEG_INFINITY;
+                }
+            }
+            for (l, b) in low.iter_mut().zip(&buckets) {
+                if b.is_empty() || !l.is_finite() {
+                    *l = f32::NEG_INFINITY;
+                }
+            }
+            low
+        };
         let mut tris = Vec::with_capacity(land.triangles.len());
         let mut tile_verts = Vec::new();
         let mut tiles = Vec::with_capacity(buckets.len());
@@ -889,6 +1022,12 @@ impl FastLandscape {
                 .all(|&v| (v as usize) < land.points.len())
         );
         let pad_neighbour = neighbour.map(|(dx, dy)| dy * pad_stride + dx);
+        let grid = Grid {
+            block_low,
+            tiles_x,
+            tile,
+            ..Grid::new(land, vw, cell_rows + 1)
+        };
         let groups = (0..tiles.len())
             .step_by(GROUP)
             .map(|a| {
@@ -905,6 +1044,7 @@ impl FastLandscape {
             })
             .collect();
         Self {
+            grid,
             groups,
             padded,
             pad_stride,
@@ -920,6 +1060,108 @@ impl FastLandscape {
             tex_h: land.tex_h as i32,
             neighbour,
         }
+    }
+}
+
+/// The landscape's grid of points, for `FastLandscape::covers_view`.
+struct Grid {
+    cols: u32,
+    rows: u32,
+    origin: [f32; 2],
+    /// Point spacing along x and z (either can be negative).
+    step: [f32; 2],
+    /// x and z bounds, inset by a cell.
+    inner: [f32; 4],
+    min_y: f32,
+    /// Per block of the tile grid (`tile` cells square, `tiles_x` a row): a lower bound of the
+    /// ground in it, minus infinity for a block with a hole.
+    block_low: Vec<f32>,
+    tiles_x: u32,
+    tile: u32,
+}
+
+impl Grid {
+    fn new(land: &Landscape, cols: u32, rows: u32) -> Self {
+        let p = |i: u32| land.points[i as usize].position;
+        let (o, px, pz) = (p(0), p(1.min(cols - 1)), p(cols.min(cols * rows - 1)));
+        let step = [px[0] - o[0], pz[2] - o[2]];
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for q in &land.points {
+            for k in 0..3 {
+                lo[k] = lo[k].min(q.position[k]);
+                hi[k] = hi[k].max(q.position[k]);
+            }
+        }
+        let (ax, az) = (step[0].abs(), step[1].abs());
+        Grid {
+            cols,
+            rows,
+            origin: [o[0], o[2]],
+            step,
+            inner: [lo[0] + ax, hi[0] - ax, lo[2] + az, hi[2] - az],
+            min_y: lo[1],
+            block_low: Vec::new(),
+            tiles_x: 1,
+            tile: 1,
+        }
+    }
+
+    /// A lower bound of the ground under the x-z box `lo`..`hi` (inside the grid): minus
+    /// infinity if it meets a hole.
+    fn lowest_under(&self, lo: [f32; 2], hi: [f32; 2]) -> f32 {
+        let (ca, cb) = (self.cell(lo[0], 0), self.cell(hi[0], 0));
+        let (ra, rb) = (self.cell(lo[1], 1), self.cell(hi[1], 1));
+        let last = |n: u32| i64::from(n.saturating_sub(2));
+        let (c0, c1) = (
+            ca.min(cb).clamp(0, last(self.cols)),
+            ca.max(cb).clamp(0, last(self.cols)),
+        );
+        let (r0, r1) = (
+            ra.min(rb).clamp(0, last(self.rows)),
+            ra.max(rb).clamp(0, last(self.rows)),
+        );
+        // 32-bit counters and a plain compare (no NaN here): 64-bit steps are pairs of
+        // instructions on the 68k.
+        let t = self.tile as i32;
+        let (c0, c1, r0, r1) = (c0 as i32 / t, c1 as i32 / t, r0 as i32 / t, r1 as i32 / t);
+        let mut low = f32::INFINITY;
+        for br in r0..=r1 {
+            let row = &self.block_low[(br * self.tiles_x as i32) as usize..];
+            for &v in &row[c0 as usize..=c1 as usize] {
+                if v < low {
+                    low = v;
+                }
+            }
+        }
+        low
+    }
+
+    /// The cell column (k = 0, from x) or row (k = 1, from z) of a coordinate inside the grid,
+    /// where it is positive, so truncating is flooring (`floor` is a slow call on the 68k).
+    fn cell(&self, v: f32, k: usize) -> i64 {
+        ((v - self.origin[k]) / self.step[k]) as i64
+    }
+
+    fn inside(&self, x: f32, z: f32) -> bool {
+        x > self.inner[0] && x < self.inner[1] && z > self.inner[2] && z < self.inner[3]
+    }
+
+    /// The highest of `pos` (the grid's points) within a cell of (x, z), or None off the grid.
+    fn high_near(&self, pos: &[[f32; 3]], x: f32, z: f32) -> Option<f32> {
+        if self.step[0] == 0.0 || self.step[1] == 0.0 {
+            return None;
+        }
+        let (c, r) = (self.cell(x, 0), self.cell(z, 1));
+        let mut high = f32::NEG_INFINITY;
+        for rr in r - 1..=r + 2 {
+            for cc in c - 1..=c + 2 {
+                if cc < 0 || rr < 0 || cc >= i64::from(self.cols) || rr >= i64::from(self.rows) {
+                    return None;
+                }
+                high = high.max(pos[(rr * i64::from(self.cols) + cc) as usize][1]);
+            }
+        }
+        Some(high)
     }
 }
 
@@ -3204,6 +3446,38 @@ mod tests {
             tex_w: cols * 8,
             tex_h: rows * 8,
         }
+    }
+
+    #[test]
+    fn covers_view_only_when_the_map_fills_the_view() {
+        use mandrake_view::camera::Mat4;
+        let land = grid(64, 64, (999, 999));
+        let f = super::FastLandscape::new(&land, 64, 64);
+        let view = |eye: [f32; 3], target: [f32; 3]| {
+            let vp = Mat4::perspective_rh_zo(1.0, 4.0 / 3.0, 0.1, 200.0)
+                * Mat4::look_at_rh(eye, target, [0.0, 1.0, 0.0]);
+            f.covers_view(&vp, eye)
+        };
+        // Looking down at the middle, and obliquely across it.
+        assert!(view([32.0, 10.0, 32.0], [32.0, 0.0, 32.5]));
+        assert!(view([32.0, 10.0, 26.0], [32.0, 0.0, 32.0]));
+        // Seeing the horizon, past an edge (also a shallower oblique view: its top edge sees
+        // past the far side), from outside the map, from under the ground.
+        assert!(!view([32.0, 2.0, 32.0], [90.0, 2.0, 32.0]));
+        assert!(!view([32.0, 6.0, 20.0], [32.0, 0.0, 30.0]));
+        assert!(!view([32.0, 8.0, 58.0], [32.0, 0.0, 70.0]));
+        assert!(!view([-5.0, 10.0, 32.0], [10.0, 0.0, 32.0]));
+        assert!(!view([32.0, -2.0, 32.0], [32.0, -3.0, 32.5]));
+        // A map with a hole: never.
+        let holed = grid(64, 64, (32, 32));
+        let h = super::FastLandscape::new(&holed, 64, 64);
+        let vp = Mat4::perspective_rh_zo(1.0, 4.0 / 3.0, 0.1, 200.0)
+            * Mat4::look_at_rh([32.0, 10.0, 32.0], [32.0, 0.0, 32.5], [0.0, 1.0, 0.0]);
+        assert!(!h.covers_view(&vp, [32.0, 10.0, 32.0]));
+        // A hole out of sight does not matter.
+        let far_hole = grid(64, 64, (4, 60));
+        let fh = super::FastLandscape::new(&far_hole, 64, 64);
+        assert!(fh.covers_view(&vp, [32.0, 10.0, 32.0]));
     }
 
     #[test]
