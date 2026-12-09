@@ -936,6 +936,7 @@ impl Myth2RenderRig {
                 renderer: &model_renderer,
                 source: crate::model_instances::ModelTagSource {
                     small: spec.archive,
+                    extra: crate::model_instances::model_archives(),
                     large: spec.large_archive,
                 },
                 cache: &mut model_effect_meshes,
@@ -1370,6 +1371,7 @@ impl Myth2RenderRig {
                 renderer: &self.model_renderer,
                 source: crate::model_instances::ModelTagSource {
                     small: archive,
+                    extra: crate::model_instances::model_archives(),
                     large: large_archive,
                 },
                 cache: &mut self.model_effect_meshes,

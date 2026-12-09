@@ -1,4 +1,4 @@
-use crate::model_instances::{ModelInstance, ModelMeshKey, ModelTagSource};
+use crate::model_instances::{ModelBuildGpu, ModelInstance, ModelMeshKey, ModelTagSource};
 use mandrake_common::FourCC;
 use mandrake_render::{ModelMesh, ModelRenderer, TranslucentTriangle};
 use mandrake_sim::models::WorldModel;

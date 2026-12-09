@@ -8,10 +8,7 @@ use mandrake_render::{
 use mandrake_sim::Simulation;
 use mandrake_tag::collection::CollectionTag;
 use mandrake_tag::model_anim::ModelAnimationShadowMaps;
-use mandrake_tag::{
-    GeometryTag, MarkerEntry, MeshTag, ModelAnimationPlayback, ModelAnimationTag, ModelTag,
-    TagArchive,
-};
+use mandrake_tag::{MarkerEntry, MeshTag, ModelAnimationPlayback, ModelAnimationTag, TagArchive};
 use mandrake_view::landscape::{OverlayMode, PixelRect, ShadeOverlay};
 use mandrake_view::{
     camera::{Camera, Mat4},
@@ -20,107 +17,44 @@ use mandrake_view::{
 use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info, trace, warn};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ModelMeshKey {
-    pub(crate) geometry: FourCC,
-    pub(crate) permutation: usize,
+pub(crate) use mandrake_sprites::models::{
+    ModelBuild, ModelMeshKey, ModelTagSource, marker_model_matrix, marker_placement,
+    model_marker_position,
+};
+
+/// The archives searched for models after the map's own (`MODEL_ARCHIVES`).
+pub(crate) fn model_archives() -> &'static [TagArchive] {
+    MODEL_ARCHIVES.get().map_or(&[], Vec::as_slice)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ModelTagSource<'a> {
-    pub(crate) small: &'a TagArchive,
-    pub(crate) large: Option<&'a TagArchive>,
-}
-
-pub(crate) struct ModelBuild {
-    pub(crate) key: ModelMeshKey,
-    model: Option<ModelTag>,
-    marker_permutation: usize,
-    pub(crate) geom: GeometryTag,
-    pub(crate) tex_tag: FourCC,
-}
-
-impl ModelTagSource<'_> {
-    pub(crate) fn find(&self, group: &[u8; 4], id: FourCC) -> Option<Vec<u8>> {
-        std::iter::once(self.small)
-            .chain(MODEL_ARCHIVES.get().into_iter().flatten())
-            .chain(self.large)
-            .find_map(|a| {
-                a.find_tag_by_id(FourCC::new(*group), id)
-                    .and_then(|e| a.get_tag_data(e).ok())
-            })
-    }
-
-    pub(crate) fn collection(&self, tex_tag: FourCC) -> Option<CollectionTag> {
-        self.large
-            .and_then(|la| {
-                la.find_tag_by_id(FourCC::new(*b".256"), tex_tag)
-                    .and_then(|e| la.get_tag_data(e).ok())
-            })
-            .or_else(|| {
-                self.small
-                    .find_tag_by_id(FourCC::new(*b".256"), tex_tag)
-                    .and_then(|e| self.small.get_tag_data(e).ok())
-            })
-            .and_then(|d| CollectionTag::from_bytes(&d).ok())
-    }
-
-    pub(crate) fn model_key(
+/// The client's GPU meshes and triangles for a shared [`ModelBuild`].
+pub(crate) trait ModelBuildGpu: Sized {
+    fn with_surface_transparency(self, transparency: &[u16]) -> Self;
+    fn mesh(
         &self,
-        model_id: FourCC,
-        marker_permutation: usize,
-    ) -> (Option<ModelTag>, ModelMeshKey) {
-        let model = self
-            .find(b"mode", model_id)
-            .and_then(|d| ModelTag::from_bytes(&d).ok());
-        let key = ModelMeshKey {
-            geometry: model.as_ref().map_or(model_id, |m| m.geometry_tag),
-            permutation: model
-                .as_ref()
-                .map_or(0, |m| m.permutation_index(marker_permutation)),
-        };
-        (model, key)
-    }
-
-    pub(crate) fn build(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &ModelRenderer,
+        collection: Option<&CollectionTag>,
+    ) -> ModelMesh;
+    fn mesh_cached(
         &self,
-        model: Option<ModelTag>,
-        key: ModelMeshKey,
-        marker_permutation: usize,
-    ) -> Option<ModelBuild> {
-        let geom = GeometryTag::from_bytes(&self.find(b"geom", key.geometry)?).ok()?;
-        let tex_tag = match self.large {
-            Some(large)
-                if self
-                    .small
-                    .find_tag_by_id(FourCC::new(*b"core"), geom.texture_tag)
-                    .is_none() =>
-            {
-                geom.resolve_texture_tag(large)
-            }
-            _ => geom.resolve_texture_tag(self.small),
-        };
-        Some(ModelBuild {
-            key,
-            model,
-            marker_permutation,
-            geom,
-            tex_tag,
-        })
-    }
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &ModelRenderer,
+        collection: Option<&CollectionTag>,
+        uploaded: &mut HashMap<usize, wgpu::BindGroup>,
+    ) -> ModelMesh;
+    fn triangles(&self, collection: Option<&CollectionTag>) -> Vec<TranslucentTriangle>;
 }
 
-impl ModelBuild {
-    fn permutation(&self) -> Option<&mandrake_tag::ModelPermutation> {
-        self.model.as_ref()?.permutation(self.marker_permutation)
-    }
-
-    pub(crate) fn with_surface_transparency(mut self, transparency: &[u16]) -> Self {
+impl ModelBuildGpu for ModelBuild {
+    fn with_surface_transparency(mut self, transparency: &[u16]) -> Self {
         crate::model_effects::fade_surfaces(&mut self.geom, transparency);
         self
     }
 
-    pub(crate) fn mesh(
+    fn mesh(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -131,7 +65,7 @@ impl ModelBuild {
         self.mesh_cached(device, queue, renderer, collection, &mut uploaded)
     }
 
-    pub(crate) fn mesh_cached(
+    fn mesh_cached(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -155,7 +89,7 @@ impl ModelBuild {
         }
     }
 
-    pub(crate) fn triangles(&self, collection: Option<&CollectionTag>) -> Vec<TranslucentTriangle> {
+    fn triangles(&self, collection: Option<&CollectionTag>) -> Vec<TranslucentTriangle> {
         let grouping = match collection {
             Some(c) if self.geom.has_animated_materials(c, self.permutation()) => {
                 ModelSubmeshes::ByMaterial
@@ -1008,16 +942,6 @@ pub(crate) fn update_model_animations(
     }
 }
 
-pub(crate) fn model_marker_position(mesh_tag: &MeshTag, marker: &MarkerEntry) -> (f32, f32, f32) {
-    let (wx, _, wz) = mesh_tag.marker_world_position(marker, 1.0);
-    (wx, marker.z as f32 / MarkerEntry::WORLD_ONE, wz)
-}
-
-pub(crate) fn marker_model_matrix(marker: &MarkerEntry, position: [f32; 3]) -> [[f32; 4]; 4] {
-    let m = mandrake_tag::model_hit::model_world_matrix(marker.yaw as u16, marker.pitch as u16);
-    mandrake_view::rotation::port_model_matrix(&m, position)
-}
-
 fn animation_marker(marker: &MarkerEntry) -> MarkerEntry {
     MarkerEntry {
         yaw: 0,
@@ -1029,14 +953,6 @@ pub(crate) fn frame_permutation(anim: &[u8], frame: usize) -> usize {
     let o = 0x12 + ModelAnimationTag::FRAME_SIZE * frame;
     anim.get(o..o + 2)
         .map_or(0, |b| i16::from_be_bytes([b[0], b[1]]).max(0) as usize)
-}
-
-pub(crate) fn marker_placement(marker: &MarkerEntry) -> ([i32; 3], u16, u16) {
-    (
-        [marker.x, marker.y, marker.z],
-        marker.yaw as u16,
-        marker.pitch as u16,
-    )
 }
 
 pub(crate) fn load_model_instances(
@@ -1051,6 +967,7 @@ pub(crate) fn load_model_instances(
     let mut instances = Vec::new();
     let source = ModelTagSource {
         small: small_archive,
+        extra: model_archives(),
         large: large_archive,
     };
     let mut coll_cache: BTreeMap<FourCC, Option<CollectionTag>> = BTreeMap::new();

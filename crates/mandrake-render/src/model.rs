@@ -145,12 +145,7 @@ pub struct ModelSubMesh {
     pub material: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ModelSubmeshes {
-    #[default]
-    ByBitmap,
-    ByMaterial,
-}
+pub use mandrake_view::model::ModelSubmeshes;
 
 #[derive(Debug, Clone)]
 pub struct AnimatedSubmeshFrames {
@@ -394,125 +389,32 @@ impl ModelMesh {
         Vec<ModelSubMesh>,
         crate::model_surfaces::EngineGeometry,
     ) {
-        let mut slots = vec![(0u32, 0u32); geom.surfaces.len()];
-        let mut vertices = Vec::with_capacity(geom.surfaces.len() * 3);
-        let mut indices = Vec::with_capacity(geom.surfaces.len() * 3);
-        let mut submeshes: Vec<ModelSubMesh> = Vec::new();
-
-        let is_category2 = |s: &mandrake_tag::GeometrySurface| {
-            s.flags & mandrake_tag::model::GEOMETRY_SURFACE_CATEGORY_2 != 0
+        let rect = |b: usize| {
+            let frames = atlas_frames?.2;
+            frames.get(b).map(|f| (f.uv_min, f.uv_max))
         };
-        let mut surface_order: Vec<usize> = (0..geom.surfaces.len()).collect();
-        surface_order.sort_by_key(|&i| {
-            let s = &geom.surfaces[i];
-            (is_category2(s), s.is_translucent(), s.material_index)
-        });
-
-        for surf_idx in surface_order {
-            let surface = &geom.surfaces[surf_idx];
-            let n_raw = [
-                surface.normal.1 as f32,
-                surface.normal.2 as f32,
-                surface.normal.0 as f32,
-            ];
-            let len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt();
-            let normal = if len > 1e-4 {
-                [n_raw[0] / len, n_raw[1] / len, n_raw[2] / len]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-
-            let mat = if surface.material_index >= 0 {
-                geom.materials.get(surface.material_index as usize)
-            } else {
-                None
-            };
-
-            let bitmap_index = mat.and_then(|m| {
-                if let Some(coll) = collection {
-                    return geom.material_bitmap_index(
-                        surface.material_index as usize,
-                        coll,
-                        permutation,
-                    );
-                }
-                if m.texture_index >= 0 {
-                    Some(m.texture_index as usize)
-                } else {
-                    None
-                }
-            });
-
-            let two_sided = mat.map(|m| m.flags != 0).unwrap_or(false)
-                || surface.vertices.iter().any(|sv| sv.flags != 0);
-
-            let category2 = is_category2(surface);
-            let translucent = surface.is_translucent() && !category2;
-            let alpha = surface.opacity();
-
-            let base_vertex = vertices.len() as u32;
-            let index_offset = indices.len() as u32;
-
-            for sv in &surface.vertices {
-                let v = geom
-                    .vertices
-                    .get(sv.vertex_index as usize)
-                    .copied()
-                    .unwrap_or_default();
-
-                let (vx, vy, vz) = v.to_renderer_space(geom.origin);
-
-                let u_raw = sv.u_f32().clamp(0.0, 1.0);
-                let v_raw = sv.v_f32().clamp(0.0, 1.0);
-
-                let uv = if let (Some((_, _, frames)), Some(b_idx)) = (atlas_frames, bitmap_index) {
-                    if let Some(frame) = frames.get(b_idx) {
-                        let u = frame.uv_min[0] + u_raw * (frame.uv_max[0] - frame.uv_min[0]);
-                        let v_coord = frame.uv_min[1] + v_raw * (frame.uv_max[1] - frame.uv_min[1]);
-                        [u, v_coord]
-                    } else {
-                        [u_raw, v_raw]
-                    }
-                } else {
-                    [u_raw, v_raw]
-                };
-
-                vertices.push(ModelVertex::new([vx, vy, vz], normal, uv).with_alpha(alpha));
-            }
-
-            indices.extend_from_slice(&[base_vertex, base_vertex + 1, base_vertex + 2]);
-
-            let material = usize::try_from(surface.material_index).ok();
-            let same_group = |last: &ModelSubMesh| match grouping {
-                ModelSubmeshes::ByBitmap => last.bitmap_index == bitmap_index,
-                ModelSubmeshes::ByMaterial => last.material == material,
-            };
-            if let Some(last) = submeshes.last_mut()
-                && same_group(last)
-                && last.two_sided == two_sided
-                && last.translucent == translucent
-                && last.category2 == category2
-            {
-                last.index_count += 3;
-            } else {
-                submeshes.push(ModelSubMesh {
-                    index_offset,
-                    index_count: 3,
-                    bitmap_index,
-                    texture_bind_group: None,
-                    two_sided,
-                    translucent,
-                    category2,
-                    material,
-                });
-            }
-            slots[surf_idx] = (base_vertex, submeshes.len() as u32 - 1);
-        }
-
-        let mut engine = crate::model_surfaces::EngineGeometry::new(geom, &slots);
-        if let Some(collection) = collection {
-            engine.resolve_materials(geom, collection, permutation);
-        }
+        let (vertices, indices, groups, engine) = mandrake_view::model::build_model_geometry(
+            geom,
+            collection,
+            permutation,
+            atlas_frames
+                .is_some()
+                .then_some(&rect as &dyn Fn(usize) -> _),
+            grouping,
+        );
+        let submeshes = groups
+            .into_iter()
+            .map(|g| ModelSubMesh {
+                index_offset: g.index_offset,
+                index_count: g.index_count,
+                bitmap_index: g.bitmap_index,
+                texture_bind_group: None,
+                two_sided: g.two_sided,
+                translucent: g.translucent,
+                category2: g.category2,
+                material: g.material,
+            })
+            .collect();
         (vertices, indices, submeshes, engine)
     }
 

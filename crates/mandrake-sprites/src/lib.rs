@@ -15,6 +15,7 @@ pub mod interface_state;
 pub mod lightning_draw;
 pub mod media;
 pub mod mesh_effect_sprites;
+pub mod models;
 pub mod move_marker;
 pub mod object_bounds;
 pub mod object_history;

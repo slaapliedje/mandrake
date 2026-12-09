@@ -181,7 +181,8 @@ Sockets live only in `transport` and `endpoint::Endpoint`. `wire::Message` is th
 **mandrake-view**: the GPU-free half of drawing. It holds the camera and the original observer motion
 (`camera`, `ObserverController`), the CPU-shaded landscape texels (`landscape`), sprite quads, view
 selection and the original draw order (`billboard`), selection frames and bars (`selection`), view
-regions, water behaviour (`media`), model surface rules, the `InterfacePicture` data that
+regions, water behaviour (`media`), model surface rules and model geometry
+(`model::build_model_geometry`, which the GPU renderer turns into buffers), the `InterfacePicture` data that
 dialogs produce, and Myth III's GPU-free skeletal skinning, lighting, terrain, water, and ground
 sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth3.md](myth3.md).
 
@@ -193,7 +194,7 @@ that the wgpu client and the Apollo V4 port (`amiga/`) share. It depends on the 
 sequence bounds (`object_bounds`), unit animation (`unit_anim`), sprite shadows (`shadowgen`), view
 choice (`views`), team visibility with the minimap's blips (`visibility`) and sprite decoding
 (`decode`: collections to images and frame tables, team colours, HD substitutes), scenery visuals
-(`scenery`), particles, move markers, the projectile-effects log (`projfx_log`), corpses, object
+(`scenery`), the map's model keys and marker placement (`models`), particles, move markers, the projectile-effects log (`projfx_log`), corpses, object
 sprites, local projectiles, lightning, mesh effects, object shadows, fire classification, the
 drawing rules (`rules`) and the sprite set itself (`sprite_manager`: `SpriteSet` and `SpriteManager`,
 which holds its atlases as `dyn SpriteAtlas`; the client's `ClientSpriteManager` wraps it with the

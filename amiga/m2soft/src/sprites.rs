@@ -13,6 +13,7 @@ use mandrake_view::billboard::{BillboardInstance, SpritePassOrder};
 use mandrake_view::camera::Mat4;
 
 use crate::fast::{Frame16, rgb565};
+use crate::models::DepthBand;
 
 /// The flag the sprite set puts on billboards whose frame is in the team-colour cache
 /// (`mandrake_sprites::decode::TEAM_CACHE_FLAG`; m2view checks they agree).
@@ -36,7 +37,7 @@ const NOT_DRAWN: u32 = FLAG_INTERFACE
 /// Nearer than this (in clip w) a sprite is not drawn, as in the shader.
 const MIN_W: f32 = 34.0 / 512.0;
 /// An opaque texel that would read as the transparent key takes this value instead.
-const TRANSPARENT: u16 = 0;
+pub(crate) const TRANSPARENT: u16 = 0;
 const NEAR_BLACK: u16 = 0x0020;
 
 fn texel565(p: &[u8; 4]) -> u16 {
@@ -91,17 +92,17 @@ impl SpriteStore {
 }
 
 pub const PAGE: u32 = 1024;
-const PAGE_LOG2: u16 = 10;
+pub(crate) const PAGE_LOG2: u16 = 10;
 const PAGE_BYTES: usize = (PAGE * PAGE / 2) as usize;
 
 /// Where an image lies in the pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Place {
-    page: u16,
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
+pub(crate) struct Place {
+    pub(crate) page: u16,
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+    pub(crate) w: u16,
+    pub(crate) h: u16,
 }
 
 const UNPLACED: Place = Place {
@@ -387,8 +388,22 @@ impl SpritePages {
         self.places.iter().filter(|p| **p == UNPLACED).count()
     }
 
+    /// Where image `n` lies, if it was placed.
+    pub(crate) fn place(&self, n: u32) -> Option<Place> {
+        self.places
+            .get(n as usize)
+            .copied()
+            .filter(|p| *p != UNPLACED)
+    }
+
+    /// Page `n` decoded to RGB565 (the stand-in's texture).
+    #[cfg(not(target_arch = "m68k"))]
+    pub(crate) fn decoded_page(&self, n: u16) -> &[u16] {
+        &self.decoded[usize::from(n)]
+    }
+
     #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
-    fn page_ptr(&self, page: u16) -> *const u8 {
+    pub(crate) fn page_ptr(&self, page: u16) -> *const u8 {
         self.store[self.base + usize::from(page) * PAGE_BYTES..].as_ptr()
     }
 
@@ -471,6 +486,8 @@ struct Rect {
     dv: i32,
     flip: bool,
     mirror: bool,
+    /// Clip w of the sprite's position: its depth against the models.
+    w: f32,
 }
 
 enum Placed {
@@ -550,11 +567,13 @@ fn place(
         v0: (((py0 as f32 + 0.5 - top) / (bottom - top)) * ihf * 65536.0) as i32,
         flip,
         mirror,
+        w: clip(vp, b.position)[3],
     })
 }
 
 /// Draw the sprites of a finished list (`finish_sprites_into`): the depth-sorted range, then the
-/// overlays, in their order (back to front, as the client draws them).
+/// overlays, in their order (back to front, as the client draws them). Where the models left
+/// depth (`depth`), the sprites' rows there are hidden behind them.
 pub fn draw_sprites(
     frame: &mut Frame16,
     vp: &Mat4,
@@ -562,6 +581,7 @@ pub fn draw_sprites(
     order: &SpritePassOrder,
     sprites: Sprites<'_>,
     team: Option<Sprites<'_>>,
+    mut depth: Option<DepthBand<'_>>,
 ) -> SpriteStats {
     let c = &vp.cols;
     let right = normalize([c[0][0], c[1][0], c[2][0]]);
@@ -609,11 +629,11 @@ pub fn draw_sprites(
         match src {
             Sprites::Cpu(s) => {
                 let img = &s.images[s.frames[layer as usize] as usize];
-                cpu_rect(frame, &r, img);
+                cpu_rect(frame, &r, img, depth.as_mut());
             }
             Sprites::Maggie(p) => {
                 let n = p.frames[layer as usize] as usize;
-                maggie_rect(frame, &r, p, p.places[n]);
+                maggie_rect(frame, &r, p, p.places[n], depth.as_mut());
                 maggie_used = Some(p);
             }
         }
@@ -624,7 +644,8 @@ pub fn draw_sprites(
     stats
 }
 
-fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image) {
+fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image, mut depth: Option<&mut DepthBand<'_>>) {
+    let z = depth.as_ref().map_or(0, |d| (d.depth_of(r.w) >> 16) as u16);
     let (iw, ih) = (img.w as i32, img.h as i32);
     let fw = frame.width as usize;
     let pixels = frame.pixels_mut();
@@ -634,12 +655,17 @@ fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image) {
         let row = if r.mirror { ih - 1 - row } else { row } as usize;
         let src = &img.px[row * img.w as usize..(row + 1) * img.w as usize];
         let dst = &mut pixels[py as usize * fw..(py as usize + 1) * fw];
+        let zrow = depth
+            .as_deref_mut()
+            .filter(|d| d.rows.contains(&(py as u32)))
+            .map(|d| d.row(py as u32));
         let mut u = r.u0;
-        for d in &mut dst[r.px0 as usize..r.px1 as usize] {
+        for (x, d) in (r.px0 as usize..r.px1 as usize).zip(&mut dst[r.px0 as usize..r.px1 as usize])
+        {
             let col = (u >> 16).clamp(0, iw - 1);
             let col = if r.flip { iw - 1 - col } else { col } as usize;
             let t = src[col];
-            if t != TRANSPARENT {
+            if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| z <= zr[x]) {
                 *d = t;
             }
             u = u.wrapping_add(r.du);
@@ -650,7 +676,14 @@ fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image) {
 
 /// One span a row. Texture positions in the page are 16.16 texels; Maggie takes 8:24 fractions
 /// of the texture, which for a 1024 page is the 16.16 value shifted right by two.
-fn maggie_rect(frame: &mut Frame16, r: &Rect, p: &SpritePages, pl: Place) {
+fn maggie_rect(
+    frame: &mut Frame16,
+    r: &Rect,
+    p: &SpritePages,
+    pl: Place,
+    mut depth: Option<&mut DepthBand<'_>>,
+) {
+    let z = depth.as_ref().map_or(0, |d| d.depth_of(r.w));
     let (iw, ih) = (i32::from(pl.w), i32::from(pl.h));
     let ox = i32::from(pl.x) << 16;
     let (u_start, du) = if r.flip {
@@ -678,9 +711,23 @@ fn maggie_rect(frame: &mut Frame16, r: &Rect, p: &SpritePages, pl: Place) {
         let row = if r.mirror { ih - 1 - row } else { row };
         let tv = (i32::from(pl.y) + row) << 16 | 0x8000;
         let dest = &mut pixels[py as usize * fw + r.px0 as usize..][..len as usize];
+        // Rows where the models left depth test against it (without writing it).
+        let zrow = depth
+            .as_deref_mut()
+            .filter(|d| d.rows.contains(&(py as u32)))
+            .map(|d| &mut d.row(py as u32)[r.px0 as usize..][..len as usize]);
         #[cfg(target_arch = "m68k")]
         {
             use crate::maggie::regs::*;
+            match &zrow {
+                Some(zr) => {
+                    w16(MODE, 0x000e);
+                    w32(DEPTH_DEST, zr.as_ptr() as u32);
+                    w32(DEPTH_START, z);
+                    w32(DEPTH_DELTA, 0);
+                }
+                None => w16(MODE, 0x0004),
+            }
             w32(PIX_DEST, dest.as_mut_ptr() as u32);
             w32(U_COORD, (u_start >> 2) as u32);
             w32(V_COORD, (tv >> 2) as u32);
@@ -692,9 +739,10 @@ fn maggie_rect(frame: &mut Frame16, r: &Rect, p: &SpritePages, pl: Place) {
             let page = &p.decoded[usize::from(pl.page)];
             let ty = ((tv >> 16) as u32 & (PAGE - 1)) as usize;
             let mut u = u_start;
-            for d in dest.iter_mut() {
+            let zd = (z >> 16) as u16;
+            for (k, d) in dest.iter_mut().enumerate() {
                 let t = page[ty * PAGE as usize + ((u >> 16) as u32 & (PAGE - 1)) as usize];
-                if t != TRANSPARENT {
+                if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
                     *d = t;
                 }
                 u = u.wrapping_add(du);
@@ -778,7 +826,7 @@ mod tests {
             sorted: 0..1,
             ..Default::default()
         };
-        let stats = draw_sprites(&mut frame, &vp, &[b], &order, sprites, None);
+        let stats = draw_sprites(&mut frame, &vp, &[b], &order, sprites, None, None);
         assert_eq!(stats.drawn, 1);
         frame
     }

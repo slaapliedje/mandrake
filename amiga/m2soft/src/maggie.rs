@@ -340,6 +340,7 @@ pub(crate) mod regs {
     pub const BASE: usize = 0xdff250;
     pub const TEXTURE: usize = 0;
     pub const PIX_DEST: usize = 4;
+    pub const DEPTH_DEST: usize = 8;
     pub const START_LENGTH: usize = 14;
     pub const TEX_SIZE: usize = 16;
     pub const MODE: usize = 18;
@@ -353,6 +354,8 @@ pub(crate) mod regs {
     pub const LIGHT: usize = 48;
     pub const LIGHT_DELTA: usize = 50;
     pub const LIGHT_RGBA: usize = 52;
+    pub const DEPTH_START: usize = 56;
+    pub const DEPTH_DELTA: usize = 60;
 
     #[inline(always)]
     pub fn w32(off: usize, v: u32) {

@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
+//! m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--models on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -24,6 +24,8 @@
 //!              the game shows it itself)
 //!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
 //!              made if missing)
+//!   --models   the map's 3D models (houses, walls), drawn by Maggie with a depth buffer that the
+//!              sprites are tested against (default on)
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod arne;
@@ -31,6 +33,7 @@ mod bars;
 mod input;
 mod map;
 mod menu;
+mod models;
 mod overlay;
 mod play;
 mod sound;
@@ -98,6 +101,8 @@ struct Opts {
     menu: bool,
     menu_demo: bool,
     menu_headless: bool,
+    /// The map's 3D models (`--models off` for none).
+    models: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -122,6 +127,7 @@ fn parse_args() -> Result<Opts, String> {
         menu: false,
         menu_demo: false,
         menu_headless: false,
+        models: true,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -170,6 +176,13 @@ fn parse_args() -> Result<Opts, String> {
             "--camera-demo" => o.camera_demo = true,
             "--play-demo" => o.play_demo = true,
             "--no-sound" => o.sound = false,
+            "--models" => {
+                o.models = match val("--models")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--models on|off".into()),
+                }
+            }
             "--menu" => o.menu = true,
             "--menu-headless" => {
                 o.menu = true;
@@ -486,6 +499,20 @@ fn run(o: Opts) -> Result<(), String> {
     let t_tiles = t1.elapsed().as_millis();
     trace("Maggie tiles ready");
     let mag = MaggieSpans { land: &mag_land };
+    let mut model_scene = o.models.then(|| {
+        let t = Instant::now();
+        let (scene, line) = models::load(
+            Path::new(&o.data),
+            &game.small,
+            Some(&game.large),
+            &game.mesh,
+            o.size,
+            cache.as_deref(),
+        );
+        println!("models {} ms: {line}", t.elapsed().as_millis());
+        scene
+    });
+    trace("models ready");
     // In a game, the interface collection: the order flags' sprites and the selection colours.
     let interface = o.play.as_ref().and_then(|_| {
         let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
@@ -722,7 +749,9 @@ fn run(o: Opts) -> Result<(), String> {
     let mut bar_time = Duration::ZERO;
     // Where the per-tick and per-frame sprite work goes: [step, observe, tick_units] a tick,
     // [drawn_world, billboards, sort, draw] a frame.
-    let (mut tick_parts, mut frame_parts) = ([Duration::ZERO; 3], [Duration::ZERO; 4]);
+    let (mut tick_parts, mut frame_parts) = ([Duration::ZERO; 3], [Duration::ZERO; 5]);
+    let (mut model_tris, mut model_spans) = (0u64, 0u64);
+    let mut model_cycles = [0u64; 3];
     let lap = |t: &mut Instant, acc: &mut Duration| {
         let now = Instant::now();
         *acc += now - *t;
@@ -993,6 +1022,15 @@ fn run(o: Opts) -> Result<(), String> {
         finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);
         ftrace("sprite list sorted");
+        if let Some(m) = &mut model_scene {
+            let ms = m.draw(frame, &vp, cam.eye_position());
+            model_tris += u64::from(ms.triangles);
+            model_spans += u64::from(ms.spans);
+            for (t, c) in model_cycles.iter_mut().zip(ms.cycles) {
+                *t += u64::from(c);
+            }
+        }
+        lap(&mut t, &mut frame_parts[4]);
         let stats = draw_sprites(
             frame,
             &vp,
@@ -1000,6 +1038,7 @@ fn run(o: Opts) -> Result<(), String> {
             &order,
             store.sprites(),
             team_store.as_ref().map(|t| t.sprites()),
+            model_scene.as_mut().and_then(|m| m.depth_band()),
         );
         if let Some(p) = &play
             && let Some(colors) = &sprites.set.interface_colors
@@ -1164,7 +1203,8 @@ fn run(o: Opts) -> Result<(), String> {
     let per_tick = |d: Duration| d.as_secs_f64() * 1000.0 / ticks;
     println!(
         "per tick: step {:.2} ms, animator observe {:.2} ms, tick_units {:.2} ms, sound {:.2} ms; \
-         per frame: drawn_world {:.2} ms, billboards {:.2} ms, sort {:.2} ms, draw {:.2} ms",
+         per frame: drawn_world {:.2} ms, billboards {:.2} ms, sort {:.2} ms, models {:.2} ms \
+         ({} triangles, {} spans), draw {:.2} ms",
         per_tick(tick_parts[0]),
         per_tick(tick_parts[1]),
         per_tick(tick_parts[2]),
@@ -1172,7 +1212,30 @@ fn run(o: Opts) -> Result<(), String> {
         per(frame_parts[0]),
         per(frame_parts[1]),
         per(frame_parts[2]),
+        per(frame_parts[4]),
+        model_tris / u64::from(frames.max(1)),
+        model_spans / u64::from(frames.max(1)),
         per(frame_parts[3]),
+    );
+    if model_cycles.iter().any(|&c| c > 0) {
+        let ms = |c: u64| c as f64 / 99_200.0 / f64::from(frames.max(1));
+        println!(
+            "models per frame: transform {:.2} ms, depth clear {:.2} ms, triangles {:.2} ms",
+            ms(model_cycles[0]),
+            ms(model_cycles[1]),
+            ms(model_cycles[2])
+        );
+    }
+    // The last frame's camera and tick, as the client's --view-camera and --ticks take them.
+    println!(
+        "camera: --ticks {} --view-camera {},{},{},{},{},{}",
+        game.sim.current_tick,
+        last_view.target[0],
+        last_view.target[1],
+        last_view.target[2],
+        last_view.distance,
+        last_view.yaw,
+        last_view.pitch
     );
     write_shot(&o.shot, &bufs[(back + 2) % 3])?;
     Ok(())

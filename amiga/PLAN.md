@@ -815,3 +815,43 @@ black. The maps' meshes have holes (blocks of cells no triangle covers, probably
 test refuses any view over one. Maggie alone needs
 about 9-10 ms a frame at this resolution, and the sim, sprites and interface (about 13 ms) do not
 overlap it, so 60 fps would need that CPU work to run while Maggie draws.
+
+## 3D models (2026-12-09)
+
+The map's model markers (houses, walls, bridges) draw on the V4. `mandrake-view` now builds a
+model's vertices, indices and surface groups (`build_model_geometry`, the body of the GPU
+renderer's builder, which calls it); the model keys, archives and marker placement moved from the
+client to `mandrake-sprites::models`. Models come from the same tag archives the client opens,
+including "international small install" and "medium install" (without them 27 of Willow Creek's
+28 markers were missing). Their bitmaps are packed into 1024 pages like the sprites' and cached.
+
+`m2soft::models::ModelScene` draws them after the landscape and before the sprites:
+
+- a sphere test against the frustum per instance, then each vertex transformed and projected once;
+- the original's face rule (`EngineSurface::faces`: the surface plane against the eye in geometry
+  space, two-sided surfaces always), not screen winding;
+- triangles walked by the CPU, spans drawn by Maggie with depth test and write (mode 6); depth is
+  `65535 * (1 - w_near / w)`, linear in screen space, from the nearest visible model;
+- the sprites are tested against that depth inside the rows the models cover (mode `0x000E`, test
+  without write), so a unit behind a house is hidden;
+- the depth buffer is cleared only where last frame's spans wrote it.
+
+Not drawn yet: translucent and category-2 surfaces, animated markers, models the sim moves, the
+models' shadows and tints, the landscape hiding a model behind a hill, and scenery (fences,
+stumps), which the client shows from the scenery tags.
+
+Willow Creek on the V4, 343 triangles and about 3,400 spans a frame: models first cost 73 ms a
+frame. Profiling showed the time in the CPU's set-up, not Maggie (the same with every span start
+removed). What brought it to 18.5 ms:
+
+| Change | models ms |
+|---|---|
+| first version (float edge walker, plane per span) | 73 |
+| incremental edges, unchecked float-to-int on clamped values | 39 |
+| rows in 16.16 integers (planes started at the top corner, so the values fit) | 26 |
+| screen position per vertex instead of per corner; depth cleared only where written | 22 |
+| vertex transform written out | 18.5 |
+
+Of the 18.5 ms: transform 5.5, triangles 12 (set-up about 1,300 cycles a triangle, rows about
+110 cycles each). Willow Creek runs at 12.6 fps, mostly the sim (31 ms a frame there); cr01 is
+unchanged at 30.4 fps. First load of a map's models: 12-23 s, then 1.7 s from the cache.
