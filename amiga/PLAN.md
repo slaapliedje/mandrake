@@ -855,3 +855,17 @@ removed). What brought it to 18.5 ms:
 Of the 18.5 ms: transform 5.5, triangles 12 (set-up about 1,300 cycles a triangle, rows about
 110 cycles each). Willow Creek runs at 12.6 fps, mostly the sim (31 ms a frame there); cr01 is
 unchanged at 30.4 fps. First load of a map's models: 12-23 s, then 1.7 s from the cache.
+
+## Menu music and narration (2026-12-09)
+
+The client's `MenuSound` moved to `mandrake_hud::menu_sound`, over a small `MenuAudio` trait
+(the shared mixer on the PC, unchanged; an Arne voice on the V4). `m2view --menu` plays the
+menus' music, the briefings' narration and the post-game loops; `--no-sound` turns them off.
+At the device's own rate a sound is no longer resampled (Arne plays 22,050 Hz as it is), which
+halved the load: the main menu's music starts after 1.2 s and a briefing's narration after
+1.8 s on the V4, the menu waiting meanwhile (mostly IMA4 decoding of the whole track; decoding
+it in pieces would hide that).
+
+Cutscenes: the Loki Linux CD's are MPEG-1 video with MP2 sound (`cutscenes/*.mpg`, 320x128 at
+29.97 fps). Neither `mandrake-smacker` nor `mandrake-mov` reads them, so the PC client cannot play
+them either; `m2view` still reports each one over at once.

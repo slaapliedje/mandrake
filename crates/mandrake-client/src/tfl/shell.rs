@@ -209,7 +209,7 @@ impl Menus {
             progress,
             dialogs,
             sound: MenuSound::tfl(
-                audio,
+                audio.map(|l| l.audio),
                 archive,
                 crate::clock::SystemTime::now()
                     .duration_since(crate::clock::UNIX_EPOCH)

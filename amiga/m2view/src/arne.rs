@@ -395,6 +395,32 @@ impl AudioDevice for ArneDevice {
     }
 }
 
+/// The menus' music and narration on an Arne voice, as the client's mixer plays them.
+impl mandrake_hud::menu_sound::MenuAudio for ArneDevice {
+    fn sounding_channel_count(&self) -> usize {
+        (0..CHANNEL_COUNT)
+            .filter(|&c| AudioDevice::channel_status(self, c) != EngineChannelStatus::Idle)
+            .count()
+    }
+    fn channel_status(&self, channel: usize) -> EngineChannelStatus {
+        AudioDevice::channel_status(self, channel)
+    }
+    fn channel_stop(&self, channel: usize) {
+        AudioDevice::channel_stop(self, channel);
+    }
+    fn channel_set_gains(&self, channel: usize, left: f32, right: f32) {
+        AudioDevice::channel_set_gains(self, channel, left, right);
+    }
+    fn channel_queue_resampled(&self, channel: usize, buffer: Arc<SoundBuffer>) {
+        let prepared = Arc::new(self.prepare(&buffer));
+        self.channel_queue_prepared(channel, prepared, 1.0);
+    }
+    /// Arne plays any rate: the game's own (its sounds are 22,050 Hz), so nothing is resampled.
+    fn device_rate(&self) -> u32 {
+        22_050
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

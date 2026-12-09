@@ -669,7 +669,7 @@ What a TFL run reuses and what is its own:
 | area | shared with Myth II | TFL's own |
 |---|---|---|
 | shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell.rs` + `tfl/game_scene.rs`, `TflApp`), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
-| menus | the dialog engine, `mandrake_session::Screen::Tfl`, the cutscene player, the post-game page, shared `app/menu_sound.rs` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
+| menus | the dialog engine, `mandrake_session::Screen::Tfl`, the cutscene player, the post-game page, shared `mandrake_hud::menu_sound` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
 | sim state to drawing | `world_view::WorldView`, read by every drawing module; the interpolation between ticks | the adapter `world_view/tfl.rs` and `TflReplay` (`tfl_game.rs`), which work out each object's colours when it appears |
 | rendering | the frame's passes, the model renderer, the sprite path, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local.rs` with `Rules::Tfl`), the fog and lighting config (keys `tfl.map` / `tfl.<mesh>`) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene.rs`) |
 | interface | score line layout (`scores.rs`) | status bar and HUD (`tfl_hud.rs`), score table (`tfl_hud_scores.rs`), the 8-bit overhead map (`tfl_minimap.rs`) |

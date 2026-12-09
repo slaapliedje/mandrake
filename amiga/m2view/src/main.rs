@@ -1266,6 +1266,7 @@ fn main() -> ExitCode {
             o.menu_headless,
             o.seconds,
             &o.shot,
+            o.sound,
         )? {
             menu::Exit::Play { mesh, difficulty } => {
                 println!("menu: level {mesh}, difficulty {difficulty}");

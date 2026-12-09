@@ -208,7 +208,8 @@ its modules under their old paths.
 Apollo V4 port: the status and control bars (`hud`, `command_bar`), the console lines and
 subtitles (`console`), the score table (`scores`), the key-binding table (`key_bindings`), the
 selected units' status (`unit_info`), the game-speed popup (`game_speed`), the overhead map
-(`minimap`) and the map's sounds (`map_sound`, played on any `mandrake_audio::AudioDevice`). It draws into 32-bit bitmaps; the client uploads them to the GPU, the V4 port blends
+(`minimap`), the map's sounds (`map_sound`, played on any `mandrake_audio::AudioDevice`) and the
+menus' music and narration (`menu_sound`, on any `menu_sound::MenuAudio`). It draws into 32-bit bitmaps; the client uploads them to the GPU, the V4 port blends
 them on the CPU. See [interface.md](interface.md).
 
 **mandrake-render**: the wgpu renderer.

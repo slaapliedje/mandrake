@@ -560,7 +560,7 @@ impl Menu {
         );
         let mut menu = Self::with(front_end, catalog, progress);
         menu.sound = MenuSound::new_with_metaserver(
-            audio.clone(),
+            audio.clone().map(|l| l.audio),
             game_dir.clone(),
             config.menu_art.plugin_name().map(str::to_owned),
             resolved_metaserver.clone(),
@@ -723,7 +723,7 @@ impl Menu {
             build_menu_tags_and_catalog(&self.game_dir, plugin.as_deref(), &self.disabled_plugins);
         self.tags = Some(tags);
         self.sound = MenuSound::new_with_metaserver(
-            self.audio.clone(),
+            self.audio.clone().map(|l| l.audio),
             self.game_dir.clone(),
             interface.map(str::to_owned),
             plugin.clone(),
@@ -1935,7 +1935,7 @@ pub(crate) mod tests {
             catalog,
             Progress::default(),
         );
-        menu.sound = MenuSound::new(Some(link), dir.clone(), None, 1);
+        menu.sound = MenuSound::new(Some(link.audio), dir.clone(), None, 1);
 
         menu.session.act(Action::NewGame {
             all_levels: true,

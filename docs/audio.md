@@ -119,11 +119,12 @@ original engine. At game speed 0 the ambience therefore still advances. The list
 `MapSound::listener(&camera)`, which is the interpolated render camera, and `SharedAudio` also gets
 it through `set_listener`.
 
-**Menus.** `app/menu_sound.rs` defines `MenuSound`. It plays the front end's
+**Menus.** `mandrake_hud::menu_sound` defines `MenuSound` (the client re-exports it from
+`app/menu_sound.rs`; the V4 port plays it on an Arne voice through `MenuAudio`). It plays the front end's
 `mandrake_session::SoundCue`s on channel 7: `Music`, `Narration`, `Ambient`, `FadeOut { ticks }` and
 `Stop`. `MenuSound::update(now_ms)` runs fades and re-queues loops.
 
-**The Fallen Lords.** TFL menu music shares `app/menu_sound.rs` (`MenuSound`), and `tfl_sound.rs`
+**The Fallen Lords.** TFL menu music shares `MenuSound` (`mandrake_hud::menu_sound`), and `tfl_sound.rs`
 defines `TflLevelSound`. TFL levels reuse `MapSound` with `[display.tfl] sound_rules` (`SoundRules::TFL`
 for TFL 1.5's 4 one-shot channels and forward listener, or Myth II's 5-channel rules by default).
 

@@ -11,6 +11,7 @@ pub mod hud;
 pub mod key_bindings;
 pub mod local_input;
 pub mod map_sound;
+pub mod menu_sound;
 pub mod minimap;
 pub mod observer_input;
 pub mod pick_sim;

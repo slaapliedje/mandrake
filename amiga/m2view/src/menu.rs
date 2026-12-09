@@ -3,7 +3,8 @@
 //! drawn by copying the dialogs' 640x480 picture to the screen. The menus end when the session
 //! asks for a level to be loaded, or for the program to quit.
 //!
-//! Not yet: the menus' music and narration, cutscenes (each is reported over at once), films,
+//! The menus' music, narration and ambient loops play on an Arne voice (the client's
+//! `MenuSound`, from `mandrake-hud`). Not yet: cutscenes (each is reported over at once), films,
 //! saved games and network games.
 
 use std::path::Path;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use m2soft::fast::Frame16;
 use mandrake_common::FourCC;
 use mandrake_dialogs::{EngineDialogs, InterfacePicture};
+use mandrake_hud::menu_sound::MenuSound;
 use mandrake_session::{
     Action, Catalog, FrameInput, FrontEnd, GameEvent, Progress, Request, Screen, Session, UiEvent,
     UiKey,
@@ -19,6 +21,7 @@ use mandrake_session::{
 use mandrake_tag::TagLookup;
 use mandrake_tag::mesh_links::CampaignTags;
 
+use crate::arne::ArneDevice;
 use crate::input::{BUTTON_DOWN, BUTTON_UP, Event, KEY_DOWN, KEY_UP, MOVED};
 use crate::screen::Screen as Display;
 use crate::trace;
@@ -152,6 +155,7 @@ pub fn run(
     headless: bool,
     seconds: Option<f32>,
     shot: &str,
+    sound_on: bool,
 ) -> Result<Exit, String> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -162,6 +166,8 @@ pub fn run(
     trace("menu: session");
     let mut session = Session::new(catalog, Progress::default());
     println!("menus loaded in {} ms", t0.elapsed().as_millis());
+    let arne = (sound_on && !headless).then(ArneDevice::new);
+    let mut sound = MenuSound::new(arne.clone(), data.to_path_buf(), None, seed);
 
     let mut frames: [Frame16; 3] = [0; 3].map(|_| Frame16::new(SIZE.0, SIZE.1));
     // `--menu-headless`: no screen (the emulator has none), for finding where the menus stop.
@@ -222,11 +228,22 @@ pub fn run(
             }
             next_demo += 2.0;
         }
+        let now_ms = now.as_millis() as u64;
+        sound.update(now_ms);
+        let screen = session.screen();
+        match &screen {
+            Screen::Briefing(b) => sound.set_plugins(&b.art_plugins),
+            Screen::Postgame(p) => sound.set_plugins(&p.art_plugins),
+            _ => {}
+        }
+        if !matches!(screen, Screen::Postgame(_)) {
+            sound.end_ambient();
+        }
         let input = FrameInput {
-            now_ms: now.as_millis() as u64,
+            now_ms,
             size: SIZE,
             events: &events,
-            sound_busy: false,
+            sound_busy: sound.busy(),
             shift_held: keys.shift,
             ctrl_held: keys.ctrl,
         };
@@ -234,6 +251,14 @@ pub fn run(
         trace("menu: frame");
         let out = front.frame(&screen, &input);
         let unbuilt = matches!(screen, Screen::CampaignEnd(_)) && out.actions.is_empty();
+        for cue in out.sounds {
+            let t = Instant::now();
+            sound.cue(cue, now_ms);
+            let ms = t.elapsed().as_millis();
+            if ms > 100 {
+                println!("menu: sound {cue:?} took {ms} ms (the menu waits meanwhile)");
+            }
+        }
         for action in out.actions {
             println!("menu: {action:?}");
             session.act(action);
@@ -251,6 +276,7 @@ pub fn run(
                     });
                 }
                 Request::PlayCutscene { name } => {
+                    sound.stop();
                     println!("menu: cutscene {name} (not played)");
                     session.game_event(GameEvent::CutsceneOver);
                 }
@@ -277,6 +303,16 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    sound.stop();
+    if let Some(a) = &arne {
+        println!(
+            "menu sounds started: {} (Arne channels {:?})",
+            a.started(),
+            a.hardware_channels()
+        );
+    }
+    drop(sound);
+    drop(arne);
     drop(display);
     if matches!(exit, Exit::Quit) {
         std::fs::write(shot, frames[back].ppm()).map_err(|e| format!("{shot}: {e}"))?;
