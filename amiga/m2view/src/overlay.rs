@@ -4,9 +4,10 @@
 //! changes, and blended over every frame by the CPU (`blend`).
 
 use m2soft::fast::{Frame16, rgb565};
+use mandrake_hud::command_bar::PromptTags;
 use mandrake_hud::hud::{ConsoleRow, Hud};
 use mandrake_hud::{console, scores};
-use mandrake_tag::Rect;
+use mandrake_tag::{Rect, font};
 
 /// 0..=32 from the engine's 16-bit transparency (0 opaque), as the client's
 /// `transparency_alpha`.
@@ -330,10 +331,49 @@ type LinesKey = (u64, bool, Rect, bool, Option<Vec<u8>>);
 /// be redrawn whole whenever one score changed.
 #[derive(Default)]
 pub struct Overlays {
-    scores_key: Option<(Vec<scores::ScoreLine>, i32, Rect)>,
+    /// The lines, width and frame the score items were made for, and whether all were made.
+    scores_key: Option<(Vec<scores::ScoreLine>, i32, Rect, bool)>,
     scores: Vec<(scores::ScoreLine, ScoreItem)>,
     lines_key: Option<LinesKey>,
     lines: Vec<(Option<ConsoleRow>, LineItem)>,
+}
+
+/// How long one frame may spend making new text items. A line's text takes 4-5 ms on the V4 and
+/// the score table brings a dozen at once: past the budget the rest wait for the next frames, so
+/// the table fills in over a few frames instead of stopping one for 50 ms.
+const BUILD_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+
+struct Budget {
+    start: std::time::Instant,
+    built: bool,
+    short: bool,
+}
+
+impl Budget {
+    /// Whether one more item may be made this frame; the first always may.
+    fn allow(&mut self) -> bool {
+        if self.built && self.start.elapsed() > BUILD_BUDGET {
+            self.short = true;
+            return false;
+        }
+        self.built = true;
+        true
+    }
+}
+
+/// `console::line_rgba` for left-aligned text, drawn only as wide as the text and a line
+/// height of slack for overhangs and the shadow: the text image used to cover the whole band, and
+/// making and converting its empty part took 4-5 ms of a short line's 7 ms on the V4.
+fn left_text_rgba(tags: &PromptTags, text: &[u8], rect: Rect) -> (u32, u32, Vec<u8>) {
+    let font = &tags.family.base;
+    let need = font.margin()
+        + font::string_width(&tags.family, font::STYLE_PLAIN, text, &tags.locale)
+        + font.line_height();
+    let mut r = rect;
+    if need < rect.right - rect.left {
+        r.right = rect.left + need;
+    }
+    console::text_rgba(tags, text, r, console::LINE_TEXT_FLAGS)
 }
 
 /// The item made from `key` before, if any, taken out of `old`.
@@ -353,24 +393,33 @@ impl Overlays {
             self.lines_key = None;
             return;
         };
-        if !self.scores_key.as_ref().is_some_and(|(l, w, f)| {
-            *w == hud.score_width && *f == frame && l.as_slice() == hud.score_lines.as_slice()
+        let mut budget = Budget {
+            start: std::time::Instant::now(),
+            built: false,
+            short: false,
+        };
+        if !self.scores_key.as_ref().is_some_and(|(l, w, f, all)| {
+            *all && *w == hud.score_width
+                && *f == frame
+                && l.as_slice() == hud.score_lines.as_slice()
         }) {
             let same_layout = self
                 .scores_key
                 .as_ref()
-                .is_some_and(|(_, w, f)| *w == hud.score_width && *f == frame);
+                .is_some_and(|(_, w, f, _)| *w == hud.score_width && *f == frame);
             let mut old = std::mem::take(&mut self.scores);
             if !same_layout {
                 old.clear();
             }
-            self.scores_key = Some((hud.score_lines.clone(), hud.score_width, frame));
             self.scores = hud
                 .score_lines
                 .iter()
-                .map(|line| {
+                .filter_map(|line| {
                     if let Some(item) = reuse(&mut old, line) {
-                        return (line.clone(), item);
+                        return Some((line.clone(), item));
+                    }
+                    if !budget.allow() {
+                        return None;
                     }
                     let band = scores::line_rect(frame, line, hud.score_width);
                     let (fill_t, text_t) = if line.active {
@@ -390,9 +439,15 @@ impl Overlays {
                             mult(u32::from(text_t)),
                         ),
                     };
-                    (line.clone(), item)
+                    Some((line.clone(), item))
                 })
                 .collect();
+            self.scores_key = Some((
+                hud.score_lines.clone(),
+                hud.score_width,
+                frame,
+                !budget.short,
+            ));
         }
 
         let shown = hud.console.shown();
@@ -406,7 +461,6 @@ impl Overlays {
         if self.lines_key.as_ref() == Some(&key) {
             return;
         }
-        self.lines_key = Some(key);
         let mut old = std::mem::take(&mut self.lines);
         let rows = hud.console_rows();
         let k = rows.len();
@@ -429,8 +483,11 @@ impl Overlays {
                 self.lines.push((key, item));
                 continue;
             }
+            if !budget.allow() {
+                continue;
+            }
             let Some((name, colour, _)) = row.chat.clone() else {
-                let text = console::line_rgba(tags, &row.row.text, band);
+                let text = left_text_rgba(tags, &row.row.text, band);
                 let item = LineItem {
                     band,
                     layer: Layer::new(
@@ -445,7 +502,7 @@ impl Overlays {
                 continue;
             };
             let (tag, rest) = console::chat_rects(band);
-            let text = console::text_rgba(tags, &row.row.text, rest, console::LINE_TEXT_FLAGS);
+            let text = left_text_rgba(tags, &row.row.text, rest);
             let name = console::text_rgba(tags, &name, tag, console::CHAT_NAME_FLAGS);
             let band_a = alpha5(if row.row.team {
                 console::TEAM_LINE_BAND_TRANSPARENCY
@@ -466,8 +523,8 @@ impl Overlays {
         }
         if let Some(text) = &hud.stop_line {
             let band = console::line_band(frame, k, shown);
-            if band.right > band.left && band.bottom > band.top {
-                let text = console::line_rgba(tags, text, band);
+            if band.right > band.left && band.bottom > band.top && budget.allow() {
+                let text = left_text_rgba(tags, text, band);
                 let item = LineItem {
                     band,
                     layer: Layer::new(
@@ -480,6 +537,10 @@ impl Overlays {
                 };
                 self.lines.push((None, item));
             }
+        }
+        // Lines left for later frames: no key, so the next frame comes back for them.
+        if !budget.short {
+            self.lines_key = Some(key);
         }
     }
 

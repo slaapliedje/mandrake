@@ -479,20 +479,29 @@ pub fn chat_rects(band: Rect) -> (Rect, Rect) {
 
 pub fn text_rgba(tags: &PromptTags, text: &[u8], rect: Rect, flags: u32) -> (u32, u32, Vec<u8>) {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    command_bar::coverage_image(w, h, |bmp| {
-        font::draw_string(
-            bmp,
-            Rect::new(0, 0, h, w),
-            TextClip::None,
-            &tags.family,
-            font::STYLE_PLAIN,
-            text,
-            tags.color,
-            flags,
-            0,
-            &tags.locale,
-        );
-    })
+    let (bw, bh) = (w.max(1), h.max(1));
+    // Over black and over white in one pass: the same pixels as `coverage_image`'s two draws.
+    let mut pair = font::BitmapPair {
+        black: font::Bitmap32::new(bw, bh, 0xff00_0000),
+        white: font::Bitmap32::new(bw, bh, 0xffff_ffff),
+    };
+    font::draw_string_pair(
+        &mut pair,
+        Rect::new(0, 0, h, w),
+        TextClip::None,
+        &tags.family,
+        font::STYLE_PLAIN,
+        text,
+        tags.color,
+        flags,
+        0,
+        &tags.locale,
+    );
+    (
+        bw as u32,
+        bh as u32,
+        command_bar::coverage_rgba(&pair.black, &pair.white),
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

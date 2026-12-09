@@ -548,10 +548,21 @@ fn run(o: Opts) -> Result<(), String> {
             break;
         }
         // The sim: the ticks that are due, up to MAX_CATCH_UP; past that, the film slows down.
+        // Only one a frame while less than two ticks behind: a slow frame (the sim's map actions
+        // every 32 ticks) is caught up over the next few frames, which draw faster than 30 a
+        // second, instead of in one frame that runs two ticks.
         let ts = Instant::now();
         let mut stepped = 0;
+        let limit = if played + 2 * TICK < start.elapsed() {
+            MAX_CATCH_UP
+        } else {
+            1
+        };
         while !ended && played + TICK <= start.elapsed() {
-            if stepped == MAX_CATCH_UP {
+            if stepped == limit {
+                if limit < MAX_CATCH_UP {
+                    break;
+                }
                 late_ticks += 1;
                 played = start.elapsed();
                 break;

@@ -454,7 +454,7 @@ pub fn wrap_string(
     }
 }
 
-pub fn transparency_table_entry(level: u32, a: u32, b: u32) -> u32 {
+pub const fn transparency_table_entry(level: u32, a: u32, b: u32) -> u32 {
     let x = a * level + b * (15 - level) + 7;
     // x / 15 without a divide (about 20 cycles on the 68080): exact for x below 4694, which
     // covers every 5-bit channel at every level.
@@ -523,8 +523,28 @@ pub enum TextClip {
     Rect(Rect),
 }
 
+/// `transparency_table_entry` for every level and pair of 5-bit channels, worked out when
+/// compiling: text drawing blends three channels a soft glyph pixel, and the arithmetic (a
+/// multiply each, a compare and a call) was a quarter of a console line's cost on the Apollo V4.
+static BLEND_TABLE: [[u8; 1024]; 16] = {
+    let mut t = [[0u8; 1024]; 16];
+    let mut level = 0;
+    while level < 16 {
+        let mut i = 0;
+        while i < 1024 {
+            t[level][i] =
+                transparency_table_entry(level as u32, (i >> 5) as u32, (i & 31) as u32) as u8;
+            i += 1;
+        }
+        level += 1;
+    }
+    t
+};
+
+#[inline]
 fn blend_pixel(dst: u32, src: u32, level: u32) -> u32 {
-    let t = |d: u32, s: u32| transparency_table_entry(level, d & 31, s & 31);
+    let row = &BLEND_TABLE[(level & 15) as usize];
+    let t = |d: u32, s: u32| u32::from(row[(((d & 31) << 5) | (s & 31)) as usize]);
     0xff00_0000
         | t(dst >> 19, src >> 19) << 19
         | t(dst >> 11, src >> 11) << 11
@@ -557,6 +577,54 @@ impl GlyphTarget for Bitmap32 {
             self.set(x, y, blend_pixel(d, src, level));
         }
     }
+}
+
+/// Two bitmaps that the same text is drawn into in one pass, as over black and over white for a
+/// coverage image: each plane gets exactly the pixels a separate draw would give, for one walk of
+/// the glyphs (about half the cost of drawing twice on the Apollo V4).
+pub struct BitmapPair {
+    pub black: Bitmap32,
+    pub white: Bitmap32,
+}
+
+impl GlyphTarget for BitmapPair {
+    fn size(&self) -> (i32, i32) {
+        self.black.size()
+    }
+
+    #[inline]
+    fn plot(&mut self, x: i32, y: i32, c: u8, src: u32, t: u32) {
+        self.black.plot(x, y, c, src, t);
+        self.white.plot(x, y, c, src, t);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_string_pair(
+    pair: &mut BitmapPair,
+    rect: Rect,
+    clip: TextClip,
+    family: &FontFamily,
+    style: i16,
+    text: &[u8],
+    color: RgbColor,
+    flags: u32,
+    transparency: u32,
+    locale: &TextLocale,
+) -> (i32, i32) {
+    draw_string_into(
+        pair,
+        (0, 0),
+        rect,
+        clip,
+        family,
+        style,
+        text,
+        color,
+        flags,
+        transparency,
+        locale,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
