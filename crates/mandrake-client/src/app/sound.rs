@@ -1,7 +1,7 @@
 use crate::app::ClientApp;
 use crate::args::Args;
 use crate::{audio_out, console, map_sound, media};
-use mandrake_audio::sound_manager::{ChannelObject, DEFAULT_SOUND_PREFERENCE_FLAGS};
+use mandrake_audio::sound_manager::DEFAULT_SOUND_PREFERENCE_FLAGS;
 use mandrake_common::FourCC;
 use mandrake_tag::{ModelAnimationTag, TagArchive};
 use std::path::Path;
@@ -213,10 +213,6 @@ fn maybe_sync_initial_reverb(
     }
 }
 
-fn voice_eligible(alive: bool, unit_team: u8, local_team: i16) -> bool {
-    alive && i16::from(unit_team) == local_team
-}
-
 impl ClientApp {
     pub(crate) fn sync_map_reverb(&mut self) {
         if let (Some(map_sound), Some(out)) = (self.map_sound.as_mut(), self.audio.as_ref()) {
@@ -287,39 +283,16 @@ impl ClientApp {
             self.large_archive.as_ref(),
             &self.sound_archives,
         );
-        let mut archetypes: Vec<FourCC> = self.sim.units.values().map(|u| u.archetype).collect();
-        archetypes.sort_unstable_by_key(|a| a.as_u32());
-        archetypes.dedup();
-        let mut voiced = 0;
-        for arch in archetypes {
-            let unit = self
-                .archive
-                .find_tag_by_id(FourCC::new(*b"unit"), arch)
-                .or_else(|| self.archive.find_tag(FourCC::new(*b"unit"), arch.as_str()))
-                .and_then(|e| mandrake_tag::UnitTag::from_archive(&self.archive, e).ok());
-            let Some(unit) = unit else {
-                continue;
-            };
-            for id in map_sound.load_monster_voices(arch, &unit, &archives) {
-                eprintln!("[audio] WARNING: unit '{arch}' voice 'soun/{id}' not found");
-            }
-            if unit.sounds.iter().any(Option::is_some) {
-                voiced += 1;
-            }
+        let loaded = map_sound.load_map_sounds(&self.sim, &self.archive, &archives);
+        for (arch, id) in &loaded.missing_voices {
+            eprintln!("[audio] WARNING: unit '{arch}' voice 'soun/{id}' not found");
         }
-        eprintln!("[audio] unit voices: {voiced} voiced archetype(s)");
-        {
-            let catalog = &self.sim.engine.catalog;
-
-            let tags = map_sound::SimSoundTags::from_catalog(catalog);
-            for id in map_sound.load_sim_sounds(tags, catalog, &archives) {
-                eprintln!("[audio] WARNING: combat sound 'soun/{id}' not found");
-            }
+        eprintln!("[audio] unit voices: {} voiced archetype(s)", loaded.voiced);
+        for id in &loaded.missing_combat {
+            eprintln!("[audio] WARNING: combat sound 'soun/{id}' not found");
         }
-        if let Some(actions) = self.sim.engine.map_actions.as_ref() {
-            for id in map_sound.load_action_sounds(actions, &archives) {
-                eprintln!("[audio] WARNING: map action sound 'soun/{id}' not found");
-            }
+        for id in &loaded.missing_actions {
+            eprintln!("[audio] WARNING: map action sound 'soun/{id}' not found");
         }
     }
 
@@ -480,31 +453,7 @@ impl ClientApp {
         let (Some(out), Some(map_sound)) = (&self.audio, self.map_sound.as_mut()) else {
             return;
         };
-        let engine = &self.sim.engine;
-        let local_team = engine.local_team();
-        let monsters: Vec<_> = unit_ids
-            .iter()
-            .filter_map(|id| Some((*id, self.sim.units.get(id)?)))
-            .filter(|(_, u)| voice_eligible(u.is_alive(), u.team, local_team))
-            .map(|(id, u)| {
-                let at = [
-                    u.position.x.to_f32(),
-                    u.position.y.to_f32(),
-                    u.position.z.to_f32(),
-                ];
-                let monster = engine
-                    .monsters
-                    .iter()
-                    .find(|m| m.identifier as i64 == id as i64);
-
-                let object = monster.map(|m| ChannelObject {
-                    index: m.object.index,
-                    identifier: m.object.identifier,
-                });
-                let velocity = monster.map_or([0; 3], |m| m.object.velocity);
-                (u.archetype, map_sound.world_point(at), object, velocity)
-            })
-            .collect();
+        let monsters = map_sound.voice_sources(&self.sim, unit_ids);
         if monsters.is_empty() {
             return;
         }
@@ -522,6 +471,7 @@ impl ClientApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map_sound::voice_eligible;
 
     #[test]
     fn unit_voices_follow_local_team() {

@@ -1601,9 +1601,12 @@ version = "0.1.0"
 dependencies = [
  "m2replay",
  "m2soft",
+ "mandrake-audio",
+ "mandrake-common",
  "mandrake-conf",
  "mandrake-hud",
  "mandrake-session",
+ "mandrake-sim",
  "mandrake-sprites",
  "mandrake-tag",
  "mandrake-view",
@@ -1619,6 +1622,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 name = "mandrake-audio"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "mandrake-common",
  "mandrake-math",
  "mandrake-tag",
@@ -1726,6 +1730,7 @@ name = "mandrake-hud"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mandrake-audio",
  "mandrake-common",
  "mandrake-conf",
  "mandrake-math",

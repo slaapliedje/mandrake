@@ -8,6 +8,7 @@ license.workspace = true
 # interface tags. Used by the wgpu client (which uploads the bitmaps) and by the Apollo V4 port, so
 # it keeps no GPU, window or thread code.
 [dependencies]
+mandrake-audio.workspace = true
 mandrake-common.workspace = true
 mandrake-conf.workspace = true
 mandrake-math.workspace = true

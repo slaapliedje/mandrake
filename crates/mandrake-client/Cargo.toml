@@ -34,7 +34,7 @@ mandrake-m3-sim.workspace = true
 mandrake-render.workspace = true
 mandrake-m3-render.workspace = true
 mandrake-view.workspace = true
-mandrake-audio.workspace = true
+mandrake-audio = { workspace = true, features = ["clap"] }
 mandrake-dialogs.workspace = true
 mandrake-smacker.workspace = true
 mandrake-mov.workspace = true

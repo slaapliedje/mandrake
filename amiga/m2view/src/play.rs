@@ -15,7 +15,7 @@ use mandrake_sprites::media;
 use mandrake_sprites::move_marker::{self, LocalSprites};
 use mandrake_sprites::sprite_manager::SpriteManager;
 use mandrake_sprites::unit_anim::UnitAnimator;
-use mandrake_tag::MeshTag;
+use mandrake_tag::{MeshTag, MonsterSoundType};
 use mandrake_view::camera::Camera;
 
 use crate::input::Input;
@@ -36,6 +36,8 @@ pub struct Play {
     pub selected: Vec<u32>,
     /// The order marks (move flags, waypoints) as the client keeps them.
     pub marks: LocalSprites,
+    /// Units that answer this tick (as the client's `play_unit_voices` calls).
+    pub voices: Vec<(Vec<u32>, MonsterSoundType)>,
 }
 
 fn right_click_mode(option: RightClick) -> RightClickMode {
@@ -54,6 +56,7 @@ impl Play {
             machine: SelectionMachine::new(right_click_mode(controls.options.right_click)),
             selected: Vec::new(),
             marks: LocalSprites::new(),
+            voices: Vec::new(),
         }
     }
 
@@ -142,7 +145,11 @@ impl Play {
                     tfl_mouse_actions: controls.options.tfl_mouse_actions,
                     game_options_high: sim.game_options_high,
                 };
-                let (targets, _) = attack_click::order_attack(sim, &attackers, target, input);
+                let (targets, voiced) = attack_click::order_attack(sim, &attackers, target, input);
+                if voiced {
+                    self.voices
+                        .push((attackers.clone(), MonsterSoundType::ATTACK_ORDER));
+                }
                 println!(
                     "attack: {} unit(s) on #{target}, targets {targets:?}",
                     attackers.len()
@@ -190,13 +197,19 @@ impl Play {
                 add_waypoint,
                 now,
             ) {
-                Ok(Some(c)) => println!("move: {} unit(s) to {point:?}", c.unit_ids.len()),
+                Ok(Some(c)) => {
+                    println!("move: {} unit(s) to {point:?}", c.unit_ids.len());
+                    self.voices
+                        .push((selection.clone(), MonsterSoundType::MOVE_ORDER));
+                }
                 Ok(None) => println!("waypoint {} at {point:?}", sim.local_waypoints.len()),
                 Err(e) => {
                     println!("move not modelled ({e}); ordering the movers");
                     sim.local_waypoints.clear();
                     let target = sim.command_point_to_world(point.0, point.1);
                     sim.order_move(&selection, target);
+                    self.voices
+                        .push((selection.clone(), MonsterSoundType::MOVE_ORDER));
                 }
             },
             Outcome::UnitOrder { facing } => {
@@ -206,7 +219,11 @@ impl Play {
                     facing,
                     false,
                 ) {
-                    Ok(Some(c)) => println!("move: {} unit(s) by a unit click", c.unit_ids.len()),
+                    Ok(Some(c)) => {
+                        println!("move: {} unit(s) by a unit click", c.unit_ids.len());
+                        self.voices
+                            .push((selection.clone(), MonsterSoundType::MOVE_ORDER));
+                    }
                     Ok(None) => {}
                     Err(e) => println!("unit click not modelled ({e})"),
                 }
@@ -239,11 +256,10 @@ impl Play {
                     unit_ids,
                 });
             }
-            Outcome::SelectOnly(_)
-            | Outcome::Added(_)
-            | Outcome::Ignored
-            | Outcome::None
-            | Outcome::Released(_) => {}
+            Outcome::SelectOnly(id) | Outcome::Added(id) => {
+                self.voices.push((vec![id], MonsterSoundType::SELECTION));
+            }
+            Outcome::Ignored | Outcome::None | Outcome::Released(_) => {}
         }
     }
 }

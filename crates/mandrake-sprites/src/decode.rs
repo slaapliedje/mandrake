@@ -1638,6 +1638,31 @@ pub fn sequence_sound_tags(collection: &[u8]) -> Option<Vec<[Option<FourCC>; 3]>
         .collect()
 }
 
+/// [`sequence_sound_tags`] from the start of the collection only: `read(n)` gives its first `n`
+/// bytes (all of it if shorter). The sequence table sits before the bitmaps, so this reads a few
+/// kilobytes of a collection that can be megabytes.
+pub fn sequence_sound_tags_prefix(
+    mut read: impl FnMut(usize) -> Option<Vec<u8>>,
+) -> Option<Vec<[Option<FourCC>; 3]>> {
+    const HEADER: usize = 320;
+    let be32 = |b: &[u8], o: usize| -> Option<usize> {
+        let w: [u8; 4] = b.get(o..o + 4)?.try_into().ok()?;
+        Some(i32::from_be_bytes(w).max(0) as usize)
+    };
+    let head = read(HEADER)?;
+    let (count, refs) = (be32(&head, 0x80)?, be32(&head, 0x84)?);
+    if count > 4096 {
+        return None;
+    }
+    let table = read(HEADER + refs + count * 128)?;
+    let mut end = table.len();
+    for i in 0..count {
+        end = end.max(HEADER + be32(&table, HEADER + refs + i * 128 + 64)? + 0x24);
+    }
+    let data = if end > table.len() { read(end)? } else { table };
+    sequence_sound_tags(&data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

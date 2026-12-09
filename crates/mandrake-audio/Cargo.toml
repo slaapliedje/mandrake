@@ -9,3 +9,7 @@ mandrake-common.workspace = true
 mandrake-math.workspace = true
 mandrake-tag.workspace = true
 nanomp3.workspace = true
+clap = { workspace = true, optional = true }
+
+[features]
+clap = ["dep:clap"]

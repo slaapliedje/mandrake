@@ -107,13 +107,7 @@ pub enum Sound3d {
     Off,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum ReverbMode {
-    #[default]
-    Auto,
-    On,
-    Off,
-}
+pub use mandrake_audio::ReverbMode;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum M3Ragdolls {

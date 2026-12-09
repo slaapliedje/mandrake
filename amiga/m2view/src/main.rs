@@ -23,11 +23,13 @@
 //!              made if missing)
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
+mod arne;
 mod bars;
 mod input;
 mod map;
 mod overlay;
 mod play;
+mod sound;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -86,6 +88,8 @@ struct Opts {
     hud: bool,
     /// The score table as if its key were held.
     scores: bool,
+    /// The map's sounds on Arne (`--no-sound` for none).
+    sound: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -106,6 +110,7 @@ fn parse_args() -> Result<Opts, String> {
         // Tiles past 12 cells draw simplified (`FastLandscape::with_lod`): 1.1 ms less than 18
         // on cr01 for a picture that differs from it by under 1 level on average.
         lod: Some(12.0),
+        sound: true,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -153,6 +158,7 @@ fn parse_args() -> Result<Opts, String> {
             "--cover-check" => o.cover_check = true,
             "--camera-demo" => o.camera_demo = true,
             "--play-demo" => o.play_demo = true,
+            "--no-sound" => o.sound = false,
             "--lod" => {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
@@ -667,6 +673,14 @@ fn run(o: Opts) -> Result<(), String> {
     }
     let mut last_view = cam.clone();
     trace("screen open");
+    let mut sound = o.sound.then(|| {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.subsec_nanos());
+        sound::Sound::load(Path::new(&o.data), &game, &cam, seed)
+    });
+    trace("sounds loaded");
+    let mut sound_time = Duration::ZERO;
     let start = Instant::now();
     let (mut frames, mut late_ticks) = (0u32, 0u32);
     let (mut sim_time, mut draw_time, mut show_time) =
@@ -746,6 +760,12 @@ fn run(o: Opts) -> Result<(), String> {
                     animator: &animator,
                 };
                 p.tick(&mut inp, &mut game.sim, &scene);
+                if let Some(s) = sound.as_mut() {
+                    for (units, kind) in p.voices.drain(..) {
+                        s.voices(&game.sim, &units, kind, &last_view);
+                    }
+                }
+                p.voices.clear();
             }
             m2replay::step(&mut game.sim);
             lap(&mut t, &mut tick_parts[0]);
@@ -769,11 +789,23 @@ fn run(o: Opts) -> Result<(), String> {
                     ms(2)
                 );
             }
-            // The narrator's subtitles. Without the client's visibility buffers, a sound placed
-            // at the nearest visible subject prints whether or not one is seen.
-            let plays = mandrake_hud::console::take_sound_plays(&mut game.sim);
+            // The narrator's subtitles and the map actions' sounds, placed from the team's
+            // visibility as in the client.
+            let mut plays = mandrake_hud::console::take_sound_plays(&mut game.sim);
+            let visible = animator
+                .engine_idle()
+                .and_then(|e| e.visibility_buffers())
+                .map(|v| v.visible.as_slice());
+            if let Some(s) = sound.as_ref() {
+                s.resolve(&mut plays, &game.sim, visible, &last_view);
+            }
             if let Some(b) = bars.as_mut() {
                 b.hud.print_sound_plays(&plays);
+            }
+            if let Some(s) = sound.as_mut() {
+                let t = Instant::now();
+                s.after_tick(&mut game, &plays, visible, &last_view);
+                sound_time += t.elapsed();
             }
             played += TICK;
             stepped += 1;
@@ -1043,6 +1075,10 @@ fn run(o: Opts) -> Result<(), String> {
             window = (Instant::now(), frames);
         }
     }
+    if let Some(s) = sound.as_mut() {
+        s.stop();
+    }
+    drop(sound);
     drop(screen);
     if !bufs.iter().all(Frame16::guards_ok) {
         return Err("the frame's guard words were overwritten".into());
@@ -1095,11 +1131,12 @@ fn run(o: Opts) -> Result<(), String> {
     let ticks = f64::from(game.sim.current_tick.max(1) as u32);
     let per_tick = |d: Duration| d.as_secs_f64() * 1000.0 / ticks;
     println!(
-        "per tick: step {:.2} ms, animator observe {:.2} ms, tick_units {:.2} ms; per frame: \
-         drawn_world {:.2} ms, billboards {:.2} ms, sort {:.2} ms, draw {:.2} ms",
+        "per tick: step {:.2} ms, animator observe {:.2} ms, tick_units {:.2} ms, sound {:.2} ms; \
+         per frame: drawn_world {:.2} ms, billboards {:.2} ms, sort {:.2} ms, draw {:.2} ms",
         per_tick(tick_parts[0]),
         per_tick(tick_parts[1]),
         per_tick(tick_parts[2]),
+        per_tick(sound_time),
         per(frame_parts[0]),
         per(frame_parts[1]),
         per(frame_parts[2]),

@@ -1,6 +1,7 @@
 //! Myth II sound playback: the engine's eight channels mixed to stereo, with the 3D device's
 //! panning, Doppler and reverb, for 16-bit PCM and 32-bit float buffers.
 
+pub mod device;
 pub mod device3d;
 pub mod dsound;
 pub mod mixer;
@@ -13,6 +14,7 @@ mod reverb_analysis;
 pub mod reverb_presets;
 pub mod sound_manager;
 
+pub use device::{AudioDevice, ReverbMode};
 pub use device3d::{Listener3d, Place3d};
 pub use mp3::{DecodedMp3, Mp3Error, Mp3Stream, decode_mp3_bytes, decode_mp3_file};
 pub use output::{SharedAudio, resample_buffer, resample_buffer_with_pitch};

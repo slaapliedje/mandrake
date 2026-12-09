@@ -10,7 +10,7 @@ pub const IMA4_PACKET_SIZE: usize = 34;
 
 pub const IMA4_SAMPLES_PER_PACKET: usize = 64;
 
-const IMA_STEP_TABLE: [i32; 89] = [
+static IMA_STEP_TABLE: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
     73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
     494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
@@ -18,36 +18,76 @@ const IMA_STEP_TABLE: [i32; 89] = [
     10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
 ];
 
-const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+static IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+/// Each step index and nibble's signed difference and next step index, so a sample costs two
+/// table reads instead of the four tests per nibble (a 68080 decoded at about 95 cycles a
+/// sample with them).
+static IMA_DIFF: [[i32; 16]; 89] = {
+    let mut t = [[0; 16]; 89];
+    let mut i = 0;
+    while i < 89 {
+        let step = IMA_STEP_TABLE[i];
+        let mut n = 0;
+        while n < 16 {
+            let mut diff = step >> 3;
+            if n & 4 != 0 {
+                diff += step;
+            }
+            if n & 2 != 0 {
+                diff += step >> 1;
+            }
+            if n & 1 != 0 {
+                diff += step >> 2;
+            }
+            t[i][n] = if n & 8 != 0 { -diff } else { diff };
+            n += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+static IMA_NEXT: [[u8; 16]; 89] = {
+    let mut t = [[0; 16]; 89];
+    let mut i = 0;
+    while i < 89 {
+        let mut n = 0;
+        while n < 16 {
+            let next = i as i32 + IMA_INDEX_TABLE[n];
+            t[i][n] = if next < 0 {
+                0
+            } else if next > 88 {
+                88
+            } else {
+                next as u8
+            };
+            n += 1;
+        }
+        i += 1;
+    }
+    t
+};
 
 pub fn decode_ima4_packet(packet: &[u8; IMA4_PACKET_SIZE], out: &mut [i16]) {
     let header = u16::from_be_bytes([packet[0], packet[1]]);
     let mut predictor = (header & 0xff80) as i16 as i32;
-    let mut index = ((header & 0x7f) as i32).min(88);
-    let mut step = IMA_STEP_TABLE[index as usize];
-
-    for (i, sample) in out.iter_mut().take(IMA4_SAMPLES_PER_PACKET).enumerate() {
-        let byte = packet[2 + i / 2];
-        let nibble = if i % 2 == 0 { byte & 0x0f } else { byte >> 4 } as i32;
-
-        let mut diff = step >> 3;
-        if nibble & 4 != 0 {
-            diff += step;
-        }
-        if nibble & 2 != 0 {
-            diff += step >> 1;
-        }
-        if nibble & 1 != 0 {
-            diff += step >> 2;
-        }
-        if nibble & 8 != 0 {
-            diff = -diff;
-        }
-        predictor = (predictor + diff).clamp(-32768, 32767);
+    let mut index = usize::from(header & 0x7f).min(88);
+    let mut nibble = |n: u8, sample: &mut i16| {
+        let n = usize::from(n);
+        predictor = (predictor + IMA_DIFF[index][n]).clamp(-32768, 32767);
         *sample = predictor as i16;
-
-        index = (index + IMA_INDEX_TABLE[nibble as usize]).clamp(0, 88);
-        step = IMA_STEP_TABLE[index as usize];
+        index = usize::from(IMA_NEXT[index][n]);
+    };
+    let len = IMA4_SAMPLES_PER_PACKET.min(out.len());
+    let out = &mut out[..len];
+    let (pairs, rest) = out.as_chunks_mut::<2>();
+    for (pair, &byte) in pairs.iter_mut().zip(&packet[2..]) {
+        nibble(byte & 0x0f, &mut pair[0]);
+        nibble(byte >> 4, &mut pair[1]);
+    }
+    if let Some(last) = rest.first_mut() {
+        nibble(packet[2 + pairs.len()] & 0x0f, last);
     }
 }
 
@@ -466,6 +506,60 @@ impl AmbientSoundTag {
 
 #[cfg(test)]
 mod tests {
+
+    fn decode_ima4_packet_reference(packet: &[u8; IMA4_PACKET_SIZE], out: &mut [i16]) {
+        let header = u16::from_be_bytes([packet[0], packet[1]]);
+        let mut predictor = (header & 0xff80) as i16 as i32;
+        let mut index = ((header & 0x7f) as i32).min(88);
+        let mut step = IMA_STEP_TABLE[index as usize];
+
+        for (i, sample) in out.iter_mut().take(IMA4_SAMPLES_PER_PACKET).enumerate() {
+            let byte = packet[2 + i / 2];
+            let nibble = if i % 2 == 0 { byte & 0x0f } else { byte >> 4 } as i32;
+
+            let mut diff = step >> 3;
+            if nibble & 4 != 0 {
+                diff += step;
+            }
+            if nibble & 2 != 0 {
+                diff += step >> 1;
+            }
+            if nibble & 1 != 0 {
+                diff += step >> 2;
+            }
+            if nibble & 8 != 0 {
+                diff = -diff;
+            }
+            predictor = (predictor + diff).clamp(-32768, 32767);
+            *sample = predictor as i16;
+
+            index = (index + IMA_INDEX_TABLE[nibble as usize]).clamp(0, 88);
+            step = IMA_STEP_TABLE[index as usize];
+        }
+    }
+
+    #[test]
+    fn table_decoder_matches_the_reference() {
+        let mut seed = 0x1234_5678u32;
+        let mut rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..2000 {
+            let mut packet = [0u8; IMA4_PACKET_SIZE];
+            for b in &mut packet {
+                *b = rand() as u8;
+            }
+            for len in [64, 63, 1] {
+                let (mut a, mut b) = ([0i16; 64], [0i16; 64]);
+                decode_ima4_packet(&packet, &mut a[..len]);
+                decode_ima4_packet_reference(&packet, &mut b[..len]);
+                assert_eq!(a, b);
+            }
+        }
+    }
     use super::*;
 
     fn encode_ima4_packet(samples: &[i16; 64], predictor: i16, index: u8) -> [u8; 34] {

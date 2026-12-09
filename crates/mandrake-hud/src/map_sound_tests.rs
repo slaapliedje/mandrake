@@ -16,7 +16,7 @@ fn tfl_levels_play_at_tfl_15s_gains() {
             let mut resampled = HashMap::new();
             let mut pitch = [FULL_VOLUME; CHANNEL_COUNT];
             let mut sources = [DeviceSource::default(); CHANNEL_COUNT];
-            let mut backend = NativeBackend {
+            let mut backend = DeviceBackend {
                 audio: &audio,
                 pcm: &[],
                 resampled: &mut resampled,
@@ -185,13 +185,13 @@ fn map_sound_defaults_dry_and_clears_reverb_on_stop_and_drop() {
     let audio = SharedAudio::new(44_100, 1.0);
     audio.set_reverb(Some(&REVERB_PRESETS[0]));
 
-    let mut dry_map = MapSound::load(&empty_mesh(96), None, &[], 10.0, 1);
+    let mut dry_map: MapSound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 1);
     dry_map.mesh_reverb = Some(13);
     assert!(!dry_map.manager.sound_3d);
     dry_map.sync_reverb(&audio);
     assert_eq!(audio.reverb_preset(), None);
 
-    let mut reverb_map = MapSound::load(&empty_mesh(96), None, &[], 10.0, 2);
+    let mut reverb_map: MapSound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 2);
     reverb_map.mesh_reverb = Some(13);
     reverb_map.apply_sound_preferences(SOUND_PREFERENCE_3D | SOUND_PREFERENCE_AMBIENT);
     reverb_map.sync_reverb(&audio);
@@ -205,13 +205,13 @@ fn map_sound_defaults_dry_and_clears_reverb_on_stop_and_drop() {
     drop(reverb_map);
     assert_eq!(audio.reverb_preset(), None);
 
-    let mut first = MapSound::load(&empty_mesh(96), None, &[], 10.0, 3);
+    let mut first: MapSound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 3);
     first.mesh_reverb = Some(8);
     first.apply_sound_preferences(SOUND_PREFERENCE_3D | SOUND_PREFERENCE_AMBIENT);
     first.sync_reverb(&audio);
     assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[8]));
 
-    let mut second = MapSound::load(&empty_mesh(96), None, &[], 10.0, 4);
+    let mut second: MapSound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 4);
     second.mesh_reverb = Some(13);
     second.apply_sound_preferences(SOUND_PREFERENCE_3D | SOUND_PREFERENCE_AMBIENT);
     second.sync_reverb(&audio);
@@ -301,7 +301,7 @@ fn map_sound_matrix_of_sound_3d_and_reverb_modes() {
 
     for (sound_3d, reverb_mode, mesh_reverb, expected_reverb) in cases {
         let audio = SharedAudio::new(44_100, 1.0);
-        let mut sound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 7);
+        let mut sound: MapSound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 7);
         sound.mesh_reverb = mesh_reverb;
         sound.apply_sound_preferences(0);
         sound.apply_sound_config(sound_3d, reverb_mode);
@@ -385,7 +385,7 @@ fn resolve_reverb_preset_activates_indoor_and_skips_outdoor_under_auto() {
 
 #[test]
 fn world_point_matches_marker_mapping() {
-    let sound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 1);
+    let sound: MapSound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 1);
     let p = sound.world_point([48.0 - 10.0, 0.5, 20.0 - 48.0]);
     assert_eq!(
         p,
@@ -422,7 +422,7 @@ fn listener_maps_client_camera_to_world_units() {
         landscape_shading: Default::default(),
         reverb: None,
     };
-    let sound = MapSound::load(&mesh, None, &[], 10.0, 1);
+    let sound: MapSound = MapSound::load(&mesh, None, &[], 10.0, 1);
     let camera = Camera::from_myth_observer([0.0, 8.0, 0.0], 0.0, -27f32.to_radians(), 0.0);
     let mut s = sound;
     s.observer_distance = camera.distance;

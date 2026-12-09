@@ -78,12 +78,16 @@ Stereo buffers play unpanned, and `Place3d::Flat` plays at `FLAT_MONO_GAIN`.
 
 ## How the client feeds sounds
 
-`crates/mandrake-client/src/map_sound.rs` defines `MapSound`, which bridges
-`mandrake_audio::SoundManager` and the mixer:
+`crates/mandrake-hud/src/map_sound.rs` defines `MapSound`, which bridges
+`mandrake_audio::SoundManager` and a sound device (`mandrake_audio::AudioDevice`): the client's
+`SharedAudio` mixer, or the Apollo V4's Arne hardware voices (`amiga/m2view/src/arne.rs`):
 
-- `MapSound::load(...)` decodes every sound permutation at load time and keeps device-rate copies.
-- `NativeBackend` implements `mandrake_audio::SoundChannelBackend`, which carries the sound manager's
-  channel calls to `SharedAudio`.
+- `MapSound::load(...)` loads the map's sound definitions. Each permutation is decoded the first
+  time it plays and the device's copy of it (resampled to the mixer's rate) is kept.
+- `MapSound::load_map_sounds` loads the units' voices, the sim's combat sounds and the map actions'
+  sounds; `voice_sources` picks the units that answer a selection or an order.
+- `DeviceBackend` implements `mandrake_audio::SoundChannelBackend`, which carries the sound
+  manager's channel calls to the device.
 - Without 3D sound, a channel gets left and right gains. With 3D sound, it gets a `ChannelSpace`
   and, according to the reverb mode, the mesh's reverb preset.
 - Sound settings come from `[sound]` in `mandrake.toml` (`volume`, `sound_3d`, `reverb`) and CLI
