@@ -404,7 +404,7 @@ impl ClientApp {
         let sprites = self
             .gpu_state
             .as_ref()
-            .map(|gpu| (&gpu.rig.sprite_mgr, &self.unit_animator));
+            .map(|gpu| (&*gpu.rig.sprite_mgr, &self.unit_animator));
         let (sim, camera, viewport) = (&self.sim, &self.render_camera, (self.width, self.height));
         let cursor = self.current_cursor_pos;
         self.hover.update(now_ms, pointer_active, || {
@@ -427,7 +427,7 @@ impl ClientApp {
             (self.width, self.height),
             self.gpu_state
                 .as_ref()
-                .map(|gpu| (&gpu.rig.sprite_mgr, &self.unit_animator)),
+                .map(|gpu| (&*gpu.rig.sprite_mgr, &self.unit_animator)),
             selection.clone(),
             self.gpu_state
                 .as_ref()

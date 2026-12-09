@@ -7,7 +7,7 @@ pub(crate) use mandrake_sprites::region::{object_cell_in_region, point_in_region
 #[cfg(test)]
 use mandrake_sprites::region_view::engine_region_view;
 pub(crate) use mandrake_sprites::region_view::{
-    engine_ground_pick, engine_mesh_vertex, frame_view_parts, region_view_in,
+    engine_ground_pick, frame_view_parts, region_view_in,
 };
 use mandrake_tag::{MeshTag, TagArchive};
 use mandrake_view::{billboard::BillboardInstance, camera::Camera};

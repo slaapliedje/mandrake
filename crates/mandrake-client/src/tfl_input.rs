@@ -1,7 +1,7 @@
 use crate::local_input::PresetWalk;
 use crate::move_marker::{LocalSprites, MarkerKind, MaskRule, RemoveMode};
 use crate::overlays::MoveGesture;
-use crate::picking::{GamePicks, PickScene, PickWorld};
+use crate::picking::{PickScene, PickWorld};
 #[cfg(test)]
 use crate::selection_input::chebyshev;
 use crate::selection_input::{
@@ -603,19 +603,18 @@ pub(crate) struct TflPicks<'a> {
 
 impl<'a> PickWorld<'a> {
     pub(crate) fn tfl(sim: &'a TflSim, view: &View<'a>) -> Self {
-        Self {
-            scene: PickScene {
+        Self::Tfl(
+            PickScene {
                 camera: view.camera,
                 viewport: view.size,
                 mesh_tag: view.mesh,
             },
-            selection: Vec::new(),
-            game: GamePicks::Tfl(TflPicks {
+            TflPicks {
                 sim,
                 world: view.world,
                 models: view.models,
-            }),
-        }
+            },
+        )
     }
 }
 

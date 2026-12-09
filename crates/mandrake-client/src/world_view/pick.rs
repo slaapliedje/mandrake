@@ -1,4 +1,3 @@
-pub(crate) use mandrake_hud::pick_sim::*;
 use mandrake_sim::Simulation;
 
 pub(crate) trait PickSim {

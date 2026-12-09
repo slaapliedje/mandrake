@@ -13,6 +13,7 @@ pub mod local_input;
 pub mod minimap;
 pub mod observer_input;
 pub mod pick_sim;
+pub mod picking;
 pub mod scores;
 pub mod selection;
 pub mod selection_input;

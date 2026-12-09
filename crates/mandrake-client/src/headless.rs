@@ -277,7 +277,7 @@ impl HeadlessMouse {
                 mesh_tag,
                 camera,
                 viewport,
-                picks.map(|p| (&p.sprite_mgr, &p.animator)),
+                picks.map(|p| (&*p.sprite_mgr, &p.animator)),
                 selection.clone(),
                 picks.and_then(|p| p.media.as_deref()).or(map_media),
                 (bars, media::local_time(tick)),
