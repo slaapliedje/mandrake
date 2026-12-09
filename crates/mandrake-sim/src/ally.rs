@@ -16,6 +16,7 @@ pub struct AllianceChange {
 }
 
 impl Alliances {
+    #[inline]
     fn get(&self, a: i16, b: i16) -> bool {
         match (usize::try_from(a), usize::try_from(b)) {
             (Ok(a), Ok(b)) if a < MAX_TEAMS && b < MAX_TEAMS => self.rows[a] & (1 << b) != 0,
@@ -23,6 +24,7 @@ impl Alliances {
         }
     }
 
+    #[inline]
     pub fn teams_are_allied(&self, a: i16, b: i16, teams: usize) -> bool {
         if a == b {
             return true;
@@ -85,6 +87,7 @@ pub struct AllianceView {
 }
 
 impl AllianceView {
+    #[inline]
     pub fn teams_are_allied(&self, a: i16, b: i16) -> bool {
         self.alliances.teams_are_allied(a, b, self.teams)
     }

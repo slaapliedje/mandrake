@@ -11,6 +11,12 @@ const DENSE: u32 = 1 << 16;
 pub struct IdMap<V> {
     keys: Vec<u32>,
     slots: Vec<Option<V>>,
+    /// The sorted id list from before the last `clear`, for `sort_keys` to reuse when the map is
+    /// refilled with the same ids (each tick refills the per-unit maps from a hash map, and the
+    /// set of units seldom changes).
+    spare: Vec<u32>,
+    /// `insert_unsorted` has put `keys` out of order since the last `sort_keys`.
+    unsorted: bool,
 }
 
 impl<V> Default for IdMap<V> {
@@ -18,6 +24,8 @@ impl<V> Default for IdMap<V> {
         Self {
             keys: Vec::new(),
             slots: Vec::new(),
+            spare: Vec::new(),
+            unsorted: false,
         }
     }
 }
@@ -80,6 +88,7 @@ impl<V> IdMap<V> {
         let old = self.slots[at].replace(value);
         if old.is_none() {
             self.keys.push(id);
+            self.unsorted = true;
         }
         old
     }
@@ -88,7 +97,18 @@ impl<V> IdMap<V> {
     /// (ids are below 65536): the GCC backend turns each swap in core's sorts into a memmove call
     /// on the 68k, which made a sort of a few dozen ids cost thousands of cycles.
     pub fn sort_keys(&mut self) {
+        self.unsorted = false;
         let n = self.keys.len();
+        // The same ids as before the last clear: that list, already in order.
+        if self.spare.len() == n
+            && self
+                .spare
+                .iter()
+                .all(|&k| self.slots.get(k as usize).is_some_and(Option::is_some))
+        {
+            core::mem::swap(&mut self.keys, &mut self.spare);
+            return;
+        }
         if n < 2 {
             return;
         }
@@ -123,7 +143,13 @@ impl<V> IdMap<V> {
         for &k in &self.keys {
             self.slots[k as usize] = None;
         }
-        self.keys.clear();
+        if self.unsorted {
+            self.keys.clear();
+            self.unsorted = false;
+        } else {
+            core::mem::swap(&mut self.keys, &mut self.spare);
+            self.keys.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -282,6 +308,39 @@ pub fn sort_by_id<T: Copy>(v: &mut Vec<T>, id: impl Fn(&T) -> u32) {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn refills_reuse_the_sorted_ids_only_when_they_match() {
+        let mut m: IdMap<u32> = IdMap::new();
+        let fills: [&[u32]; 5] = [
+            &[30, 4, 900, 12],
+            &[12, 900, 30, 4],
+            &[12, 900, 31, 4],
+            &[4, 12, 31],
+            &[31, 12, 4, 900, 7],
+        ];
+        for ids in fills {
+            m.clear();
+            for &id in ids {
+                m.insert_unsorted(id, id * 2);
+            }
+            m.sort_keys();
+            let mut want = ids.to_vec();
+            want.sort_unstable();
+            assert_eq!(m.keys().copied().collect::<Vec<_>>(), want, "{ids:?}");
+            assert!(want.iter().all(|k| m.get(k) == Some(&(k * 2))));
+        }
+        // Cleared while out of order: the next fill is sorted afresh.
+        m.clear();
+        m.insert_unsorted(5, 0);
+        m.insert_unsorted(1, 0);
+        m.clear();
+        for id in [9, 3] {
+            m.insert_unsorted(id, 0);
+        }
+        m.sort_keys();
+        assert_eq!(m.keys().copied().collect::<Vec<_>>(), [3, 9]);
+    }
 
     #[test]
     fn sort_by_id_matches_a_stable_sort() {
