@@ -462,13 +462,29 @@ fn run(o: Opts) -> Result<(), String> {
     let t_tiles = t1.elapsed().as_millis();
     trace("Maggie tiles ready");
     let mag = MaggieSpans { land: &mag_land };
+    // In a game, the interface collection: the order flags' sprites and the selection colours.
+    let interface = o.play.as_ref().and_then(|_| {
+        let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
+        let tags =
+            mandrake_tag::TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_options(
+                Path::new(&o.data),
+                &plugins,
+                None,
+                None,
+            ));
+        tags.get(
+            mandrake_common::FourCC::new(*b".256"),
+            mandrake_tag::interface::STANDARD_INTERFACE_COLLECTION,
+        )
+        .and_then(|data| mandrake_tag::CollectionTag::from_bytes(&data).ok())
+    });
     let t2 = Instant::now();
     let (set, builder) = SpriteSet::build(
         &game.small,
         Some(&game.large),
         &game.mesh,
         &game.connectors,
-        None,
+        interface.as_ref(),
         Some(&EngineDeathGroups::of(&game.sim.engine)),
         mons_postprocess_of(&game.sim),
         &game.scenery.team_colours,
@@ -497,21 +513,9 @@ fn run(o: Opts) -> Result<(), String> {
         ));
         println!("map media {} ms", t.elapsed().as_millis());
         // The selection frames' and bars' colours (the client's interface_setup.rs).
-        let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
-        let tags =
-            mandrake_tag::TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_options(
-                Path::new(&o.data),
-                &plugins,
-                None,
-                None,
-            ));
-        sprites.set.interface_colors = tags
-            .get(
-                mandrake_common::FourCC::new(*b".256"),
-                mandrake_tag::interface::STANDARD_INTERFACE_COLLECTION,
-            )
-            .and_then(|data| mandrake_tag::CollectionTag::from_bytes(&data).ok())
-            .and_then(|coll| mandrake_tag::InterfaceColorTable::from_collection(&coll));
+        sprites.set.interface_colors = interface
+            .as_ref()
+            .and_then(mandrake_tag::InterfaceColorTable::from_collection);
     }
     drop(builder);
     let mut team_store: Option<SpriteSource> = None;
@@ -957,6 +961,10 @@ fn run(o: Opts) -> Result<(), String> {
             // No shadows drawn yet: none made.
             None,
         );
+        if let Some(p) = &play {
+            let now = mandrake_sprites::media::local_time(game.sim.current_tick);
+            billboards.extend(sprites.marker_billboards(&p.marks, now, &game.sim));
+        }
         lap(&mut t, &mut frame_parts[1]);
         finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);
