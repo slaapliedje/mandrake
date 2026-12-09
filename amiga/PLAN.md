@@ -890,3 +890,14 @@ Entering the main menu lists `recordings/` and `saved games/` (`mandrake_session
 Replay Intro work. Choosing a film replays it in `m2view`; delete and rename work. Loading a saved
 game is not supported yet: it needs the menus to stay alive through play (next step).
 `--menu-click X,Y` makes the scripted demo's first click somewhere other than New Game.
+
+## Campaigns across levels (2026-12-09)
+
+The menus' session now lives across levels (`menu::Menus`). When the session loads a level,
+`m2view` plays it with the campaign's start options, surviving veterans and permanent rankings
+(`m2replay::Carried`, as the client's `solo_simulation`). When the level ends (the client's
+`EndStage::Over`), it prints the carnage report and gives the session `MapOver` with the report
+and the veterans, so the debriefing, the progress save, the next briefing and the next level
+follow. The client's `carnage_report` moved to `mandrake-hud` for this; the client keeps its
+stdout printing. `--win-after S` (testing) wins a level after S seconds as a map's victory action
+does: on the PC, l1 was won, debriefed and followed by cr01 with 61 veterans.

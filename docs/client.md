@@ -255,7 +255,7 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Camera | `camera_control.rs`, `start_camera.rs` |
 | What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
 | Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs` (+ `lighting/tfl.rs`), `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
-| Interface | `hud.rs`, `command_bar.rs`, `console.rs`, `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs` |
+| Interface | `hud.rs`, `command_bar.rs`, `console.rs`, `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs` (stdout over `mandrake_hud::carnage_report`), `scores.rs`, `unit_info.rs` |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
 | Settings | `conf.rs` (+ `conf/layered.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs` |
 | Network | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs` |

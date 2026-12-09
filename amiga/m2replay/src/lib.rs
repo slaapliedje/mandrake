@@ -70,23 +70,44 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
 
 /// Set a solo game of the map whose mesh tag is `mesh` up, as `mandrake-client --play` does
 /// (startup.rs `solo_simulation`): no plugins, the player's own units to command.
-pub fn load_solo(data: &Path, mesh: FourCC, difficulty: i16, seed: u32) -> Result<Game, String> {
+/// What a campaign carries into a level: how it starts and the surviving veterans and rankings.
+#[derive(Debug, Clone)]
+pub struct Carried {
+    pub start: SoloStart,
+    pub veterans: Vec<mandrake_rec::header::MonsterInitializer>,
+    pub rankings: Vec<mandrake_sim::statistics::PermanentRanking>,
+}
+
+impl Default for Carried {
+    fn default() -> Self {
+        Self {
+            start: SoloStart::Map { restart: false },
+            veterans: Vec::new(),
+            rankings: Vec::new(),
+        }
+    }
+}
+
+pub fn load_solo(
+    data: &Path,
+    mesh: FourCC,
+    difficulty: i16,
+    seed: u32,
+    carried: Carried,
+) -> Result<Game, String> {
     let game = SoloGame {
         seed,
         difficulty,
-        options: solo_game_options(SoloStart::Map { restart: false }, mesh.0),
+        options: solo_game_options(carried.start, mesh.0),
     };
     println!(
         "solo mission {mesh}: difficulty {difficulty}, seed {seed}, options {:#x}",
         game.options
     );
-    let mut g = set_up(
-        data,
-        &[],
-        Simulation::solo_game(game),
-        mesh,
-        GameParameters::solo(difficulty),
-    )?;
+    let mut sim = Simulation::solo_game(game);
+    sim.carried_initializers = carried.veterans;
+    sim.carried_rankings = carried.rankings;
+    let mut g = set_up(data, &[], sim, mesh, GameParameters::solo(difficulty))?;
     g.sim.halt_on_stop = true;
     Ok(g)
 }

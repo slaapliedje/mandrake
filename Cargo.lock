@@ -1606,6 +1606,7 @@ dependencies = [
  "mandrake-conf",
  "mandrake-dialogs",
  "mandrake-hud",
+ "mandrake-rec",
  "mandrake-session",
  "mandrake-sim",
  "mandrake-smacker",

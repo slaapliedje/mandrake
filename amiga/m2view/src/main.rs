@@ -13,6 +13,8 @@
 //!              the first time, the original game's `preferences/game 2` is imported if present)
 //!   --menu-click X,Y  as --menu-demo, but the first click is at X,Y of the 640x480 menu
 //!              (New Game is 213,235; Saved Films 213,345; Replay Intro 213,400)
+//!   --win-after S  testing: the level is won after S seconds (as the map's own victory action),
+//!              so a campaign's debriefing and next level can be reached unattended
 //!   --cutscene NAME  play one cutscene (DATA_DIR/cutscenes/NAME.smk, from the Windows CD) and
 //!              stop; any key or click skips it
 //!   --menu     the game's own menus (main menu, New Game, briefing); the level chosen is then
@@ -73,6 +75,7 @@ const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 /// Ticks stepped at most per drawn frame: past that the film runs slower than real time.
 const MAX_CATCH_UP: u32 = 4;
 
+#[derive(Clone)]
 struct Opts {
     data: String,
     film: String,
@@ -111,6 +114,10 @@ struct Opts {
     cutscene: Option<String>,
     progress: Option<String>,
     menu_click: (i16, i16),
+    /// What the campaign carries into a `--play` level (from the menus).
+    carried: m2replay::Carried,
+    /// `--win-after S` (testing): the level is won after S seconds, as a map's victory action.
+    win_after: Option<f32>,
     /// The map's 3D models (`--models off` for none).
     models: bool,
 }
@@ -140,6 +147,8 @@ fn parse_args() -> Result<Opts, String> {
         cutscene: None,
         progress: None,
         menu_click: (213, 235),
+        carried: m2replay::Carried::default(),
+        win_after: None,
         models: true,
         cover_check: false,
         camera_demo: false,
@@ -199,6 +208,13 @@ fn parse_args() -> Result<Opts, String> {
             "--menu" => o.menu = true,
             "--cutscene" => o.cutscene = Some(val("--cutscene")?),
             "--progress" => o.progress = Some(val("--progress")?),
+            "--win-after" => {
+                o.win_after = Some(
+                    val("--win-after")?
+                        .parse()
+                        .map_err(|_| "--win-after SECONDS")?,
+                );
+            }
             "--menu-click" => {
                 let v = val("--menu-click")?;
                 let (x, y) = v.split_once(',').ok_or("--menu-click X,Y")?;
@@ -455,7 +471,50 @@ fn trace(step: &str) {
     }
 }
 
-fn run(o: Opts) -> Result<(), String> {
+/// How a played level ended: what the debriefing shows and who survives into the next.
+pub struct LevelEnd {
+    pub report: mandrake_session::PostgameReport,
+    pub veterans: Vec<mandrake_rec::header::MonsterInitializer>,
+    pub rankings: Vec<mandrake_sim::statistics::PermanentRanking>,
+}
+
+/// The level's carnage report (printed, as the client does) and who carries on.
+fn finish_level(
+    data: &Path,
+    sim: &mandrake_sim::Simulation,
+    map: &str,
+    alternative_next_level: bool,
+) -> LevelEnd {
+    let files = mandrake_tag::engine_interface_tag_files(data, &[]);
+    let lookup = files
+        .complete()
+        .then(|| mandrake_tag::TagLookup::open(&files));
+    let end = sim.game_end().unwrap_or(mandrake_sim::game_state::GameEnd {
+        tick: sim.current_tick as i32,
+        winner: -1,
+        code: 0,
+    });
+    let (report, printed) = mandrake_hud::carnage_report::print_to(
+        &mut std::io::stdout().lock(),
+        sim,
+        map,
+        end,
+        alternative_next_level,
+        lookup.as_ref(),
+        &[],
+    );
+    if let Err(e) = printed {
+        println!("the carnage report wasn't printed: {e}");
+    }
+    LevelEnd {
+        report,
+        veterans: sim.monster_initializers(),
+        rankings: sim.permanent_rankings(),
+    }
+}
+
+/// Plays the film or level of `o`; for a level that reached its end, how it ended.
+fn run(o: Opts) -> Result<Option<LevelEnd>, String> {
     // After the menus the log is already open: keep their steps.
     if let Some(path) = &o.log
         && TRACE.get().is_none()
@@ -490,7 +549,7 @@ fn run(o: Opts) -> Result<(), String> {
             let seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.as_millis() as u32);
-            m2replay::load_solo(data, *mesh, o.difficulty, seed)?
+            m2replay::load_solo(data, *mesh, o.difficulty, seed, o.carried.clone())?
         }
         None => m2replay::load(Path::new(&o.data), &film)?,
     };
@@ -791,7 +850,47 @@ fn run(o: Opts) -> Result<(), String> {
     let mut ended = false;
     let cull = o.cull;
     let mut played = Duration::ZERO;
+    let mut level_end = None;
+    let mut won = false;
     loop {
+        // `--win-after`: what a map's end-game action does for the player's victory (winner, a
+        // 10-second end, then the victory code), so the campaign flow can be tested unattended.
+        if play.is_some()
+            && !won
+            && o.win_after
+                .is_some_and(|s| start.elapsed().as_secs_f32() >= s)
+        {
+            won = true;
+            let tick = game.sim.current_tick as i32;
+            let w = &mut game.sim.engine;
+            w.game.winner = 0;
+            if let Err(e) = w.game.end_game(0, tick, &mut w.game_options) {
+                println!("--win-after: {e:?}");
+            }
+            w.game.end_code = 1;
+            println!("--win-after: the level is won at tick {tick}");
+        }
+        // A level that reached its end (after the engine's short fade, as the client's
+        // `finish_map`): its report, and back to the menus.
+        if play.is_some()
+            && mandrake_hud::carnage_report::EndStage::of(&game.sim)
+                == mandrake_hud::carnage_report::EndStage::Over
+        {
+            let map = bars
+                .as_ref()
+                .and_then(|b| b.hud.map_name(game.mesh.string_list_tag))
+                .unwrap_or_else(|| o.play.clone().unwrap_or_default());
+            let alternative =
+                mandrake_hud::carnage_report::has_alternative_next_level(&game.mesh_data);
+            level_end = Some(finish_level(
+                Path::new(&o.data),
+                &game.sim,
+                &map,
+                alternative,
+            ));
+            println!("level over at tick {}", game.sim.current_tick);
+            break;
+        }
         let input = screen.poll();
         while let Some(e) = screen.event() {
             inp.handle(e);
@@ -1267,7 +1366,7 @@ fn run(o: Opts) -> Result<(), String> {
         last_view.pitch
     );
     write_shot(&o.shot, &bufs[(back + 2) % 3])?;
-    Ok(())
+    Ok(level_end)
 }
 
 fn write_shot(path: &str, frame: &Frame16) -> Result<(), String> {
@@ -1325,38 +1424,72 @@ fn play_cutscene(data: &Path, name: &str, sound: bool) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match parse_args().and_then(|mut o| {
+    match parse_args().and_then(|o| {
         if let Some(name) = &o.cutscene {
             return play_cutscene(Path::new(&o.data), name, o.sound);
         }
         if !o.menu {
-            return run(o);
+            return run(o).map(drop);
         }
         if let Some(path) = &o.log {
             let _ = std::fs::remove_file(path);
             let _ = TRACE.set(path.clone());
         }
-        match menu::run(
-            Path::new(&o.data),
-            o.menu_demo.then_some(o.menu_click),
-            o.menu_headless,
-            o.seconds,
-            &o.shot,
-            o.sound,
-            progress_path(&o).as_deref(),
-        )? {
-            menu::Exit::Play { mesh, difficulty } => {
-                println!("menu: level {mesh}, difficulty {difficulty}");
-                o.play = Some(mesh.to_string());
-                o.difficulty = difficulty;
-                run(o)
+        let data = Path::new(&o.data).to_path_buf();
+        let progress = progress_path(&o);
+        let mut menus = menu::Menus::open(&data, progress.as_deref())?;
+        // Carried from level to level of a campaign, as the client's `carried_rankings`.
+        let mut rankings = Vec::new();
+        loop {
+            let exit = menu::run(
+                &mut menus,
+                o.menu_demo.then_some(o.menu_click),
+                o.menu_headless,
+                o.seconds,
+                &o.shot,
+                o.sound,
+            )?;
+            let mut level = o.clone();
+            match exit {
+                menu::Exit::Play {
+                    mesh,
+                    difficulty,
+                    start,
+                    veterans,
+                    reset_rankings,
+                } => {
+                    println!(
+                        "menu: level {mesh}, difficulty {difficulty}, {} veterans",
+                        veterans.len()
+                    );
+                    if reset_rankings {
+                        rankings.clear();
+                    }
+                    level.play = Some(mesh.to_string());
+                    level.difficulty = difficulty;
+                    level.carried = m2replay::Carried {
+                        start,
+                        veterans,
+                        rankings: rankings.clone(),
+                    };
+                    match run(level)? {
+                        Some(end) => {
+                            rankings = end.rankings;
+                            menus.level_over(end.report, end.veterans);
+                        }
+                        // Quit during the level.
+                        None => return Ok(()),
+                    }
+                }
+                menu::Exit::Film(film) => {
+                    println!("menu: film {}", film.display());
+                    level.film = film.to_string_lossy().into_owned();
+                    if run(level)?.is_none() && o.seconds.is_some() {
+                        return Ok(());
+                    }
+                }
+                menu::Exit::Quit => return Ok(()),
             }
-            menu::Exit::Film(film) => {
-                println!("menu: film {}", film.display());
-                o.film = film.to_string_lossy().into_owned();
-                run(o)
-            }
-            menu::Exit::Quit => Ok(()),
         }
     }) {
         Ok(()) => ExitCode::SUCCESS,

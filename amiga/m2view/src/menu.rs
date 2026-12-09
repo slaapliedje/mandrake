@@ -26,13 +26,18 @@ use crate::cutscene;
 use crate::input::{BUTTON_DOWN, BUTTON_UP, Event, KEY_DOWN, KEY_UP, MOVED};
 use crate::screen::Screen as Display;
 use crate::trace;
+use mandrake_session::LevelStart;
 use mandrake_session::films;
+use mandrake_sim::players::SoloStart;
 
 /// What the menus ended with.
 pub enum Exit {
     Play {
         mesh: FourCC,
         difficulty: i16,
+        start: mandrake_sim::players::SoloStart,
+        veterans: Vec<mandrake_rec::header::MonsterInitializer>,
+        reset_rankings: bool,
     },
     /// A film chosen from the Replay list.
     Film(std::path::PathBuf),
@@ -157,26 +162,65 @@ fn show_canvas(canvas: &mandrake_tag::font::Bitmap32, frame: &mut Frame16) {
 /// F10 or `RAM:m2quit` quits); `shot` gets the last picture on quitting. `demo`: click New Game,
 /// then press Return every two seconds (each screen's default button), for testing without a
 /// keyboard.
+/// What lives across levels: the dialogs, the session (the campaign's place) and the tags the film
+/// and save lists read.
+pub struct Menus {
+    front: EngineDialogs,
+    session: Session,
+    tags: CampaignTags,
+    seed: u32,
+    data: std::path::PathBuf,
+    progress_file: Option<std::path::PathBuf>,
+}
+
+impl Menus {
+    pub fn open(data: &Path, progress_file: Option<&Path>) -> Result<Self, String> {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.subsec_nanos());
+        let t0 = Instant::now();
+        trace("menu: dialog tags");
+        let (front, catalog, tags) = dialogs(data, seed)?;
+        trace("menu: session");
+        let progress = read_progress(data, progress_file);
+        let session = Session::new(catalog, progress);
+        println!("menus loaded in {} ms", t0.elapsed().as_millis());
+        Ok(Self {
+            front,
+            session,
+            tags,
+            seed,
+            data: data.to_path_buf(),
+            progress_file: progress_file.map(Path::to_path_buf),
+        })
+    }
+
+    /// The level the menus started is over: the session moves on to its debriefing.
+    pub fn level_over(
+        &mut self,
+        report: mandrake_session::PostgameReport,
+        veterans: Vec<mandrake_rec::header::MonsterInitializer>,
+    ) {
+        self.session
+            .game_event(GameEvent::MapOver { report, veterans });
+    }
+}
+
 pub fn run(
-    data: &Path,
+    menus: &mut Menus,
     // `--menu-demo`: where the first click goes (then Return every 2 s).
     demo: Option<(i16, i16)>,
     headless: bool,
     seconds: Option<f32>,
     shot: &str,
     sound_on: bool,
-    progress_file: Option<&Path>,
 ) -> Result<Exit, String> {
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| d.subsec_nanos());
-    let t0 = Instant::now();
-    trace("menu: dialog tags");
-    let (mut front, catalog, tags) = dialogs(data, seed)?;
-    trace("menu: session");
-    let progress = read_progress(data, progress_file);
-    let mut session = Session::new(catalog, progress);
-    println!("menus loaded in {} ms", t0.elapsed().as_millis());
+    let seed = menus.seed;
+    let data: &Path = &menus.data;
+    let progress_file = menus.progress_file.as_deref();
+    let front = &mut menus.front;
+    let session = &mut menus.session;
+    let tags = &menus.tags;
     let arne = (sound_on && !headless).then(ArneDevice::new);
     let mut sound = MenuSound::new(arne.clone(), data.to_path_buf(), None, seed);
 
@@ -207,8 +251,8 @@ pub fn run(
         // the client's `after_session`).
         let at_menu = matches!(session.screen(), Screen::MainMenu(_));
         if at_menu && !on_menu {
-            list_films(&mut session, data, &tags);
-            list_saves(&mut session, data, &tags);
+            list_films(session, data, tags);
+            list_saves(session, data, tags);
             let intro = cutscene::path(data, mandrake_session::INTRO_CUTSCENE).is_some();
             session.game_event(GameEvent::IntroFound(intro));
         }
@@ -301,14 +345,26 @@ pub fn run(
                             println!("menu: loading a saved game is not supported yet");
                             continue;
                         }
-                        None => Exit::Play {
-                            mesh: game.mesh,
-                            difficulty: game.difficulty,
-                        },
+                        None => {
+                            // The level is loaded once the menus hand over (the client sends
+                            // this when its map has loaded).
+                            session.game_event(GameEvent::Loaded);
+                            Exit::Play {
+                                mesh: game.mesh,
+                                difficulty: game.difficulty,
+                                start: match game.start {
+                                    LevelStart::NewGame => SoloStart::NewGame,
+                                    LevelStart::ChangeMap => SoloStart::Map { restart: false },
+                                    LevelStart::Restart => SoloStart::Map { restart: true },
+                                },
+                                veterans: game.veterans,
+                                reset_rankings: game.reset_rankings,
+                            }
+                        }
                     });
                 }
-                Request::ListFilms => list_films(&mut session, data, &tags),
-                Request::ListSaves => list_saves(&mut session, data, &tags),
+                Request::ListFilms => list_films(session, data, tags),
+                Request::ListSaves => list_saves(session, data, tags),
                 Request::DeleteFilm { file_name } => {
                     if let Err(e) = films::delete_film(data, &file_name) {
                         println!("menu: film not deleted: {e}");
@@ -356,6 +412,9 @@ pub fn run(
                     },
                     None => println!("menu: progress not saved (no --progress, --cache off)"),
                 },
+                // The level's own hand-over (it starts when m2view runs it, and has already been
+                // dropped by the time the menus run again).
+                Request::BeginPlay | Request::SetPaused(_) | Request::DropGame => {}
                 other => println!("menu: {other:?} not handled"),
             }
         }

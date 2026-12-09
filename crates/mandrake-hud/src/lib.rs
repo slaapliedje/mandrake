@@ -4,6 +4,7 @@
 
 pub mod attack_click;
 pub mod camera_control;
+pub mod carnage_report;
 pub mod command_bar;
 pub mod console;
 pub mod game_speed;
