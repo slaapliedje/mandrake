@@ -55,6 +55,15 @@ impl Hasher for UnitIdHasher {
     fn write_u32(&mut self, id: u32) {
         self.0 = u64::from((self.0 as u32 ^ id).wrapping_mul(0x9e37_79b9));
     }
+    /// Action indexes (`ActionMap`): one mix, not one per byte.
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u32(i as u32);
+        #[cfg(not(target_pointer_width = "32"))]
+        if i >> 32 != 0 {
+            self.write_u32((i >> 32) as u32);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

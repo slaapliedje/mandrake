@@ -560,6 +560,7 @@ fn run(o: Opts) -> Result<(), String> {
                 break;
             }
             let mut t = Instant::now();
+            let tick_parts_before = tick_parts;
             m2replay::step(&mut game.sim);
             lap(&mut t, &mut tick_parts[0]);
             animator.observe(&game.sim);
@@ -572,6 +573,16 @@ fn run(o: Opts) -> Result<(), String> {
             lap(&mut t, &mut tick_parts[1]);
             animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
             lap(&mut t, &mut tick_parts[2]);
+            let ms = |k: usize| (tick_parts[k] - tick_parts_before[k]).as_secs_f32() * 1000.0;
+            if frames >= 30 && ms(0) + ms(1) + ms(2) > 12.0 {
+                println!(
+                    "slow tick {}: step {:.1}, observe {:.1}, tick_units {:.1} ms",
+                    game.sim.current_tick,
+                    ms(0),
+                    ms(1),
+                    ms(2)
+                );
+            }
             // The narrator's subtitles. Without the client's visibility buffers, a sound placed
             // at the nearest visible subject prints whether or not one is seen.
             let plays = mandrake_hud::console::take_sound_plays(&mut game.sim);

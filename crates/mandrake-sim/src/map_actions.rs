@@ -174,23 +174,29 @@ pub struct PendingMonsterAction {
 
 pub type AfterTrigger = fn(usize, &mut MapActionContext) -> Result<(), Unmodelled>;
 
+/// Per-action state keyed by action index. Hash order is never read; the hasher only has to be
+/// cheap (SipHash showed up in the V4's map-action pass).
+pub(crate) type ActionMap<V> = std::collections::HashMap<
+    usize,
+    V,
+    std::hash::BuildHasherDefault<crate::entities::UnitIdHasher>,
+>;
+
 #[derive(Debug, Clone, Default)]
 pub struct MapActions {
     pub actions: Vec<MapAction>,
     pub started: bool,
     pub counter: u16,
     trigger_stack: Vec<usize>,
-    glo: std::collections::HashMap<usize, TestUnitsState>,
-    meander_glo: std::collections::HashMap<usize, MeanderState>,
-    pub(crate) melee_glo: std::collections::HashMap<usize, crate::map_attacks::MeleeState>,
-    pub(crate) legion_glo: std::collections::HashMap<usize, crate::legion_action::LegionState>,
-    pub(crate) harass_glo: std::collections::HashMap<usize, crate::harass_action::HarassState>,
-    pub(crate) suicide_glo: std::collections::HashMap<usize, crate::suicide_action::SuicideState>,
-    pub(crate) follow_glo: std::collections::HashMap<usize, crate::follow_action::FollowState>,
-    pub(crate) assassin_glo:
-        std::collections::HashMap<usize, crate::assassin_action::AssassinState>,
-    pub(crate) surround_cst:
-        std::collections::HashMap<usize, crate::surround_action::SurroundState>,
+    glo: ActionMap<TestUnitsState>,
+    meander_glo: ActionMap<MeanderState>,
+    pub(crate) melee_glo: ActionMap<crate::map_attacks::MeleeState>,
+    pub(crate) legion_glo: ActionMap<crate::legion_action::LegionState>,
+    pub(crate) harass_glo: ActionMap<crate::harass_action::HarassState>,
+    pub(crate) suicide_glo: ActionMap<crate::suicide_action::SuicideState>,
+    pub(crate) follow_glo: ActionMap<crate::follow_action::FollowState>,
+    pub(crate) assassin_glo: ActionMap<crate::assassin_action::AssassinState>,
+    pub(crate) surround_cst: ActionMap<crate::surround_action::SurroundState>,
     pub sniffer: Option<Sniffer>,
     pub overhead_map_state: i16,
     pub triggers: std::collections::BTreeMap<String, u64>,
@@ -624,40 +630,37 @@ impl MapActions {
         name: &[u8; 4],
         kind: Option<i16>,
     ) -> Option<&MapActionParameter> {
-        let want_name = tag(name);
+        let want_name = tag(name).to_be_bytes();
         let no_links = flags & ITER_NO_LINKS != 0;
         let allow_empty = flags & 2 != 0;
         let not_single = flags & 4 != 0;
-        let mut stack = [0usize; 64];
-        let len = if no_links {
-            stack[0] = action;
-            1
-        } else {
-            self.links_from(action, &mut stack)
+        // The name is tested first: it rejects nearly every parameter.
+        let scan = |a: usize| {
+            self.actions[a].parameters.iter().find(|param| {
+                param.name.0 == want_name
+                    && !(!no_links && Self::is_link(param))
+                    && kind.is_none_or(|k| k == param.kind)
+                    && match (allow_empty, not_single) {
+                        (true, true) => param.count != 1,
+                        (true, false) => true,
+                        (false, true) => param.count > 1,
+                        (false, false) => param.count > 0,
+                    }
+            })
         };
-        for &a in &stack[..len] {
-            for param in &self.actions[a].parameters {
-                if !no_links && Self::is_link(param) {
-                    continue;
-                }
-                if kind.is_some_and(|k| k != param.kind) {
-                    continue;
-                }
-                if want_name != u32::from_be_bytes(param.name.0) {
-                    continue;
-                }
-                let ok = match (allow_empty, not_single) {
-                    (true, true) => param.count != 1,
-                    (true, false) => true,
-                    (false, true) => param.count > 1,
-                    (false, false) => param.count > 0,
-                };
-                if ok {
-                    return Some(param);
-                }
+        if no_links {
+            return scan(action);
+        }
+        // Walk the cached link order in place; fill the cache first if it has no entry.
+        {
+            let cache = self.link_order.borrow();
+            if let Some(order) = cache.get(action).filter(|o| !o.is_empty()) {
+                return order.iter().find_map(|&a| scan(usize::from(a)));
             }
         }
-        None
+        let mut stack = [0usize; 64];
+        let len = self.links_from(action, &mut stack);
+        stack[..len].iter().find_map(|&a| scan(a))
     }
 
     pub fn has(&self, action: usize, name: &[u8; 4]) -> bool {
