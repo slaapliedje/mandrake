@@ -87,7 +87,9 @@ fn parse_args() -> Result<Opts, String> {
         cache: None,
         cpu_sprites: false,
         mip: false,
-        lod: None,
+        // Tiles past 12 cells draw simplified (`FastLandscape::with_lod`): 1.1 ms less than 18
+        // on cr01 for a picture that differs from it by under 1 level on average.
+        lod: Some(12.0),
         cover_check: false,
         log: None,
         cull: true,

@@ -104,6 +104,12 @@ pub struct OverheadMap {
     /// original does. A slow machine spreads the rebuild over a few frames instead.
     pub rebuild_rows: i32,
     pub rebuild_job: Option<RebuildJob>,
+    /// A revision of the explored cells, from a caller that counts their changes; None (the
+    /// default) rebuilds whenever due, as the original does. With it, a due rebuild whose
+    /// revision and window match the last one's is skipped: it would give the same overlay.
+    pub explored_rev: Option<u64>,
+    /// The revision and window (scroll and size) of the last rebuild begun.
+    last_rebuild: Option<(u64, i32, i32, i32, i32)>,
 }
 
 /// A rebuild of the explored overlay in progress (see `OverheadMap::rebuild_rows`).
@@ -227,6 +233,8 @@ impl OverheadMap {
             overlay_rev: 0,
             rebuild_rows: 0,
             rebuild_job: None,
+            explored_rev: None,
+            last_rebuild: None,
         };
         m.set_zoom(m.base_scale() * m.relative_zoom);
         m
@@ -375,6 +383,7 @@ impl OverheadMap {
         self.state != MapState::Hidden
     }
 
+    #[cfg(test)]
     fn rebuild_with(&mut self, center: (i16, i16), explored: impl Fn(i32, i32) -> bool) {
         if let Some(mut job) = self.begin_rebuild(center) {
             self.rebuild_some_rows(&mut job, i32::MAX, &explored);
@@ -595,11 +604,21 @@ impl OverheadMap {
                 self.stamp_local = local;
             }
             self.stamp_tick = tick;
-            if self.rebuild_rows <= 0 {
-                self.rebuild_job = None;
-                self.rebuild_with(center, &explored);
-            } else {
-                self.rebuild_job = self.begin_rebuild(center);
+            let job = self.begin_rebuild(center);
+            let key = self
+                .explored_rev
+                .zip(job)
+                .map(|(rev, j)| (rev, j.sx, j.sy, j.copy_w, j.copy_h));
+            // Unchanged since the last rebuild began (a job still running keeps going).
+            if key.is_none() || key != self.last_rebuild {
+                self.last_rebuild = key;
+                self.rebuild_job = job;
+                if self.rebuild_rows <= 0
+                    && let Some(mut job) = self.rebuild_job.take()
+                {
+                    self.rebuild_some_rows(&mut job, i32::MAX, &explored);
+                    self.finish_rebuild(&job);
+                }
             }
         }
         if let Some(mut job) = self.rebuild_job.take() {
@@ -1237,6 +1256,74 @@ mod tests {
     }
 
     #[test]
+    fn rebuilds_skipped_by_revision_leave_the_same_overlay() {
+        let table = BlipTable {
+            shading: vec![0; 256],
+            index: [0; 20],
+        };
+        let make = || {
+            let map: Vec<u8> = (0..300u32 * 260).map(|i| (i * 7 % 251) as u8).collect();
+            let mut m = OverheadMap::from_map(
+                map,
+                300,
+                260,
+                [table.clone(), table.clone()],
+                (96, 80),
+                MESH_FLAG_EXPLORED_MAP,
+                (640, 480),
+                false,
+            );
+            m.state = MapState::Shown;
+            m.rebuild_rows = 24;
+            m
+        };
+        let (mut every, mut skipping) = (make(), make());
+        let (mut started_every, mut started_skipping) = (0, 0);
+        let mut rev = 0u64;
+        for tick in 1..400 {
+            // The explored cells change at ticks 90 and 250; the centre moves at 170.
+            let wide = if tick >= 250 {
+                3
+            } else if tick >= 90 {
+                2
+            } else {
+                1
+            };
+            if tick == 90 || tick == 250 {
+                rev += 1;
+            }
+            let explored = move |x: i32, y: i32| (x * 3 + y * 5) % 7 < wide + 2;
+            let center = if tick >= 170 { (50, 44) } else { (40, 30) };
+            skipping.explored_rev = Some(rev);
+            for (m, started) in [
+                (&mut every, &mut started_every),
+                (&mut skipping, &mut started_skipping),
+            ] {
+                let before = m.stamp_tick;
+                let had_job = m.rebuild_job.is_some();
+                m.update_sight(tick, tick, (640, 480), center, explored, |_| {});
+                if m.stamp_tick != before
+                    && (m.rebuild_job.is_some() != had_job || m.rebuild_job.is_some())
+                {
+                    *started += 1;
+                }
+            }
+            if every.rebuild_job.is_none() && skipping.rebuild_job.is_none() {
+                assert!(every.overlay == skipping.overlay, "tick {tick}");
+                assert_eq!(
+                    (every.offset, every.scroll),
+                    (skipping.offset, skipping.scroll)
+                );
+            }
+        }
+        assert!(every.overlay == skipping.overlay);
+        assert!(
+            started_skipping < started_every / 2,
+            "{started_skipping} rebuilds against {started_every}"
+        );
+    }
+
+    #[test]
     fn rebuild_spread_over_updates_matches_a_whole_rebuild() {
         let table = BlipTable {
             shading: vec![0; 256],
@@ -1400,6 +1487,8 @@ mod tests {
             overlay_rev: 0,
             rebuild_rows: 0,
             rebuild_job: None,
+            explored_rev: None,
+            last_rebuild: None,
         };
         m.set_zoom(1.026_667);
         assert_eq!(m.scaled, (154, 154));

@@ -14,6 +14,9 @@ pub struct Map {
     /// The map view of the last tick (`after_tick`), reused for the frames until the next.
     tick_view: Option<MinimapView>,
     blip_tick: Option<u32>,
+    /// Counts the ticks the explored cells changed: the map skips a rebuild that would find
+    /// them, and its window, as at the last (`OverheadMap::explored_rev`).
+    explored_rev: u64,
     key: Option<(u64, bool, i32, i32)>,
     /// RGB565 per bitmap pixel; `None` where the bitmap is empty (index 0).
     pixels: Vec<Option<u16>>,
@@ -48,6 +51,7 @@ impl Map {
             mm,
             tick_view: None,
             blip_tick: None,
+            explored_rev: 0,
             key: None,
             pixels: Vec::new(),
             scaled: Scaled::default(),
@@ -66,7 +70,11 @@ impl Map {
     ) {
         let vis = &mut self.mm.vis;
         vis.visible.clone_from(&seen.visible);
-        vis.explored.clone_from(&seen.explored);
+        if vis.explored != seen.explored {
+            vis.explored.clone_from(&seen.explored);
+            self.explored_rev += 1;
+        }
+        self.mm.map.explored_rev = Some(self.explored_rev);
         vis.center = seen.center;
         let world = &sim.engine;
         self.tick_view = Some(MinimapView {

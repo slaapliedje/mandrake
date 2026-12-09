@@ -1422,6 +1422,16 @@ impl LandscapeTexels {
                 let idx_row = &self.color_index[src_o..src_o + width];
                 let shade_row = &shade[shade_o..shade_o + width];
                 let dst_row = &mut dst[r * row_stride..r * row_stride + row_bytes];
+                // A row that starts on a word: whole-word stores (on the 68k a 4-byte
+                // `copy_from_slice` is a call to memcpy per texel).
+                // SAFETY: every bit pattern is a valid u32 and a valid run of u8.
+                let (head, words, _) = unsafe { dst_row.align_to_mut::<u32>() };
+                if head.is_empty() && words.len() >= width {
+                    for ((w, &s), &c) in words[..width].iter_mut().zip(shade_row).zip(idx_row) {
+                        *w = table[(usize::from(s) << 8) | usize::from(c)];
+                    }
+                    continue;
+                }
                 let mut i = 0usize;
                 while i + 4 <= width {
                     let p0 = table[(usize::from(shade_row[i]) << 8) | usize::from(idx_row[i])];
