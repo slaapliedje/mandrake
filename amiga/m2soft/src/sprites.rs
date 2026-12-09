@@ -706,6 +706,49 @@ fn maggie_rect(frame: &mut Frame16, r: &Rect, p: &SpritePages, pl: Place) {
     let _ = PAGE_LOG2;
 }
 
+/// The interface rectangles among `billboards` (selection frames, health and mana bars, the
+/// selection band), in view-window pixels, blended over the frame with their alpha. They go over
+/// every sprite: `draw_sprites` leaves them out.
+pub fn draw_interface_rects(frame: &mut Frame16, billboards: &[BillboardInstance]) {
+    let (w, h) = (frame.width as i32, frame.height as i32);
+    let pixels = frame.pixels_mut();
+    for b in billboards.iter().filter(|b| b.is_interface_rect()) {
+        let (x0, y0) = (b.uv_min[0] as i32, b.uv_min[1] as i32);
+        let (x1, y1) = (b.uv_max[0] as i32, b.uv_max[1] as i32);
+        let (x0, x1, y0, y1) = (x0.max(0), x1.min(w), y0.max(0), y1.min(h));
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let [r, g, bl] = [0, 1, 2].map(|k| (b.tint[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        let src = rgb565(r, g, bl);
+        let a = (b.tint[3].clamp(0.0, 1.0) * 32.0 + 0.5) as u32;
+        let wide = spread565(src);
+        for y in y0..y1 {
+            let row = &mut pixels[(y * w + x0) as usize..(y * w + x1) as usize];
+            if a >= 32 {
+                row.fill(src);
+                continue;
+            }
+            for p in row {
+                *p = blend565(wide, *p, a);
+            }
+        }
+    }
+}
+
+/// An RGB565 pixel with its green moved to the top half (`0b00000ggggggg00000rrrrr000000bbbbb`
+/// spread as `0x07E0_F81F`), so one multiply blends all three channels.
+fn spread565(c: u16) -> u32 {
+    (u32::from(c) | u32::from(c) << 16) & 0x07E0_F81F
+}
+
+/// `src` (spread) over `dst` with alpha `a` in 32nds.
+fn blend565(src: u32, dst: u16, a: u32) -> u16 {
+    let d = spread565(dst);
+    let mixed = ((src.wrapping_sub(d)).wrapping_mul(a) >> 5).wrapping_add(d) & 0x07E0_F81F;
+    (mixed | mixed >> 16) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,6 +847,21 @@ mod tests {
                     || b.y + cell(b.h.into()) as u16 <= a.y;
                 assert!(apart, "{a:?} {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn interface_blend_matches_per_channel_mixing() {
+        let (src, dst) = (rgb565(255, 128, 0), rgb565(0, 64, 255));
+        assert_eq!(blend565(spread565(src), dst, 0), dst);
+        let half = blend565(spread565(src), dst, 16);
+        let ch = |c: u16, shift: u32, mask: u16| (c >> shift) & mask;
+        for (shift, mask) in [(11, 31), (5, 63), (0, 31)] {
+            let want = (ch(src, shift, mask) + ch(dst, shift, mask)) / 2;
+            assert!(
+                ch(half, shift, mask).abs_diff(want) <= 1,
+                "channel at {shift}"
+            );
         }
     }
 }

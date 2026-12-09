@@ -490,6 +490,22 @@ fn run(o: Opts) -> Result<(), String> {
             ),
         ));
         println!("map media {} ms", t.elapsed().as_millis());
+        // The selection frames' and bars' colours (the client's interface_setup.rs).
+        let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
+        let tags =
+            mandrake_tag::TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_options(
+                Path::new(&o.data),
+                &plugins,
+                None,
+                None,
+            ));
+        sprites.set.interface_colors = tags
+            .get(
+                mandrake_common::FourCC::new(*b".256"),
+                mandrake_tag::interface::STANDARD_INTERFACE_COLLECTION,
+            )
+            .and_then(|data| mandrake_tag::CollectionTag::from_bytes(&data).ok())
+            .and_then(|coll| mandrake_tag::InterfaceColorTable::from_collection(&coll));
     }
     drop(builder);
     let mut team_store: Option<SpriteSource> = None;
@@ -921,6 +937,17 @@ fn run(o: Opts) -> Result<(), String> {
             store.sprites(),
             team_store.as_ref().map(|t| t.sprites()),
         );
+        if let Some(p) = &play
+            && let Some(colors) = &sprites.set.interface_colors
+            && let Some(band) = p.band()
+        {
+            billboards.extend(mandrake_sprites::overlays::band_rectangle_overlays(
+                band,
+                colors,
+                (w, view_h),
+            ));
+        }
+        m2soft::sprites::draw_interface_rects(frame, &billboards);
         sprite_count += u64::from(stats.drawn);
         billboard_count += billboards.len() as u64;
         lap(&mut t, &mut frame_parts[3]);

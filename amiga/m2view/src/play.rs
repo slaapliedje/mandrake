@@ -94,9 +94,18 @@ impl Play {
         }
         if selection != self.selected {
             println!("selected {} unit(s): {selection:?}", selection.len());
+            // As the client's set_selection: the drawn units take their frames from this.
+            for u in sim.units.values_mut() {
+                u.selected = selection.contains(&u.id);
+            }
             self.selected = selection;
         }
         self.outcome(outcome, &action, sim, &input.controls);
+    }
+
+    /// The selection band being dragged, in view-window pixels.
+    pub fn band(&self) -> Option<mandrake_view::selection::PixelRect> {
+        self.machine.band_bounds()
     }
 
     /// The selected units still alive.
