@@ -1601,6 +1601,7 @@ version = "0.1.0"
 dependencies = [
  "m2replay",
  "m2soft",
+ "mandrake-conf",
  "mandrake-hud",
  "mandrake-session",
  "mandrake-sprites",
@@ -1726,6 +1727,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "mandrake-common",
+ "mandrake-conf",
  "mandrake-math",
  "mandrake-session",
  "mandrake-sim",

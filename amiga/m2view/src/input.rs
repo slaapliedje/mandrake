@@ -1,0 +1,250 @@
+//! Keyboard and pointer for m2view: Amiga raw key codes turned into the game's keys, the held
+//! keys and the pointer, and the camera's axes from them (the client's controls, from
+//! mandrake-hud).
+
+use mandrake_conf::controls::{Controls, HeldKeys, MythKey};
+use mandrake_view::camera::myth_observer::ObserverAxes;
+
+/// One queued event from the screen (v4screen.c's `v4_event`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Event {
+    pub kind: u8,
+    pub code: u8,
+    pub x: i16,
+    pub y: i16,
+}
+
+pub const KEY_DOWN: u8 = 1;
+pub const KEY_UP: u8 = 2;
+pub const MOVED: u8 = 3;
+pub const BUTTON_DOWN: u8 = 4;
+pub const BUTTON_UP: u8 = 5;
+
+/// The game's key for an Amiga raw key code (US layout positions), by the names the client's
+/// key table uses.
+pub fn amiga_key(code: u8) -> Option<MythKey> {
+    let name = match code {
+        0x00 => "Backquote",
+        0x01..=0x09 => return MythKey::from_name(&char::from(b'0' + code).to_string()),
+        0x0a => "0",
+        0x0b => "Minus",
+        0x0c => "Plus",
+        0x0d => "Backslash",
+        0x0f => "Keypad 0",
+        0x10 => "Q",
+        0x11 => "W",
+        0x12 => "E",
+        0x13 => "R",
+        0x14 => "T",
+        0x15 => "Y",
+        0x16 => "U",
+        0x17 => "I",
+        0x18 => "O",
+        0x19 => "P",
+        0x1a => "Left Brace",
+        0x1b => "Right Brace",
+        0x1d => "Keypad 1",
+        0x1e => "Keypad 2",
+        0x1f => "Keypad 3",
+        0x20 => "A",
+        0x21 => "S",
+        0x22 => "D",
+        0x23 => "F",
+        0x24 => "G",
+        0x25 => "H",
+        0x26 => "J",
+        0x27 => "K",
+        0x28 => "L",
+        0x29 => "Semicolon",
+        0x2a => "Quote",
+        0x2d => "Keypad 4",
+        0x2e => "Keypad 5",
+        0x2f => "Keypad 6",
+        0x31 => "Z",
+        0x32 => "X",
+        0x33 => "C",
+        0x34 => "V",
+        0x35 => "B",
+        0x36 => "N",
+        0x37 => "M",
+        0x38 => "Less Than",
+        0x39 => "Greater Than",
+        0x3a => "Question Mark",
+        0x3c => "Keypad Period",
+        0x3d => "Keypad 7",
+        0x3e => "Keypad 8",
+        0x3f => "Keypad 9",
+        0x40 => "Space",
+        0x41 => "Delete",
+        0x42 => "Tab",
+        0x43 => "Keypad Enter",
+        0x44 => "Return",
+        0x45 => "Escape",
+        0x46 => "Forward Delete",
+        0x4a => "Keypad Minus",
+        0x4c => "Up Arrow",
+        0x4d => "Down Arrow",
+        0x4e => "Right Arrow",
+        0x4f => "Left Arrow",
+        0x50 => "F1",
+        0x51 => "F2",
+        0x52 => "F3",
+        0x53 => "F4",
+        0x54 => "F5",
+        0x55 => "F6",
+        0x56 => "F7",
+        0x57 => "F8",
+        0x58 => "F9",
+        0x59 => "F10",
+        0x5a => "Keypad Clear",
+        0x5c => "Keypad Slash",
+        0x5d => "Keypad Asterisk",
+        0x5e => "Keypad Plus",
+        0x5f => "Help",
+        0x60 | 0x61 => "Shift",
+        0x62 => "Caps Lock",
+        0x63 => "Control",
+        // Alt and the Amiga keys: the client gives Alt and Command one key.
+        0x64..=0x67 => "Alt/Command",
+        _ => return None,
+    };
+    MythKey::from_name(name)
+}
+
+/// What the player is holding and where the pointer is.
+pub struct Input {
+    pub controls: Controls,
+    pub keys: HeldKeys,
+    /// The pointer, once it has moved (none before: no edge scrolling from a pointer never seen).
+    pub pointer: Option<(f32, f32)>,
+    pub buttons: u8,
+}
+
+impl Input {
+    pub fn new() -> Self {
+        Self {
+            controls: Controls::defaults(),
+            keys: HeldKeys::default(),
+            pointer: None,
+            buttons: 0,
+        }
+    }
+
+    pub fn handle(&mut self, e: Event) {
+        match e.kind {
+            KEY_DOWN | KEY_UP => {
+                if let Some(k) = amiga_key(e.code) {
+                    if e.kind == KEY_DOWN {
+                        self.keys.press(k);
+                    } else {
+                        self.keys.release(k);
+                    }
+                }
+            }
+            MOVED => self.pointer = Some((e.x.into(), e.y.into())),
+            BUTTON_DOWN | BUTTON_UP if e.code < 8 => {
+                self.pointer = Some((e.x.into(), e.y.into()));
+                if e.kind == BUTTON_DOWN {
+                    self.buttons |= 1 << e.code;
+                } else {
+                    self.buttons &= !(1 << e.code);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The camera's axes this tick: the bound keys, and the pointer at a screen edge (not while
+    /// the left button is down, as in the client).
+    pub fn axes(&self, width: f32, height: f32) -> ObserverAxes {
+        let keys = mandrake_hud::observer_input::keyboard_axes(&self.controls, &self.keys);
+        let edge = match self.pointer {
+            Some((x, y)) if self.buttons & 1 == 0 => {
+                mandrake_hud::observer_input::edge_scroll_axes(
+                    x,
+                    y,
+                    width,
+                    height,
+                    &self.controls.options,
+                )
+            }
+            _ => ObserverAxes::default(),
+        };
+        mandrake_hud::observer_input::sum_axes(&[keys, edge])
+    }
+}
+
+/// Whether any axis is moving.
+pub fn moving(a: &ObserverAxes) -> bool {
+    [a.forward, a.left, a.turn_left, a.orbit_left, a.zoom_in]
+        .iter()
+        .any(|v| *v != 0.0)
+}
+
+/// `--camera-demo`: the camera's axes at `t` seconds, for testing it without a keyboard: turn,
+/// move forward, zoom in, orbit.
+pub fn demo_axes(t: f32) -> ObserverAxes {
+    let mut a = ObserverAxes::default();
+    match t as u32 {
+        2..=3 => a.turn_left = 1.0,
+        4..=5 => a.forward = 1.0,
+        6..=7 => a.zoom_in = 1.0,
+        8..=9 => a.orbit_left = 1.0,
+        _ => {}
+    }
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandrake_conf::controls::ControlAction;
+
+    #[test]
+    fn every_mapped_amiga_key_has_a_myth_key() {
+        let named = (0u8..0x78).filter(|&c| amiga_key(c).is_some()).count();
+        assert!(named > 90, "{named}");
+        assert_eq!(amiga_key(0x45), Some(MythKey::ESCAPE));
+        assert_eq!(amiga_key(0x60), Some(MythKey::SHIFT));
+        assert_eq!(amiga_key(0x01), MythKey::from_name("1"));
+        assert_eq!(amiga_key(0x4c), MythKey::from_name("Up Arrow"));
+    }
+
+    #[test]
+    fn held_keys_and_the_edge_move_the_camera() {
+        let mut i = Input::new();
+        assert!(!moving(&i.axes(640.0, 480.0)));
+        i.handle(Event {
+            kind: MOVED,
+            code: 0,
+            x: 320,
+            y: 0,
+        });
+        assert!(moving(&i.axes(640.0, 480.0)), "pointer at the top edge");
+        i.handle(Event {
+            kind: MOVED,
+            code: 0,
+            x: 320,
+            y: 240,
+        });
+        assert!(!moving(&i.axes(640.0, 480.0)));
+        // A raw code for a key bound to Move Forward.
+        let key = i.controls.bindings(ControlAction::MoveForward)[0].key;
+        let code = (0u8..0x78).find(|&c| amiga_key(c) == Some(key)).unwrap();
+        i.handle(Event {
+            kind: KEY_DOWN,
+            code,
+            x: 0,
+            y: 0,
+        });
+        assert!(moving(&i.axes(640.0, 480.0)), "{} held", key.name());
+        i.handle(Event {
+            kind: KEY_UP,
+            code,
+            x: 0,
+            y: 0,
+        });
+        assert!(!moving(&i.axes(640.0, 480.0)));
+    }
+}

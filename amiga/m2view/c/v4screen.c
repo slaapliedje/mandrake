@@ -2,8 +2,10 @@
  * buffers (64-byte aligned, any RAM), shown by writing SAGA's display pointer ($DFF1EC, read back at $DFE1EC; it latches at the next
  * vertical blank). P96 screen buffers flicker on vampiregfx (vampire-v4-dev skill, "Screens").
  * Input: Esc or F10 quits; the files RAM:m2quit and RAM:m2shot (deleted when seen) ask for a quit
- * and a screenshot, for remote runs. */
+ * and a screenshot, for remote runs. Keys (raw codes), pointer moves and buttons are queued for
+ * v4_screen_event. */
 #include <exec/memory.h>
+#include <devices/inputevent.h>
 #include <intuition/intuition.h>
 #include <intuition/screens.h>
 #include <graphics/modeid.h>
@@ -23,6 +25,44 @@ static struct Window *win;
 static UWORD *blank;
 static ULONG old_ptr;
 static int polls;
+
+/* kind: 1 key down, 2 key up (code = raw key), 3 pointer moved, 4 button down, 5 button up
+ * (code 0 left, 1 right, 2 middle); x, y: the pointer in screen pixels. */
+struct v4_event {
+    UBYTE kind, code;
+    WORD x, y;
+};
+#define EVENTS 128
+static struct v4_event events[EVENTS];
+static int ev_head, ev_tail;
+
+static void push_event(UBYTE kind, UBYTE code, WORD x, WORD y)
+{
+    int last = (ev_tail + EVENTS - 1) % EVENTS;
+    /* Moves only matter for where the pointer ends: replace a queued move. */
+    if (kind == 3 && ev_tail != ev_head && events[last].kind == 3) {
+        events[last].x = x;
+        events[last].y = y;
+        return;
+    }
+    if ((ev_tail + 1) % EVENTS == ev_head)
+        return; /* full: drop */
+    events[ev_tail].kind = kind;
+    events[ev_tail].code = code;
+    events[ev_tail].x = x;
+    events[ev_tail].y = y;
+    ev_tail = (ev_tail + 1) % EVENTS;
+}
+
+/* The next queued event into *e: 1, or 0 when there is none. */
+int v4_screen_event(struct v4_event *e)
+{
+    if (ev_head == ev_tail)
+        return 0;
+    *e = events[ev_head];
+    ev_head = (ev_head + 1) % EVENTS;
+    return 1;
+}
 
 void v4_screen_close(void);
 
@@ -48,7 +88,8 @@ int v4_screen_open(int w, int h, unsigned long mode, UWORD *first)
     }
     win = OpenWindowTags(NULL, WA_CustomScreen, (ULONG)scr, WA_Width, w, WA_Height, h,
                          WA_Flags, WFLG_ACTIVATE | WFLG_RMBTRAP | WFLG_BACKDROP | WFLG_BORDERLESS,
-                         WA_IDCMP, IDCMP_RAWKEY, TAG_DONE);
+                         WA_ReportMouse, TRUE,
+                         WA_IDCMP, IDCMP_RAWKEY | IDCMP_MOUSEMOVE | IDCMP_MOUSEBUTTONS, TAG_DONE);
     if (win) {
         blank = (UWORD *)AllocVec(6 * sizeof(UWORD), MEMF_CHIP | MEMF_CLEAR);
         if (blank)
@@ -77,8 +118,26 @@ unsigned long v4_screen_poll(void)
     unsigned long r = 0;
     struct IntuiMessage *m;
     while (win && (m = (struct IntuiMessage *)GetMsg(win->UserPort))) {
-        if (m->Class == IDCMP_RAWKEY && !(m->Code & 0x80) && (m->Code == 0x45 || m->Code == 0x59))
-            r |= 1;
+        WORD x = m->MouseX, y = m->MouseY;
+        UWORD code = m->Code;
+        if (m->Class == IDCMP_RAWKEY) {
+            if (!(code & 0x80) && (code == 0x45 || code == 0x59))
+                r |= 1;
+            /* Key codes are below 0x78 (higher ones are not keys); skip auto-repeats. */
+            if ((code & 0x7f) < 0x78 && !(m->Qualifier & IEQUALIFIER_REPEAT))
+                push_event(code & 0x80 ? 2 : 1, code & 0x7f, x, y);
+        } else if (m->Class == IDCMP_MOUSEMOVE) {
+            push_event(3, 0, x, y);
+        } else if (m->Class == IDCMP_MOUSEBUTTONS) {
+            switch (code) {
+            case SELECTDOWN: push_event(4, 0, x, y); break;
+            case SELECTUP: push_event(5, 0, x, y); break;
+            case MENUDOWN: push_event(4, 1, x, y); break;
+            case MENUUP: push_event(5, 1, x, y); break;
+            case MIDDLEDOWN: push_event(4, 2, x, y); break;
+            case MIDDLEUP: push_event(5, 2, x, y); break;
+            }
+        }
         ReplyMsg((struct Message *)m);
     }
     if (++polls % 15 == 0) {

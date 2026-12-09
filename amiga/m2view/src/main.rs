@@ -3,11 +3,15 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
+//! m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
-//!   --team     the team whose units the camera follows (default 0, the film's player's)
+//!   --team     the team whose units the camera follows (default 0, the film's player's) until
+//!              the camera is moved: the bound keys (keypad or W/A/S/D-style, as the client's
+//!              controls) or the pointer at a screen edge
+//!   --camera-demo  move the camera by itself (turn, forward, zoom, orbit from 2 s to 10 s), to
+//!              test it without a keyboard
 //!   --hud      the interface: the bars, the console lines, the score table and the overhead
 //!              map (default on)
 //!   --scores   show the score table all the time, as holding its key (default off: only when
@@ -17,6 +21,7 @@
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod bars;
+mod input;
 mod map;
 mod overlay;
 
@@ -65,6 +70,7 @@ struct Opts {
     /// Count the view's pixels the landscape leaves undrawn (`--cover-check`): the frame is
     /// cleared to magenta and read back.
     cover_check: bool,
+    camera_demo: bool,
     log: Option<String>,
     /// Skip off-screen units before making their drawn objects.
     cull: bool,
@@ -91,6 +97,7 @@ fn parse_args() -> Result<Opts, String> {
         // on cr01 for a picture that differs from it by under 1 level on average.
         lod: Some(12.0),
         cover_check: false,
+        camera_demo: false,
         log: None,
         cull: true,
         hud: true,
@@ -133,6 +140,7 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--log" => o.log = Some(val("--log")?),
             "--cover-check" => o.cover_check = true,
+            "--camera-demo" => o.camera_demo = true,
             "--lod" => {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
@@ -159,7 +167,7 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     let [data, film]: [String; 2] = pos.try_into().map_err(
-        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]",
+        |_| "usage: m2view DATA_DIR FILM [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]",
     )?;
     o.data = data;
     o.film = film;
@@ -176,6 +184,7 @@ mod screen {
         fn v4_screen_open(w: i32, h: i32, mode: u32, first: *const u16) -> i32;
         fn v4_screen_show(frame: *const u16);
         fn v4_screen_poll() -> u32;
+        fn v4_screen_event(e: *mut crate::input::Event) -> i32;
         fn v4_screen_close();
     }
 
@@ -204,6 +213,13 @@ mod screen {
             // SAFETY: as in `open`.
             unsafe { v4_screen_poll() }
         }
+
+        /// The next key, pointer or button event queued by `poll`.
+        pub fn event(&mut self) -> Option<crate::input::Event> {
+            let mut e = crate::input::Event::default();
+            // SAFETY: as in `open`; `e` is a `v4_event`.
+            (unsafe { v4_screen_event(&mut e) } != 0).then_some(e)
+        }
     }
 
     impl Drop for Screen {
@@ -228,12 +244,23 @@ mod screen {
         pub fn poll(&mut self) -> u32 {
             0
         }
+        pub fn event(&mut self) -> Option<crate::input::Event> {
+            None
+        }
     }
 
     // As the 68k's, so that closing the screen reads the same in `run`.
     impl Drop for Screen {
         fn drop(&mut self) {}
     }
+}
+
+/// Moves the observer (keeping its height, facing and pitch) so that its view centre is `target`.
+fn aim_observer(obs: &mut mandrake_view::camera::ObserverController, target: [f32; 3]) {
+    let (eye, elevation) = obs.eye_and_elevation();
+    let horiz = (eye[1] - target[1]).max(0.5) / elevation.tan().max(1e-3);
+    obs.origin[0] = target[0] + horiz * obs.yaw.sin();
+    obs.origin[2] = target[2] + horiz * obs.yaw.cos();
 }
 
 /// Where the camera looks: the middle of the followed team's units, eased towards.
@@ -511,6 +538,36 @@ fn run(o: Opts) -> Result<(), String> {
     cam.yaw = 2.2;
     cam.pitch = 0.75;
     let aspect = w as f32 / view_h as f32;
+    // The player's camera: the film's follow camera until a key or the screen edge moves it, then
+    // the client's observer, stepped 30 times a second and drawn between its last two steps.
+    let mut inp = input::Input::new();
+    let mut cam_control = mandrake_hud::camera_control::CameraControl::new_for_map(0, false);
+    cam_control.set_mesh_limits(
+        &game.mesh_data,
+        (game.mesh.cell_width, game.mesh.cell_height),
+    );
+    // The game's observer, at its start height and pitch, facing as the camera did; it is aimed
+    // at the followed units until the player moves it.
+    let mut observer = mandrake_view::camera::ObserverController::from_camera(&cam);
+    cam_control.seed(
+        mandrake_hud::camera_control::ObserverState {
+            x: 0.0,
+            y: 0.0,
+            z: mandrake_hud::camera_control::START_HEIGHT,
+            facing: (cam.yaw - core::f32::consts::FRAC_PI_2).rem_euclid(core::f32::consts::TAU),
+            pitch: mandrake_hud::camera_control::START_PITCH,
+            zoom: 0.0,
+        },
+        &mut observer,
+        world_frame,
+    );
+    let mut user_camera = false;
+    let mut prev_cam = cam.current_state();
+    let mut cam_played = Duration::ZERO;
+    let (half_w, half_d) = (
+        f32::from(game.mesh.cell_width) * 0.5,
+        f32::from(game.mesh.cell_height) * 0.5,
+    );
 
     trace("frame buffers allocated; opening the screen");
     let mut screen = Screen::open(&bufs[2])?;
@@ -541,6 +598,9 @@ fn run(o: Opts) -> Result<(), String> {
     let mut played = Duration::ZERO;
     loop {
         let input = screen.poll();
+        while let Some(e) = screen.event() {
+            inp.handle(e);
+        }
         if input & 1 != 0
             || o.seconds
                 .is_some_and(|s| start.elapsed().as_secs_f32() >= s)
@@ -607,10 +667,49 @@ fn run(o: Opts) -> Result<(), String> {
         }
         sim_time += ts.elapsed();
 
-        follow.update(&game.sim);
-        if let Some(t) = follow.target {
-            cam.target = t;
+        // The camera's steps that are due (independent of the film, which may have ended).
+        let now = start.elapsed();
+        if cam_played + 4 * TICK < now {
+            cam_played = now - TICK;
         }
+        while cam_played + TICK <= now {
+            cam_played += TICK;
+            let axes = if o.camera_demo {
+                input::demo_axes(cam_played.as_secs_f32())
+            } else {
+                inp.axes(w as f32, h as f32)
+            };
+            user_camera |= input::moving(&axes);
+            if user_camera {
+                prev_cam = cam.current_state();
+                mandrake_hud::camera_control::step_user_observer(
+                    &cam_control,
+                    &mut observer,
+                    axes,
+                    None,
+                );
+                observer.apply_to(&mut cam, |x, z| {
+                    game.mesh.terrain_height_at(half_w - x, z + half_d)
+                });
+            }
+        }
+        if !user_camera {
+            follow.update(&game.sim);
+            if let Some(t) = follow.target {
+                aim_observer(&mut observer, t);
+                observer.apply_to(&mut cam, |x, z| {
+                    game.mesh.terrain_height_at(half_w - x, z + half_d)
+                });
+            }
+        }
+        let view = if user_camera {
+            let alpha =
+                (now.saturating_sub(cam_played).as_secs_f32() / TICK.as_secs_f32()).clamp(0.0, 1.0);
+            cam.interpolate(&prev_cam, alpha)
+        } else {
+            cam.clone()
+        };
+        let cam = &view;
         let early = frames < 2;
         let ftrace = |step: &str| {
             if early {
@@ -699,7 +798,7 @@ fn run(o: Opts) -> Result<(), String> {
         generate_unit_billboards_into(
             &game.mesh,
             &world,
-            &cam,
+            cam,
             &animator,
             &sprites,
             (w, view_h),
@@ -713,7 +812,7 @@ fn run(o: Opts) -> Result<(), String> {
             None,
         );
         lap(&mut t, &mut frame_parts[1]);
-        finish_sprites_into(&mut billboards, &cam, &mut pass_scratch, &mut order);
+        finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);
         ftrace("sprite list sorted");
         let stats = draw_sprites(

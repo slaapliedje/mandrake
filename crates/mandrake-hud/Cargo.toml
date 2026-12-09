@@ -9,6 +9,7 @@ license.workspace = true
 # it keeps no GPU, window or thread code.
 [dependencies]
 mandrake-common.workspace = true
+mandrake-conf.workspace = true
 mandrake-math.workspace = true
 mandrake-tag.workspace = true
 mandrake-sim.workspace = true
