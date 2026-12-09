@@ -24,6 +24,7 @@ pub mod particles;
 pub mod projectile_local;
 pub mod projfx_log;
 pub mod region;
+pub mod region_view;
 pub mod rules;
 pub mod scenery;
 pub mod seqmap;

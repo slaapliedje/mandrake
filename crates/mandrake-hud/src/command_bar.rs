@@ -2,7 +2,8 @@
 //! inventory buttons. The bar actions that change the game are in the client.
 
 use mandrake_common::FourCC;
-use mandrake_sim::engine_rng::EngineWorld;
+use mandrake_sim::attack_ai::{AttackDefinition, Own};
+use mandrake_sim::engine_rng::{EngineWorld, Unmodelled};
 use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, TextLocale, text_flags};
 use mandrake_tag::interface::{
     COLOR_CONSOLE_TEXT, FONT_SCREEN_HIGH_RES, FONT_SCREEN_LOW_RES, InterfaceDefinition,
@@ -702,6 +703,73 @@ fn coverage_pixel(o: &mut [u8; 4], b: u32, wh: u32) {
     }
     let c = |x: u32| ((x as i32 * 255 + a / 2) / a).min(255) as u8;
     *o = [c(br), c(bg), c(bb), a as u8];
+}
+
+pub const SPECIAL_NONE: i16 = -1;
+
+pub fn special_ability_of_selection(
+    w: &EngineWorld,
+    selection: &[usize],
+) -> Result<(i16, Option<FourCC>), Unmodelled> {
+    let (mut kind, mut uniform, mut list) = (SPECIAL_NONE, true, None);
+    for &i in selection {
+        let Some((attack_index, a)) = special_attack(w, i)? else {
+            continue;
+        };
+        let k = i16::from(a.flags & 0x40 == 0);
+        if uniform && kind == SPECIAL_NONE {
+            kind = k;
+        } else if k != kind {
+            uniform = false;
+            kind = SPECIAL_NONE;
+        }
+        list = if attack_index == -0x45 {
+            usize::try_from(w.combat(i).special)
+                .ok()
+                .and_then(|idx| w.catalog.artifacts.get(idx))
+                .and_then(|(_, arti)| raw_tag_ref(arti, 0x94))
+        } else {
+            let d = &w.monster_definitions[w.monsters[i].definition].ai;
+            definition_special_strings(&d.raw)
+        };
+    }
+    Ok((kind, list))
+}
+
+fn special_attack(
+    w: &EngineWorld,
+    i: usize,
+) -> Result<Option<(i16, AttackDefinition)>, Unmodelled> {
+    let m = &w.monsters[i];
+    let own = Own {
+        position: m.position,
+        timer: 0,
+        speed: m.speed,
+        facing: 0,
+        desired_facing: 0,
+    };
+    let a = w.choose_attack(i, 2, &own)?;
+    if a == -1 {
+        return Ok(None);
+    }
+    Ok(w.attack_definition(i, a)?.map(|def| (a, def)))
+}
+
+fn definition_special_strings(mons: &[u8]) -> Option<FourCC> {
+    let b: [u8; 4] = mons.get(0x20c..0x210)?.try_into().ok()?;
+    let v = u32::from_be_bytes(b);
+    (v != 0 && v != u32::MAX).then_some(FourCC(b))
+}
+
+pub fn special_against_friendlies(w: &EngineWorld, i: usize) -> Result<bool, Unmodelled> {
+    if w.formation_globals.gameplay_version <= mandrake_common::game_options::GAMEPLAY_1_5 {
+        let d = &w.monster_definitions[w.monsters[i].definition].ai;
+        return Ok(d
+            .attacks
+            .iter()
+            .any(|a| a.flags & 0x80 != 0 && a.flags_3c & 1 != 0));
+    }
+    Ok(special_attack(w, i)?.is_some_and(|(_, a)| a.flags & 0x80 != 0 && a.flags_3c & 1 != 0))
 }
 
 #[cfg(test)]

@@ -2,14 +2,19 @@
 //! lines, the score table and the prompts. The wgpu client uploads the bitmaps; the Apollo V4 port
 //! copies them into its frame.
 
+pub mod attack_click;
 pub mod camera_control;
 pub mod command_bar;
 pub mod console;
 pub mod game_speed;
 pub mod hud;
 pub mod key_bindings;
+pub mod local_input;
 pub mod minimap;
 pub mod observer_input;
+pub mod pick_sim;
 pub mod scores;
 pub mod selection;
+pub mod selection_input;
+pub mod selection_rules;
 pub mod unit_info;
