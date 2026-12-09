@@ -1193,4 +1193,58 @@ mod tests {
             Some(b"aaaa\xc9".to_vec())
         );
     }
+    #[test]
+    fn drawing_in_clipped_strips_matches_one_pass() {
+        // Soft glyphs wider than their advance, so neighbours and the shadow overlap.
+        let loc = locale();
+        let mut f = font(
+            6,
+            2,
+            &[(b'a', 3, 5, 6, 1, 5, 0x30), (b'b', 4, 6, 7, 0, 6, 0x90)],
+        );
+        // Vary the coverage inside the glyphs.
+        for (i, v) in f[0x40..].iter_mut().enumerate() {
+            if *v == 0x30 || *v == 0x90 {
+                *v = ((i * 37) % 255) as u8;
+            }
+        }
+        let fam = FontFamily::from_font(FourCC(*b"test"), FontTag::from_bytes(&f).unwrap());
+        let (w, h) = (40, 12);
+        let rect = Rect::new(0, 0, h, w);
+        let flags = text_flags::MIDDLE | text_flags::SHADOW;
+        let pair = || BitmapPair {
+            black: Bitmap32::new(w, h, 0xff00_0000),
+            white: Bitmap32::new(w, h, 0xffff_ffff),
+        };
+        let draw = |p: &mut BitmapPair, clip: TextClip| {
+            draw_string_pair(
+                p,
+                rect,
+                clip,
+                &fam,
+                -1,
+                b"abba|1ab|pba",
+                [0xc000, 0x8000, 0x4000],
+                flags | text_flags::COLOR_CODES,
+                0,
+                &loc,
+            );
+        };
+        let mut whole = pair();
+        draw(&mut whole, TextClip::None);
+        assert!(whole.black.pixels.iter().any(|&p| p != 0xff00_0000));
+        for strip in [1, 3, 7, 16] {
+            let mut parts = pair();
+            let mut x = 0;
+            while x < w {
+                draw(
+                    &mut parts,
+                    TextClip::Rect(Rect::new(0, x, h, (x + strip).min(w))),
+                );
+                x += strip;
+            }
+            assert_eq!(parts.black.pixels, whole.black.pixels, "strip {strip}");
+            assert_eq!(parts.white.pixels, whole.white.pixels, "strip {strip}");
+        }
+    }
 }

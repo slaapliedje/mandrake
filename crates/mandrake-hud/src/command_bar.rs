@@ -655,26 +655,53 @@ pub fn coverage_rgba(black: &Bitmap32, white: &Bitmap32) -> Vec<u8> {
         .zip(&black.pixels)
         .zip(&white.pixels)
     {
-        if b & 0xff_ffff == 0 && wh & 0xff_ffff == 0xff_ffff {
-            // Untouched background: transparent, as zeroed.
-            continue;
-        }
-        let (br, bg, bb) = ((b >> 16) & 0xff, (b >> 8) & 0xff, b & 0xff);
-        if b & 0xff_ffff == wh & 0xff_ffff {
-            // Drawn alike on both: opaque, and (x * 255 + 127) / 255 is x.
-            *o = [br as u8, bg as u8, bb as u8, 0xff];
-            continue;
-        }
-        let d = |s: u32, bc: u32| ((wh >> s) & 0xff) as i32 - bc as i32;
-        let m = d(16, br).max(d(8, bg)).max(d(0, bb));
-        let a = (255 - m).clamp(0, 255);
-        if a == 0 {
-            continue;
-        }
-        let c = |x: u32| ((x as i32 * 255 + a / 2) / a).min(255) as u8;
-        *o = [c(br), c(bg), c(bb), a as u8];
+        coverage_pixel(o, b, wh);
     }
     out
+}
+
+/// `coverage_rgba` for columns `x0..x1` only, into `out` (zeroed, of the whole image's size).
+pub fn coverage_rgba_columns(black: &Bitmap32, white: &Bitmap32, out: &mut [u8], x0: i32, x1: i32) {
+    let w = black.width;
+    let (x0, x1) = (x0.max(0), x1.min(w));
+    if x0 >= x1 {
+        return;
+    }
+    for y in 0..black.height {
+        let from = (y * w + x0) as usize;
+        let to = (y * w + x1) as usize;
+        for ((o, &b), &wh) in out[from * 4..to * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&black.pixels[from..to])
+            .zip(&white.pixels[from..to])
+        {
+            coverage_pixel(o, b, wh);
+        }
+    }
+}
+
+#[inline]
+fn coverage_pixel(o: &mut [u8; 4], b: u32, wh: u32) {
+    if b & 0xff_ffff == 0 && wh & 0xff_ffff == 0xff_ffff {
+        // Untouched background: transparent, as zeroed.
+        return;
+    }
+    let (br, bg, bb) = ((b >> 16) & 0xff, (b >> 8) & 0xff, b & 0xff);
+    if b & 0xff_ffff == wh & 0xff_ffff {
+        // Drawn alike on both: opaque, and (x * 255 + 127) / 255 is x.
+        *o = [br as u8, bg as u8, bb as u8, 0xff];
+        return;
+    }
+    let d = |s: u32, bc: u32| ((wh >> s) & 0xff) as i32 - bc as i32;
+    let m = d(16, br).max(d(8, bg)).max(d(0, bb));
+    let a = (255 - m).clamp(0, 255);
+    if a == 0 {
+        return;
+    }
+    let c = |x: u32| ((x as i32 * 255 + a / 2) / a).min(255) as u8;
+    *o = [c(br), c(bg), c(bb), a as u8];
 }
 
 #[cfg(test)]
@@ -728,5 +755,32 @@ mod coverage_tests {
             }
         }
         assert_eq!(coverage_rgba(&black, &white), reference(&black, &white));
+    }
+
+    #[test]
+    fn coverage_columns_match_the_whole_image() {
+        let (w, h) = (13, 5);
+        let mut black = Bitmap32::new(w, h, 0xff00_0000);
+        let mut white = Bitmap32::new(w, h, 0xffff_ffff);
+        for i in 0..(w * h) as usize {
+            let v = (i as u32).wrapping_mul(2_654_435_761);
+            match i % 4 {
+                0 => {}
+                1 => {
+                    black.pixels[i] = 0xff00_0000 | (v & 0xff_ffff);
+                    white.pixels[i] = black.pixels[i];
+                }
+                _ => {
+                    black.pixels[i] = 0xff00_0000 | (v & 0x7f_7f7f);
+                    white.pixels[i] = black.pixels[i] | 0x80_8080 | (v >> 8 & 0x10_1010);
+                }
+            }
+        }
+        let whole = coverage_rgba(&black, &white);
+        let mut cols = vec![0u8; whole.len()];
+        for x in (0..w).step_by(4) {
+            coverage_rgba_columns(&black, &white, &mut cols, x, x + 4);
+        }
+        assert_eq!(cols, whole);
     }
 }

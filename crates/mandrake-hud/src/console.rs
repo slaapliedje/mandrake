@@ -478,30 +478,92 @@ pub fn chat_rects(band: Rect) -> (Rect, Rect) {
 }
 
 pub fn text_rgba(tags: &PromptTags, text: &[u8], rect: Rect, flags: u32) -> (u32, u32, Vec<u8>) {
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    let (bw, bh) = (w.max(1), h.max(1));
+    let mut build = TextBuild::new(text, rect, flags);
+    while !build.step(tags, i32::MAX) {}
+    build.finish()
+}
+
+/// `text_rgba` made a strip of columns at a time, for a caller that spreads a long line over
+/// several frames (a 64-character line takes over 20 ms on the Apollo V4). Each strip clips the
+/// whole text to its columns, so every pixel gets the same draws in the same order as in one pass.
+pub struct TextBuild {
+    text: Vec<u8>,
+    flags: u32,
+    w: i32,
+    h: i32,
+    done_to: i32,
     // Over black and over white in one pass: the same pixels as `coverage_image`'s two draws.
-    let mut pair = font::BitmapPair {
-        black: font::Bitmap32::new(bw, bh, 0xff00_0000),
-        white: font::Bitmap32::new(bw, bh, 0xffff_ffff),
-    };
-    font::draw_string_pair(
-        &mut pair,
-        Rect::new(0, 0, h, w),
-        TextClip::None,
-        &tags.family,
-        font::STYLE_PLAIN,
-        text,
-        tags.color,
-        flags,
-        0,
-        &tags.locale,
-    );
-    (
-        bw as u32,
-        bh as u32,
-        command_bar::coverage_rgba(&pair.black, &pair.white),
-    )
+    pair: font::BitmapPair,
+    out: Vec<u8>,
+}
+
+impl TextBuild {
+    pub fn new(text: &[u8], rect: Rect, flags: u32) -> Self {
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (bw, bh) = (w.max(1), h.max(1));
+        Self {
+            text: text.to_vec(),
+            flags,
+            w,
+            h,
+            done_to: 0,
+            pair: font::BitmapPair {
+                black: font::Bitmap32::new(bw, bh, 0xff00_0000),
+                white: font::Bitmap32::new(bw, bh, 0xffff_ffff),
+            },
+            out: vec![0; (bw * bh * 4) as usize],
+        }
+    }
+
+    /// Whether the whole image is made.
+    pub fn done(&self) -> bool {
+        self.done_to >= self.pair.black.width
+    }
+
+    /// Draws and converts up to `columns` more columns; true once the whole image is made.
+    pub fn step(&mut self, tags: &PromptTags, columns: i32) -> bool {
+        let width = self.pair.black.width;
+        if self.done_to >= width {
+            return true;
+        }
+        let x0 = self.done_to;
+        let x1 = x0.saturating_add(columns.max(1)).min(width);
+        let clip = if x0 == 0 && x1 == width {
+            TextClip::None
+        } else {
+            TextClip::Rect(Rect::new(0, x0, self.pair.black.height, x1))
+        };
+        font::draw_string_pair(
+            &mut self.pair,
+            Rect::new(0, 0, self.h, self.w),
+            clip,
+            &tags.family,
+            font::STYLE_PLAIN,
+            &self.text,
+            tags.color,
+            self.flags,
+            0,
+            &tags.locale,
+        );
+        command_bar::coverage_rgba_columns(
+            &self.pair.black,
+            &self.pair.white,
+            &mut self.out,
+            x0,
+            x1,
+        );
+        self.done_to = x1;
+        x1 >= width
+    }
+
+    /// The finished image: width, height, RGBA.
+    pub fn finish(self) -> (u32, u32, Vec<u8>) {
+        (
+            self.pair.black.width as u32,
+            self.pair.black.height as u32,
+            self.out,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

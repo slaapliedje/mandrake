@@ -336,11 +336,76 @@ pub struct Overlays {
     scores: Vec<(scores::ScoreLine, ScoreItem)>,
     lines_key: Option<LinesKey>,
     lines: Vec<(Option<ConsoleRow>, LineItem)>,
+    builds: Builds,
 }
 
-/// How long one frame may spend making new text items. A line's text takes 4-5 ms on the V4 and
-/// the score table brings a dozen at once: past the budget the rest wait for the next frames, so
-/// the table fills in over a few frames instead of stopping one for 50 ms.
+/// Columns of a text image made per step: about 1-2 ms of a long line on the V4.
+const STRIP: i32 = 32;
+
+#[derive(Clone, PartialEq, Eq)]
+struct TextKey {
+    text: Vec<u8>,
+    rect: Rect,
+    flags: u32,
+}
+
+/// Console texts being made, kept from frame to frame until they are finished and used: a long
+/// line takes over 20 ms on the V4, so it is made a strip at a time within the frame's budget and
+/// shown once it is whole.
+#[derive(Default)]
+struct Builds {
+    live: Vec<(TextKey, console::TextBuild, bool)>,
+}
+
+impl Builds {
+    /// Makes more of the text for `key` while the budget lasts; true once it is finished.
+    /// `left` crops a left-aligned line's image to the text's width.
+    fn ready(&mut self, tags: &PromptTags, key: &TextKey, left: bool, budget: &mut Budget) -> bool {
+        let at = match self.live.iter().position(|(k, _, _)| k == key) {
+            Some(at) => at,
+            None => {
+                let rect = if left {
+                    left_text_rect(tags, &key.text, key.rect)
+                } else {
+                    key.rect
+                };
+                let build = console::TextBuild::new(&key.text, rect, key.flags);
+                self.live.push((key.clone(), build, false));
+                self.live.len() - 1
+            }
+        };
+        let (_, build, wanted) = &mut self.live[at];
+        *wanted = true;
+        loop {
+            if build.done() {
+                return true;
+            }
+            if !budget.allow() {
+                return false;
+            }
+            if build.step(tags, STRIP) {
+                return true;
+            }
+        }
+    }
+
+    /// The finished image for `key` (after `ready` said so).
+    fn take(&mut self, key: &TextKey) -> (u32, u32, Vec<u8>) {
+        let at = self.live.iter().position(|(k, _, _)| k == key).unwrap();
+        self.live.swap_remove(at).1.finish()
+    }
+
+    /// Drops texts no line asked for since the last call (the line went or changed).
+    fn sweep(&mut self) {
+        self.live
+            .retain_mut(|(_, _, wanted)| std::mem::take(wanted));
+    }
+}
+
+/// How long one frame may spend making new text. A score line takes 4-5 ms on the V4 and the
+/// table brings a dozen at once, and a long console line over 20 ms: past the budget the rest
+/// waits for the next frames (score lines whole, console lines a strip at a time), so text fills
+/// in over a few frames instead of stopping one for 50 ms.
 const BUILD_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
 struct Budget {
@@ -361,10 +426,10 @@ impl Budget {
     }
 }
 
-/// `console::line_rgba` for left-aligned text, drawn only as wide as the text and a line
-/// height of slack for overhangs and the shadow: the text image used to cover the whole band, and
-/// making and converting its empty part took 4-5 ms of a short line's 7 ms on the V4.
-fn left_text_rgba(tags: &PromptTags, text: &[u8], rect: Rect) -> (u32, u32, Vec<u8>) {
+/// The part of `rect` a left-aligned line needs: the text's width and a line height of slack
+/// for overhangs and the shadow. The text image used to cover the whole band, and making and
+/// converting its empty part took 4-5 ms of a short line's 7 ms on the V4.
+fn left_text_rect(tags: &PromptTags, text: &[u8], rect: Rect) -> Rect {
     let font = &tags.family.base;
     let need = font.margin()
         + font::string_width(&tags.family, font::STYLE_PLAIN, text, &tags.locale)
@@ -373,7 +438,15 @@ fn left_text_rgba(tags: &PromptTags, text: &[u8], rect: Rect) -> (u32, u32, Vec<
     if need < rect.right - rect.left {
         r.right = rect.left + need;
     }
-    console::text_rgba(tags, text, r, console::LINE_TEXT_FLAGS)
+    r
+}
+
+fn line_key(text: &[u8], rect: Rect) -> TextKey {
+    TextKey {
+        text: text.to_vec(),
+        rect,
+        flags: console::LINE_TEXT_FLAGS,
+    }
 }
 
 /// The item made from `key` before, if any, taken out of `old`.
@@ -391,6 +464,7 @@ impl Overlays {
             self.lines.clear();
             self.scores_key = None;
             self.lines_key = None;
+            self.builds = Builds::default();
             return;
         };
         let mut budget = Budget {
@@ -483,11 +557,12 @@ impl Overlays {
                 self.lines.push((key, item));
                 continue;
             }
-            if !budget.allow() {
-                continue;
-            }
             let Some((name, colour, _)) = row.chat.clone() else {
-                let text = left_text_rgba(tags, &row.row.text, band);
+                let tk = line_key(&row.row.text, band);
+                if !self.builds.ready(tags, &tk, true, &mut budget) {
+                    continue;
+                }
+                let text = self.builds.take(&tk);
                 let item = LineItem {
                     band,
                     layer: Layer::new(
@@ -502,8 +577,19 @@ impl Overlays {
                 continue;
             };
             let (tag, rest) = console::chat_rects(band);
-            let text = left_text_rgba(tags, &row.row.text, rest);
-            let name = console::text_rgba(tags, &name, tag, console::CHAT_NAME_FLAGS);
+            let tk = line_key(&row.row.text, rest);
+            let nk = TextKey {
+                text: name,
+                rect: tag,
+                flags: console::CHAT_NAME_FLAGS,
+            };
+            // Both parts are made before the line is shown.
+            let text_ready = self.builds.ready(tags, &tk, true, &mut budget);
+            if !(text_ready && self.builds.ready(tags, &nk, false, &mut budget)) {
+                continue;
+            }
+            let text = self.builds.take(&tk);
+            let name = self.builds.take(&nk);
             let band_a = alpha5(if row.row.team {
                 console::TEAM_LINE_BAND_TRANSPARENCY
             } else {
@@ -523,8 +609,12 @@ impl Overlays {
         }
         if let Some(text) = &hud.stop_line {
             let band = console::line_band(frame, k, shown);
-            if band.right > band.left && band.bottom > band.top && budget.allow() {
-                let text = left_text_rgba(tags, text, band);
+            let tk = line_key(text, band);
+            if band.right > band.left
+                && band.bottom > band.top
+                && self.builds.ready(tags, &tk, true, &mut budget)
+            {
+                let text = self.builds.take(&tk);
                 let item = LineItem {
                     band,
                     layer: Layer::new(
@@ -538,6 +628,7 @@ impl Overlays {
                 self.lines.push((None, item));
             }
         }
+        self.builds.sweep();
         // Lines left for later frames: no key, so the next frame comes back for them.
         if !budget.short {
             self.lines_key = Some(key);
