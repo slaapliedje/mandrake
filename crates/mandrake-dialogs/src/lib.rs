@@ -53,6 +53,11 @@ impl EngineDialogs {
         Self::with_resources(Resources::new(tags))
     }
 
+    /// Drops the decoded interface pictures (`Resources::forget_art`).
+    pub fn forget_art(&mut self) {
+        self.res.forget_art();
+    }
+
     pub fn with_resources(res: Resources) -> Self {
         let canvas_size = res
             .dialog(screens::main_menu::IMM6)

@@ -165,7 +165,7 @@ fn show_canvas(canvas: &mandrake_tag::font::Bitmap32, frame: &mut Frame16) {
 /// What lives across levels: the dialogs, the session (the campaign's place) and the tags the film
 /// and save lists read.
 pub struct Menus {
-    front: EngineDialogs,
+    pub front: EngineDialogs,
     session: Session,
     tags: CampaignTags,
     seed: u32,

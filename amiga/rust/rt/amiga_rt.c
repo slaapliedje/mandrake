@@ -109,6 +109,8 @@ void __amiga_rt_free(void *p)
 
 void __amiga_rt_free_aligned(void *p) { __amiga_rt_free(p); }
 
+void __amiga_rt_heap_stats(unsigned long *live, unsigned long *pools) { *live = *pools = 0; }
+
 void *__amiga_rt_realloc(void *p, unsigned long new_size)
 {
     /* AllocVec keeps the block size (including its own 4 bytes) just below the block. */
@@ -131,6 +133,8 @@ void *__amiga_rt_realloc(void *p, unsigned long new_size)
 #define POOL_CLASSES 32
 #define POOL_CHUNK 16384
 static void *pool_free[POOL_CLASSES + 1];
+/* For diagnostics (m2view's --log): bytes the program holds, and bytes taken for pool chunks. */
+static unsigned long rt_live_bytes, rt_pool_bytes;
 
 static void *blk_alloc(unsigned long size)
 {
@@ -145,6 +149,7 @@ static void *blk_alloc(unsigned long size)
             unsigned char *chunk = malloc(n * slot);
             if (!chunk)
                 return 0;
+            rt_pool_bytes += n * slot;
             for (i = n; i-- > 0;) {
                 *(void **)(chunk + i * slot) = pool_free[c];
                 pool_free[c] = chunk + i * slot;
@@ -152,11 +157,14 @@ static void *blk_alloc(unsigned long size)
             raw = pool_free[c];
         }
         pool_free[c] = *(void **)raw;
+        rt_live_bytes += c * 8;
     } else {
         raw = malloc(size + 8);
         if (!raw)
             return 0;
         c = 0;
+        ((unsigned long *)raw)[1] = size;
+        rt_live_bytes += size;
     }
     *(unsigned long *)raw = c;
     return raw + 8;
@@ -169,9 +177,17 @@ static void blk_free(void *p)
     if (c) {
         *(void **)raw = pool_free[c];
         pool_free[c] = raw;
+        rt_live_bytes -= c * 8;
     } else {
+        rt_live_bytes -= ((unsigned long *)raw)[1];
         free(raw);
     }
+}
+
+void __amiga_rt_heap_stats(unsigned long *live, unsigned long *pools)
+{
+    *live = rt_live_bytes;
+    *pools = rt_pool_bytes;
 }
 
 /* Larger alignments (rare in Rust) over-allocate and keep the block's own pointer just below
@@ -226,7 +242,11 @@ void *__amiga_rt_realloc(void *p, unsigned long new_size)
         return q;
     }
     raw = realloc(raw, new_size + 8);
-    return raw ? raw + 8 : 0;
+    if (!raw)
+        return 0;
+    rt_live_bytes += new_size - ((unsigned long *)raw)[1];
+    ((unsigned long *)raw)[1] = new_size;
+    return raw + 8;
 }
 
 #endif

@@ -132,6 +132,15 @@ impl Resources {
             .clone()
     }
 
+    /// Drops the decoded pictures (each read again when next drawn). The caches only grow, by
+    /// every level's briefing and debriefing art; a memory-tight host (the Apollo V4) empties
+    /// them when a level starts.
+    pub fn forget_art(&mut self) {
+        self.art.clear();
+        self.beside_art.clear();
+        self.plugin_art.clear();
+    }
+
     pub fn art_beside(&mut self, id: FourCC, near: (FourCC, FourCC)) -> Option<Arc<InterfaceArt>> {
         let Some(beside) = &self.beside else {
             return self.art(id);
@@ -406,6 +415,26 @@ mod tests {
             assert_eq!(res.string_line(FourCC(*b"inmn"), 1), b"second");
         }
         assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn forgotten_art_is_read_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let mut res = Resources::from_source(move |group, _| {
+            if group == FourCC(*b".256") {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        });
+        let id = FourCC(*b"brf1");
+        res.art(id);
+        res.art(id);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        res.forget_art();
+        res.art(id);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     #[test]

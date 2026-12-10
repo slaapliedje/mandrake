@@ -475,16 +475,22 @@ pub(crate) fn trace(step: &str) {
                 }
                 unsafe extern "C" {
                     fn __amiga_rt_stack_untouched() -> u32;
+                    fn __amiga_rt_heap_stats(live: *mut u32, pools: *mut u32);
                 }
+                let (mut live, mut pools) = (0u32, 0u32);
+                // SAFETY: the runtime writes two counters it keeps.
+                unsafe { __amiga_rt_heap_stats(&mut live, &mut pools) };
                 // SAFETY: AvailMem through the runtime; no arguments to get wrong.
                 let (free, largest) = unsafe { (__amiga_rt_avail(0), __amiga_rt_avail(1)) };
                 // SAFETY: reads the task's own stack below the stack pointer.
                 let spare = unsafe { __amiga_rt_stack_untouched() };
                 let _ = writeln!(
                     f,
-                    "{step} (free {} KB, largest {} KB, stack untouched {} KB)",
+                    "{step} (free {} KB, largest {} KB, heap live {} KB, pools {} KB, stack untouched {} KB)",
                     free >> 10,
                     largest >> 10,
+                    live >> 10,
+                    pools >> 10,
                     spare >> 10
                 );
             }
@@ -1501,6 +1507,9 @@ fn main() -> ExitCode {
                     if reset_rankings {
                         rankings.clear();
                     }
+                    // The dialogs keep every picture they decode; without this each level's
+                    // briefing and debriefing art stayed for good (5-12 MB a level).
+                    menus.front.forget_art();
                     level.play = Some(mesh.to_string());
                     level.difficulty = difficulty;
                     level.carried = m2replay::Carried {
@@ -1508,7 +1517,9 @@ fn main() -> ExitCode {
                         veterans,
                         rankings: rankings.clone(),
                     };
-                    match run(level)? {
+                    let end = run(level)?;
+                    trace("level freed");
+                    match end {
                         Some(end) => {
                             rankings = end.rankings;
                             menus.level_over(end.report, end.veterans);

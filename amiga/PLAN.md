@@ -923,3 +923,13 @@ play starts), so it is no help past loading.
 (337, 321, 312, 306, 295, 286, 275 MB) and the largest free block from 321 to 93 MB. All of it
 comes back at exit, so something is kept between levels inside the process. A long campaign
 could run out; this is next.
+
+**Memory across levels, fixed (2026-12-09).** The allocator now counts its live bytes, and `--log`
+prints them with a "level freed" step after each level. Each level gave back everything it took;
+the growth was in the menus: `mandrake-dialogs`' `Resources` keeps every decoded `.256` picture,
+so each level's briefing and debriefing art (5-12 MB) stayed for good. `Resources::forget_art`
+(`EngineDialogs::forget_art`) empties those caches, and m2view calls it when a level starts; the
+menus decode their art again when next shown. Over seven levels on the V4, free memory at each
+start now stays at 330-345 MB (it fell from 337 to 275 MB before) and the live heap at 3.5-14 MB.
+Still open: the largest free block shrinks (327, 182, 144, 93 MB over seven levels), which is
+fragmentation rather than loss, and far above any single allocation a level makes.
