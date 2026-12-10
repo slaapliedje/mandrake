@@ -15,6 +15,8 @@
 //!              (New Game is 213,235; Saved Films 213,345; Replay Intro 213,400)
 //!   --win-after S  testing: the level is won after S seconds (as the map's own victory action),
 //!              so a campaign's debriefing and next level can be reached unattended
+//!   --cutscene NAME --menu-headless  decode it without a screen and print a checksum of every
+//!              frame's pixels and palette (to compare the 68k decoder with the PC's)
 //!   --cutscene NAME  play one cutscene (DATA_DIR/cutscenes/NAME.smk, from the Windows CD) and
 //!              stop; any key or click skips it
 //!   --menu     the game's own menus (main menu, New Game, briefing); the level chosen is then
@@ -458,7 +460,7 @@ impl SpriteSource {
 /// appends a line and closes the file, as AROS keeps a file's writes until it is closed.
 static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-fn trace(step: &str) {
+pub(crate) fn trace(step: &str) {
     if let Some(path) = TRACE.get() {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -466,6 +468,27 @@ fn trace(step: &str) {
             .append(true)
             .open(path)
         {
+            #[cfg(target_arch = "m68k")]
+            {
+                unsafe extern "C" {
+                    fn __amiga_rt_avail(largest: i32) -> u32;
+                }
+                unsafe extern "C" {
+                    fn __amiga_rt_stack_untouched() -> u32;
+                }
+                // SAFETY: AvailMem through the runtime; no arguments to get wrong.
+                let (free, largest) = unsafe { (__amiga_rt_avail(0), __amiga_rt_avail(1)) };
+                // SAFETY: reads the task's own stack below the stack pointer.
+                let spare = unsafe { __amiga_rt_stack_untouched() };
+                let _ = writeln!(
+                    f,
+                    "{step} (free {} KB, largest {} KB, stack untouched {} KB)",
+                    free >> 10,
+                    largest >> 10,
+                    spare >> 10
+                );
+            }
+            #[cfg(not(target_arch = "m68k"))]
             let _ = writeln!(f, "{step}");
         }
     }
@@ -1424,8 +1447,21 @@ fn play_cutscene(data: &Path, name: &str, sound: bool) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_arch = "m68k")]
+    {
+        unsafe extern "C" {
+            fn __amiga_rt_stack_fill(size: *mut u32);
+        }
+        let mut size = 0u32;
+        // SAFETY: fills the task's own unused stack below the current frame, for `--log`'s
+        // "stack untouched" (about 3 ms for the 2 MB stack).
+        unsafe { __amiga_rt_stack_fill(&mut size) };
+    }
     match parse_args().and_then(|o| {
         if let Some(name) = &o.cutscene {
+            if o.menu_headless {
+                return cutscene::hash(Path::new(&o.data), name);
+            }
             return play_cutscene(Path::new(&o.data), name, o.sound);
         }
         if !o.menu {

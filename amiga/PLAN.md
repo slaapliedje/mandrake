@@ -901,3 +901,25 @@ and the veterans, so the debriefing, the progress save, the next briefing and th
 follow. The client's `carnage_report` moved to `mandrake-hud` for this; the client keeps its
 stdout printing. `--win-after S` (testing) wins a level after S seconds as a map's victory action
 does: on the PC, l1 was won, debriefed and followed by cr01 with 61 veterans.
+
+**The stack (2026-12-09).** The first campaign runs on the V4 crashed or hung it while the first
+mission loaded, after cutscene 01. The cutscene was a red herring: every m2view run had only the
+shell's 128 KB stack. libnix, unlike newlib, ignores `__stack` unless its swapstack module is
+linked, and the default archive has none. The sim's map load used all 128 KB and wrote below the
+stack; what that hit depended on the heap's layout, so the crash came and went with what ran
+before. `--log` now records free memory and how much of the stack was never touched (the runtime
+fills it with a pattern at start): 0 KB once the game was loaded, before the fix.
+The link step now renames Rust's `main` to `__amiga_rust_main`, and amiga_rt.c's `main` runs it on
+a 2 MB stack of its own (`StackSwap`); `exit` and `abort` swap back and free it first. Every
+program built with this toolchain gets this. Deepest use since: 137 KB. With it, the headless
+campaign played l1, cr01, le3e, cutscene 04, thkm and ink3 on the V4 without a fault.
+
+Two checks along the way, kept: `--cutscene NAME --menu-headless` prints a checksum of every
+decoded frame (pixels, palette, sound). Films 01 and 04 decode identically on the 68k and the PC.
+The emulator (volamos) cannot run a level's game loop at all (an unhandled Line-A call once
+play starts), so it is no help past loading.
+
+**Open: memory across levels.** Free memory at each level's start fell by 8-15 MB a level
+(337, 321, 312, 306, 295, 286, 275 MB) and the largest free block from 321 to 93 MB. All of it
+comes back at exit, so something is kept between levels inside the process. A long campaign
+could run out; this is next.

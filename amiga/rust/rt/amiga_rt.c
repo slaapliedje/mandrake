@@ -24,9 +24,56 @@
 #include <proto/dos.h>
 #include <proto/exec.h>
 
-/* newlib reads this before main and gives the process a stack this large. Rust's deep generic
- * code needs far more than the AmigaOS default of 4 KB. */
-unsigned long __stack = 2 * 1024 * 1024;
+/* ---- stack ----
+ * A CLI process gets the shell's stack size (128 KB over rsh on the V4), and libnix, unlike
+ * newlib, ignores `__stack` unless its swapstack module is linked. Rust code needs far more:
+ * m2view's sim map load alone used all 128 KB and overflowed into whatever lay below, which
+ * crashed or hung the V4 a while later. So the link step renames Rust's main to
+ * __amiga_rust_main, and this main runs it on a stack of its own. Everything used across a swap
+ * is static: locals addressed from the stack pointer are gone once it moves. */
+#include <exec/tasks.h>
+#define RT_STACK (2UL * 1024 * 1024)
+int __amiga_rust_main(int argc, char **argv);
+static struct StackSwapStruct rt_stack;
+static void *rt_stack_mem;
+static int rt_argc, rt_ret;
+static char **rt_argv;
+static volatile int rt_on_own_stack;
+
+static void __attribute__((noinline)) rt_run_main(void)
+{
+    rt_ret = __amiga_rust_main(rt_argc, rt_argv);
+}
+
+/* Back onto the process's own stack (before exit, or when main returns) and free ours. A macro:
+ * StackSwap returns with the stack pointer main had when it swapped, so the code after it must
+ * not return through a frame of its own (exit never returns; main returns from its own). */
+#define rt_stack_leave()                                                                       \
+    do {                                                                                       \
+        if (rt_on_own_stack) {                                                                 \
+            rt_on_own_stack = 0;                                                               \
+            StackSwap(&rt_stack);                                                              \
+            FreeVec(rt_stack_mem);                                                             \
+            rt_stack_mem = 0;                                                                  \
+        }                                                                                      \
+    } while (0)
+
+int main(int argc, char **argv)
+{
+    rt_argc = argc;
+    rt_argv = argv;
+    rt_stack_mem = AllocVec(RT_STACK, MEMF_ANY);
+    if (!rt_stack_mem)
+        return __amiga_rust_main(argc, argv);
+    rt_stack.stk_Lower = rt_stack_mem;
+    rt_stack.stk_Upper = (ULONG)rt_stack_mem + RT_STACK;
+    rt_stack.stk_Pointer = (APTR)rt_stack.stk_Upper;
+    StackSwap(&rt_stack);
+    rt_on_own_stack = 1;
+    rt_run_main();
+    rt_stack_leave();
+    return rt_ret;
+}
 
 int __amiga_rt_errno(void) { return errno; }
 
@@ -467,15 +514,20 @@ void __amiga_rt_sleep_ms(unsigned long ms)
 
 /* ---- process ---- */
 
+static int rt_exit_code;
+
 void __amiga_rt_exit(int code)
 {
+    rt_exit_code = code;
     fflush(0);
-    exit(code);
+    rt_stack_leave();
+    exit(rt_exit_code);
 }
 
 void __amiga_rt_abort(void)
 {
     fflush(0);
+    rt_stack_leave();
     _exit(20); /* RETURN_FAIL */
 }
 
@@ -644,3 +696,33 @@ void *memcpy(void *dst, const void *src, size_t n)
     return dst;
 }
 #endif
+
+/* Free memory for diagnostics (m2view's --log): all of it, or the largest block. */
+unsigned long __amiga_rt_avail(int largest)
+{
+    return AvailMem(MEMF_ANY | (largest ? MEMF_LARGEST : 0));
+}
+
+/* Stack watermark for diagnostics: fill the unused stack with a pattern, later count how much of
+ * it is still untouched (0: the stack overflowed or came within a word of it). */
+#define STACK_MARK 0x5ca1ab1eUL
+void __amiga_rt_stack_fill(unsigned long *size)
+{
+    struct Task *t = FindTask(0);
+    volatile unsigned long here;
+    unsigned long *p = (unsigned long *)(((unsigned long)t->tc_SPLower + 3) & ~3UL);
+    unsigned long *end = (unsigned long *)((unsigned long)&here - 1024);
+    *size = (unsigned long)t->tc_SPUpper - (unsigned long)t->tc_SPLower;
+    while (p < end)
+        *p++ = STACK_MARK;
+}
+
+unsigned long __amiga_rt_stack_untouched(void)
+{
+    struct Task *t = FindTask(0);
+    unsigned long *p = (unsigned long *)(((unsigned long)t->tc_SPLower + 3) & ~3UL);
+    unsigned long *q = p;
+    while (*q == STACK_MARK)
+        q++;
+    return (unsigned long)q - (unsigned long)p;
+}

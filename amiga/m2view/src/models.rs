@@ -43,6 +43,7 @@ pub fn load(
         .map(|n| data.join("tags").join(n))
         .filter_map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
         .collect();
+    crate::trace("models: archives open");
     let source = ModelTagSource {
         small,
         extra: &extra,
@@ -120,7 +121,9 @@ pub fn load(
         .iter()
         .map(|(w, h, p)| (*w, *h, p.as_slice()))
         .collect();
+    crate::trace("models: scene");
     let scene = ModelScene::new(&refs, &inputs, &instances, width, height, cache);
+    crate::trace("models: scene built");
     let triangles: usize = built.iter().map(|b| b.indices.len() / 3).sum();
     let line = format!(
         "{} placed, {} meshes ({triangles} triangles), {} bitmaps in {} pages{}{}",

@@ -174,3 +174,30 @@ fn convert_row(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
         *d = lut[usize::from(s)];
     }
 }
+
+/// Decodes a cutscene without showing it and prints an FNV-1a checksum of each frame's pixels,
+/// palette and sound, then of the whole film.
+pub fn hash(data: &Path, name: &str) -> Result<(), String> {
+    let file = path(data, name).ok_or_else(|| format!("no film {name}"))?;
+    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let smk = mandrake_smacker::Smacker::open(&bytes).map_err(|e| format!("{name}: {e:?}"))?;
+    let mut dec = smk.decoder();
+    let fnv = |h: u32, b: &[u8]| {
+        b.iter()
+            .fold(h, |h, &x| (h ^ u32::from(x)).wrapping_mul(16_777_619))
+    };
+    let mut all = 2_166_136_261u32;
+    while let Some(frame) = dec.next_frame().map_err(|e| format!("{name}: {e:?}"))? {
+        let mut h = fnv(2_166_136_261, dec.pixels());
+        h = fnv(h, dec.palette().as_flattened());
+        for c in &frame.audio {
+            for s in c.samples.to_i16() {
+                h = fnv(h, &s.to_be_bytes());
+            }
+        }
+        println!("frame {} {h:08x}", frame.index);
+        all = fnv(all, &h.to_be_bytes());
+    }
+    println!("film {name} {all:08x}");
+    Ok(())
+}

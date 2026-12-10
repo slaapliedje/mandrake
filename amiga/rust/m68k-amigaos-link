@@ -62,7 +62,8 @@ done
     -o "$tmp/rust.o" $objs --start-group $arcs --end-group
 # The C runtime's __muldi3 (68080 MULU.L) replaces compiler_builtins' generic one.
 # compiler_builtins' software rounding loses to amiga_rt.c's fintrz versions (amiga_math.h).
-"$G/m68k-amigaos-objcopy" --weaken-symbol=___muldi3 \
+# amiga_rt.c's main runs Rust's main on a stack of its own (see "stack" there).
+"$G/m68k-amigaos-objcopy" --redefine-sym _main=___amiga_rust_main --weaken-symbol=___muldi3 \
     --weaken-symbol=_floor --weaken-symbol=_ceil --weaken-symbol=_round --weaken-symbol=_trunc \
     --weaken-symbol=_floorf --weaken-symbol=_ceilf --weaken-symbol=_roundf --weaken-symbol=_truncf \
     "$tmp/rust.o"
