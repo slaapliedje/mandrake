@@ -933,3 +933,27 @@ menus decode their art again when next shown. Over seven levels on the V4, free 
 start now stays at 330-345 MB (it fell from 337 to 275 MB before) and the live heap at 3.5-14 MB.
 Still open: the largest free block shrinks (327, 182, 144, 93 MB over seven levels), which is
 fragmentation rather than loss, and far above any single allocation a level makes.
+
+## The pause menu and dialogs over the game (2026-12-10)
+
+A level started from the menus now keeps the menus' session (`run(o, Some(&mut menus))`), as the
+client's `ClientApp::render_frame` does with its front end. Esc sends `Action::OpenPause`; while a
+dialog is open (`Screen::Playing { overlay: Some(_) }`) the keys and the pointer go to it
+(`Menus::overlay_frame`), and its layers (`InterfacePicture::Layers`) are drawn over the game frame
+after the bars (`Menus::draw_overlay`). The layers are converted to RGB565 once per revision of the
+dialogs, then copied each frame: 4.0 ms a frame on the V4 for the interface with the pause menu
+open, against 23.8 ms converting every frame. A buffer the dialog drew over gets its bars again
+(`Bars::forget`).
+
+The session's requests during play: `SetPaused` stops the sim (no ticks; the clock restarts from
+the moment of resuming); `DropGame` (Quit, Restart Level) ends the level, and the requests after it
+(the restarted level's `LoadGame`) are kept for the menus (`Menus::pending`). `ListSaves` and
+`ListFilms` are answered as in the menus. Not yet: Save Game and quicksave (the client writes the
+film so far), loading a saved game, and the hints button on the bar.
+
+This also brings the mission objectives dialog the original shows at a level's start (the
+session's hints overlay), which m2view had skipped; the game waits under it until OK, as in the
+original. `--menu-demo` presses Return on such a dialog every 2 s; `--pause-at S` opens the pause
+menu S seconds into the first level and `--pause-click X,Y` clicks it 2 s later. Tested on the PC:
+Restart Level (left at tick 88, l1 again) and Quit (back to the main menu). On the V4 the pause
+menu's picture matches the PC's.

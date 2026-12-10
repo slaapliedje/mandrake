@@ -13,6 +13,8 @@
 //!              the first time, the original game's `preferences/game 2` is imported if present)
 //!   --menu-click X,Y  as --menu-demo, but the first click is at X,Y of the 640x480 menu
 //!              (New Game is 213,235; Saved Films 213,345; Replay Intro 213,400)
+//!   --pause-at S  in a level started from the menus, open the pause menu (Esc) after S seconds;
+//!   --pause-click X,Y  then click X,Y of it two seconds later (Esc opens it when playing)
 //!   --win-after S  testing: the level is won after S seconds (as the map's own victory action),
 //!              so a campaign's debriefing and next level can be reached unattended
 //!   --cutscene NAME --menu-headless  decode it without a screen and print a checksum of every
@@ -116,6 +118,10 @@ struct Opts {
     cutscene: Option<String>,
     progress: Option<String>,
     menu_click: (i16, i16),
+    /// `--pause-at S`: open the pause menu S seconds into a level started from the menus.
+    pause_at: Option<f32>,
+    /// `--pause-click X,Y`: then click there two seconds later (testing without a keyboard).
+    pause_click: Option<(i16, i16)>,
     /// What the campaign carries into a `--play` level (from the menus).
     carried: m2replay::Carried,
     /// `--win-after S` (testing): the level is won after S seconds, as a map's victory action.
@@ -149,6 +155,8 @@ fn parse_args() -> Result<Opts, String> {
         cutscene: None,
         progress: None,
         menu_click: (213, 235),
+        pause_at: None,
+        pause_click: None,
         carried: m2replay::Carried::default(),
         win_after: None,
         models: true,
@@ -216,6 +224,21 @@ fn parse_args() -> Result<Opts, String> {
                         .parse()
                         .map_err(|_| "--win-after SECONDS")?,
                 );
+            }
+            "--pause-at" => {
+                o.pause_at = Some(
+                    val("--pause-at")?
+                        .parse()
+                        .map_err(|_| "--pause-at takes seconds")?,
+                );
+            }
+            "--pause-click" => {
+                let v = val("--pause-click")?;
+                let (x, y) = v.split_once(',').ok_or("--pause-click takes X,Y")?;
+                o.pause_click = Some((
+                    x.parse().map_err(|_| "--pause-click takes X,Y")?,
+                    y.parse().map_err(|_| "--pause-click takes X,Y")?,
+                ));
             }
             "--menu-click" => {
                 let v = val("--menu-click")?;
@@ -543,7 +566,17 @@ fn finish_level(
 }
 
 /// Plays the film or level of `o`; for a level that reached its end, how it ended.
-fn run(o: Opts) -> Result<Option<LevelEnd>, String> {
+/// How a level ended.
+enum Outcome {
+    Ended(Box<LevelEnd>),
+    /// Quit Mission or Restart Level in the pause menu: the menus take over.
+    Dropped,
+    Quit,
+}
+
+/// `menus`: the level was started from the menus, whose session gets Esc (the pause menu) and
+/// draws its dialogs over the game.
+fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> {
     // After the menus the log is already open: keep their steps.
     if let Some(path) = &o.log
         && TRACE.get().is_none()
@@ -880,6 +913,11 @@ fn run(o: Opts) -> Result<Option<LevelEnd>, String> {
     let cull = o.cull;
     let mut played = Duration::ZERO;
     let mut level_end = None;
+    let (mut paused, mut dropped) = (false, false);
+    let mut dialog_input = Vec::new();
+    let mut in_game = menus.as_ref().map(|m| m.in_game());
+    let (mut pause_demo_done, mut pause_click_done) = (false, false);
+    let mut next_return = 2.0f32;
     let mut won = false;
     loop {
         // `--win-after`: what a map's end-game action does for the player's victory (winner, a
@@ -921,8 +959,69 @@ fn run(o: Opts) -> Result<Option<LevelEnd>, String> {
             break;
         }
         let input = screen.poll();
+        let overlay = menus.as_ref().is_some_and(|m| m.overlay_open());
+        dialog_input.clear();
         while let Some(e) = screen.event() {
-            inp.handle(e);
+            if overlay {
+                dialog_input.push(e);
+            } else {
+                inp.handle(e);
+            }
+        }
+        if let (Some(m), Some(in_game)) = (menus.as_deref_mut(), in_game.as_mut()) {
+            let t = start.elapsed().as_secs_f32();
+            let pause_now =
+                input & 4 != 0 || o.pause_at.is_some_and(|p| t >= p && !pause_demo_done);
+            if o.pause_at.is_some_and(|p| t >= p) {
+                pause_demo_done = true;
+            }
+            if let Some(((x, y), at)) = o.pause_click.zip(o.pause_at).filter(|_| overlay)
+                && t >= at + 2.0
+                && !pause_click_done
+            {
+                pause_click_done = true;
+                for kind in [input::MOVED, input::BUTTON_DOWN, input::BUTTON_UP] {
+                    dialog_input.push(input::Event {
+                        kind,
+                        code: 0,
+                        x,
+                        y,
+                    });
+                }
+            }
+            // `--menu-demo`: the mission objectives (and any other dialog) get Return every two
+            // seconds, until `--pause-at` when it is given.
+            if overlay && o.menu_demo && o.pause_at.is_none_or(|p| t < p) && t >= next_return {
+                next_return = t + 2.0;
+                for kind in [input::KEY_DOWN, input::KEY_UP] {
+                    dialog_input.push(input::Event {
+                        kind,
+                        code: 0x44,
+                        x: 0,
+                        y: 0,
+                    });
+                }
+            }
+            let ask = if overlay {
+                m.overlay_frame(in_game, &dialog_input)
+            } else if pause_now {
+                m.open_pause()
+            } else {
+                menu::InGameAsk::default()
+            };
+            if let Some(p) = ask.paused {
+                paused = p;
+                println!("game {}", if p { "paused" } else { "resumed" });
+            }
+            if ask.dropped {
+                println!("level left at tick {}", game.sim.current_tick);
+                dropped = true;
+                break;
+            }
+        }
+        if paused {
+            // No ticks while a dialog holds the game; the clock restarts from here on resuming.
+            played = start.elapsed();
         }
         while demo_clicks
             .last()
@@ -932,7 +1031,8 @@ fn run(o: Opts) -> Result<Option<LevelEnd>, String> {
                 inp.handle(e);
             }
         }
-        if input & 5 != 0
+        let quit_keys = if menus.is_some() { 1 } else { 5 };
+        if input & quit_keys != 0
             || o.seconds
                 .is_some_and(|s| start.elapsed().as_secs_f32() >= s)
         {
@@ -1260,6 +1360,14 @@ fn run(o: Opts) -> Result<Option<LevelEnd>, String> {
             b.draw(frame, back);
             step(5);
         }
+        if let Some(m) = menus.as_deref_mut()
+            && m.overlay_open()
+            && m.draw_overlay(frame)
+            && let Some(b) = bars.as_mut()
+        {
+            // The dialog may cover the bars, which a buffer otherwise keeps from frame to frame.
+            b.forget(back);
+        }
         bar_time += tb.elapsed();
         let tp = Instant::now();
         screen.present(frame);
@@ -1395,7 +1503,11 @@ fn run(o: Opts) -> Result<Option<LevelEnd>, String> {
         last_view.pitch
     );
     write_shot(&o.shot, &bufs[(back + 2) % 3])?;
-    Ok(level_end)
+    Ok(match level_end {
+        Some(end) => Outcome::Ended(Box::new(end)),
+        None if dropped => Outcome::Dropped,
+        None => Outcome::Quit,
+    })
 }
 
 fn write_shot(path: &str, frame: &Frame16) -> Result<(), String> {
@@ -1471,7 +1583,7 @@ fn main() -> ExitCode {
             return play_cutscene(Path::new(&o.data), name, o.sound);
         }
         if !o.menu {
-            return run(o).map(drop);
+            return run(o, None).map(drop);
         }
         if let Some(path) = &o.log {
             let _ = std::fs::remove_file(path);
@@ -1482,6 +1594,7 @@ fn main() -> ExitCode {
         let mut menus = menu::Menus::open(&data, progress.as_deref())?;
         // Carried from level to level of a campaign, as the client's `carried_rankings`.
         let mut rankings = Vec::new();
+        let mut pause_tested = false;
         loop {
             let exit = menu::run(
                 &mut menus,
@@ -1492,6 +1605,9 @@ fn main() -> ExitCode {
                 o.sound,
             )?;
             let mut level = o.clone();
+            if pause_tested {
+                level.pause_at = None;
+            }
             match exit {
                 menu::Exit::Play {
                     mesh,
@@ -1517,21 +1633,24 @@ fn main() -> ExitCode {
                         veterans,
                         rankings: rankings.clone(),
                     };
-                    let end = run(level)?;
+                    let end = run(level, Some(&mut menus))?;
                     trace("level freed");
                     match end {
-                        Some(end) => {
+                        Outcome::Ended(end) => {
+                            let end = *end;
                             rankings = end.rankings;
                             menus.level_over(end.report, end.veterans);
                         }
-                        // Quit during the level.
-                        None => return Ok(()),
+                        // Quit Mission or Restart Level: the session already moved on. The
+                        // pause test runs once.
+                        Outcome::Dropped => pause_tested = true,
+                        Outcome::Quit => return Ok(()),
                     }
                 }
                 menu::Exit::Film(film) => {
                     println!("menu: film {}", film.display());
                     level.film = film.to_string_lossy().into_owned();
-                    if run(level)?.is_none() && o.seconds.is_some() {
+                    if matches!(run(level, None)?, Outcome::Quit) && o.seconds.is_some() {
                         return Ok(());
                     }
                 }

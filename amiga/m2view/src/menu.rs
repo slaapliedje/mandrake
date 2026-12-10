@@ -4,8 +4,10 @@
 //! asks for a level to be loaded, or for the program to quit.
 //!
 //! The menus' music, narration and ambient loops play on an Arne voice (the client's
-//! `MenuSound`, from `mandrake-hud`); cutscenes play as `--cutscene` does (`cutscene.rs`). Not yet:
-//! films, saved games and network games.
+//! `MenuSound`, from `mandrake-hud`); cutscenes play as `--cutscene` does (`cutscene.rs`). During
+//! a level the same session's dialogs (the pause menu, the mission objectives) are drawn over the
+//! game (`Menus::overlay_frame`, `Menus::draw_overlay`). Not yet: saving and loading games, and
+//! network games.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -171,6 +173,36 @@ pub struct Menus {
     seed: u32,
     data: std::path::PathBuf,
     progress_file: Option<std::path::PathBuf>,
+    /// Requests the session made during a level that the menus carry out (after Quit Mission or
+    /// Restart Level: what the session does next).
+    pending: Vec<Request>,
+    /// The open dialogs' layers in RGB565 at their place on the screen, and the dialogs' revision
+    /// they show (converted again only when it changes).
+    overlay: (Option<u64>, Vec<OverlayLayer>),
+}
+
+struct OverlayLayer {
+    x: usize,
+    y: usize,
+    width: usize,
+    pixels: Vec<u16>,
+}
+
+/// The session's dialogs over a level (`Screen::Playing` with an overlay): the pause menu and what
+/// it opens, as the client's `ClientApp::render_frame` draws its `front_end`.
+pub struct InGame {
+    keys: Keys,
+    events: Vec<UiEvent>,
+    start: Instant,
+}
+
+/// What the dialogs over a level asked of it.
+#[derive(Default)]
+pub struct InGameAsk {
+    /// Stop or restart the sim (`Request::SetPaused`).
+    pub paused: Option<bool>,
+    /// Leave the level (Quit Mission, Restart Level): the menus take over.
+    pub dropped: bool,
 }
 
 impl Menus {
@@ -192,7 +224,123 @@ impl Menus {
             seed,
             data: data.to_path_buf(),
             progress_file: progress_file.map(Path::to_path_buf),
+            pending: Vec::new(),
+            overlay: (None, Vec::new()),
         })
+    }
+
+    pub fn in_game(&self) -> InGame {
+        InGame {
+            keys: Keys {
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            events: Vec::new(),
+            start: Instant::now(),
+        }
+    }
+
+    /// Whether a dialog is open over the level.
+    pub fn overlay_open(&self) -> bool {
+        matches!(self.session.screen(), Screen::Playing { overlay: Some(_) })
+    }
+
+    /// Esc during play: the pause menu (the client's `DialogAsk::Pause`).
+    pub fn open_pause(&mut self) -> InGameAsk {
+        self.session.act(Action::OpenPause);
+        self.in_game_requests()
+    }
+
+    /// One frame of the dialogs over the level; `input` is the frame's keys and pointer, all
+    /// theirs while one is open.
+    pub fn overlay_frame(&mut self, ig: &mut InGame, input: &[Event]) -> InGameAsk {
+        ig.events.clear();
+        for e in input {
+            ig.keys.event(e, &mut ig.events);
+        }
+        let screen = self.session.screen();
+        let frame_input = FrameInput {
+            now_ms: ig.start.elapsed().as_millis() as u64,
+            size: SIZE,
+            events: &ig.events,
+            sound_busy: false,
+            shift_held: ig.keys.shift,
+            ctrl_held: ig.keys.ctrl,
+        };
+        let out = self.front.frame(&screen, &frame_input);
+        for action in out.actions {
+            println!("menu: {action:?}");
+            self.session.act(action);
+        }
+        self.in_game_requests()
+    }
+
+    fn in_game_requests(&mut self) -> InGameAsk {
+        let mut ask = InGameAsk::default();
+        for request in self.session.take_requests() {
+            if ask.dropped {
+                // What the session does after the level: the menus' business.
+                self.pending.push(request);
+                continue;
+            }
+            match request {
+                Request::SetPaused(p) => ask.paused = Some(p),
+                Request::DropGame => ask.dropped = true,
+                Request::ListSaves => list_saves(&mut self.session, &self.data, &self.tags),
+                Request::ListFilms => list_films(&mut self.session, &self.data, &self.tags),
+                // The level is already running.
+                Request::BeginPlay => {}
+                other => println!("menu: {other:?} during play not handled yet"),
+            }
+        }
+        ask
+    }
+
+    /// Draws the open dialogs over `frame` (each layer at its place, scaled to its size there).
+    /// Returns whether anything was drawn.
+    pub fn draw_overlay(&mut self, frame: &mut Frame16) -> bool {
+        let (fw, fh) = (frame.width as i32, frame.screen_height() as i32);
+        let InterfacePicture::Layers { layers, revision } = self.front.picture(SIZE) else {
+            return false;
+        };
+        if self.overlay.0 != Some(revision) {
+            self.overlay.0 = Some(revision);
+            self.overlay.1.clear();
+            for layer in &layers {
+                let (bw, bh) = (layer.bitmap.width, layer.bitmap.height);
+                let [x, y, w, h] = layer.dst;
+                let (x0, x1) = (x.max(0), (x + w).min(fw));
+                let (y0, y1) = (y.max(0), (y + h).min(fh));
+                if bw <= 0 || bh <= 0 || x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let mut pixels = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+                for dy in y0..y1 {
+                    let sy = ((dy - y) * bh / h) as usize;
+                    let src = &layer.bitmap.pixels[sy * bw as usize..(sy + 1) * bw as usize];
+                    pixels.extend((x0..x1).map(|dx| {
+                        let s = src[((dx - x) * bw / w) as usize];
+                        ((s >> 8) & 0xf800 | (s >> 5) & 0x07e0 | (s >> 3) & 0x001f) as u16
+                    }));
+                }
+                self.overlay.1.push(OverlayLayer {
+                    x: x0 as usize,
+                    y: y0 as usize,
+                    width: (x1 - x0) as usize,
+                    pixels,
+                });
+            }
+        }
+        let fw = fw as usize;
+        let px = frame.screen_pixels_mut();
+        for l in &self.overlay.1 {
+            for (row, src) in l.pixels.chunks_exact(l.width).enumerate() {
+                let at = (l.y + row) * fw + l.x;
+                px[at..at + l.width].copy_from_slice(src);
+            }
+        }
+        !self.overlay.1.is_empty()
     }
 
     /// The level the menus started is over: the session moves on to its debriefing.
@@ -336,7 +484,9 @@ pub fn run(
             session.act(Action::NarrationDone);
         }
         let mut chosen = None;
-        for request in session.take_requests() {
+        let mut requests = std::mem::take(&mut menus.pending);
+        requests.extend(session.take_requests());
+        for request in requests {
             match request {
                 Request::LoadGame(game) => {
                     chosen = Some(match game.film {

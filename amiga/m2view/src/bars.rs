@@ -61,6 +61,11 @@ impl Bars {
         }
     }
 
+    /// Something else drew over frame buffer `buf` (0..3): the bars go back on it next time.
+    pub fn forget(&mut self, buf: usize) {
+        self.held[buf] = [None; 2];
+    }
+
     /// The rows between the bars, as the client's world view: (first row, rows).
     pub fn view_rows(&self, height: u32) -> (u32, u32) {
         let top = self
