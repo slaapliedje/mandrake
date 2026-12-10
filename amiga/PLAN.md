@@ -1058,3 +1058,16 @@ animated model markers on most maps (1-4 each: windmills, gates, the sim's movin
 - **Fog** (cr01 only in the campaign, density from `landscape_shading.fog`): not done. Idea: a
   per-row fog factor as Maggie's light, then a CPU pass adding the row's fog colour.
 
+## The fade at a mission's end (2026-12-10)
+
+- `m2view` drives the client's `MapEnd` (`mandrake-hud::carnage_report`): the picture fades to
+  black over the engine's last 60 ticks after the game ends, black is held 2 s, then the report
+  and the menus, as the client's `finish_map`. Before, the level ended the moment the engine said
+  so. On Willow Creek won at tick 89 (`--win-after 3`), the fade ran over ticks 329-389.
+- The darkening is a CPU pass over the frame (`fade_to_black`, RGB565 scaled per pixel), about
+  7.5 ms a frame on the V4, only during the fade and the hold; the bars are repainted after it.
+- **Fixed a slowdown from the weather commit**: m2view built the engine's view region every frame
+  in `--play` games even without weather (an `if let (a, b)` evaluates both before matching), 22 ms
+  a frame on Willow Creek (12.8 → 7.9 fps without scenery). The region is now built only when the
+  particle field has particles.
+

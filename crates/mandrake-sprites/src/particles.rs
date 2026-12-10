@@ -412,7 +412,7 @@ impl ParticleField {
         Ok(count)
     }
 
-    #[cfg(test)]
+    /// How many particles are alive (none on a map whose weather is off or hasn't started).
     pub fn active(&self) -> i16 {
         self.active
     }

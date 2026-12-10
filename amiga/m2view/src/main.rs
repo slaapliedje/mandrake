@@ -460,6 +460,22 @@ mod screen {
     }
 }
 
+/// `pixels` (RGB565) darkened toward black by `alpha` (0 none, 1 black), as the client's
+/// screen fade.
+fn fade_to_black(pixels: &mut [u16], alpha: f32) {
+    if alpha >= 1.0 {
+        pixels.fill(0);
+        return;
+    }
+    let k = ((1.0 - alpha) * 32.0) as u32;
+    for p in pixels {
+        let v = u32::from(*p);
+        let rb = (((v & 0xf81f) * k) >> 5) & 0xf81f;
+        let g = (((v & 0x07e0) * k) >> 5) & 0x07e0;
+        *p = (rb | g) as u16;
+    }
+}
+
 /// The static scenery's shadows on the ground (trees, stumps), as the client paints them into
 /// the landscape at map load.
 fn scenery_shadows(game: &m2replay::Game, sprites: &SpriteManager) -> Vec<ObjectShadow> {
@@ -1090,6 +1106,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             )
         })
         .flatten();
+    let mut map_end = play.is_some().then(|| {
+        mandrake_hud::carnage_report::MapEnd::new(
+            mandrake_hud::carnage_report::has_alternative_next_level(&game.mesh_data),
+        )
+    });
     let mut prev_cam = cam.current_state();
     let mut cam_played = Duration::ZERO;
     let (half_w, half_d) = (
@@ -1178,12 +1199,16 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             w.game.end_code = 1;
             println!("--win-after: the level is won at tick {tick}");
         }
-        // A level that reached its end (after the engine's short fade, as the client's
-        // `finish_map`): its report, and back to the menus.
-        if play.is_some()
-            && mandrake_hud::carnage_report::EndStage::of(&game.sim)
-                == mandrake_hud::carnage_report::EndStage::Over
-        {
+        // A level that reached its end: the fade to black over the engine's last ticks and the
+        // black's short hold (the client's `MapEnd`), then its report and back to the menus.
+        let end_now = start.elapsed().as_secs_f64();
+        if let Some(end) = map_end.as_mut() {
+            end.update(
+                mandrake_hud::carnage_report::EndStage::of(&game.sim),
+                end_now,
+            );
+        }
+        if map_end.as_ref().is_some_and(|end| end.finished(end_now)) {
             let map = bars
                 .as_ref()
                 .and_then(|b| b.hud.map_name(game.mesh.string_list_tag))
@@ -1594,17 +1619,17 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 .into_iter()
                 .filter(|b| !cull || near_screen(b.position)),
         );
-        if let (Some(field), Some((view, region))) = (
-            &particle_field,
-            mandrake_sprites::region_view::frame_view_parts(
+        // The view region is built only when there are particles to list (it costs ~16 ms).
+        if let Some(field) = particle_field.as_ref().filter(|f| f.active() > 0)
+            && let Some((view, region)) = mandrake_sprites::region_view::frame_view_parts(
                 cam,
                 &game.mesh,
                 sprites.scenery_objects.media.as_deref(),
                 (w, h),
                 (view_top as i32, (h - view_top - view_h) as i32),
                 mandrake_sprites::media::local_time(game.sim.current_tick),
-            ),
-        ) {
+            )
+        {
             billboards.extend(
                 mandrake_sprites::effects::particle_billboards(
                     field,
@@ -1738,9 +1763,19 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             // The dialog may cover the bars, which a buffer otherwise keeps from frame to frame.
             b.forget(back);
         }
+        let end_alpha = map_end.as_ref().map_or(0.0, |end| end.alpha());
+        if end_alpha > 0.0 {
+            fade_to_black(frame.screen_pixels_mut(), end_alpha);
+            if let Some(b) = bars.as_mut() {
+                b.forget(back);
+            }
+        }
         bar_time += tb.elapsed();
         let tp = Instant::now();
         screen.present(frame);
+        if let Some(end) = map_end.as_mut() {
+            end.frame_presented(end_alpha);
+        }
         ftrace("frame shown");
         show_time += tp.elapsed();
         let now = [sim_time, draw_time, sprite_time, bar_time];
