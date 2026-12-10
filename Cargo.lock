@@ -1737,6 +1737,7 @@ dependencies = [
  "mandrake-common",
  "mandrake-conf",
  "mandrake-math",
+ "mandrake-rec",
  "mandrake-session",
  "mandrake-sim",
  "mandrake-sprites",

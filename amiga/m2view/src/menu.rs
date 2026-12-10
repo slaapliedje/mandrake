@@ -43,6 +43,8 @@ pub enum Exit {
     },
     /// A film chosen from the Replay list.
     Film(std::path::PathBuf),
+    /// A saved game to restore (Open Saved Game, Revert to Last Save).
+    Restore(std::path::PathBuf),
     Quit,
 }
 
@@ -203,6 +205,12 @@ pub struct InGameAsk {
     pub paused: Option<bool>,
     /// Leave the level (Quit Mission, Restart Level): the menus take over.
     pub dropped: bool,
+    /// The save prompt wants a snapshot of the game (`Request::TakeSnapshot`): hand it to
+    /// [`Menus::snapshot_taken`].
+    pub snapshot: bool,
+    /// Save the game under this name (Save Game, Quicksave, Autosave), then call
+    /// [`Menus::save_game`].
+    pub save: Option<Vec<u8>>,
 }
 
 impl Menus {
@@ -252,6 +260,48 @@ impl Menus {
         self.in_game_requests()
     }
 
+    /// Quicksave (`Action::Quicksave`), as the client's quicksave key.
+    pub fn quicksave(&mut self) -> InGameAsk {
+        self.session.act(Action::Quicksave);
+        self.in_game_requests()
+    }
+
+    /// A frame with no dialog open: what the session asked meanwhile (the autosave at a level's
+    /// start).
+    pub fn idle(&mut self) -> InGameAsk {
+        self.in_game_requests()
+    }
+
+    /// The snapshot the save prompt asked for.
+    pub fn snapshot_taken(&mut self, snapshot: mandrake_rec::saved_game::Snapshot) {
+        self.session.game_event(GameEvent::Snapshot(snapshot));
+    }
+
+    /// Writes a saved game into the game's `saved games` folder (the client's `save_game`);
+    /// `data` is `None` when the game can't be saved. Returns whether it was written.
+    pub fn save_game(&mut self, name: &[u8], data: Option<Vec<u8>>) -> bool {
+        let shown = String::from_utf8_lossy(name).into_owned();
+        let written = match data {
+            Some(data) => mandrake_session::saves::write_save(&self.data, name, &data)
+                .map_err(|e| e.to_string()),
+            None => Err("this game isn't recorded".to_owned()),
+        };
+        let saved = match written {
+            Ok(path) => {
+                println!("menu: saved {}", path.display());
+                let zone = mandrake_session::saves::LocalZone::system();
+                mandrake_session::saves::read_save(&path, &films::FilmTags::new(&self.tags), &zone)
+            }
+            Err(e) => {
+                println!("menu: {shown} wasn't saved: {e}");
+                None
+            }
+        };
+        let ok = saved.is_some();
+        self.session.game_event(GameEvent::GameSaved(saved));
+        ok
+    }
+
     /// One frame of the dialogs over the level; `input` is the frame's keys and pointer, all
     /// theirs while one is open.
     pub fn overlay_frame(&mut self, ig: &mut InGame, input: &[Event]) -> InGameAsk {
@@ -289,6 +339,19 @@ impl Menus {
                 Request::DropGame => ask.dropped = true,
                 Request::ListSaves => list_saves(&mut self.session, &self.data, &self.tags),
                 Request::ListFilms => list_films(&mut self.session, &self.data, &self.tags),
+                Request::TakeSnapshot => ask.snapshot = true,
+                Request::SaveGame { name } => ask.save = Some(name.0),
+                Request::Quicksave => {
+                    let folder = mandrake_session::saves::list_folder(&self.data, &self.tags);
+                    ask.save = Some(mandrake_session::saves::quicksave_name(&folder));
+                }
+                Request::Autosave => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let zone = mandrake_session::saves::LocalZone::system();
+                    ask.save = Some(mandrake_session::saves::autosave_name(now, &zone));
+                }
                 // The level is already running.
                 Request::BeginPlay => {}
                 other => println!("menu: {other:?} during play not handled yet"),
@@ -491,9 +554,10 @@ pub fn run(
                 Request::LoadGame(game) => {
                     chosen = Some(match game.film {
                         Some(film) if !game.restore => Exit::Film(film),
-                        Some(_) => {
-                            println!("menu: loading a saved game is not supported yet");
-                            continue;
+                        Some(film) => {
+                            // As a new level: the menus hand over once it is restored.
+                            session.game_event(GameEvent::Loaded);
+                            Exit::Restore(film)
                         }
                         None => {
                             // The level is loaded once the menus hand over (the client sends

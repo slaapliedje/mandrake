@@ -957,3 +957,30 @@ original. `--menu-demo` presses Return on such a dialog every 2 s; `--pause-at S
 menu S seconds into the first level and `--pause-click X,Y` clicks it 2 s later. Tested on the PC:
 Restart Level (left at tick 88, l1 again) and Quit (back to the main menu). On the V4 the pause
 menu's picture matches the PC's.
+
+## Saving and restoring games (2026-12-10)
+
+A saved game is the game's film so far, as in the original: m2view keeps one as the client's
+`app/recording.rs` does (`save.rs` `LiveRec`): the solo game's start (`NewGameData::solo`, with the
+sim's seed and option flags once the map is set up, and the veterans carried in) and the player's
+commands, which the sim collects in `recorded_commands`. Save Game, Quicksave and the autosave at a
+new level's start write it with a header (the observer, the console's lines) and a 160x120
+snapshot of the world view into the game's `saved games` folder, through the session's
+`write_save`. The header and the snapshot's scaling are the client's, moved to
+`mandrake-hud::snapshot` and used by both.
+
+Restoring (`--restore FILE`, Open Saved Game, Revert to Last Save) sets the save up as a film
+(`m2replay::load_saved`), replays it to its end and hands the game to the player
+(`m2replay::restore`, the client's `restore_step` and `finish_restore`), then puts the camera where
+the save's observer was. Its film carries on from the save's commands, so saving again works.
+
+Checked: a game saved on the V4 at tick 530 and restored on the V4 and on the PC reaches the same
+random seed at tick 600 as the original game did (`--seed-at 600`: 0xc464c6df in all three); the
+same on the PC alone at tick 400. Revert to Last Save goes through the menus and restores. The
+snapshot in the save is the world view.
+
+Restoring replays the whole film: 531 ticks took 4.8 s on the V4 (9 ms a tick, the sim without
+drawing), so a save 20 minutes into a level would take about 5 minutes to restore. The client
+spreads the replay over frames with a progress bar; m2view replays it in one go, showing nothing
+meanwhile. Not yet: a quicksave key (the client has one in its controls), the replay's progress on
+screen, and saving during a network game.

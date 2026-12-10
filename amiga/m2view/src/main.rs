@@ -9,6 +9,9 @@
 //!              the end); default m2view.ppm
 //!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
 //!              --difficulty 0-4 (default 2)
+//!   --restore FILE  restore a saved game (one from the game's `saved games` folder) and play on
+//!   --save-at S  quicksave S seconds in (a test of saving)
+//!   --seed-at T  print the sim's random seed once tick T has run (to compare runs)
 //!   --progress FILE  where the campaign progress is read and saved (default CACHE/progress.txt;
 //!              the first time, the original game's `preferences/game 2` is imported if present)
 //!   --menu-click X,Y  as --menu-demo, but the first click is at X,Y of the 640x480 menu
@@ -49,6 +52,7 @@ mod menu;
 mod models;
 mod overlay;
 mod play;
+mod save;
 mod sound;
 
 use std::path::Path;
@@ -85,6 +89,12 @@ struct Opts {
     film: String,
     /// `--play`: a solo game of this map (tag id or part of its name) instead of a film.
     play: Option<String>,
+    /// `--restore`: a saved game to restore and play on.
+    restore: Option<String>,
+    /// `--save-at`: quicksave this many seconds in.
+    save_at: Option<f32>,
+    /// `--seed-at`: print the sim's random seed once this tick has run.
+    seed_at: Option<u32>,
     difficulty: i16,
     seconds: Option<f32>,
     size: (u32, u32),
@@ -137,6 +147,9 @@ fn parse_args() -> Result<Opts, String> {
         data: String::new(),
         film: String::new(),
         play: None,
+        restore: None,
+        save_at: None,
+        seed_at: None,
         difficulty: 2,
         seconds: None,
         size: (640, 480),
@@ -282,6 +295,13 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
             "--play" => o.play = Some(val("--play")?),
+            "--restore" => o.restore = Some(val("--restore")?),
+            "--seed-at" => {
+                o.seed_at = Some(val("--seed-at")?.parse().map_err(|_| "--seed-at")?);
+            }
+            "--save-at" => {
+                o.save_at = Some(val("--save-at")?.parse().map_err(|_| "--save-at")?);
+            }
             "--difficulty" => {
                 o.difficulty = val("--difficulty")?
                     .parse()
@@ -290,8 +310,8 @@ fn parse_args() -> Result<Opts, String> {
             _ => pos.push(a),
         }
     }
-    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
-    let want = if o.play.is_some() || o.menu || o.cutscene.is_some() {
+    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --restore SAVE | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
+    let want = if o.play.is_some() || o.restore.is_some() || o.menu || o.cutscene.is_some() {
         1
     } else {
         2
@@ -585,13 +605,27 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         let _ = TRACE.set(path.clone());
     }
     trace("start");
-    let film = if o.play.is_some() {
+    // A game the player plays (a map, or a saved game restored), not a film.
+    let live = o.play.is_some() || o.restore.is_some();
+    let film = if live {
         Vec::new()
     } else {
         std::fs::read(&o.film).map_err(|e| format!("{}: {e}", o.film))?
     };
     trace("film read");
+    let save = match &o.restore {
+        Some(path) => Some(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?),
+        None => None,
+    };
+    let mut solo_mesh = None;
+    let mut restore = None;
     let mut game = match &o.play {
+        _ if save.is_some() => {
+            let saved =
+                m2replay::load_saved(Path::new(&o.data), save.as_deref().unwrap_or_default())?;
+            restore = Some((saved.end_tick, saved.header));
+            saved.game
+        }
         Some(map) => {
             let data = Path::new(&o.data);
             let maps = m2replay::maps(data);
@@ -611,11 +645,29 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             let seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.as_millis() as u32);
+            solo_mesh = Some(*mesh);
             m2replay::load_solo(data, *mesh, o.difficulty, seed, o.carried.clone())?
         }
         None => m2replay::load(Path::new(&o.data), &film)?,
     };
     trace("game loaded");
+    if let Some((end, header)) = &restore {
+        let t = Instant::now();
+        let ticks = m2replay::restore(&mut game.sim, *end, header.as_ref());
+        println!(
+            "restored to tick {}, seed {:#x} ({ticks} ticks replayed in {} ms)",
+            game.sim.current_tick,
+            game.sim.rng.state,
+            t.elapsed().as_millis()
+        );
+        trace("game restored");
+    }
+    // The game's film so far, which a saved game is made of.
+    let rec = match (&save, solo_mesh) {
+        (Some(save), _) => save::LiveRec::restored(&mut game.sim, save),
+        (None, Some(mesh)) => Some(save::LiveRec::solo(&mut game.sim, mesh, o.difficulty)),
+        (None, None) => None,
+    };
     let tex = game
         .tag(*b".256", game.mesh.landscape_tag)
         .ok_or("the landscape texture is missing")?;
@@ -664,7 +716,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     });
     trace("models ready");
     // In a game, the interface collection: the order flags' sprites and the selection colours.
-    let interface = o.play.as_ref().and_then(|_| {
+    let interface = live.then_some(()).and_then(|()| {
         let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
         let tags =
             mandrake_tag::TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_options(
@@ -702,7 +754,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         team_cache_atlas: None,
     };
     sprites.set.scenery_objects = std::mem::take(&mut game.scenery);
-    if o.play.is_some() {
+    if live {
         // Picking the ground needs the map's media, as the client loads it (startup.rs).
         let t = Instant::now();
         sprites.set.scenery_objects.media = Some(std::sync::Arc::new(
@@ -836,7 +888,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     // The player's camera: the film's follow camera until a key or the screen edge moves it, then
     // the client's observer, stepped 30 times a second and drawn between its last two steps.
     let mut inp = input::Input::new();
-    let mut play = o.play.is_some().then(|| play::Play::new(&inp.controls));
+    let mut play = live.then(|| play::Play::new(&inp.controls));
     let mut demo_clicks = if o.play_demo {
         input::demo_clicks(w as i16, h as i16)
     } else {
@@ -864,6 +916,27 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         world_frame,
     );
     let mut user_camera = false;
+    // A restored game starts where its observer was saved (the client's `set_saved_observer`).
+    if let Some(saved) = game.sim.save_loaded_observer.take() {
+        let location = mandrake_hud::camera_control::ObserverLocation {
+            point: (saved.x, saved.y),
+            facing: saved.facing as u16,
+        };
+        cam_control.set_actual_observer_location_and_zoom(
+            location,
+            saved.zoom as f32 / 65536.0,
+            game.sim.current_tick as i32,
+            &mut observer,
+            world_frame,
+        );
+        observer.apply_to(&mut cam, |x, z| {
+            game.mesh.terrain_height_at(
+                f32::from(game.mesh.cell_width) * 0.5 - x,
+                z + f32::from(game.mesh.cell_height) * 0.5,
+            )
+        });
+        user_camera = true;
+    }
     let mut prev_cam = cam.current_state();
     let mut cam_played = Duration::ZERO;
     let (half_w, half_d) = (
@@ -917,6 +990,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let mut dialog_input = Vec::new();
     let mut in_game = menus.as_ref().map(|m| m.in_game());
     let (mut pause_demo_done, mut pause_click_done) = (false, false);
+    // A snapshot the save prompt asked for, a save to make (both from the next frame drawn), and
+    // whether `--save-at` has saved.
+    let (mut want_snapshot, mut pending_save, mut save_test_done) = (false, None::<Vec<u8>>, false);
     let mut next_return = 2.0f32;
     let mut won = false;
     loop {
@@ -1006,9 +1082,16 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 m.overlay_frame(in_game, &dialog_input)
             } else if pause_now {
                 m.open_pause()
+            } else if o.save_at.is_some_and(|s| t >= s) && !save_test_done {
+                save_test_done = true;
+                m.quicksave()
             } else {
-                menu::InGameAsk::default()
+                m.idle()
             };
+            want_snapshot |= ask.snapshot;
+            if ask.save.is_some() {
+                pending_save = ask.save.clone();
+            }
             if let Some(p) = ask.paused {
                 paused = p;
                 println!("game {}", if p { "paused" } else { "resumed" });
@@ -1082,6 +1165,12 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 p.voices.clear();
             }
             m2replay::step(&mut game.sim);
+            if o.seed_at == Some(game.sim.current_tick) {
+                println!(
+                    "seed at tick {}: {:#x}",
+                    game.sim.current_tick, game.sim.rng.state
+                );
+            }
             lap(&mut t, &mut tick_parts[0]);
             animator.observe(&game.sim);
             if let (Some(m), Some(seen)) = (
@@ -1360,6 +1449,32 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             b.draw(frame, back);
             step(5);
         }
+        // The save prompt's snapshot and a save, from the game's picture under any dialog.
+        if want_snapshot || pending_save.is_some() {
+            let snapshot = save::snapshot(frame, view_top as usize, view_h as usize);
+            if let Some(m) = menus.as_deref_mut() {
+                if std::mem::take(&mut want_snapshot) {
+                    m.snapshot_taken(snapshot.clone());
+                }
+                if let Some(name) = pending_save.take() {
+                    let header = mandrake_hud::snapshot::saved_game_header(
+                        &cam_control.observer(&observer, world_frame),
+                        bars.as_ref()
+                            .map(|b| b.hud.console_lines.cached())
+                            .unwrap_or_default(),
+                    );
+                    let data = rec
+                        .as_ref()
+                        .map(|r| r.saved_game(&game.sim, &header, &snapshot));
+                    if m.save_game(&name, data) {
+                        println!(
+                            "saved at tick {}, seed {:#x}",
+                            game.sim.current_tick, game.sim.rng.state
+                        );
+                    }
+                }
+            }
+        }
         if let Some(m) = menus.as_deref_mut()
             && m.overlay_open()
             && m.draw_overlay(frame)
@@ -1607,8 +1722,9 @@ fn main() -> ExitCode {
             let mut level = o.clone();
             if pause_tested {
                 level.pause_at = None;
+                level.save_at = None;
             }
-            match exit {
+            let level = match exit {
                 menu::Exit::Play {
                     mesh,
                     difficulty,
@@ -1633,19 +1749,13 @@ fn main() -> ExitCode {
                         veterans,
                         rankings: rankings.clone(),
                     };
-                    let end = run(level, Some(&mut menus))?;
-                    trace("level freed");
-                    match end {
-                        Outcome::Ended(end) => {
-                            let end = *end;
-                            rankings = end.rankings;
-                            menus.level_over(end.report, end.veterans);
-                        }
-                        // Quit Mission or Restart Level: the session already moved on. The
-                        // pause test runs once.
-                        Outcome::Dropped => pause_tested = true,
-                        Outcome::Quit => return Ok(()),
-                    }
+                    level
+                }
+                menu::Exit::Restore(save) => {
+                    println!("menu: saved game {}", save.display());
+                    menus.front.forget_art();
+                    level.restore = Some(save.to_string_lossy().into_owned());
+                    level
                 }
                 menu::Exit::Film(film) => {
                     println!("menu: film {}", film.display());
@@ -1653,8 +1763,22 @@ fn main() -> ExitCode {
                     if matches!(run(level, None)?, Outcome::Quit) && o.seconds.is_some() {
                         return Ok(());
                     }
+                    continue;
                 }
                 menu::Exit::Quit => return Ok(()),
+            };
+            let end = run(level, Some(&mut menus))?;
+            trace("level freed");
+            match end {
+                Outcome::Ended(end) => {
+                    let end = *end;
+                    rankings = end.rankings;
+                    menus.level_over(end.report, end.veterans);
+                }
+                // Quit Mission or Restart Level: the session already moved on. The pause and
+                // save tests run once.
+                Outcome::Dropped => pause_tested = true,
+                Outcome::Quit => return Ok(()),
             }
         }
     }) {

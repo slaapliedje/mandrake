@@ -68,6 +68,82 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
     set_up(data, &plugins, sim, rec.header.mesh_tag_id, params)
 }
 
+/// A saved game set up to be restored: the game as its film starts, the tick the save ends at,
+/// and its header (where the observer was).
+pub struct Saved {
+    pub game: Game,
+    pub end_tick: u32,
+    pub header: Option<mandrake_rec::saved_game::SavedGameHeader>,
+}
+
+/// Set the saved game `save` (the file's bytes) up, as the client's startup does for one: the game
+/// its film starts, to be replayed to the save's end by [`restore`].
+pub fn load_saved(data: &Path, save: &[u8]) -> Result<Saved, String> {
+    let rec = Recording::from_bytes(save).map_err(|e| format!("saved game: {e}"))?;
+    if !rec.header.is_saved_game() {
+        return Err("a film, not a saved game".into());
+    }
+    let plugins: Vec<&str> = rec
+        .header
+        .active_plugins
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    let end_tick = rec.header.end_tick;
+    println!("saved game: ends at tick {end_tick}, plugins {plugins:?}");
+    let header = mandrake_rec::saved_game::SavedGame::from_bytes(save)
+        .ok()
+        .map(|s| s.header);
+    let params = GameParameters::from_film(save).unwrap_or(GameParameters::COMMAND_LINE);
+    let sim = Simulation::from_film(save).map_err(|e| format!("saved game setup: {e}"))?;
+    let game = set_up(data, &plugins, sim, rec.header.mesh_tag_id, params)?;
+    Ok(Saved {
+        game,
+        end_tick,
+        header,
+    })
+}
+
+/// Replays a saved game's film to its end and hands the game to the player, as the client's
+/// `restore_step` and `finish_restore` do: the sim then runs live, the observer it was saved with
+/// in `save_loaded_observer`. Returns the ticks stepped.
+pub fn restore(
+    sim: &mut Simulation,
+    end_tick: u32,
+    header: Option<&mandrake_rec::saved_game::SavedGameHeader>,
+) -> u32 {
+    let observer = header
+        .map(|h| mandrake_sim::save_restore::SaveLoaded {
+            x: h.observer_x,
+            y: h.observer_y,
+            facing: h.observer_facing,
+            zoom: h.observer_zoom,
+        })
+        .unwrap_or_default();
+    let stopped = |sim: &Simulation| sim.ticks_stopped() || sim.engine_stop.is_some();
+    let mut queued = false;
+    let mut ticks = 0;
+    loop {
+        if sim.current_tick >= end_tick && !queued {
+            sim.end_saved_game_replay(observer);
+            sim.command_lead = mandrake_sim::LOCAL_COMMAND_LEAD;
+            sim.halt_on_stop = true;
+            queued = true;
+        }
+        if stopped(sim) || (queued && sim.save_loaded()) {
+            break;
+        }
+        step(sim);
+        ticks += 1;
+    }
+    if !queued {
+        sim.end_saved_game_replay(observer);
+        sim.command_lead = mandrake_sim::LOCAL_COMMAND_LEAD;
+        sim.halt_on_stop = true;
+    }
+    ticks
+}
+
 /// Set a solo game of the map whose mesh tag is `mesh` up, as `mandrake-client --play` does
 /// (startup.rs `solo_simulation`): no plugins, the player's own units to command.
 /// What a campaign carries into a level: how it starts and the surviving veterans and rankings.

@@ -21,4 +21,5 @@ pub mod scores;
 pub mod selection;
 pub mod selection_input;
 pub mod selection_rules;
+pub mod snapshot;
 pub mod unit_info;
