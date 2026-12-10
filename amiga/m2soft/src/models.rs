@@ -517,6 +517,13 @@ impl DepthBand<'_> {
         depth_value(self.w_near, w)
     }
 
+    /// Where row `y`'s depths start and the distance between rows, for a walker that steps
+    /// rows itself (`y` must be in `rows`).
+    #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+    pub(crate) fn row_ptr(&mut self, y: u32) -> (*mut u16, usize) {
+        (self.row(y).as_mut_ptr(), self.width as usize)
+    }
+
     pub fn row(&mut self, y: u32) -> &mut [u16] {
         let w = self.width as usize;
         &mut self.depth[y as usize * w..(y as usize + 1) * w]

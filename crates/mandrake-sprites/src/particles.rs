@@ -338,6 +338,7 @@ impl ParticleField {
     ) -> Vec<ParticleSurface> {
         let def = &self.definition;
         let n = i32::from(def.grid);
+        let ints = view.integers();
         let mut out = Vec::new();
         for row in region.first_row..region.last_row {
             let Some((first, last)) = region.span(row) else {
@@ -357,7 +358,9 @@ impl ParticleField {
                         (((row / n) * n) << def.cell_shift) + moved[1],
                         moved[2],
                     ];
-                    if let Some(s) = particle_surface(def, p, world, view, sprites, wind) {
+                    if let Some(s) =
+                        particle_surface_with(def, p, world, (view, &ints), sprites, wind)
+                    {
                         out.push(s);
                     }
                 }
@@ -430,6 +433,7 @@ pub struct ParticleSurface {
     pub shape: ParticleShape,
 }
 
+#[cfg(test)]
 fn particle_surface(
     def: &ParticleDefinition,
     p: &Particle,
@@ -438,7 +442,18 @@ fn particle_surface(
     sprites: &ParticleSprites,
     wind: Option<[i32; 3]>,
 ) -> Option<ParticleSurface> {
-    let [right, up, depth] = view.view_coords(world.map(|c| c as f32));
+    particle_surface_with(def, p, world, (view, &view.integers()), sprites, wind)
+}
+
+fn particle_surface_with(
+    def: &ParticleDefinition,
+    p: &Particle,
+    world: [i32; 3],
+    (view, ints): (&RegionView, &mandrake_view::view_region::ViewIntegers<'_>),
+    sprites: &ParticleSprites,
+    wind: Option<[i32; 3]>,
+) -> Option<ParticleSurface> {
+    let [right, up, depth] = ints.view_coords([world[0] as f32, world[1] as f32, world[2] as f32]);
     let fades = def.flags & FLAG_FADES != 0;
     if depth >= -def.min_depth || (fades && depth <= -def.fade_end) {
         return None;

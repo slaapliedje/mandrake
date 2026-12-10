@@ -28,8 +28,9 @@ const FLAG_REFLECTION: u32 = 4096;
 const FLAG_VELOCITY_QUAD: u32 = 1 << 15;
 const FLAG_MIRROR_Y: u32 = 1 << 16;
 const FLAG_WORLD_QUAD: u32 = 1 << 19;
-const NOT_DRAWN: u32 =
-    FLAG_INTERFACE | FLAG_ARROW | FLAG_REFLECTION | FLAG_VELOCITY_QUAD | FLAG_WORLD_QUAD;
+const NOT_DRAWN: u32 = FLAG_INTERFACE | FLAG_ARROW | FLAG_REFLECTION;
+/// Drawn as a quad of four world corners, not a screen rectangle.
+const QUAD_FLAGS: u32 = FLAG_CONNECTOR | FLAG_VELOCITY_QUAD | FLAG_WORLD_QUAD;
 /// Nearer than this (in clip w) a sprite is not drawn, as in the shader.
 const MIN_W: f32 = 34.0 / 512.0;
 /// An opaque texel that would read as the transparent key takes this value instead.
@@ -610,8 +611,17 @@ pub fn draw_sprites(
             stats.skipped += 1;
             continue;
         };
-        if b.flags & FLAG_CONNECTOR != 0 {
-            if connector(frame, vp, b, src, layer, size, depth.as_mut()) {
+        if b.flags & QUAD_FLAGS != 0 {
+            if world_quad(
+                frame,
+                vp,
+                (right, up, fwd),
+                b,
+                src,
+                layer,
+                size,
+                depth.as_mut(),
+            ) {
                 stats.drawn += 1;
                 if let Sprites::Maggie(p) = src {
                     maggie_used = Some(p);
@@ -651,45 +661,79 @@ pub fn draw_sprites(
     stats
 }
 
-/// A connector strip segment (a fence's rails, a rope): a vertical quad in the world from
-/// `position` along `(anchor.x, size.x, anchor.y)`, `size.y` high, the image across it, as the
-/// billboard shader's connector branch (the image's left edge at the segment's right end on
-/// screen). Drawn as two triangles, affine, one span a row. Whether any of it was drawn.
-fn connector(
+/// A sprite drawn as a quad of four world corners, as the billboard shader's branches:
+/// - a connector strip segment (a fence's rails, a rope): vertical, from `position` along
+///   `(anchor.x, size.x, anchor.y)`, `size.y` high, the image's left edge at the segment's right
+///   end on screen;
+/// - a velocity quad (rain, streaking projectiles): stretched along `media.xyz` in the view;
+/// - a world quad: corners `position`, `media.xy`, `anchor`, `size` at `position.y`.
+///
+/// Drawn as two triangles, affine, one span a row. Whether any of it was drawn.
+#[allow(clippy::too_many_arguments)]
+fn world_quad(
     frame: &mut Frame16,
     vp: &Mat4,
+    (right, up, fwd): ([f32; 3], [f32; 3], [f32; 3]),
     b: &BillboardInstance,
     src: Sprites<'_>,
     layer: u32,
     (iw, ih): (u32, u32),
     mut depth: Option<&mut DepthBand<'_>>,
 ) -> bool {
+    // World corners in order around the quad, and each one's image position (0..1, v down).
     let p0 = b.position;
-    let p1 = [p0[0] + b.anchor[0], p0[1] + b.size[0], p0[2] + b.anchor[1]];
-    let up = |p: [f32; 3]| [p[0], p[1] + b.size[1], p[2]];
-    let corners = [p0, p1, up(p1), up(p0)].map(|p| clip(vp, p));
+    let (world, uv): ([[f32; 3]; 4], Option<[[f32; 2]; 4]>) = if b.flags & FLAG_CONNECTOR != 0 {
+        let p1 = [p0[0] + b.anchor[0], p0[1] + b.size[0], p0[2] + b.anchor[1]];
+        let lift = |p: [f32; 3]| [p[0], p[1] + b.size[1], p[2]];
+        ([p0, p1, lift(p1), lift(p0)], None)
+    } else if b.flags & FLAG_VELOCITY_QUAD != 0 {
+        let u = [b.media[0], b.media[1], b.media[2]];
+        let corner = |cx: usize, cy: usize| {
+            let a = [b.size[0], b.size[1]][cx];
+            let bb = [b.anchor[1], b.anchor[0]][cy];
+            let v = [-a * u[0] - bb * u[1], -a * u[1] + bb * u[0], -a * u[2]];
+            [0, 1, 2].map(|k| p0[k] + right[k] * v[0] + up[k] * v[1] - fwd[k] * v[2])
+        };
+        (
+            [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)],
+            Some([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
+        )
+    } else {
+        let y = p0[1];
+        (
+            [
+                p0,
+                [b.media[0], y, b.media[1]],
+                [b.anchor[0], y, b.anchor[1]],
+                [b.size[0], y, b.size[1]],
+            ],
+            Some([[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0]]),
+        )
+    };
+    let corners = world.map(|p| clip(vp, p));
     if corners.iter().any(|c| c[3] <= MIN_W) {
         return false;
     }
     let (w, h) = (frame.width as f32, frame.height as f32);
     let scr = corners.map(|c| [(c[0] / c[3] + 1.0) * 0.5 * w, (1.0 - c[1] / c[3]) * 0.5 * h]);
-    let end_left = scr[1][0] < scr[0][0] || scr[2][0] < scr[3][0];
+    let uv = uv.unwrap_or_else(|| {
+        let end_left = scr[1][0] < scr[0][0] || scr[2][0] < scr[3][0];
+        let (s, e) = if end_left { (0.0, 1.0) } else { (1.0, 0.0) };
+        [[s, 1.0], [e, 1.0], [e, 0.0], [s, 0.0]]
+    });
+    // Per corner: screen x, y, and texel u, v in the image (half a texel in from the edges).
     let (iwf, ihf) = (iw as f32, ih as f32);
-    let (u_start, u_end) = if end_left {
-        (0.5, iwf - 0.5)
-    } else {
-        (iwf - 0.5, 0.5)
-    };
-    // Per corner: screen x, y, and texel u, v in the image (v from the top).
-    let q = [
-        [scr[0][0], scr[0][1], u_start, ihf - 0.5],
-        [scr[1][0], scr[1][1], u_end, ihf - 0.5],
-        [scr[2][0], scr[2][1], u_end, 0.5],
-        [scr[3][0], scr[3][1], u_start, 0.5],
-    ];
-    let z = depth
-        .as_ref()
-        .map_or(0, |d| d.depth_of((corners[0][3] + corners[1][3]) * 0.5));
+    let q: [[f32; 4]; 4] = std::array::from_fn(|k| {
+        [
+            scr[k][0],
+            scr[k][1],
+            0.5 + uv[k][0] * (iwf - 1.0),
+            0.5 + uv[k][1] * (ihf - 1.0),
+        ]
+    });
+    let z = depth.as_ref().map_or(0, |d| {
+        d.depth_of(corners.iter().map(|c| c[3]).sum::<f32>() * 0.25)
+    });
     let mut any = false;
     for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
         any |= affine_triangle(frame, &tri, src, layer, z, depth.as_deref_mut());
@@ -710,7 +754,8 @@ fn affine_triangle(
     let (fw, fh) = (frame.width as i32, frame.height as i32);
     let area =
         (c[1][0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]);
-    if area.abs() < 1e-3 || c.iter().any(|p| p[0].abs() > 1e5 || p[1].abs() > 1e5) {
+    // Screen positions are walked in 16.16: keep them well inside its range.
+    if area.abs() < 1e-3 || c.iter().any(|p| p[0].abs() > 8192.0 || p[1].abs() > 8192.0) {
         return false;
     }
     let inv = 1.0 / area;
@@ -728,25 +773,56 @@ fn affine_triangle(
     };
     let (pu, pv) = (plane(2), plane(3));
     let mut o = [c[0], c[1], c[2]];
-    o.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    if o[1][1] < o[0][1] {
+        o.swap(0, 1);
+    }
+    if o[2][1] < o[1][1] {
+        o.swap(1, 2);
+    }
+    if o[1][1] < o[0][1] {
+        o.swap(0, 1);
+    }
     let (t, m, bt) = (o[0], o[1], o[2]);
-    let ya = ((t[1] - 0.5).ceil() as i32).max(0);
-    let yb = ((bt[1] - 0.5).ceil() as i32).min(fh);
+    let fx = |a: f32| (a * 65536.0) as i32;
+    // The first row whose centre is at or below `y` (ceil(y - 0.5)), in integers.
+    let first_row = |y: f32| (fx(y) - 0x8000 + 0xffff) >> 16;
+    let ya = first_row(t[1]).max(0);
+    let ym = first_row(m[1]);
+    let yb = first_row(bt[1]).min(fh);
     if ya >= yb {
         return false;
     }
     let slope = |p: [f32; 4], q: [f32; 4]| {
         let dy = q[1] - p[1];
-        if dy > 1e-6 { (q[0] - p[0]) / dy } else { 0.0 }
+        if dy > 1e-6 {
+            ((q[0] - p[0]) / dy).clamp(-8192.0, 8192.0)
+        } else {
+            0.0
+        }
     };
     let (s_long, s_top, s_bot) = (slope(t, bt), slope(t, m), slope(m, bt));
-    let fx = |a: f32| (a * 65536.0) as i32;
+    let yc = ya as f32 + 0.5;
+    // Each edge's x at the first row's centre, and its step a row, in 16.16.
+    let mut x_long = fx(t[0] + (yc - t[1]) * s_long);
+    let mut x_top = fx(t[0] + (yc - t[1]) * s_top);
+    let mut x_bot = fx(m[0] + (yc - m[1]) * s_bot);
+    let (d_long, d_top, d_bot) = (fx(s_long), fx(s_top), fx(s_bot));
     let (du, dv) = (fx(pu.1), fx(pv.1));
+    // u and v at x = 0 of the first row's centre, and their steps a row.
+    let mut u_row = fx(pu.0 + pu.2 * yc);
+    let mut v_row = fx(pv.0 + pv.2 * yc);
+    let (du_row, dv_row) = (fx(pu.2), fx(pv.2));
     let mut drew = false;
+    // The image's place on its Maggie page, looked up once for the whole triangle.
+    let place = match src {
+        Sprites::Maggie(p) => match p.place(p.frames[layer as usize]) {
+            Some(pl) => Some(pl),
+            None => return false,
+        },
+        Sprites::Cpu(_) => None,
+    };
     #[cfg(target_arch = "m68k")]
-    if let Sprites::Maggie(p) = src
-        && let Some(pl) = p.place(p.frames[layer as usize])
-    {
+    if let (Sprites::Maggie(p), Some(pl)) = (src, place) {
         use crate::maggie::regs::*;
         w32(TEXTURE, p.page_ptr(pl.page) as u32);
         w16(TEX_SIZE, PAGE_LOG2);
@@ -756,32 +832,101 @@ fn affine_triangle(
         w32(LIGHT_RGBA, 0x00ff_ffff);
     }
     let fwu = fw as usize;
-    for y in ya..yb {
-        let yc = y as f32 + 0.5;
-        let xl = t[0] + (yc - t[1]) * s_long;
-        let xs = if yc < m[1] {
-            t[0] + (yc - t[1]) * s_top
-        } else {
-            m[0] + (yc - m[1]) * s_bot
+    let pixels = frame.pixels_mut();
+    // Maggie, with the depth band covering every row or no depth at all: a row is just its
+    // addresses, u, v and length (rain streaks average two pixels a row, so the row's own cost
+    // is all there is).
+    #[cfg(target_arch = "m68k")]
+    if let (Sprites::Maggie(_), Some(pl)) = (src, place) {
+        // Some(band): the fast path applies, with these depth rows or none.
+        let fast = match depth.as_deref_mut() {
+            None => Some(None),
+            Some(d) if d.rows.contains(&(ya as u32)) && d.rows.contains(&(yb as u32 - 1)) => {
+                Some(Some(d.row_ptr(ya as u32)))
+            }
+            Some(_) => None,
         };
-        let (xl, xr) = if xl < xs { (xl, xs) } else { (xs, xl) };
-        let x0 = ((xl - 0.5).ceil() as i32).max(0);
-        let x1 = ((xr - 0.5).ceil() as i32).min(fw);
+        if let Some(band) = fast {
+            use crate::maggie::regs::*;
+            match band {
+                Some(_) => {
+                    w16(MODE, 0x000e);
+                    w32(DEPTH_START, z);
+                    w32(DEPTH_DELTA, 0);
+                }
+                None => w16(MODE, 0x0004),
+            }
+            let (pu0, pv0) = (i32::from(pl.x) << 16, i32::from(pl.y) << 16);
+            let base = pixels.as_mut_ptr();
+            let mut row_px = ya as usize * fwu;
+            let mut row_z = 0usize;
+            for y in ya..yb {
+                let xs = if y < ym { x_top } else { x_bot };
+                let (xl, xr) = if x_long < xs {
+                    (x_long, xs)
+                } else {
+                    (xs, x_long)
+                };
+                x_long = x_long.wrapping_add(d_long);
+                x_top = x_top.wrapping_add(d_top);
+                x_bot = x_bot.wrapping_add(d_bot);
+                let (u0, v0) = (u_row, v_row);
+                u_row = u_row.wrapping_add(du_row);
+                v_row = v_row.wrapping_add(dv_row);
+                let x0 = ((xl - 0x8000 + 0xffff) >> 16).max(0);
+                let x1 = ((xr - 0x8000 + 0xffff) >> 16).min(fw);
+                if x1 > x0 {
+                    drew = true;
+                    let u = u0.wrapping_add(du.wrapping_mul(x0)).wrapping_add(du >> 1) + pu0;
+                    let v = v0.wrapping_add(dv.wrapping_mul(x0)).wrapping_add(dv >> 1) + pv0;
+                    if let Some((zp, _)) = band {
+                        // SAFETY: the row is in the band, x0..x1 inside its width.
+                        w32(DEPTH_DEST, unsafe { zp.add(row_z + x0 as usize) } as u32);
+                    }
+                    // SAFETY: row y is in the frame and x0..x1 inside its width.
+                    w32(PIX_DEST, unsafe { base.add(row_px + x0 as usize) } as u32);
+                    w32(U_COORD, (u >> 2) as u32);
+                    w32(V_COORD, (v >> 2) as u32);
+                    w16(START_LENGTH, (x1 - x0) as u16);
+                }
+                row_px += fwu;
+                if let Some((_, zstride)) = band {
+                    row_z += zstride;
+                }
+            }
+            return drew;
+        }
+    }
+    for y in ya..yb {
+        let xs = if y < ym { x_top } else { x_bot };
+        let (xl, xr) = if x_long < xs {
+            (x_long, xs)
+        } else {
+            (xs, x_long)
+        };
+        x_long = x_long.wrapping_add(d_long);
+        x_top = x_top.wrapping_add(d_top);
+        x_bot = x_bot.wrapping_add(d_bot);
+        let (u0, v0) = (u_row, v_row);
+        u_row = u_row.wrapping_add(du_row);
+        v_row = v_row.wrapping_add(dv_row);
+        let x0 = ((xl - 0x8000 + 0xffff) >> 16).max(0);
+        let x1 = ((xr - 0x8000 + 0xffff) >> 16).min(fw);
         if x1 <= x0 {
             continue;
         }
         drew = true;
-        let xc = x0 as f32 + 0.5;
-        let u = fx(pu.0 + pu.1 * xc + pu.2 * yc);
-        let v = fx(pv.0 + pv.1 * xc + pv.2 * yc);
+        // u, v at the centre of pixel x0.
+        let u = u0.wrapping_add(du.wrapping_mul(x0)).wrapping_add(du >> 1);
+        let v = v0.wrapping_add(dv.wrapping_mul(x0)).wrapping_add(dv >> 1);
         let len = (x1 - x0) as usize;
         let zrow = depth
             .as_deref_mut()
             .filter(|d| d.rows.contains(&(y as u32)))
             .map(|d| &mut d.row(y as u32)[x0 as usize..][..len]);
         let at = y as usize * fwu + x0 as usize;
-        let dest = &mut frame.pixels_mut()[at..at + len];
-        strip_span(dest, zrow, z, (u, du, v, dv), src, layer);
+        let dest = &mut pixels[at..at + len];
+        strip_span(dest, zrow, z, (u, du, v, dv), src, layer, place);
     }
     drew
 }
@@ -796,6 +941,7 @@ fn strip_span(
     (u, du, v, dv): (i32, i32, i32, i32),
     src: Sprites<'_>,
     layer: u32,
+    place: Option<Place>,
 ) {
     let zd = (z >> 16) as u16;
     match src {
@@ -814,7 +960,7 @@ fn strip_span(
             }
         }
         Sprites::Maggie(p) => {
-            let Some(pl) = p.place(p.frames[layer as usize]) else {
+            let Some(pl) = place else {
                 return;
             };
             let (pu, pv) = (u + (i32::from(pl.x) << 16), v + (i32::from(pl.y) << 16));

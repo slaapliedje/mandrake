@@ -45,6 +45,7 @@
 //!              sprites are tested against (default on)
 //!   --scenery  the map's scenery sprites (trees, stumps, fence posts) and the strips between them
 //!              (fence rails), as the client's (default on)
+//!   --weather  the map's rain or snow, as the client's particles (default on)
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod arne;
@@ -154,6 +155,8 @@ struct Opts {
     models: bool,
     /// `--scenery`: the map's scenery sprites and fence strips.
     scenery: bool,
+    /// `--weather`: the map's rain or snow.
+    weather: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -192,6 +195,7 @@ fn parse_args() -> Result<Opts, String> {
         win_after: None,
         models: true,
         scenery: true,
+        weather: true,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -252,6 +256,13 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--scenery on|off".into()),
+                }
+            }
+            "--weather" => {
+                o.weather = match val("--weather")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--weather on|off".into()),
                 }
             }
             "--menu" => o.menu = true,
@@ -833,8 +844,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         team_cache_atlas: None,
     };
     sprites.set.scenery_objects = std::mem::take(&mut game.scenery);
-    if live {
-        // Picking the ground needs the map's media, as the client loads it (startup.rs).
+    let weather = o.weather && game.sim.engine.particles.is_some();
+    if live || weather {
+        // Picking the ground and the weather's view region need the map's media, as the client
+        // loads it (startup.rs).
         let t = Instant::now();
         sprites.set.scenery_objects.media = Some(std::sync::Arc::new(
             mandrake_sprites::media::MapMedia::load(
@@ -844,6 +857,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             ),
         ));
         println!("map media {} ms", t.elapsed().as_millis());
+    }
+    if live {
         // The selection frames' and bars' colours (the client's interface_setup.rs).
         sprites.set.interface_colors = interface
             .as_ref()
@@ -1060,6 +1075,21 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         });
         user_camera = true;
     }
+    // The map's weather (rain, snow): the client's particle field, fed the observer's point.
+    let mut particle_field = weather
+        .then(|| {
+            mandrake_sprites::effects::load_particle_field(
+                &game.small,
+                Some(&game.large),
+                &game.mesh,
+                &game.sim,
+                cam_control
+                    .observer(&observer, world_frame)
+                    .location()
+                    .point,
+            )
+        })
+        .flatten();
     let mut prev_cam = cam.current_state();
     let mut cam_played = Duration::ZERO;
     let (half_w, half_d) = (
@@ -1322,6 +1352,15 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             if let Some(m) = &mut model_scene {
                 models::Animated::follow(&animated_models, m, &game.sim);
             }
+            if let Some(field) = particle_field.as_mut() {
+                let point = cam_control
+                    .observer(&observer, world_frame)
+                    .location()
+                    .point;
+                mandrake_sprites::effects::update_particle_field(
+                    field, &game.sim, &game.mesh, 1, point,
+                );
+            }
             if o.scenery
                 && sprites
                     .set
@@ -1555,6 +1594,31 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 .into_iter()
                 .filter(|b| !cull || near_screen(b.position)),
         );
+        if let (Some(field), Some((view, region))) = (
+            &particle_field,
+            mandrake_sprites::region_view::frame_view_parts(
+                cam,
+                &game.mesh,
+                sprites.scenery_objects.media.as_deref(),
+                (w, h),
+                (view_top as i32, (h - view_top - view_h) as i32),
+                mandrake_sprites::media::local_time(game.sim.current_tick),
+            ),
+        ) {
+            billboards.extend(
+                mandrake_sprites::effects::particle_billboards(
+                    field,
+                    &sprites,
+                    &game.sim,
+                    cam,
+                    &game.mesh,
+                    (&view, &region),
+                    animator.fraction(),
+                )
+                .into_iter()
+                .filter(|b| !cull || near_screen(b.position)),
+            );
+        }
         lap(&mut t, &mut frame_parts[1]);
         finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);

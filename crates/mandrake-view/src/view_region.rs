@@ -9,21 +9,27 @@ pub struct RegionView {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ViewIntegers<'a> {
+pub struct ViewIntegers<'a> {
     view: &'a RegionView,
     eye: [i32; 3],
     rotation: [[i32; 3]; 3],
 }
 
 impl ViewIntegers<'_> {
-    pub(crate) fn view_coords(&self, p: [f32; 3]) -> [i32; 3] {
-        let d = [0, 1, 2].map(|k| p[k] as i32 - self.eye[k]);
-        self.rotation.map(|a| {
-            a[0].wrapping_mul(d[0])
-                .wrapping_add(a[1].wrapping_mul(d[1]))
-                .wrapping_add(a[2].wrapping_mul(d[2]))
+    // Written out without array `map`s: on the 68k build those cost several times the
+    // arithmetic, and this runs for every landscape vertex and particle.
+    pub fn view_coords(&self, p: [f32; 3]) -> [i32; 3] {
+        let d0 = p[0] as i32 - self.eye[0];
+        let d1 = p[1] as i32 - self.eye[1];
+        let d2 = p[2] as i32 - self.eye[2];
+        let r = &self.rotation;
+        let row = |a: &[i32; 3]| {
+            a[0].wrapping_mul(d0)
+                .wrapping_add(a[1].wrapping_mul(d1))
+                .wrapping_add(a[2].wrapping_mul(d2))
                 >> 14
-        })
+        };
+        [row(&r[0]), row(&r[1]), row(&r[2])]
     }
 
     pub(crate) fn screen_point_and_depth(&self, p: [f32; 3]) -> Option<([i32; 2], i32)> {
@@ -77,7 +83,8 @@ impl RegionView {
         self.integers().view_coords(p)
     }
 
-    pub(crate) fn integers(&self) -> ViewIntegers<'_> {
+    /// The view in the engine's integers, for transforming many points.
+    pub fn integers(&self) -> ViewIntegers<'_> {
         ViewIntegers {
             view: self,
             eye: self.eye.map(|v| v as i32),

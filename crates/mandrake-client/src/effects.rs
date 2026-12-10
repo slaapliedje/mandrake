@@ -7,10 +7,9 @@ use crate::sprite_manager::ClientSpriteManager;
 use mandrake_common::FourCC;
 use mandrake_sim::Simulation;
 pub(crate) use mandrake_sprites::effects::{
-    ambient_local_sources, fire_local_groups, local_projectile_tags, marker_local_groups,
-    particle_tags,
+    ambient_local_sources, fire_local_groups, load_particle_field, local_projectile_tags,
+    marker_local_groups, particle_billboards, update_particle_field,
 };
-use mandrake_tag::collection::CollectionTag;
 use mandrake_tag::{MeshTag, TagArchive};
 use mandrake_view::{billboard::BillboardInstance, camera::Camera};
 use tracing::debug;
@@ -257,87 +256,6 @@ fn with_local_surface_view(
         mirrors: (&sim.engine.fire.groups),
     };
     f(&view);
-}
-
-pub(crate) fn load_particle_field(
-    small_archive: &TagArchive,
-    large_archive: Option<&TagArchive>,
-    mesh_tag: &MeshTag,
-    sim: &Simulation,
-    observer: (i32, i32),
-) -> Option<particles::ParticleField> {
-    let system = sim.engine.particles.as_ref()?;
-    let (definition, collection) = particle_tags(small_archive, large_archive, mesh_tag)?;
-    let coll =
-        crate::map_load::find_tag_data(small_archive, large_archive, *b".256", collection, true)
-            .and_then(|d| CollectionTag::from_bytes(&d).ok())?;
-    let seq = coll.sequence(usize::try_from(definition.sequence).ok()?)?;
-    let shape = particles::SequenceShape {
-        views: seq.num_views as i16,
-        frames: seq.frames_per_view as i16,
-        ticks_per_frame: seq.ticks_per_frame,
-    };
-    let cells = (
-        i32::from(mesh_tag.cell_width),
-        i32::from(mesh_tag.cell_height),
-    );
-    let intensity = particles::observer_intensity(system, observer, cells);
-    Some(particles::ParticleField::for_map(
-        definition, shape, intensity, 0,
-    ))
-}
-
-pub(crate) fn update_particle_field(
-    field: &mut particles::ParticleField,
-    sim: &Simulation,
-    mesh_tag: &MeshTag,
-    ticks: i32,
-    observer: (i32, i32),
-) {
-    let world = &sim.engine;
-    let Some(system) = world.particles.as_ref() else {
-        return;
-    };
-    let cells = (
-        i32::from(mesh_tag.cell_width),
-        i32::from(mesh_tag.cell_height),
-    );
-    field.update(
-        ticks,
-        particles::observer_intensity(system, observer, cells),
-        world.wind.as_ref().map(|w| w.velocity),
-    );
-}
-
-pub(crate) fn particle_billboards(
-    field: &particles::ParticleField,
-    sprite_mgr: &ClientSpriteManager,
-    sim: &Simulation,
-    camera: &Camera,
-    mesh_tag: &MeshTag,
-    parts: (
-        &mandrake_view::view_region::RegionView,
-        &mandrake_view::view_region::ViewRegion,
-    ),
-    fraction: i32,
-) -> Vec<BillboardInstance> {
-    let Some(sprites) = sprite_mgr.particle_sprites.as_ref() else {
-        return Vec::new();
-    };
-    let wind = (sim.engine.wind.as_ref()).map(|w| w.velocity);
-    let surfaces = field.surfaces(parts.0, parts.1, sprites, fraction, wind);
-    let global_tint = sprite_mgr
-        .scenery_objects
-        .media
-        .as_deref()
-        .map_or_else(Default::default, |m| m.global_tint);
-    sprites.instances(
-        &surfaces,
-        &*sprite_mgr.atlas,
-        mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height),
-        camera.view_axes(),
-        sprites.shade(global_tint),
-    )
 }
 
 fn media_cell<'a>(

@@ -1028,7 +1028,33 @@ animated model markers on most maps (1-4 each: windmills, gates, the sim's movin
   wait for water.
 - Not yet: animated models' own shadow maps on the ground, animated materials, see-through
   surfaces.
-- **Found**: the PC client draws cr01 much darker, with fog and rain (the map's night lighting
-  and weather); `m2view` draws it as day. To do.
+- **Found**: the PC client draws cr01 much darker, with fog and rain; `m2view` draws it as day.
+  The darkness is Mandrake's optional `[lighting]` (the original look, `--lighting off`, has none);
+  the fog and rain are the original's. Rain: see "Weather". Fog: still to do.
 - `--look X,Y` starts the camera's observer over an engine point (the view looks about 25 cells
   ahead of it).
+
+## Weather (2026-12-10)
+
+- **Rain and snow**: the client's particle field (`load_particle_field`, `update_particle_field`,
+  `particle_billboards`, moved into `mandrake_sprites::effects`), fed the observer's point each
+  tick and listed from the engine's view region each frame. `--weather on|off` (default on).
+  Of the campaign, cr01 has it.
+- **World quads in `m2soft`**: the rain drops are velocity quads (streaks along their motion).
+  The connector strip drawer became `world_quad`, which draws connector strips, velocity quads
+  and world quads as two affine triangles through Maggie, depth-tested against the models.
+  The triangle walk is now integer (16.16 edges, u and v per row), and on the 68k Maggie path a
+  row is only its addresses, u, v and length.
+- **`mandrake-view`**: `RegionView::view_coords` rebuilt the view's rotation from floats on every
+  call (once per particle); the particle pass now takes `RegionView::integers()` once, and
+  `ViewIntegers::view_coords` is written out without array `map`s (several times the arithmetic's
+  cost on the 68k). Same numbers; the PC client's pictures are identical.
+- **Cost on the V4, cr01 film**: 30.8 fps without rain, 12.5 with (it was 6.7 at first).
+  Per frame: the engine's view region ~16 ms (`clip_word` for every vertex in view), the particle
+  pass and billboards ~8 ms, drawing ~425 drop triangles 13 ms (about 30 µs each: float set-up
+  in `world_quad` and `affine_triangle`; rows average 2 pixels). The particle field's update adds
+  about 3.5 ms a tick. All for the profiling pass. A cheaper cell box around the view was tried:
+  the engine's region is a trapezoid of ~865 cells and the box was 2-3 times that and missed a few.
+- **Fog** (cr01 only in the campaign, density from `landscape_shading.fog`): not done. Idea: a
+  per-row fog factor as Maggie's light, then a CPU pass adding the row's fog colour.
+
