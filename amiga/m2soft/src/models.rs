@@ -8,8 +8,12 @@
 //! The depth buffer is cleared only over the rows the models cover; the sprites test against it
 //! there (`depth_band`), so units go behind houses.
 //!
-//! Not yet: category-2 surfaces (the ones lying on the landscape), translucent surfaces,
-//! animated models and materials, model shading and tints, and the landscape hiding models.
+//! An instance's mesh can be changed or hidden (`set_mesh`): animated models show one mesh a
+//! frame.
+//!
+//! Not yet: category-2 surfaces (drawn under the landscape, seen only through translucent
+//! water), translucent surfaces, animated materials, model shading and tints, and the
+//! landscape hiding models.
 
 use mandrake_tag::model::GEOMETRY_SURFACE_CATEGORY_2;
 use mandrake_view::camera::Mat4;
@@ -55,6 +59,8 @@ struct Mesh {
 
 struct Instance {
     mesh: u32,
+    /// Drawn (an animated model can be hidden, or missing its frame's mesh).
+    shown: bool,
     m: [[f32; 4]; 4],
     /// The inverse of the matrix's rotation part (rows), for the eye in model space.
     inv: [[f32; 3]; 3],
@@ -186,23 +192,20 @@ impl ModelScene {
     ) -> Self {
         let pages = SpritePages::build(images, (0..images.len() as u32).collect(), cache_dir);
         let meshes: Vec<Mesh> = meshes.iter().map(build_mesh).collect();
-        let instances = instances
+        let mut instances: Vec<Instance> = instances
             .iter()
-            .filter_map(|&(mesh, m)| {
-                let mm = meshes.get(mesh as usize)?;
-                let c = mul_point(&m, mm.centre);
-                let scale = (0..3)
-                    .map(|k| (m[k][0] * m[k][0] + m[k][1] * m[k][1] + m[k][2] * m[k][2]).sqrt())
-                    .fold(0.0f32, f32::max);
-                Some(Instance {
-                    mesh,
-                    m,
-                    inv: invert3(&m),
-                    centre: [c[0], c[1], c[2]],
-                    radius: mm.radius * scale,
-                })
+            .map(|&(mesh, m)| Instance {
+                mesh,
+                shown: false,
+                m,
+                inv: invert3(&m),
+                centre: [0.0; 3],
+                radius: 0.0,
             })
             .collect();
+        for inst in &mut instances {
+            place(inst, &meshes, Some(inst.mesh));
+        }
         let mut depth = vec![0xffffu16; (width * height) as usize + 32];
         let depth_base = depth.as_ptr().align_offset(64).min(31);
         depth.truncate((width * height) as usize + depth_base);
@@ -223,6 +226,16 @@ impl ModelScene {
 
     pub fn instance_count(&self) -> usize {
         self.instances.len()
+    }
+
+    /// Show instance `i` (in `new`'s order) with mesh `mesh`, or hide it (`None`): an animated
+    /// model's frame.
+    pub fn set_mesh(&mut self, i: usize, mesh: Option<u32>) {
+        if let Some(inst) = self.instances.get_mut(i)
+            && (inst.shown != mesh.is_some() || mesh.is_some_and(|m| m != inst.mesh))
+        {
+            place(inst, &self.meshes, mesh);
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -257,10 +270,11 @@ impl ModelScene {
         let visible: Vec<usize> = (0..self.instances.len())
             .filter(|&i| {
                 let inst = &self.instances[i];
-                pl.iter().all(|q| {
-                    q[0] * inst.centre[0] + q[1] * inst.centre[1] + q[2] * inst.centre[2] + q[3]
-                        >= -inst.radius
-                })
+                inst.shown
+                    && pl.iter().all(|q| {
+                        q[0] * inst.centre[0] + q[1] * inst.centre[1] + q[2] * inst.centre[2] + q[3]
+                            >= -inst.radius
+                    })
             })
             .collect();
         if visible.is_empty() {
@@ -399,6 +413,23 @@ impl ModelScene {
         ];
         stats
     }
+}
+
+/// Give `inst` mesh `mesh` (hidden for `None` or a mesh that isn't there): its bounding sphere.
+fn place(inst: &mut Instance, meshes: &[Mesh], mesh: Option<u32>) {
+    let Some((n, mm)) = mesh.and_then(|n| Some((n, meshes.get(n as usize)?))) else {
+        inst.shown = false;
+        return;
+    };
+    let m = &inst.m;
+    let c = mul_point(m, mm.centre);
+    let scale = (0..3)
+        .map(|k| (m[k][0] * m[k][0] + m[k][1] * m[k][1] + m[k][2] * m[k][2]).sqrt())
+        .fold(0.0f32, f32::max);
+    inst.mesh = n;
+    inst.shown = true;
+    inst.centre = [c[0], c[1], c[2]];
+    inst.radius = mm.radius * scale;
 }
 
 fn build_mesh(m: &MeshInput<'_>) -> Mesh {

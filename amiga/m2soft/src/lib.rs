@@ -34,8 +34,13 @@ pub struct Landscape {
 
 impl Landscape {
     /// The landscape of a map from its mesh tag and its landscape `.256` tag (the client's
-    /// texels, no water flags).
-    pub fn from_tags(mesh_data: &[u8], mesh: &MeshTag, dot256: &[u8]) -> Result<Self, String> {
+    /// texels, no water flags), with `shadows` (the scenery's static shadows) painted in.
+    pub fn from_tags(
+        mesh_data: &[u8],
+        mesh: &MeshTag,
+        dot256: &[u8],
+        shadows: &[mandrake_view::landscape::ShadeOverlay<'_>],
+    ) -> Result<Self, String> {
         let lod = MeshLod::from_mesh_bytes(mesh_data, mesh.cell_width, mesh.cell_height);
         let tex = mandrake_tag::collection::TerrainTexture::from_dot256(
             dot256,
@@ -43,8 +48,8 @@ impl Landscape {
             mesh.submesh_h.into(),
         )
         .map_err(|e| format!("landscape: {e}"))?;
-        let texels =
-            mandrake_view::landscape::LandscapeTexels::new(&tex, &mesh.landscape_shading).rgba(&[]);
+        let texels = mandrake_view::landscape::LandscapeTexels::new(&tex, &mesh.landscape_shading)
+            .rgba(shadows);
         Ok(Self::new(
             mesh,
             lod.as_ref(),

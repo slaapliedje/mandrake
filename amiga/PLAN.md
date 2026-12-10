@@ -1007,3 +1007,28 @@ moved into `mandrake-sprites::scenery_billboards`; the client re-exports it (fra
   view of every scenery object to compare). For the profiling pass: only compare objects the sim
   changed. cr01 is unchanged at 30.3 fps.
 - `--seed N` fixes the `--play` game's seed, to compare runs.
+
+## Model extras (2026-12-10)
+
+Counted over the 26 campaign maps (placed triangles): see-through model surfaces total 44
+triangles; category-2 surfaces (lying on the landscape) appear on six maps (150-207 each);
+animated model markers on most maps (1-4 each: windmills, gates, the sim's moving models).
+
+- **Animated models**: `m2view` loads every frame's model of each animated marker
+  (`models::Animated`) and each tick shows the frame the sim's animation is on, or hides it when
+  the sim deleted it or it shows no model (as the client's `follow_sim_model_animations`).
+  `ModelScene::set_mesh` swaps or hides an instance. While the game is stopped the last frame
+  stays (the client plays them on). `animation_marker` and `frame_permutation` moved from the
+  client into `mandrake_sprites::models`.
+- **Scenery shadows**: the static scenery's shadows (1233 on Willow Creek) are painted into the
+  landscape texels at load, as the client does; the Maggie tile cache is keyed by the texels, so
+  it picks them up. +1.4 s of load on the V4 (landscape 4.2 → 5.6 s).
+- **Category-2 surfaces** are drawn before the landscape without writing depth, so in the client
+  they only show where the water is translucent. `m2view` has no translucent water yet, so they
+  wait for water.
+- Not yet: animated models' own shadow maps on the ground, animated materials, see-through
+  surfaces.
+- **Found**: the PC client draws cr01 much darker, with fog and rain (the map's night lighting
+  and weather); `m2view` draws it as day. To do.
+- `--look X,Y` starts the camera's observer over an engine point (the view looks about 25 cells
+  ahead of it).

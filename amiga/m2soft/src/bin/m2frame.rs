@@ -99,7 +99,7 @@ fn run() -> Result<(), String> {
     let mesh_data = tags(*b"mesh", FourCC::new(id)).ok_or("mesh tag not found")?;
     let mesh = MeshTag::from_bytes(&mesh_data).map_err(|e| format!("mesh: {e}"))?;
     let tex_data = tags(*b".256", mesh.landscape_tag).ok_or("landscape texture not found")?;
-    let land = Landscape::from_tags(&mesh_data, &mesh, &tex_data)?;
+    let land = Landscape::from_tags(&mesh_data, &mesh, &tex_data, &[])?;
     println!(
         "{}x{} cells, {} triangles, texture {}x{}; loaded in {} ms",
         mesh.cell_width,

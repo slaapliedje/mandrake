@@ -13,6 +13,7 @@
 //!   --save-at S  quicksave S seconds in (a test of saving)
 //!   --seed-at T  print the sim's random seed once tick T has run (to compare runs)
 //!   --seed N   the --play game's seed (otherwise from the clock)
+//!   --look X,Y start the camera over world point X,Y (engine units, as the map's markers)
 //!   --progress FILE  where the campaign progress is read and saved (default CACHE/progress.txt;
 //!              the first time, the original game's `preferences/game 2` is imported if present)
 //!   --menu-click X,Y  as --menu-demo, but the first click is at X,Y of the 640x480 menu
@@ -78,6 +79,7 @@ use mandrake_sprites::scenery_billboards::{
     SceneryPart, SceneryView, generate_connector_billboards,
     generate_scenery_billboards_with_options,
 };
+use mandrake_sprites::shadows::ObjectShadow;
 use mandrake_sprites::sprite_manager::{SpriteManager, SpriteSet};
 use mandrake_sprites::unit_anim::{EngineIdleModel, UnitAnimator, unit_motions};
 use mandrake_sprites::unit_billboards::generate_unit_billboards_into;
@@ -105,6 +107,8 @@ struct Opts {
     seed_at: Option<u32>,
     /// `--seed`: the solo game's seed (otherwise from the clock), to compare runs.
     seed: Option<u32>,
+    /// `--look X,Y`: start the camera over this world point (engine units, as markers).
+    look: Option<(i32, i32)>,
     difficulty: i16,
     seconds: Option<f32>,
     size: (u32, u32),
@@ -163,6 +167,7 @@ fn parse_args() -> Result<Opts, String> {
         save_at: None,
         seed_at: None,
         seed: None,
+        look: None,
         difficulty: 2,
         seconds: None,
         size: (640, 480),
@@ -317,6 +322,14 @@ fn parse_args() -> Result<Opts, String> {
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
             "--play" => o.play = Some(val("--play")?),
             "--restore" => o.restore = Some(val("--restore")?),
+            "--look" => {
+                let v = val("--look")?;
+                let (x, y) = v.split_once(',').ok_or("--look X,Y")?;
+                o.look = Some((
+                    x.trim().parse().map_err(|_| "--look X,Y")?,
+                    y.trim().parse().map_err(|_| "--look X,Y")?,
+                ));
+            }
             "--seed" => o.seed = Some(val("--seed")?.parse().map_err(|_| "--seed")?),
             "--seed-at" => {
                 o.seed_at = Some(val("--seed-at")?.parse().map_err(|_| "--seed-at")?);
@@ -434,6 +447,31 @@ mod screen {
     impl Drop for Screen {
         fn drop(&mut self) {}
     }
+}
+
+/// The static scenery's shadows on the ground (trees, stumps), as the client paints them into
+/// the landscape at map load.
+fn scenery_shadows(game: &m2replay::Game, sprites: &SpriteManager) -> Vec<ObjectShadow> {
+    let animator = SceneryAnimator::new(
+        &game.mesh,
+        &sprites.scenery_objects,
+        &sprites.scenery_visuals,
+    );
+    let view = SceneryView {
+        camera: (0, 0),
+        animator: &animator,
+        history_shape: false,
+    };
+    let (_, _, shadows) = generate_scenery_billboards_with_options(
+        &game.mesh,
+        sprites,
+        mandrake_sprites::media::local_time(game.sim.current_tick),
+        view,
+        SceneryPart::Static,
+        false,
+        true,
+    );
+    shadows
 }
 
 /// The map's static scenery billboards and connector strips (the client's
@@ -727,23 +765,6 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         (None, Some(mesh)) => Some(save::LiveRec::solo(&mut game.sim, mesh, o.difficulty)),
         (None, None) => None,
     };
-    let tex = game
-        .tag(*b".256", game.mesh.landscape_tag)
-        .ok_or("the landscape texture is missing")?;
-    let t0 = Instant::now();
-    let land = Landscape::from_tags(&game.mesh_data, &game.mesh, &tex)?;
-    let (cols, rows) = (game.mesh.cell_width.into(), game.mesh.cell_height.into());
-    let fast = match o.lod {
-        Some(depth) => {
-            let texture_cells = m2soft::maggie::cells_per_tile(&land, cols);
-            let mut f = FastLandscape::with_lod(&land, cols, rows, texture_cells);
-            f.lod_depth = depth;
-            f
-        }
-        None => FastLandscape::new(&land, cols, rows),
-    };
-    let t_land = t0.elapsed().as_millis();
-    trace("landscape built");
     let cache = match o.cache.as_deref() {
         Some("off") => None,
         Some(d) => Some(Path::new(d).to_path_buf()),
@@ -753,16 +774,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         let _ = std::fs::create_dir_all(d);
     }
     trace("cache folder ready");
-    let t1 = Instant::now();
-    let mut mag_land =
-        MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
-    mag_land.mip = o.mip;
-    let t_tiles = t1.elapsed().as_millis();
-    trace("Maggie tiles ready");
-    let mag = MaggieSpans { land: &mag_land };
+    let mut animated_models = Vec::new();
     let mut model_scene = o.models.then(|| {
         let t = Instant::now();
-        let (scene, line) = models::load(
+        let (scene, animated, line) = models::load(
             Path::new(&o.data),
             &game.small,
             Some(&game.large),
@@ -770,7 +785,12 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             o.size,
             cache.as_deref(),
         );
-        println!("models {} ms: {line}", t.elapsed().as_millis());
+        println!(
+            "models {} ms: {line}, {} animated",
+            t.elapsed().as_millis(),
+            animated.len()
+        );
+        animated_models = animated;
         scene
     });
     trace("models ready");
@@ -830,6 +850,38 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             .and_then(mandrake_tag::InterfaceColorTable::from_collection);
     }
     drop(builder);
+    let tex = game
+        .tag(*b".256", game.mesh.landscape_tag)
+        .ok_or("the landscape texture is missing")?;
+    let t0 = Instant::now();
+    // The scenery's shadows are painted into the landscape, as the client's landscape texels.
+    let shadows = if o.scenery {
+        scenery_shadows(&game, &sprites)
+    } else {
+        Vec::new()
+    };
+    let overlays: Vec<_> = shadows.iter().map(ObjectShadow::overlay).collect();
+    println!("scenery shadows: {}", shadows.len());
+    let land = Landscape::from_tags(&game.mesh_data, &game.mesh, &tex, &overlays)?;
+    let (cols, rows) = (game.mesh.cell_width.into(), game.mesh.cell_height.into());
+    let fast = match o.lod {
+        Some(depth) => {
+            let texture_cells = m2soft::maggie::cells_per_tile(&land, cols);
+            let mut f = FastLandscape::with_lod(&land, cols, rows, texture_cells);
+            f.lod_depth = depth;
+            f
+        }
+        None => FastLandscape::new(&land, cols, rows),
+    };
+    let t_land = t0.elapsed().as_millis();
+    trace("landscape built");
+    let t1 = Instant::now();
+    let mut mag_land =
+        MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
+    mag_land.mip = o.mip;
+    let t_tiles = t1.elapsed().as_millis();
+    trace("Maggie tiles ready");
+    let mag = MaggieSpans { land: &mag_land };
     let mut team_store: Option<SpriteSource> = None;
     let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
     animator.seed_motions(unit_motions(&game.sim, None));
@@ -976,14 +1028,26 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     );
     let mut user_camera = false;
     // A restored game starts where its observer was saved (the client's `set_saved_observer`).
-    if let Some(saved) = game.sim.save_loaded_observer.take() {
-        let location = mandrake_hud::camera_control::ObserverLocation {
-            point: (saved.x, saved.y),
-            facing: saved.facing as u16,
-        };
+    let start_at = game
+        .sim
+        .save_loaded_observer
+        .take()
+        .map(|saved| {
+            (
+                (saved.x, saved.y),
+                saved.facing as u16,
+                saved.zoom as f32 / 65536.0,
+            )
+        })
+        .or_else(|| {
+            let now = cam_control.observer(&observer, world_frame);
+            o.look.map(|point| (point, now.location().facing, now.zoom))
+        });
+    if let Some((point, facing, zoom)) = start_at {
+        let location = mandrake_hud::camera_control::ObserverLocation { point, facing };
         cam_control.set_actual_observer_location_and_zoom(
             location,
-            saved.zoom as f32 / 65536.0,
+            zoom,
             game.sim.current_tick as i32,
             &mut observer,
             world_frame,
@@ -1254,6 +1318,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
             if o.scenery {
                 scenery_animator.tick(&sprites.scenery_visuals);
+            }
+            if let Some(m) = &mut model_scene {
+                models::Animated::follow(&animated_models, m, &game.sim);
             }
             if o.scenery
                 && sprites

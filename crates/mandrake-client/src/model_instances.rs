@@ -8,7 +8,7 @@ use mandrake_render::{
 use mandrake_sim::Simulation;
 use mandrake_tag::collection::CollectionTag;
 use mandrake_tag::model_anim::ModelAnimationShadowMaps;
-use mandrake_tag::{MarkerEntry, MeshTag, ModelAnimationPlayback, ModelAnimationTag, TagArchive};
+use mandrake_tag::{MeshTag, ModelAnimationPlayback, ModelAnimationTag, TagArchive};
 use mandrake_view::landscape::{OverlayMode, PixelRect, ShadeOverlay};
 use mandrake_view::{
     camera::{Camera, Mat4},
@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info, trace, warn};
 
 pub(crate) use mandrake_sprites::models::{
-    ModelBuild, ModelMeshKey, ModelTagSource, marker_model_matrix, marker_placement,
-    model_marker_position,
+    ModelBuild, ModelMeshKey, ModelTagSource, animation_marker, frame_permutation,
+    marker_model_matrix, marker_placement, model_marker_position,
 };
 
 /// The archives searched for models after the map's own (`MODEL_ARCHIVES`).
@@ -940,19 +940,6 @@ pub(crate) fn update_model_animations(
         sounds,
         landscape_changed,
     }
-}
-
-fn animation_marker(marker: &MarkerEntry) -> MarkerEntry {
-    MarkerEntry {
-        yaw: 0,
-        ..marker.clone()
-    }
-}
-
-pub(crate) fn frame_permutation(anim: &[u8], frame: usize) -> usize {
-    let o = 0x12 + ModelAnimationTag::FRAME_SIZE * frame;
-    anim.get(o..o + 2)
-        .map_or(0, |b| i16::from_be_bytes([b[0], b[1]]).max(0) as usize)
 }
 
 pub(crate) fn load_model_instances(

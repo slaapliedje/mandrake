@@ -5,7 +5,7 @@
 
 use mandrake_common::FourCC;
 use mandrake_tag::collection::CollectionTag;
-use mandrake_tag::{GeometryTag, MarkerEntry, MeshTag, ModelTag, TagArchive};
+use mandrake_tag::{GeometryTag, MarkerEntry, MeshTag, ModelAnimationTag, ModelTag, TagArchive};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModelMeshKey {
@@ -123,4 +123,19 @@ pub fn marker_placement(marker: &MarkerEntry) -> ([i32; 3], u16, u16) {
         marker.yaw as u16,
         marker.pitch as u16,
     )
+}
+
+/// An animated model marker as it is placed: the frames' models are not turned by the marker.
+pub fn animation_marker(marker: &MarkerEntry) -> MarkerEntry {
+    MarkerEntry {
+        yaw: 0,
+        ..marker.clone()
+    }
+}
+
+/// The model permutation of frame `frame` of an `anim` tag (its raw bytes).
+pub fn frame_permutation(anim: &[u8], frame: usize) -> usize {
+    let o = 0x12 + ModelAnimationTag::FRAME_SIZE * frame;
+    anim.get(o..o + 2)
+        .map_or(0, |b| i16::from_be_bytes([b[0], b[1]]).max(0) as usize)
 }
