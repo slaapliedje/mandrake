@@ -58,7 +58,9 @@ pub struct SceneryObject {
 
 #[derive(Clone, Debug, Default)]
 pub struct SceneryObjects {
-    pub objects: Option<BTreeMap<usize, SceneryObject>>,
+    /// Each scenery marker's object, indexed by marker (`None` for other markers and deleted
+    /// scenery). An array, not a map: `follow` visits every scenery object each tick.
+    pub objects: Option<Vec<Option<SceneryObject>>>,
     pub media: Option<std::sync::Arc<crate::media::MapMedia>>,
     pub history: BTreeMap<usize, SceneryObject>,
     pub team_colours: std::sync::Arc<crate::team_colours::TeamColours>,
@@ -68,7 +70,7 @@ pub struct SceneryObjects {
 impl SceneryObjects {
     pub fn object(&self, marker: usize, base_scale: u16) -> Option<SceneryObject> {
         match &self.objects {
-            Some(objects) => objects.get(&marker).copied(),
+            Some(objects) => objects.get(marker).copied().flatten(),
             None => Some(SceneryObject {
                 permutation: 0,
                 flag_team: None,
@@ -108,9 +110,12 @@ impl SceneryObjects {
         let mut changed = !self.history.is_empty();
         self.history.clear();
         for s in scenery {
+            let Some(slot) = objects.get_mut(s.marker) else {
+                continue;
+            };
             if s.deleted {
-                changed |= objects.remove(&s.marker).is_some();
-            } else if let Some(object) = objects.get_mut(&s.marker) {
+                changed |= slot.take().is_some();
+            } else if let Some(object) = slot {
                 let now = s.object;
                 if now.flag_team != object.flag_team {
                     object.flag_team = now.flag_team;
@@ -165,13 +170,14 @@ pub fn scenery_objects(
         history: BTreeMap::new(),
         team_colours: Default::default(),
         generation: 0,
-        objects: Some(
-            scenery
-                .iter()
-                .filter(|s| !s.deleted)
-                .map(|s| (s.marker, scenery_object(s, flags)))
-                .collect(),
-        ),
+        objects: Some({
+            let len = scenery.iter().map(|s| s.marker + 1).max().unwrap_or(0);
+            let mut objects = vec![None; len];
+            for s in scenery.iter().filter(|s| !s.deleted) {
+                objects[s.marker] = Some(scenery_object(s, flags));
+            }
+            objects
+        }),
     }
 }
 
@@ -407,6 +413,16 @@ pub mod tests {
     use super::*;
     use crate::unit_anim::{ShadowSprite, ViewSprite};
     use mandrake_tag::SequenceBounds;
+
+    fn object_list<const N: usize>(
+        entries: [(usize, SceneryObject); N],
+    ) -> Vec<Option<SceneryObject>> {
+        let mut out = vec![None; entries.iter().map(|e| e.0 + 1).max().unwrap_or(0)];
+        for (marker, object) in entries {
+            out[marker] = Some(object);
+        }
+        out
+    }
 
     #[test]
     fn slot0_tint_of_a_sprite() {
@@ -662,7 +678,7 @@ pub mod tests {
             history: BTreeMap::new(),
             team_colours: Default::default(),
             generation: 0,
-            objects: Some(BTreeMap::from([(
+            objects: Some(object_list([(
                 3,
                 SceneryObject {
                     permutation: 0,
@@ -742,7 +758,7 @@ pub mod tests {
 
         let objects = SceneryObjects {
             media: None,
-            objects: Some(BTreeMap::from([(7, remains)])),
+            objects: Some(object_list([(7, remains)])),
             history: BTreeMap::from([(7, intact)]),
             team_colours: Default::default(),
             generation: 0,

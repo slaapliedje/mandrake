@@ -28,6 +28,7 @@ pub mod region;
 pub mod region_view;
 pub mod rules;
 pub mod scenery;
+pub mod scenery_billboards;
 pub mod seqmap;
 pub mod shadowgen;
 pub mod shadows;

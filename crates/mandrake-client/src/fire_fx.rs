@@ -9,9 +9,7 @@ use mandrake_tag::LandscapeShading;
 use mandrake_tag::projectile::{DAMAGE_FLAG_AREA, DAMAGE_FLAG_DELAYED_EXPLOSION};
 use mandrake_view::model_surfaces::WorldFrame;
 
-pub(crate) use mandrake_sprites::fire_kind::{
-    classify_scenery, is_continuous_fire_source, is_fiery_explosion,
-};
+pub(crate) use mandrake_sprites::fire_kind::{is_continuous_fire_source, is_fiery_explosion};
 
 const MAX_FIRE_LIGHTS: usize = mandrake_render::MAX_LIGHTS;
 const LEGACY_LIGHT_DEDUP_RADIUS_SQ: f32 = 3.5 * 3.5;
@@ -1109,6 +1107,7 @@ mod tests {
     use crate::object_sprites::ObjectKind;
     use mandrake_common::FourCC;
     use mandrake_sim::explosions::Explosion;
+    use mandrake_sprites::fire_kind::classify_scenery;
     use mandrake_sprites::fire_kind::{FireKind, classify_drawn_object, classify_local_surface};
     use mandrake_tag::DamageDefinition;
 

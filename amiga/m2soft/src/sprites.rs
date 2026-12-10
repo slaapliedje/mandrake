@@ -28,12 +28,8 @@ const FLAG_REFLECTION: u32 = 4096;
 const FLAG_VELOCITY_QUAD: u32 = 1 << 15;
 const FLAG_MIRROR_Y: u32 = 1 << 16;
 const FLAG_WORLD_QUAD: u32 = 1 << 19;
-const NOT_DRAWN: u32 = FLAG_INTERFACE
-    | FLAG_ARROW
-    | FLAG_CONNECTOR
-    | FLAG_REFLECTION
-    | FLAG_VELOCITY_QUAD
-    | FLAG_WORLD_QUAD;
+const NOT_DRAWN: u32 =
+    FLAG_INTERFACE | FLAG_ARROW | FLAG_REFLECTION | FLAG_VELOCITY_QUAD | FLAG_WORLD_QUAD;
 /// Nearer than this (in clip w) a sprite is not drawn, as in the shader.
 const MIN_W: f32 = 34.0 / 512.0;
 /// An opaque texel that would read as the transparent key takes this value instead.
@@ -614,6 +610,17 @@ pub fn draw_sprites(
             stats.skipped += 1;
             continue;
         };
+        if b.flags & FLAG_CONNECTOR != 0 {
+            if connector(frame, vp, b, src, layer, size, depth.as_mut()) {
+                stats.drawn += 1;
+                if let Sprites::Maggie(p) = src {
+                    maggie_used = Some(p);
+                }
+            } else {
+                stats.culled += 1;
+            }
+            continue;
+        }
         let r = match place((frame.width, frame.height), vp, (right, up), b, size) {
             Placed::Culled => {
                 stats.culled += 1;
@@ -642,6 +649,208 @@ pub fn draw_sprites(
         p.finish();
     }
     stats
+}
+
+/// A connector strip segment (a fence's rails, a rope): a vertical quad in the world from
+/// `position` along `(anchor.x, size.x, anchor.y)`, `size.y` high, the image across it, as the
+/// billboard shader's connector branch (the image's left edge at the segment's right end on
+/// screen). Drawn as two triangles, affine, one span a row. Whether any of it was drawn.
+fn connector(
+    frame: &mut Frame16,
+    vp: &Mat4,
+    b: &BillboardInstance,
+    src: Sprites<'_>,
+    layer: u32,
+    (iw, ih): (u32, u32),
+    mut depth: Option<&mut DepthBand<'_>>,
+) -> bool {
+    let p0 = b.position;
+    let p1 = [p0[0] + b.anchor[0], p0[1] + b.size[0], p0[2] + b.anchor[1]];
+    let up = |p: [f32; 3]| [p[0], p[1] + b.size[1], p[2]];
+    let corners = [p0, p1, up(p1), up(p0)].map(|p| clip(vp, p));
+    if corners.iter().any(|c| c[3] <= MIN_W) {
+        return false;
+    }
+    let (w, h) = (frame.width as f32, frame.height as f32);
+    let scr = corners.map(|c| [(c[0] / c[3] + 1.0) * 0.5 * w, (1.0 - c[1] / c[3]) * 0.5 * h]);
+    let end_left = scr[1][0] < scr[0][0] || scr[2][0] < scr[3][0];
+    let (iwf, ihf) = (iw as f32, ih as f32);
+    let (u_start, u_end) = if end_left {
+        (0.5, iwf - 0.5)
+    } else {
+        (iwf - 0.5, 0.5)
+    };
+    // Per corner: screen x, y, and texel u, v in the image (v from the top).
+    let q = [
+        [scr[0][0], scr[0][1], u_start, ihf - 0.5],
+        [scr[1][0], scr[1][1], u_end, ihf - 0.5],
+        [scr[2][0], scr[2][1], u_end, 0.5],
+        [scr[3][0], scr[3][1], u_start, 0.5],
+    ];
+    let z = depth
+        .as_ref()
+        .map_or(0, |d| d.depth_of((corners[0][3] + corners[1][3]) * 0.5));
+    let mut any = false;
+    for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+        any |= affine_triangle(frame, &tri, src, layer, z, depth.as_deref_mut());
+    }
+    any
+}
+
+/// A triangle of an image: screen x, y and texel u, v of each corner. Each row's span gets u, v
+/// at its first pixel and their steps along the row.
+fn affine_triangle(
+    frame: &mut Frame16,
+    c: &[[f32; 4]; 3],
+    src: Sprites<'_>,
+    layer: u32,
+    z: u32,
+    mut depth: Option<&mut DepthBand<'_>>,
+) -> bool {
+    let (fw, fh) = (frame.width as i32, frame.height as i32);
+    let area =
+        (c[1][0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]);
+    if area.abs() < 1e-3 || c.iter().any(|p| p[0].abs() > 1e5 || p[1].abs() > 1e5) {
+        return false;
+    }
+    let inv = 1.0 / area;
+    let (e1x, e1y, e2x, e2y) = (
+        c[1][0] - c[0][0],
+        c[1][1] - c[0][1],
+        c[2][0] - c[0][0],
+        c[2][1] - c[0][1],
+    );
+    let plane = |n: usize| {
+        let (a, b) = (c[1][n] - c[0][n], c[2][n] - c[0][n]);
+        let gx = (a * e2y - b * e1y) * inv;
+        let gy = (b * e1x - a * e2x) * inv;
+        (c[0][n] - gx * c[0][0] - gy * c[0][1], gx, gy)
+    };
+    let (pu, pv) = (plane(2), plane(3));
+    let mut o = [c[0], c[1], c[2]];
+    o.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    let (t, m, bt) = (o[0], o[1], o[2]);
+    let ya = ((t[1] - 0.5).ceil() as i32).max(0);
+    let yb = ((bt[1] - 0.5).ceil() as i32).min(fh);
+    if ya >= yb {
+        return false;
+    }
+    let slope = |p: [f32; 4], q: [f32; 4]| {
+        let dy = q[1] - p[1];
+        if dy > 1e-6 { (q[0] - p[0]) / dy } else { 0.0 }
+    };
+    let (s_long, s_top, s_bot) = (slope(t, bt), slope(t, m), slope(m, bt));
+    let fx = |a: f32| (a * 65536.0) as i32;
+    let (du, dv) = (fx(pu.1), fx(pv.1));
+    let mut drew = false;
+    #[cfg(target_arch = "m68k")]
+    if let Sprites::Maggie(p) = src
+        && let Some(pl) = p.place(p.frames[layer as usize])
+    {
+        use crate::maggie::regs::*;
+        w32(TEXTURE, p.page_ptr(pl.page) as u32);
+        w16(TEX_SIZE, PAGE_LOG2);
+        w32(U_DELTA, (du >> 2) as u32);
+        w32(V_DELTA, (dv >> 2) as u32);
+        w16(LIGHT, 0xffff);
+        w32(LIGHT_RGBA, 0x00ff_ffff);
+    }
+    let fwu = fw as usize;
+    for y in ya..yb {
+        let yc = y as f32 + 0.5;
+        let xl = t[0] + (yc - t[1]) * s_long;
+        let xs = if yc < m[1] {
+            t[0] + (yc - t[1]) * s_top
+        } else {
+            m[0] + (yc - m[1]) * s_bot
+        };
+        let (xl, xr) = if xl < xs { (xl, xs) } else { (xs, xl) };
+        let x0 = ((xl - 0.5).ceil() as i32).max(0);
+        let x1 = ((xr - 0.5).ceil() as i32).min(fw);
+        if x1 <= x0 {
+            continue;
+        }
+        drew = true;
+        let xc = x0 as f32 + 0.5;
+        let u = fx(pu.0 + pu.1 * xc + pu.2 * yc);
+        let v = fx(pv.0 + pv.1 * xc + pv.2 * yc);
+        let len = (x1 - x0) as usize;
+        let zrow = depth
+            .as_deref_mut()
+            .filter(|d| d.rows.contains(&(y as u32)))
+            .map(|d| &mut d.row(y as u32)[x0 as usize..][..len]);
+        let at = y as usize * fwu + x0 as usize;
+        let dest = &mut frame.pixels_mut()[at..at + len];
+        strip_span(dest, zrow, z, (u, du, v, dv), src, layer);
+    }
+    drew
+}
+
+/// One row of a strip: `dest` from texel (u, v) of the image, stepping (du, dv) a pixel (16.16),
+/// hidden where `zrow` (the models' depth) is nearer than `z`.
+#[allow(unused_variables)]
+fn strip_span(
+    dest: &mut [u16],
+    zrow: Option<&mut [u16]>,
+    z: u32,
+    (u, du, v, dv): (i32, i32, i32, i32),
+    src: Sprites<'_>,
+    layer: u32,
+) {
+    let zd = (z >> 16) as u16;
+    match src {
+        Sprites::Cpu(s) => {
+            let img = &s.images[s.frames[layer as usize] as usize];
+            let (iw, ih) = (img.w as i32, img.h as i32);
+            let (mut u, mut v) = (u, v);
+            for (k, d) in dest.iter_mut().enumerate() {
+                let t =
+                    img.px[((v >> 16).clamp(0, ih - 1) * iw + (u >> 16).clamp(0, iw - 1)) as usize];
+                if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
+                    *d = t;
+                }
+                u = u.wrapping_add(du);
+                v = v.wrapping_add(dv);
+            }
+        }
+        Sprites::Maggie(p) => {
+            let Some(pl) = p.place(p.frames[layer as usize]) else {
+                return;
+            };
+            let (pu, pv) = (u + (i32::from(pl.x) << 16), v + (i32::from(pl.y) << 16));
+            #[cfg(target_arch = "m68k")]
+            {
+                use crate::maggie::regs::*;
+                match &zrow {
+                    Some(zr) => {
+                        w16(MODE, 0x000e);
+                        w32(DEPTH_DEST, zr.as_ptr() as u32);
+                        w32(DEPTH_START, z);
+                        w32(DEPTH_DELTA, 0);
+                    }
+                    None => w16(MODE, 0x0004),
+                }
+                w32(PIX_DEST, dest.as_mut_ptr() as u32);
+                w32(U_COORD, (pu >> 2) as u32);
+                w32(V_COORD, (pv >> 2) as u32);
+                w16(START_LENGTH, dest.len() as u16);
+            }
+            #[cfg(not(target_arch = "m68k"))]
+            {
+                let page = p.decoded_page(pl.page);
+                let (mut u, mut v) = (pu, pv);
+                for (k, d) in dest.iter_mut().enumerate() {
+                    let t = page[((v >> 16) as u32 & (PAGE - 1)) as usize * PAGE as usize
+                        + ((u >> 16) as u32 & (PAGE - 1)) as usize];
+                    if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
+                        *d = t;
+                    }
+                    u = u.wrapping_add(du);
+                    v = v.wrapping_add(dv);
+                }
+            }
+        }
+    }
 }
 
 fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image, mut depth: Option<&mut DepthBand<'_>>) {

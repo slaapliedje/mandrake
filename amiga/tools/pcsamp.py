@@ -56,7 +56,11 @@ raw = nm(TC + 'nm', o.binary)
 if o.rust_o:
     # rust.o is ELF (gcc16 binutils); its .text sits inside hunk 0 at a fixed offset: find it by main.
     ro = nm(os.path.expanduser('~/dev/toolchains/amigaos-gcc16/bin/m68k-amigaos-nm'), o.rust_o)
-    shift = dict((n, a) for a, n in raw)['main'] - dict((n, a) for a, n in ro)['main']
+    # The link renames rust.o's main to __amiga_rust_main (the runtime's main swaps stacks), in
+    # the kept rust.o too.
+    bin_syms, ro_syms = dict((n, a) for a, n in raw), dict((n, a) for a, n in ro)
+    key = '__amiga_rust_main' if '__amiga_rust_main' in ro_syms else 'main'
+    shift = bin_syms[key] - ro_syms[key]
     lo, hi = shift, shift + max(a for a, _ in ro)
     raw = [(a, n) for a, n in raw if not lo <= a < hi] + [(a + shift, n) for a, n in ro]
 names = subprocess.run([FILT], input='\n'.join(n for _, n in raw), capture_output=True, text=True).stdout.splitlines()

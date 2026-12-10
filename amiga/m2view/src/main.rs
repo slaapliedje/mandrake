@@ -12,6 +12,7 @@
 //!   --restore FILE  restore a saved game (one from the game's `saved games` folder) and play on
 //!   --save-at S  quicksave S seconds in (a test of saving)
 //!   --seed-at T  print the sim's random seed once tick T has run (to compare runs)
+//!   --seed N   the --play game's seed (otherwise from the clock)
 //!   --progress FILE  where the campaign progress is read and saved (default CACHE/progress.txt;
 //!              the first time, the original game's `preferences/game 2` is imported if present)
 //!   --menu-click X,Y  as --menu-demo, but the first click is at X,Y of the 640x480 menu
@@ -41,6 +42,8 @@
 //!              made if missing)
 //!   --models   the map's 3D models (houses, walls), drawn by Maggie with a depth buffer that the
 //!              sprites are tested against (default on)
+//!   --scenery  the map's scenery sprites (trees, stumps, fence posts) and the strips between them
+//!              (fence rails), as the client's (default on)
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod arne;
@@ -69,7 +72,12 @@ use mandrake_sprites::drawn_world::drawn_world_kept_into;
 use mandrake_sprites::frame::finish_sprites_into;
 use mandrake_sprites::interface_state::InterfaceView;
 use mandrake_sprites::object_bounds::mons_postprocess_of;
-use mandrake_sprites::object_history::frame_fraction;
+use mandrake_sprites::object_history::{frame_fraction, shows_history_shape};
+use mandrake_sprites::scenery::SceneryAnimator;
+use mandrake_sprites::scenery_billboards::{
+    SceneryPart, SceneryView, generate_connector_billboards,
+    generate_scenery_billboards_with_options,
+};
 use mandrake_sprites::sprite_manager::{SpriteManager, SpriteSet};
 use mandrake_sprites::unit_anim::{EngineIdleModel, UnitAnimator, unit_motions};
 use mandrake_sprites::unit_billboards::generate_unit_billboards_into;
@@ -95,6 +103,8 @@ struct Opts {
     save_at: Option<f32>,
     /// `--seed-at`: print the sim's random seed once this tick has run.
     seed_at: Option<u32>,
+    /// `--seed`: the solo game's seed (otherwise from the clock), to compare runs.
+    seed: Option<u32>,
     difficulty: i16,
     seconds: Option<f32>,
     size: (u32, u32),
@@ -138,6 +148,8 @@ struct Opts {
     win_after: Option<f32>,
     /// The map's 3D models (`--models off` for none).
     models: bool,
+    /// `--scenery`: the map's scenery sprites and fence strips.
+    scenery: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -150,6 +162,7 @@ fn parse_args() -> Result<Opts, String> {
         restore: None,
         save_at: None,
         seed_at: None,
+        seed: None,
         difficulty: 2,
         seconds: None,
         size: (640, 480),
@@ -173,6 +186,7 @@ fn parse_args() -> Result<Opts, String> {
         carried: m2replay::Carried::default(),
         win_after: None,
         models: true,
+        scenery: true,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -226,6 +240,13 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--models on|off".into()),
+                }
+            }
+            "--scenery" => {
+                o.scenery = match val("--scenery")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--scenery on|off".into()),
                 }
             }
             "--menu" => o.menu = true,
@@ -296,6 +317,7 @@ fn parse_args() -> Result<Opts, String> {
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
             "--play" => o.play = Some(val("--play")?),
             "--restore" => o.restore = Some(val("--restore")?),
+            "--seed" => o.seed = Some(val("--seed")?.parse().map_err(|_| "--seed")?),
             "--seed-at" => {
                 o.seed_at = Some(val("--seed-at")?.parse().map_err(|_| "--seed-at")?);
             }
@@ -412,6 +434,41 @@ mod screen {
     impl Drop for Screen {
         fn drop(&mut self) {}
     }
+}
+
+/// The map's static scenery billboards and connector strips (the client's
+/// `refresh_static_scenery`).
+fn static_scenery(
+    game: &m2replay::Game,
+    sprites: &SpriteManager,
+    animator: &SceneryAnimator,
+) -> Vec<mandrake_view::billboard::BillboardInstance> {
+    let t = Instant::now();
+    let view = SceneryView {
+        camera: (0, 0),
+        animator,
+        history_shape: false,
+    };
+    let (mut b, _, _) = generate_scenery_billboards_with_options(
+        &game.mesh,
+        sprites,
+        mandrake_sprites::media::local_time(game.sim.current_tick),
+        view,
+        SceneryPart::Static,
+        false,
+        false,
+    );
+    b.extend(generate_connector_billboards(
+        &game.mesh,
+        &game.connectors,
+        sprites,
+    ));
+    println!(
+        "scenery: {} static billboards in {} ms",
+        b.len(),
+        t.elapsed().as_millis()
+    );
+    b
 }
 
 /// Moves the observer (keeping its height, facing and pitch) so that its view centre is `target`.
@@ -642,9 +699,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 return Err(format!("no map {map:?}; the maps:\n{}", list.join("\n")));
             };
             println!("map {mesh} \"{name}\"");
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_millis() as u32);
+            let seed = o.seed.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_millis() as u32)
+            });
             solo_mesh = Some(*mesh);
             m2replay::load_solo(data, *mesh, o.difficulty, seed, o.carried.clone())?
         }
@@ -965,6 +1024,18 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let mut window = (Instant::now(), 0u32);
     let mut billboards = Vec::new();
+    // The map's scenery, as the client's `refresh_static_scenery`: the static billboards made once
+    // (and again when the scenery changes), the animated ones each frame.
+    let mut scenery_animator = SceneryAnimator::new(
+        &game.mesh,
+        &sprites.scenery_objects,
+        &sprites.scenery_visuals,
+    );
+    let mut scenery = if o.scenery {
+        static_scenery(&game, &sprites, &scenery_animator)
+    } else {
+        Vec::new()
+    };
     let mut world = mandrake_sprites::world_view::WorldView::default();
     let (mut pass_scratch, mut order) = (SpritePassScratch::default(), SpritePassOrder::default());
     let iface = InterfaceView::default();
@@ -1181,6 +1252,19 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             }
             lap(&mut t, &mut tick_parts[1]);
             animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
+            if o.scenery {
+                scenery_animator.tick(&sprites.scenery_visuals);
+            }
+            if o.scenery
+                && sprites
+                    .set
+                    .scenery_objects
+                    .follow(mandrake_sprites::drawn_world::scenery_view(
+                        &game.sim.engine,
+                    ))
+            {
+                scenery = static_scenery(&game, &sprites, &scenery_animator);
+            }
             lap(&mut t, &mut tick_parts[2]);
             let ms = |k: usize| (tick_parts[k] - tick_parts_before[k]).as_secs_f32() * 1000.0;
             if frames >= 30 && ms(0) + ms(1) + ms(2) > 12.0 {
@@ -1364,6 +1448,46 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             let now = mandrake_sprites::media::local_time(game.sim.current_tick);
             billboards.extend(sprites.marker_billboards(&p.marks, now, &game.sim));
         }
+        // Scenery near the screen: a narrower margin than the units' (every listed sprite is
+        // sorted and placed in the engine's view, drawn or not). A sprite stands up from its
+        // position, so more is kept below the screen than above it.
+        let near_screen = |p: [f32; 3]| {
+            let m = &vp.cols;
+            let c = |r: usize| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r];
+            let (w, y) = (c(3), c(1));
+            w > 0.0 && c(0).abs() <= 1.3 * w && y <= 1.05 * w && y >= -1.8 * w
+        };
+        billboards.extend(
+            scenery
+                .iter()
+                .filter(|b| !cull || near_screen(b.position))
+                .copied(),
+        );
+        let (dynamic, _, _) = if !o.scenery {
+            Default::default()
+        } else {
+            generate_scenery_billboards_with_options(
+                &game.mesh,
+                &sprites,
+                mandrake_sprites::media::local_time(game.sim.current_tick),
+                SceneryView {
+                    camera: mandrake_sprites::scenery::engine_ground_point(
+                        &game.mesh,
+                        [cam.eye_position()[0], cam.eye_position()[2]],
+                    ),
+                    animator: &scenery_animator,
+                    history_shape: shows_history_shape(animator.fraction()),
+                },
+                SceneryPart::Dynamic,
+                false,
+                false,
+            )
+        };
+        billboards.extend(
+            dynamic
+                .into_iter()
+                .filter(|b| !cull || near_screen(b.position)),
+        );
         lap(&mut t, &mut frame_parts[1]);
         finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);

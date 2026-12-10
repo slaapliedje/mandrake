@@ -984,3 +984,26 @@ drawing), so a save 20 minutes into a level would take about 5 minutes to restor
 spreads the replay over frames with a progress bar; m2view replays it in one go, showing nothing
 meanwhile. Not yet: a quicksave key (the client has one in its controls), the replay's progress on
 screen, and saving during a network game.
+
+## Scenery (2026-12-10)
+
+`m2view` draws the map's scenery as the PC client does: trees, stumps, posts and debris as sprites,
+and the connector strips between them (fence rails, ropes). The client's scenery billboard code
+moved into `mandrake-sprites::scenery_billboards`; the client re-exports it (frames identical).
+
+- Static scenery is built once (1682 billboards on Willow Creek, 213 ms on the V4) and rebuilt when
+  `SceneryObjects::follow` reports a change (scenery broken or deleted). Animated scenery is made
+  each frame. `--scenery off` turns both off.
+- Connector strips are vertical quads in the world, drawn by `m2soft::sprites::connector` as two
+  affine triangles (one Maggie span a row, u and v stepping), depth-tested against the models.
+- Only scenery near the screen is listed: every listed sprite is sorted and placed in the
+  engine's view, drawn or not. A sprite stands up from its position, so the margin is wider
+  below the screen than above. Against culling off, 101 pixels differed outside the minimap
+  (a unit's animation frame).
+- `SceneryObjects::objects` is now an array indexed by marker instead of a B-tree: `follow` looks
+  up every scenery object each tick, and the B-tree search was 5.7% of the V4's time.
+- Cost on the V4, Willow Creek, `--seed 7`: 13.2 fps without scenery, 10.1 with. Per frame
+  billboards +2.8 ms, sort +1.3 ms, drawing +3.7 ms; per tick `follow` about 2 ms (it builds a
+  view of every scenery object to compare). For the profiling pass: only compare objects the sim
+  changed. cr01 is unchanged at 30.3 fps.
+- `--seed N` fixes the `--play` game's seed, to compare runs.
