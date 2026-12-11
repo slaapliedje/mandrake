@@ -1096,3 +1096,6 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
   the deltas are set once per triangle. Triangles 11.4 → 10.5 ms a frame: the rest is Maggie's
   z-tested fill and the float set-up per triangle, not the row loop. Two V4 runs of the same
   build differ by as many house pixels (~700) as the old and new builds do.
+- **The sim's crates as one code-generation unit each** (`env.sh`, `AMIGA_ONE_UNIT`): the game
+  step 9.85 → 8.78 ms a tick on the V4, Willow Creek 11.2 → 11.6 fps; the test film's draws are
+  identical for 2,000 ticks in volamos. Wider use miscompiled twice (`rust/bugs/codegen-units-1.md`).

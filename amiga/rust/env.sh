@@ -19,4 +19,9 @@ export AMIGA_TARGET=$AMIGA_RUST_DIR/m68k-unknown-amigaos.json
 # never linked into a 68k program, so build-std builds it unoptimized.
 # The C runtime is compiled when the wrapper links, which cargo does not track: after changing
 # rt/amiga_rt.c, touch the program's main.rs (or cargo clean) so it relinks.
-amiga_cargo() { cargo "$@" --config 'profile.release.package.proc_macro.opt-level=0' --config 'profile.dev.package.proc_macro.opt-level=0' --target "$AMIGA_TARGET" -Zbuild-std=std,panic_abort -Zjson-target-spec; }
+# The sim's crates are built as one code-generation unit each (more inlining): the game step is
+# ~11% faster on the V4, with the same draws on the test film. Not for every crate: one unit for
+# all of them crashed m2view, and for mandrake-sprites/-view it misplaced scenery sprites (see
+# bugs/codegen-units-1.md).
+AMIGA_ONE_UNIT=(mandrake-sim mandrake-math mandrake-tag mandrake-rec)
+amiga_cargo() { local c=(); for k in "${AMIGA_ONE_UNIT[@]}"; do c+=(--config "profile.release.package.$k.codegen-units=1"); done; cargo "$@" "${c[@]}" --config 'profile.release.package.proc_macro.opt-level=0' --config 'profile.dev.package.proc_macro.opt-level=0' --target "$AMIGA_TARGET" -Zbuild-std=std,panic_abort -Zjson-target-spec; }
