@@ -549,10 +549,7 @@ pub(crate) fn run_myth2_video_capture(
                             .map(corpse::LandscapeEdit::Stain),
                     );
                 }
-                let scenery_update = rig
-                    .sprite_mgr
-                    .scenery_objects
-                    .follow(crate::world_view::myth2::scenery_view(&sim.engine));
+                let scenery_update = rig.sprite_mgr.scenery_objects.follow_world(&sim.engine);
                 let anim_sounds = if sim.engine_stop.is_some() {
                     tick_model_animations(&mut rig.model_instances)
                 } else {

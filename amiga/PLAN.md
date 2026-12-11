@@ -1071,3 +1071,23 @@ animated model markers on most maps (1-4 each: windmills, gates, the sim's movin
   a frame on Willow Creek (12.8 → 7.9 fps without scenery). The region is now built only when the
   particle field has particles.
 
+## Profiling pass (2026-12-10)
+
+Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.8 → 11.0 fps.
+
+- **Scenery changes**: `SceneryObjects::follow_world` compares the engine's scenery fields in place
+  and builds a `SceneryObject` only for one that changed or is a flag (the client's four callers
+  and m2view use it; same result as `follow` of `scenery_view`). tick_units 2.84 → 1.83 ms a tick.
+- **Static scenery on screen**: `SceneryBlocks` in m2view groups the static sprites into 24-cell
+  blocks with a box around their positions; each frame a block wholly inside or wholly outside one
+  of the screen test's five half-spaces settles all its sprites, and only edge blocks test each
+  sprite. Checked on the PC against the per-sprite test over 4,000 frames of a moving camera on two
+  maps: no difference. ~700 tests a frame instead of 1,682 on Willow Creek.
+- **Models**: the back-face test runs before the transform, and only the corners of triangles
+  facing the eye are transformed (model corners are not shared). Transform 5.4 → 3.35 ms a frame;
+  the same triangles are drawn in the same order.
+- **Where Willow Creek's time is now**: a tick costs ~13.9 ms (the game's step 9.8, animation 2.2,
+  unit updates 1.8), so 30 ticks a second use ~42% of the machine before any drawing. A frame:
+  landscape 18.7 ms, models 15.8 (11.4 of it the triangles: ~3,260 spans, ~3.5 µs each, of which
+  Maggie's z-tested fill is perhaps 1), billboards 5.9, interface 2.9.
+

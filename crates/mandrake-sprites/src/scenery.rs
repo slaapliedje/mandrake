@@ -135,6 +135,58 @@ impl SceneryObjects {
     }
 }
 
+impl SceneryObjects {
+    /// `follow` over the engine's scenery, comparing its fields in place and building a
+    /// `SceneryObject` only for one that changed or is a flag (the same result as `follow` of
+    /// `scenery_view`; this runs every tick over every scenery object).
+    pub fn follow_world(&mut self, world: &mandrake_sim::engine_rng::EngineWorld) -> bool {
+        let Some(objects) = self.objects.as_mut() else {
+            return false;
+        };
+        let mut changed = !self.history.is_empty();
+        self.history.clear();
+        for s in &world.scenery {
+            let Some(slot) = objects.get_mut(s.marker) else {
+                continue;
+            };
+            if s.deleted {
+                changed |= slot.take().is_some();
+                continue;
+            }
+            let Some(object) = slot else {
+                continue;
+            };
+            let o = &s.object;
+            if o.kind != mandrake_sim::flags::OBJECT_KIND_FLAG
+                && object.flag_team.is_none()
+                && object.scale == o.scale.clamp(0, i32::from(u16::MAX)) as u16
+                && object.frame == o.frame.max(0) as usize
+                && object.view == usize::from(o.view)
+                && object.tick == o.tick
+                && object.permutation == o.permutation
+                && object.sequence == o.sequence
+                && object.kind == o.kind
+            {
+                continue;
+            }
+            let now = scenery_object(s, &world.flag_data);
+            if now.flag_team != object.flag_team {
+                object.flag_team = now.flag_team;
+                changed = true;
+            }
+            if *object != now {
+                self.history.insert(s.marker, *object);
+                *object = now;
+                changed = true;
+            }
+        }
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewScenery {
     pub marker: usize,

@@ -345,7 +345,7 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
             }
             {
                 let world = &sim.engine;
-                scenery_objects.follow(crate::world_view::myth2::scenery_view(world));
+                scenery_objects.follow_world(world);
                 mesh_ripple.follow(&mesh_tag, world);
             }
             let runs = camera_control.after_tick(

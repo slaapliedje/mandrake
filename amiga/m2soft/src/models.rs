@@ -292,9 +292,11 @@ impl ModelScene {
             w_near = w_near.min(d - inst.radius);
         }
         self.w_near = w_near.max(MIN_W);
-        // Transform every visible instance's vertices once, and find the rows they cover.
+        // The triangles facing the eye (the original's surface planes, with the eye in each
+        // model's geometry space), their corners transformed, and the rows they cover. Model
+        // corners are not shared between triangles, so back faces cost nothing past their test.
         let c0 = crate::cycle_count();
-        let mut transformed: Vec<(usize, usize, usize)> = Vec::new();
+        let mut front: Vec<(usize, usize)> = Vec::new();
         self.clip.clear();
         self.screen.clear();
         let (sw, sh) = (fw as f32 * 0.5, fh as f32 * 0.5);
@@ -303,22 +305,44 @@ impl ModelScene {
             let inst = &self.instances[i];
             let mesh = &self.meshes[inst.mesh as usize];
             let mvp = mul(&vp.cols, &inst.m);
-            let first = self.clip.len();
-            for &p in &mesh.pos {
-                let c = mul_point(&mvp, p);
-                if c[3] > MIN_W && c[2] >= 0.0 {
-                    let q = 1.0 / c[3];
-                    let y = (1.0 - c[1] * q) * sh;
-                    y0 = y0.min(y);
-                    y1 = y1.max(y);
-                    self.screen.push([(c[0] * q + 1.0) * sw, y, q]);
-                } else {
-                    (y0, y1) = (0.0, fh as f32);
-                    self.screen.push([0.0; 3]);
+            let d = [
+                eye[0] - inst.m[3][0],
+                eye[1] - inst.m[3][1],
+                eye[2] - inst.m[3][2],
+            ];
+            let r = &inst.inv;
+            let e: [f32; 3] =
+                core::array::from_fn(|k| r[k][0] * d[0] + r[k][1] * d[1] + r[k][2] * d[2]);
+            let eg = [
+                e[2] * 512.0 + mesh.origin[0],
+                e[0] * 512.0 + mesh.origin[1],
+                e[1] * 512.0 + mesh.origin[2],
+            ];
+            stats.instances += 1;
+            for (ti, t) in mesh.tris.iter().enumerate() {
+                let s = &mesh.surfaces[t.surface as usize];
+                let side =
+                    s.normal[0] * eg[0] + s.normal[1] * eg[1] + s.normal[2] * eg[2] + s.distance;
+                if side <= 0.0 && !s.two_sided {
+                    continue;
                 }
-                self.clip.push(c);
+                let j = t.first as usize;
+                for &p in &mesh.pos[j..j + 3] {
+                    let c = mul_point(&mvp, p);
+                    if c[3] > MIN_W && c[2] >= 0.0 {
+                        let q = 1.0 / c[3];
+                        let y = (1.0 - c[1] * q) * sh;
+                        y0 = y0.min(y);
+                        y1 = y1.max(y);
+                        self.screen.push([(c[0] * q + 1.0) * sw, y, q]);
+                    } else {
+                        (y0, y1) = (0.0, fh as f32);
+                        self.screen.push([0.0; 3]);
+                    }
+                    self.clip.push(c);
+                }
+                front.push((i, ti));
             }
-            transformed.push((i, first, self.clip.len()));
         }
         let band = (
             y0.floor().clamp(0.0, fh as f32) as u32,
@@ -339,69 +363,44 @@ impl ModelScene {
         }
         let c2 = crate::cycle_count();
         let mut sp = Spans::begin(frame, depth, &mut self.dirty, &self.pages, self.w_near);
-        for (i, first, _) in transformed {
+        for (n, &(i, ti)) in front.iter().enumerate() {
             let inst = &self.instances[i];
             let mesh = &self.meshes[inst.mesh as usize];
-            // The eye in the model's geometry space (the original's surface planes).
-            let d = [
-                eye[0] - inst.m[3][0],
-                eye[1] - inst.m[3][1],
-                eye[2] - inst.m[3][2],
-            ];
-            let r = &inst.inv;
-            let e: [f32; 3] =
-                core::array::from_fn(|k| r[k][0] * d[0] + r[k][1] * d[1] + r[k][2] * d[2]);
-            let eg = [
-                e[2] * 512.0 + mesh.origin[0],
-                e[0] * 512.0 + mesh.origin[1],
-                e[1] * 512.0 + mesh.origin[2],
-            ];
-            stats.instances += 1;
-            for t in &mesh.tris {
-                let s = &mesh.surfaces[t.surface as usize];
-                let side =
-                    s.normal[0] * eg[0] + s.normal[1] * eg[1] + s.normal[2] * eg[2] + s.distance;
-                if side <= 0.0 && !s.two_sided {
-                    continue;
-                }
-                let j = t.first as usize;
-                let (a, b, c) = (
-                    &self.screen[first + j],
-                    &self.screen[first + j + 1],
-                    &self.screen[first + j + 2],
-                );
-                if a[2] > 0.0 && b[2] > 0.0 && c[2] > 0.0 {
-                    let (ua, ub, uc) = (mesh.uv[j], mesh.uv[j + 1], mesh.uv[j + 2]);
-                    let corners = [
-                        [a[0], a[1], a[2], ua[0], ua[1]],
-                        [b[0], b[1], b[2], ub[0], ub[1]],
-                        [c[0], c[1], c[2], uc[0], uc[1]],
-                    ];
-                    stats.spans += sp.triangle(&corners, t.image);
-                    stats.triangles += 1;
-                    continue;
-                }
-                // A corner behind the near plane: clip.
-                let v = |k: usize| ClipVertex {
-                    pos: self.clip[first + j + k],
-                    uv: mesh.uv[j + k],
-                };
-                let tri = [v(0), v(1), v(2)];
-                if tri.iter().all(|c| c.pos[3] <= MIN_W) {
-                    continue;
-                }
-                let (poly, n) = clip_near(&tri);
-                if n < 3 {
-                    continue;
-                }
-                let scr: [[f32; 5]; 4] = poly.map(|c| {
-                    let s = to_screen(&c, fw, fh);
-                    [s[0], s[1], 1.0 / c.pos[3], s[3], s[4]]
-                });
-                for k in 1..n - 1 {
-                    stats.spans += sp.triangle(&[scr[0], scr[k], scr[k + 1]], t.image);
-                    stats.triangles += 1;
-                }
+            let t = &mesh.tris[ti];
+            let j = t.first as usize;
+            let k0 = 3 * n;
+            let (a, b, c) = (&self.screen[k0], &self.screen[k0 + 1], &self.screen[k0 + 2]);
+            if a[2] > 0.0 && b[2] > 0.0 && c[2] > 0.0 {
+                let (ua, ub, uc) = (mesh.uv[j], mesh.uv[j + 1], mesh.uv[j + 2]);
+                let corners = [
+                    [a[0], a[1], a[2], ua[0], ua[1]],
+                    [b[0], b[1], b[2], ub[0], ub[1]],
+                    [c[0], c[1], c[2], uc[0], uc[1]],
+                ];
+                stats.spans += sp.triangle(&corners, t.image);
+                stats.triangles += 1;
+                continue;
+            }
+            // A corner behind the near plane: clip.
+            let v = |k: usize| ClipVertex {
+                pos: self.clip[k0 + k],
+                uv: mesh.uv[j + k],
+            };
+            let tri = [v(0), v(1), v(2)];
+            if tri.iter().all(|c| c.pos[3] <= MIN_W) {
+                continue;
+            }
+            let (poly, n) = clip_near(&tri);
+            if n < 3 {
+                continue;
+            }
+            let scr: [[f32; 5]; 4] = poly.map(|c| {
+                let s = to_screen(&c, fw, fh);
+                [s[0], s[1], 1.0 / c.pos[3], s[3], s[4]]
+            });
+            for k in 1..n - 1 {
+                stats.spans += sp.triangle(&[scr[0], scr[k], scr[k + 1]], t.image);
+                stats.triangles += 1;
             }
         }
         sp.finish();

@@ -536,6 +536,81 @@ fn static_scenery(
     b
 }
 
+/// The static scenery in blocks of 24 by 24 cells, for the per-frame on-screen test: each block's
+/// box around its sprites' positions, and each sprite's block.
+struct SceneryBlocks {
+    boxes: Vec<([f32; 3], [f32; 3])>,
+    of: Vec<u16>,
+}
+
+#[derive(Clone, Copy)]
+enum BlockState {
+    In,
+    Out,
+    Edge,
+}
+
+impl SceneryBlocks {
+    fn new(sprites: &[mandrake_view::billboard::BillboardInstance]) -> Self {
+        let mut index = std::collections::BTreeMap::new();
+        let mut boxes: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let of = sprites
+            .iter()
+            .map(|b| {
+                let p = b.position;
+                let key = ((p[0] / 24.0).floor() as i32, (p[2] / 24.0).floor() as i32);
+                let k = *index.entry(key).or_insert_with(|| {
+                    boxes.push((p, p));
+                    boxes.len() - 1
+                });
+                let (lo, hi) = &mut boxes[k];
+                for i in 0..3 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+                k.min(usize::from(u16::MAX)) as u16
+            })
+            .collect();
+        Self { boxes, of }
+    }
+
+    /// Each block: all its sprites are near the screen, none are, or each must be tested.
+    /// `near_screen` is an intersection of five half-spaces of the position (w > 0,
+    /// |x| <= 1.3 w, -1.8 w <= y <= 1.05 w in clip space), so a box whose eight corners are all
+    /// inside holds only positions inside, and one whose corners all fail the same half-space
+    /// only positions outside.
+    fn states(&self, vp: &mandrake_view::camera::Mat4, out: &mut Vec<BlockState>) {
+        let m = &vp.cols;
+        out.clear();
+        out.extend(self.boxes.iter().map(|&(lo, hi)| {
+            let (mut all_fail, mut any_fail) = (0x1f_u8, 0_u8);
+            for k in 0..8 {
+                let p = [
+                    if k & 1 == 0 { lo[0] } else { hi[0] },
+                    if k & 2 == 0 { lo[1] } else { hi[1] },
+                    if k & 4 == 0 { lo[2] } else { hi[2] },
+                ];
+                let c = |r: usize| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r];
+                let (x, y, w) = (c(0), c(1), c(3));
+                let fails = u8::from(w <= 0.0)
+                    | u8::from(x > 1.3 * w) << 1
+                    | u8::from(-x > 1.3 * w) << 2
+                    | u8::from(y > 1.05 * w) << 3
+                    | u8::from(y < -1.8 * w) << 4;
+                all_fail &= fails;
+                any_fail |= fails;
+            }
+            if any_fail == 0 {
+                BlockState::In
+            } else if all_fail != 0 {
+                BlockState::Out
+            } else {
+                BlockState::Edge
+            }
+        }));
+    }
+}
+
 /// Moves the observer (keeping its height, facing and pitch) so that its view centre is `target`.
 fn aim_observer(obs: &mut mandrake_view::camera::ObserverController, target: [f32; 3]) {
     let (eye, elevation) = obs.eye_and_elevation();
@@ -1151,6 +1226,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     } else {
         Vec::new()
     };
+    let mut scenery_blocks = SceneryBlocks::new(&scenery);
+    let mut block_state = Vec::new();
     let mut world = mandrake_sprites::world_view::WorldView::default();
     let (mut pass_scratch, mut order) = (SpritePassScratch::default(), SpritePassOrder::default());
     let iface = InterfaceView::default();
@@ -1386,15 +1463,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                     field, &game.sim, &game.mesh, 1, point,
                 );
             }
-            if o.scenery
-                && sprites
-                    .set
-                    .scenery_objects
-                    .follow(mandrake_sprites::drawn_world::scenery_view(
-                        &game.sim.engine,
-                    ))
-            {
+            if o.scenery && sprites.set.scenery_objects.follow_world(&game.sim.engine) {
                 scenery = static_scenery(&game, &sprites, &scenery_animator);
+                scenery_blocks = SceneryBlocks::new(&scenery);
             }
             lap(&mut t, &mut tick_parts[2]);
             let ms = |k: usize| (tick_parts[k] - tick_parts_before[k]).as_secs_f32() * 1000.0;
@@ -1588,12 +1659,22 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             let (w, y) = (c(3), c(1));
             w > 0.0 && c(0).abs() <= 1.3 * w && y <= 1.05 * w && y >= -1.8 * w
         };
-        billboards.extend(
-            scenery
-                .iter()
-                .filter(|b| !cull || near_screen(b.position))
-                .copied(),
-        );
+        if cull {
+            scenery_blocks.states(&vp, &mut block_state);
+            billboards.extend(
+                scenery
+                    .iter()
+                    .zip(&scenery_blocks.of)
+                    .filter(|&(b, &k)| match block_state[usize::from(k)] {
+                        BlockState::In => true,
+                        BlockState::Out => false,
+                        BlockState::Edge => near_screen(b.position),
+                    })
+                    .map(|(b, _)| *b),
+            );
+        } else {
+            billboards.extend(scenery.iter().copied());
+        }
         let (dynamic, _, _) = if !o.scenery {
             Default::default()
         } else {

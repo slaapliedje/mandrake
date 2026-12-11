@@ -208,7 +208,7 @@ impl ClientApp {
             if rig
                 .sprite_mgr
                 .scenery_objects
-                .follow(crate::world_view::myth2::scenery_view(&self.sim.engine))
+                .follow_world(&self.sim.engine)
                 || force_landscape_sync
             {
                 refresh_static_scenery(
