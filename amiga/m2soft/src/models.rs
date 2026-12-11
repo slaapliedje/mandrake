@@ -552,6 +552,124 @@ fn depth_value(w_near: f32, w: f32) -> u32 {
     (d * 65536.0) as u32
 }
 
+/// The state of `Spans::z_rows` (offsets fixed for `m2soft_z_rows`).
+#[repr(C)]
+struct ZRows {
+    dxl: i32,
+    dxr: i32,
+    dudy: i32,
+    dvdy: i32,
+    dddy: i32,
+    row_bytes: i32,
+    row_end: *mut u16,
+    w: i32,
+    xl: i32,
+    xr: i32,
+    ur: i32,
+    vr: i32,
+    dr: i32,
+    dudx: i32,
+    dvdx: i32,
+    dddx: i32,
+    row: *mut u16,
+    zoff: i32,
+    /// The row's entry of the dirty list (a `(u16, u16)`).
+    dirty: *mut u16,
+    spans: u32,
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_z_rows(st: *mut ZRows);
+}
+
+// `Spans::z_rows` for the 68080, writing Maggie's registers ($DFF250 + offset): pixDest (4),
+// depthDest (8), uCoord (32), vCoord (36), depthStart (56), then startLength (14), which starts
+// the span (the deltas are set per triangle). a0 = state, a1 = row, a2 = Maggie, a4 = dirty
+// entry, a5 = depth offset, a6 = width; d0 xl, d1 xr (both plus 0x7fff while looping: rounding
+// is then swap, ext.l), d2 ur, d3 vr, d4 dr; d5-d7, a3 scratch.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_z_rows",
+    "m2soft_z_rows:",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    move.l 48(%sp),%a0",
+    "    movem.l 32(%a0),%d0-%d4",
+    "    move.l 64(%a0),%a1",
+    "    move.l 68(%a0),%a5",
+    "    move.l 72(%a0),%a4",
+    "    move.l 28(%a0),%a6",
+    "    lea 0xdff250,%a2",
+    "    add.l #0x7fff,%d0",
+    "    add.l #0x7fff,%d1",
+    "1:",
+    "    move.l %d0,%d5",
+    "    move.l %d1,%d6",
+    "    swap %d5",
+    "    swap %d6",
+    "    ext.l %d6",
+    "    ext.l %d5",
+    "    bpl.s 2f",
+    "    moveq #0,%d5",
+    "2:",
+    "    cmp.l %a6,%d6",
+    "    ble.s 3f",
+    "    move.l %a6,%d6",
+    "3:",
+    "    move.l %d6,%d7",
+    "    sub.l %d5,%d7",
+    "    ble.w 4f",
+    "    cmp.w (%a4),%d5",
+    "    bcc.s 5f",
+    "    move.w %d5,(%a4)",
+    "5:",
+    "    cmp.w 2(%a4),%d6",
+    "    bls.s 6f",
+    "    move.w %d6,2(%a4)",
+    "6:",
+    "    lea (%a1,%d5.l*2),%a3",
+    "    move.l 52(%a0),%d6",
+    "    move.l %a3,4(%a2)",
+    "    add.l %a5,%a3",
+    "    muls.l %d5,%d6",
+    "    move.l %a3,8(%a2)",
+    "    add.l %d2,%d6",
+    "    asr.l #2,%d6",
+    "    move.l %d6,32(%a2)",
+    "    move.l 56(%a0),%d6",
+    "    muls.l %d5,%d6",
+    "    add.l %d3,%d6",
+    "    asr.l #2,%d6",
+    "    move.l %d6,36(%a2)",
+    "    muls.l 60(%a0),%d5",
+    "    add.l %d4,%d5",
+    "    bpl.s 7f",
+    "    moveq #0,%d5",
+    "7:",
+    "    lsl.l #2,%d5",
+    "    move.l %d5,56(%a2)",
+    "    move.w %d7,14(%a2)",
+    "    addq.l #1,76(%a0)",
+    "4:",
+    "    add.l (%a0),%d0",
+    "    add.l 4(%a0),%d1",
+    "    add.l 8(%a0),%d2",
+    "    add.l 12(%a0),%d3",
+    "    add.l 16(%a0),%d4",
+    "    addq.l #4,%a4",
+    "    add.l 20(%a0),%a1",
+    "    cmp.l 24(%a0),%a1",
+    "    bne.w 1b",
+    "    sub.l #0x7fff,%d0",
+    "    sub.l #0x7fff,%d1",
+    "    movem.l %d0-%d4,32(%a0)",
+    "    move.l %a1,64(%a0)",
+    "    move.l %a4,72(%a0)",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    rts",
+);
+
 /// Triangles as Maggie spans with depth (or the stand-in off the 68k).
 struct Spans<'a> {
     pixels: &'a mut [u16],
@@ -796,54 +914,126 @@ impl<'a> Spans<'a> {
         } else {
             fx(m[0] + (y0 - m[1]) * s_bot)
         };
-        let (dl, mut ds) = (fx(s_long), fx(if ya < ym { s_top } else { s_bot }));
+        let (dl, ds) = (fx(s_long), fx(if ya < ym { s_top } else { s_bot }));
         // Plane values at the top corner's column (pixel centre) on the first row, and their
         // steps: near the triangle, so they fit.
         let xt = trunc_i(t[0]);
         let xc = xt as f32 + 0.5;
         let at0 = |p: (f32, f32, f32), unit: f32| trunc_i((p.0 + p.1 * xc + p.2 * y0) * unit);
-        let (mut u_row, du_y, du_x) = (at0(pu, 65536.0), fx(pu.2), fx(pu.1));
-        let (mut v_row, dv_y, dv_x) = (at0(pv, 65536.0), fx(pv.2), fx(pv.1));
-        let (mut d_row, dd_y, dd_x) = (at0(pd, 1.0), trunc_i(pd.2), trunc_i(pd.1));
+        let (u_row, du_y, du_x) = (at0(pu, 65536.0), fx(pu.2), fx(pu.1));
+        let (v_row, dv_y, dv_x) = (at0(pv, 65536.0), fx(pv.2), fx(pv.1));
+        let (d_row, dd_y, dd_x) = (at0(pd, 1.0), trunc_i(pd.2), trunc_i(pd.1));
         let fwi = self.width;
-        let mut at = ya * fwi;
-        let mut spans = 0;
-        for y in ya..yb {
-            if y == ym && ym > ya {
-                x_short = fx(m[0] + (y as f32 + 0.5 - m[1]) * s_bot);
-                ds = fx(s_bot);
+        // u, v and depth at column 0 of the first row (the sums wrap exactly).
+        let xt_w = |row: i32, dx: i32| row.wrapping_sub(dx.wrapping_mul(xt));
+        let mut st = ZRows {
+            dxl: 0,
+            dxr: 0,
+            dudy: du_y,
+            dvdy: dv_y,
+            dddy: dd_y,
+            row_bytes: fwi * 2,
+            row_end: core::ptr::null_mut(),
+            w: fwi,
+            xl: 0,
+            xr: 0,
+            ur: xt_w(u_row, du_x),
+            vr: xt_w(v_row, dv_x),
+            dr: xt_w(d_row, dd_x),
+            dudx: du_x,
+            dvdx: dv_x,
+            dddx: dd_x,
+            // SAFETY: ya < yb <= height, so the row is inside the frame (and its dirty entry).
+            row: unsafe { self.pixels.as_mut_ptr().add((ya * fwi) as usize) },
+            // Used by the 68k kernel only (32-bit addresses there).
+            zoff: (self.depth.as_ptr() as isize).wrapping_sub(self.pixels.as_ptr() as isize) as i32,
+            // SAFETY: as above.
+            dirty: unsafe { self.dirty.as_mut_ptr().add(ya as usize) }.cast(),
+            spans: 0,
+        };
+        #[cfg(target_arch = "m68k")]
+        {
+            use crate::maggie::regs::*;
+            w32(U_DELTA, (du_x >> 2) as u32);
+            w32(V_DELTA, (dv_x >> 2) as u32);
+            w32(DEPTH_DELTA, (dd_x << 2) as u32);
+        }
+        // The two halves: above the middle corner's row with the top edge, then the bottom edge.
+        for (y_from, y_to, s_short) in [(ya, ym, ds), (ym, yb, fx(s_bot))] {
+            if y_to <= y_from {
+                continue;
             }
-            let (xl, xr) = if long_left {
-                (x_long, x_short)
+            if y_from == ym && ym > ya {
+                x_short = fx(m[0] + (ym as f32 + 0.5 - m[1]) * s_bot);
+            }
+            (st.xl, st.dxl, st.xr, st.dxr) = if long_left {
+                (x_long, dl, x_short, s_short)
             } else {
-                (x_short, x_long)
+                (x_short, s_short, x_long, dl)
             };
-            // ceil(x - 0.5) in 16.16.
-            let x0 = ((xl + 0x7fff) >> 16).max(0);
-            let x1 = ((xr + 0x7fff) >> 16).min(fwi);
+            // SAFETY: y_to <= height.
+            st.row_end = unsafe { st.row.add(((y_to - y_from) * fwi) as usize) };
+            // SAFETY: rows y_from..y_to of the frame, depth band and dirty list; the triangle's
+            // texture is set.
+            unsafe { self.z_rows(&mut st, page) };
+            (x_long, x_short) = if long_left {
+                (st.xl, st.xr)
+            } else {
+                (st.xr, st.xl)
+            };
+        }
+        Some(st.spans)
+    }
+
+    /// Spans for the rows from `st.row` to `st.row_end` (at least one) of a triangle half, with
+    /// depth: each row's span runs from ceil(xl - 0.5) to ceil(xr - 0.5) clamped to 0..w, with
+    /// u = ur plus dudx times x (v and depth likewise; depth at least 0), and its dirty range
+    /// widened. Updates the edge, row and plane values and `spans`.
+    ///
+    /// # Safety
+    /// The rows must be inside the frame, the depth band (`zoff` bytes from the pixels) and the
+    /// dirty list; the texture set.
+    #[cfg(not(target_arch = "m68k"))]
+    unsafe fn z_rows(&mut self, st: &mut ZRows, page: u16) {
+        let base = self.pixels.as_ptr();
+        loop {
+            let x0 = (st.xl.wrapping_add(0x7fff) >> 16).max(0);
+            let x1 = (st.xr.wrapping_add(0x7fff) >> 16).min(st.w);
+            // SAFETY: the caller's contract.
+            let row = unsafe { st.row.offset_from(base) } as usize;
             if x1 > x0 {
-                self.mark(y, x0, x1);
-                let dx = x0 - xt;
-                let u = u_row.wrapping_add(du_x.wrapping_mul(dx));
-                let v = v_row.wrapping_add(dv_x.wrapping_mul(dx));
-                let d = d_row.wrapping_add(dd_x.wrapping_mul(dx)).max(0) as u32;
+                self.mark((row / st.w as usize) as i32, x0, x1);
+                let u = st.ur.wrapping_add(st.dudx.wrapping_mul(x0));
+                let v = st.vr.wrapping_add(st.dvdx.wrapping_mul(x0));
+                let d = st.dr.wrapping_add(st.dddx.wrapping_mul(x0)).max(0) as u32;
                 self.span(
-                    (at + x0) as usize,
+                    row + x0 as usize,
                     (x1 - x0) as usize,
-                    (u, du_x, v, dv_x),
-                    (d << 2, dd_x << 2),
+                    (u, st.dudx, v, st.dvdx),
+                    (d << 2, st.dddx << 2),
                     page,
                 );
-                spans += 1;
+                st.spans += 1;
             }
-            x_long = x_long.wrapping_add(dl);
-            x_short = x_short.wrapping_add(ds);
-            u_row = u_row.wrapping_add(du_y);
-            v_row = v_row.wrapping_add(dv_y);
-            d_row = d_row.wrapping_add(dd_y);
-            at += fwi;
+            st.xl = st.xl.wrapping_add(st.dxl);
+            st.xr = st.xr.wrapping_add(st.dxr);
+            st.ur = st.ur.wrapping_add(st.dudy);
+            st.vr = st.vr.wrapping_add(st.dvdy);
+            st.dr = st.dr.wrapping_add(st.dddy);
+            // SAFETY: the caller's contract.
+            st.row = unsafe { st.row.byte_add(st.row_bytes as usize) };
+            st.dirty = unsafe { st.dirty.add(2) };
+            if st.row == st.row_end {
+                return;
+            }
         }
-        Some(spans)
+    }
+
+    #[cfg(target_arch = "m68k")]
+    #[inline(always)]
+    unsafe fn z_rows(&mut self, st: &mut ZRows, _page: u16) {
+        // SAFETY: the caller's contract.
+        unsafe { m2soft_z_rows(st) };
     }
 
     /// Widen row `y`'s written depth to cover `x0..x1`, for the next frame's clear.

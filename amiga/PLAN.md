@@ -1091,3 +1091,8 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
   landscape 18.7 ms, models 15.8 (11.4 of it the triangles: ~3,260 spans, ~3.5 µs each, of which
   Maggie's z-tested fill is perhaps 1), billboards 5.9, interface 2.9.
 
+- **Model rows in assembly** (`m2soft_z_rows`): the affine rows of a model triangle, with depth,
+  the dirty-range marking and Maggie's register writes, as the landscape's `m2soft_mag_rows`;
+  the deltas are set once per triangle. Triangles 11.4 → 10.5 ms a frame: the rest is Maggie's
+  z-tested fill and the float set-up per triangle, not the row loop. Two V4 runs of the same
+  build differ by as many house pixels (~700) as the old and new builds do.
