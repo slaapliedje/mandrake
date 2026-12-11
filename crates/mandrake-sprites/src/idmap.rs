@@ -10,7 +10,10 @@ const DENSE: u32 = 1 << 16;
 #[derive(Clone, Debug)]
 pub struct IdMap<V> {
     keys: Vec<u32>,
+    /// The value for id `base + i` at index `i`: the slots start at the lowest id seen, since
+    /// unit ids start well above 0 (about 10,000 in a film).
     slots: Vec<Option<V>>,
+    base: u32,
     /// The sorted id list from before the last `clear`, for `sort_keys` to reuse when the map is
     /// refilled with the same ids (each tick refills the per-unit maps from a hash map, and the
     /// set of units seldom changes).
@@ -24,6 +27,7 @@ impl<V> Default for IdMap<V> {
         Self {
             keys: Vec::new(),
             slots: Vec::new(),
+            base: 0,
             spare: Vec::new(),
             unsorted: false,
         }
@@ -41,14 +45,39 @@ impl<V> IdMap<V> {
         Self::default()
     }
 
+    /// The slot index of an id that may be absent (below `base` wraps to a large index).
+    #[inline]
+    fn at(&self, id: u32) -> usize {
+        id.wrapping_sub(self.base) as usize
+    }
+
+    /// The slot index for an id about to be stored, growing the slots to hold it.
+    fn slot_for(&mut self, id: u32) -> usize {
+        assert!(id < DENSE, "unit id {id} out of range");
+        if self.slots.is_empty() {
+            self.base = id;
+        } else if id < self.base {
+            let more = (self.base - id) as usize;
+            self.slots
+                .splice(0..0, core::iter::repeat_with(|| None).take(more));
+            self.base = id;
+        }
+        let at = (id - self.base) as usize;
+        if at >= self.slots.len() {
+            self.slots.resize_with(at + 1, || None);
+        }
+        at
+    }
+
     #[inline]
     pub fn get(&self, id: &u32) -> Option<&V> {
-        self.slots.get(*id as usize)?.as_ref()
+        self.slots.get(self.at(*id))?.as_ref()
     }
 
     #[inline]
     pub fn get_mut(&mut self, id: &u32) -> Option<&mut V> {
-        self.slots.get_mut(*id as usize)?.as_mut()
+        let at = self.at(*id);
+        self.slots.get_mut(at)?.as_mut()
     }
 
     #[inline]
@@ -57,11 +86,7 @@ impl<V> IdMap<V> {
     }
 
     pub fn insert(&mut self, id: u32, value: V) -> Option<V> {
-        assert!(id < DENSE, "unit id {id} out of range");
-        let at = id as usize;
-        if at >= self.slots.len() {
-            self.slots.resize_with(at + 1, || None);
-        }
+        let at = self.slot_for(id);
         let old = self.slots[at].replace(value);
         if old.is_none() {
             // New ids mostly arrive in ascending order: check the end before searching.
@@ -80,11 +105,7 @@ impl<V> IdMap<V> {
     /// source (a hash map's values); call `sort_keys` once after the last before the map is
     /// read. Each out-of-order `insert` searches and shifts the list.
     pub fn insert_unsorted(&mut self, id: u32, value: V) -> Option<V> {
-        assert!(id < DENSE, "unit id {id} out of range");
-        let at = id as usize;
-        if at >= self.slots.len() {
-            self.slots.resize_with(at + 1, || None);
-        }
+        let at = self.slot_for(id);
         let old = self.slots[at].replace(value);
         if old.is_none() {
             self.keys.push(id);
@@ -104,7 +125,7 @@ impl<V> IdMap<V> {
             && self
                 .spare
                 .iter()
-                .all(|&k| self.slots.get(k as usize).is_some_and(Option::is_some))
+                .all(|&k| self.slots.get(self.at(k)).is_some_and(Option::is_some))
         {
             core::mem::swap(&mut self.keys, &mut self.spare);
             return;
@@ -131,7 +152,8 @@ impl<V> IdMap<V> {
     }
 
     pub fn remove(&mut self, id: &u32) -> Option<V> {
-        let old = self.slots.get_mut(*id as usize)?.take();
+        let at = self.at(*id);
+        let old = self.slots.get_mut(at)?.take();
         if old.is_some() {
             let pos = self.keys.partition_point(|&k| k < *id);
             self.keys.remove(pos);
@@ -141,7 +163,7 @@ impl<V> IdMap<V> {
 
     pub fn clear(&mut self) {
         for &k in &self.keys {
-            self.slots[k as usize] = None;
+            self.slots[(k - self.base) as usize] = None;
         }
         if self.unsorted {
             self.keys.clear();
@@ -166,7 +188,7 @@ impl<V> IdMap<V> {
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + '_ {
         self.keys.iter().map(|&k| {
-            self.slots[k as usize]
+            self.slots[(k - self.base) as usize]
                 .as_ref()
                 .expect("a listed id has a value")
         })
@@ -176,7 +198,7 @@ impl<V> IdMap<V> {
         self.keys.iter().map(|k| {
             (
                 k,
-                self.slots[*k as usize]
+                self.slots[(*k - self.base) as usize]
                     .as_ref()
                     .expect("a listed id has a value"),
             )
@@ -186,8 +208,9 @@ impl<V> IdMap<V> {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut V)> + '_ {
         let slots = self.slots.as_mut_ptr();
         let n = self.slots.len();
+        let base = self.base;
         self.keys.iter().map(move |k| {
-            let i = *k as usize;
+            let i = (*k - base) as usize;
             assert!(i < n);
             // SAFETY: the keys are distinct and in range, so each slot is lent out once.
             let v = unsafe { &mut *slots.add(i) };
@@ -202,8 +225,9 @@ impl<V> IdMap<V> {
     /// Keep the entries for which `keep` is true, visiting them in ascending id order.
     pub fn retain(&mut self, mut keep: impl FnMut(&u32, &mut V) -> bool) {
         let slots = &mut self.slots;
+        let base = self.base;
         self.keys.retain(|&k| {
-            let slot = &mut slots[k as usize];
+            let slot = &mut slots[(k - base) as usize];
             let kept = keep(&k, slot.as_mut().expect("a listed id has a value"));
             if !kept {
                 *slot = None;
@@ -306,6 +330,36 @@ pub fn sort_by_id<T: Copy>(v: &mut Vec<T>, id: impl Fn(&T) -> u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slots_start_at_the_lowest_id() {
+        let mut m = IdMap::new();
+        m.insert(10_198, 'a');
+        m.insert(10_131, 'b');
+        m.insert_unsorted(10_200, 'c');
+        m.insert_unsorted(7, 'd');
+        m.sort_keys();
+        assert!(m.slots.len() <= 10_200 - 7 + 1);
+        assert_eq!(m.get(&7), Some(&'d'));
+        assert_eq!(m.get(&10_131), Some(&'b'));
+        assert_eq!(m.get(&6), None);
+        assert_eq!(m.get(&10_201), None);
+        assert_eq!(
+            m.keys().copied().collect::<Vec<_>>(),
+            [7, 10_131, 10_198, 10_200]
+        );
+        assert_eq!(m.remove(&10_131), Some('b'));
+        m.retain(|&k, _| k != 7);
+        assert_eq!(
+            m.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            [(10_198, 'a'), (10_200, 'c')]
+        );
+        m.clear();
+        assert!(m.is_empty());
+        m.insert(3, 'e');
+        assert_eq!(m.get(&3), Some(&'e'));
+        assert_eq!(m.values().copied().collect::<Vec<_>>(), ['e']);
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 
