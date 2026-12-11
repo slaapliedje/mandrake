@@ -3051,6 +3051,7 @@ mod history_map_tests {
         {
             let mut o = crate::engine_rng::EngineObject::new(obj, FourCC::new(*b"scen"));
             o.kind = 1;
+            w.scenery_changes = w.scenery_changes.wrapping_add(1);
             w.scenery.push(crate::engine_rng::EngineScenery {
                 marker: i,
                 identifier: i as i16 + 1,

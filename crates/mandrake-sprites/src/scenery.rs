@@ -65,6 +65,17 @@ pub struct SceneryObjects {
     pub history: BTreeMap<usize, SceneryObject>,
     pub team_colours: std::sync::Arc<crate::team_colours::TeamColours>,
     pub generation: u64,
+    /// What `follow_world` last scanned in full, to skip the scan while nothing changed.
+    pub follow_cache: FollowCache,
+}
+
+/// The world `follow_world` last compared in full (its scenery change count, length and
+/// address) and the scenery it still has to look at every tick: flags, whose team comes
+/// from the flag data rather than the object.
+#[derive(Clone, Debug, Default)]
+pub struct FollowCache {
+    seen: Option<(u32, usize, usize)>,
+    flags: Vec<usize>,
 }
 
 impl SceneryObjects {
@@ -138,46 +149,49 @@ impl SceneryObjects {
 impl SceneryObjects {
     /// `follow` over the engine's scenery, comparing its fields in place and building a
     /// `SceneryObject` only for one that changed or is a flag (the same result as `follow` of
-    /// `scenery_view`; this runs every tick over every scenery object).
+    /// `scenery_view`). While the world's `scenery_changes` has not moved it looks only at the
+    /// flags; debug builds check that nothing else changed.
     pub fn follow_world(&mut self, world: &mandrake_sim::engine_rng::EngineWorld) -> bool {
         let Some(objects) = self.objects.as_mut() else {
             return false;
         };
         let mut changed = !self.history.is_empty();
         self.history.clear();
-        for s in &world.scenery {
-            let Some(slot) = objects.get_mut(s.marker) else {
-                continue;
-            };
-            if s.deleted {
-                changed |= slot.take().is_some();
-                continue;
+        let key = (
+            world.scenery_changes,
+            world.scenery.len(),
+            world.scenery.as_ptr() as usize,
+        );
+        let cache = &mut self.follow_cache;
+        if cache.seen == Some(key) {
+            #[cfg(debug_assertions)]
+            for s in &world.scenery {
+                if let Some(Some(object)) = objects.get(s.marker) {
+                    debug_assert!(
+                        !s.deleted
+                            && (s.object.kind == mandrake_sim::flags::OBJECT_KIND_FLAG
+                                || object.flag_team.is_some()
+                                || follows_unchanged(object, s)),
+                        "scenery {} changed without scenery_changes moving",
+                        s.marker
+                    );
+                }
             }
-            let Some(object) = slot else {
-                continue;
-            };
-            let o = &s.object;
-            if o.kind != mandrake_sim::flags::OBJECT_KIND_FLAG
-                && object.flag_team.is_none()
-                && object.scale == o.scale.clamp(0, i32::from(u16::MAX)) as u16
-                && object.frame == o.frame.max(0) as usize
-                && object.view == usize::from(o.view)
-                && object.tick == o.tick
-                && object.permutation == o.permutation
-                && object.sequence == o.sequence
-                && object.kind == o.kind
-            {
-                continue;
+            for &i in &cache.flags {
+                changed |= follow_one(objects, &mut self.history, &world.scenery[i], world);
             }
-            let now = scenery_object(s, &world.flag_data);
-            if now.flag_team != object.flag_team {
-                object.flag_team = now.flag_team;
-                changed = true;
-            }
-            if *object != now {
-                self.history.insert(s.marker, *object);
-                *object = now;
-                changed = true;
+        } else {
+            cache.seen = Some(key);
+            cache.flags.clear();
+            for (i, s) in world.scenery.iter().enumerate() {
+                changed |= follow_one(objects, &mut self.history, s, world);
+                if !s.deleted
+                    && let Some(Some(object)) = objects.get(s.marker)
+                    && (s.object.kind == mandrake_sim::flags::OBJECT_KIND_FLAG
+                        || object.flag_team.is_some())
+                {
+                    cache.flags.push(i);
+                }
             }
         }
         if changed {
@@ -192,6 +206,53 @@ pub struct ViewScenery {
     pub marker: usize,
     pub deleted: bool,
     pub object: SceneryObject,
+}
+
+/// Whether `follow_world` may skip this object: no field it draws from has changed.
+fn follows_unchanged(object: &SceneryObject, s: &mandrake_sim::engine_rng::EngineScenery) -> bool {
+    let o = &s.object;
+    o.kind != mandrake_sim::flags::OBJECT_KIND_FLAG
+        && object.flag_team.is_none()
+        && object.scale == o.scale.clamp(0, i32::from(u16::MAX)) as u16
+        && object.frame == o.frame.max(0) as usize
+        && object.view == usize::from(o.view)
+        && object.tick == o.tick
+        && object.permutation == o.permutation
+        && object.sequence == o.sequence
+        && object.kind == o.kind
+}
+
+/// Brings one scenery object up to date; true when its drawn state changed.
+fn follow_one(
+    objects: &mut [Option<SceneryObject>],
+    history: &mut BTreeMap<usize, SceneryObject>,
+    s: &mandrake_sim::engine_rng::EngineScenery,
+    world: &mandrake_sim::engine_rng::EngineWorld,
+) -> bool {
+    let Some(slot) = objects.get_mut(s.marker) else {
+        return false;
+    };
+    if s.deleted {
+        return slot.take().is_some();
+    }
+    let Some(object) = slot else {
+        return false;
+    };
+    if follows_unchanged(object, s) {
+        return false;
+    }
+    let now = scenery_object(s, &world.flag_data);
+    let mut changed = false;
+    if now.flag_team != object.flag_team {
+        object.flag_team = now.flag_team;
+        changed = true;
+    }
+    if *object != now {
+        history.insert(s.marker, *object);
+        *object = now;
+        changed = true;
+    }
+    changed
 }
 
 pub fn scenery_object(
@@ -222,6 +283,7 @@ pub fn scenery_objects(
         history: BTreeMap::new(),
         team_colours: Default::default(),
         generation: 0,
+        follow_cache: FollowCache::default(),
         objects: Some({
             let len = scenery.iter().map(|s| s.marker + 1).max().unwrap_or(0);
             let mut objects = vec![None; len];
@@ -726,6 +788,7 @@ pub mod tests {
             })
         );
         let some = SceneryObjects {
+            follow_cache: Default::default(),
             media: None,
             history: BTreeMap::new(),
             team_colours: Default::default(),
@@ -809,6 +872,7 @@ pub mod tests {
         assert_eq!(animator.frame(7, &remains), 2);
 
         let objects = SceneryObjects {
+            follow_cache: Default::default(),
             media: None,
             objects: Some(object_list([(7, remains)])),
             history: BTreeMap::from([(7, intact)]),

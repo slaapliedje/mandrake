@@ -402,6 +402,10 @@ pub struct EngineWorld {
     pub monster_definitions: Vec<MonsterDefinition>,
     pub monsters: Vec<EngineMonster>,
     pub scenery: Vec<EngineScenery>,
+    /// Bumped whenever a scenery object's drawn state may have changed (kind, shape, frame,
+    /// deletion, a new object). Read only by clients, to skip comparing every object each
+    /// tick; never part of the sim's decisions.
+    pub scenery_changes: u32,
     pub scenery_index: SceneryIndex,
     pub(crate) monster_index: MonsterIndex,
     pub projectiles: Vec<EngineProjectile>,
@@ -569,6 +573,7 @@ impl EngineWorld {
             sound_sources: self.sound_sources.clone(),
             launched_groups: self.launched_groups.clone(),
             scenery_taken: self.scenery_taken.clone(),
+            scenery_changes: self.scenery_changes,
             group_events: self.group_events.clone(),
             free_objects: self.free_objects.clone(),
             object_history: self.object_history.clone(),

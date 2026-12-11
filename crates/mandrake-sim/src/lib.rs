@@ -628,6 +628,7 @@ impl Simulation {
         self.combat.flight.stains = cp.combat.flight.stains.clone();
 
         let mut engine = cp.engine.clone();
+        engine.scenery_changes = self.engine.scenery_changes.wrapping_add(1);
         engine.catalog = catalog;
         engine.media = media;
         engine.collections = collections;

@@ -912,6 +912,7 @@ impl EngineWorld {
         for s in self.scenery.iter_mut() {
             if !s.deleted && s.object.index == index {
                 s.deleted = true;
+                self.scenery_changes = self.scenery_changes.wrapping_add(1);
                 self.scenery_taken.push(index);
             }
         }
@@ -933,6 +934,7 @@ impl EngineWorld {
         {
             return Some((&mut d.object, &mut d.definition));
         }
+        self.scenery_changes = self.scenery_changes.wrapping_add(1);
         self.scenery
             .iter_mut()
             .find(|s| !s.deleted && s.object.index == index)
@@ -1211,6 +1213,7 @@ impl EngineWorld {
         {
             s.deleted = true;
             self.scenery_taken.push(object_index);
+            self.scenery_changes = self.scenery_changes.wrapping_add(1);
             let p = crate::engine_rng::EngineProjectile {
                 marker: usize::MAX,
                 identifier: s.object.identifier,

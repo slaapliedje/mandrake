@@ -468,6 +468,7 @@ impl Simulation {
         if matches!(damage.damage_type, 2 | 3 | 11) {
             return Ok(None);
         }
+        self.engine.scenery_changes = self.engine.scenery_changes.wrapping_add(1);
         let w = &self.engine;
         let sc = &w.scenery[i];
         let index = sc.object.index;
@@ -708,6 +709,7 @@ impl Simulation {
                 format!("scenery {i} put on model {model} in another cell: {point:?}"),
             ));
         }
+        w.scenery_changes = w.scenery_changes.wrapping_add(1);
         let sc = &mut w.scenery[i];
         sc.position = (point[0], point[1]);
         sc.object.z = point[2];
@@ -1603,6 +1605,7 @@ impl Simulation {
                         .map_or(0, |f| f.kind);
                     if flag_kind == 1 {
                         self.engine.scenery[i].object.kind = 4;
+                        self.engine.scenery_changes = self.engine.scenery_changes.wrapping_add(1);
                     }
                     flag_kind == 1
                 };
@@ -1659,6 +1662,7 @@ impl Simulation {
             (self.engine.scenery.iter()).position(|s| s.object.index == index && !s.deleted)
         {
             self.engine.scenery[i].object.kind = 4;
+            self.engine.scenery_changes = self.engine.scenery_changes.wrapping_add(1);
             VictimObject::Scenery(i)
         } else if let Some(d) =
             (self.combat.flight.dormant.iter_mut()).find(|d| d.object.index == index)
@@ -2060,6 +2064,7 @@ impl Simulation {
                 {
                     let w = &mut self.engine;
                     w.scenery[i].deleted = true;
+                    w.scenery_changes = w.scenery_changes.wrapping_add(1);
                 }
                 self.combat.flight.scenery.retain(|c| c.object != old.index);
             }

@@ -59,7 +59,10 @@ impl EngineWorld {
 
     fn holder_object_mut(&mut self, h: Holder) -> &mut EngineObject {
         match h {
-            Holder::Scenery(k) => &mut self.scenery[k].object,
+            Holder::Scenery(k) => {
+                self.scenery_changes = self.scenery_changes.wrapping_add(1);
+                &mut self.scenery[k].object
+            }
             Holder::Projectile(k) => &mut self.projectiles[k].object,
             Holder::Dormant(k) => &mut self.dormant_objects[k].object,
         }

@@ -1107,6 +1107,7 @@ impl MarkerContext<'_> {
                 world.free_objects.insert(obj.index);
             }
         }
+        world.scenery_changes = world.scenery_changes.wrapping_add(1);
         world.scenery.push(EngineScenery {
             marker,
             identifier: m.marker_id,
