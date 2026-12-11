@@ -1099,3 +1099,8 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
 - **The sim's crates as one code-generation unit each** (`env.sh`, `AMIGA_ONE_UNIT`): the game
   step 9.85 → 8.78 ms a tick on the V4, Willow Creek 11.2 → 11.6 fps; the test film's draws are
   identical for 2,000 ticks in volamos. Wider use miscompiled twice (`rust/bugs/codegen-units-1.md`).
+- Tried (2026-12-11), reverted: rebuilding the flight terrains' corners only where they differ,
+  one shared model grid and reusing the cell copy's vectors (take_cells_change). Correct (unit test),
+  but a game tick on Willow Creek went from 8.8 to 9.4-9.6 ms on the V4, in two rewrites (A/B on the
+  same boot, repeated). Cause not found; the patch is kept outside the tree. The rebuild averages
+  about 1 ms a tick there (the windmill changes cells about every 5 ticks).
