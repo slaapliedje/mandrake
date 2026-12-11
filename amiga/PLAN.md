@@ -1104,3 +1104,14 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
   but a game tick on Willow Creek went from 8.8 to 9.4-9.6 ms on the V4, in two rewrites (A/B on the
   same boot, repeated). Cause not found; the patch is kept outside the tree. The rebuild averages
   about 1 ms a tick there (the windmill changes cells about every 5 ticks).
+- **Scenery change counter** (`EngineWorld::scenery_changes`, bumped wherever the sim changes how
+  a scenery object is drawn; read only by clients): `SceneryObjects::follow_world` compares all
+  1,682 objects only when it moved, else just the flags. On the V4 (Willow Creek, same boot, two
+  runs each): `tick_units` 1.83 → 0.67 ms a tick, 11.8 → 12.5 fps.
+- **Model triangle set-up in assembly** (`m2soft_model_setup`, reference `model_setup_ref`, both
+  feeding `Spans::int_rows`): 19.8 → 6.9 µs a triangle in `modtest` on the V4 (20,000 random
+  triangles: same statuses and rows as the reference; edges within 0.003 px, texture within
+  0.03 texel). Willow Creek: triangles 10.5 → 8.3 ms a frame, 12.5 → 13.1 fps. Only 5 of 342
+  model triangles a frame still take the float walker. The rest of the 8.3 ms is mostly waiting
+  for Maggie's z-tested spans; overlapping the next triangle's set-up with them (as the
+  landscape's `m2soft_pend_row` does) is the next step there.

@@ -1237,6 +1237,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     // [drawn_world, billboards, sort, draw] a frame.
     let (mut tick_parts, mut frame_parts) = ([Duration::ZERO; 3], [Duration::ZERO; 5]);
     let (mut model_tris, mut model_spans) = (0u64, 0u64);
+    let (mut model_float_tris, mut model_float_spans) = (0u64, 0u64);
     let mut model_cycles = [0u64; 3];
     let lap = |t: &mut Instant, acc: &mut Duration| {
         let now = Instant::now();
@@ -1733,6 +1734,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             let ms = m.draw(frame, &vp, cam.eye_position());
             model_tris += u64::from(ms.triangles);
             model_spans += u64::from(ms.spans);
+            model_float_tris += u64::from(ms.float_triangles);
+            model_float_spans += u64::from(ms.float_spans);
             for (t, c) in model_cycles.iter_mut().zip(ms.cycles) {
                 *t += u64::from(c);
             }
@@ -1971,10 +1974,13 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     if model_cycles.iter().any(|&c| c > 0) {
         let ms = |c: u64| c as f64 / 99_200.0 / f64::from(frames.max(1));
         println!(
-            "models per frame: transform {:.2} ms, depth clear {:.2} ms, triangles {:.2} ms",
+            "models per frame: transform {:.2} ms, depth clear {:.2} ms, triangles {:.2} ms \
+             ({} by the float walker, {} spans)",
             ms(model_cycles[0]),
             ms(model_cycles[1]),
-            ms(model_cycles[2])
+            ms(model_cycles[2]),
+            model_float_tris / u64::from(frames.max(1)),
+            model_float_spans / u64::from(frames.max(1)),
         );
     }
     // The last frame's camera and tick, as the client's --view-camera and --ticks take them.
