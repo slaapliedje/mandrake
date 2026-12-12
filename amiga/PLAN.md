@@ -1121,3 +1121,15 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
   set-up ends; there is nothing to hide, and the per-row call is pure cost. (Also seen: with
   spans back to back, 9 of 307,200 edge pixels in the test draw went to the later triangle where
   two depths were nearly equal.) The landscape gains from it because its spans are long.
+- **Model corner transform in assembly** (`m2soft_model_xform`, reference `model_xform_ref`): the
+  back-face test, the 4x4 multiply and the projection for each instance's triangles, with the
+  four rows interleaved and the float tests done on the bits. `modtest` on the V4: identical
+  output to the reference over 40,000 random triangles (with and without corners behind the
+  eye), 4.50 → 2.30 µs a triangle. Willow Creek, same boot: transform 3.37 → 1.68 ms a frame,
+  13.0 → 13.3 fps. (`Surface` is 18 bytes on the 68k: f32 is 2-byte aligned there.)
+- **Terrain rebuilds** (`Simulation::take_cells_change`): every cell change (Willow Creek's
+  animated models, about one tick in five) re-copies every cell's height and flags into the
+  flight terrains, ~1 ms a copy, ~1.7 ms a frame on average. The loop is already tight (memory
+  bound); copying only the changed cells would need care, since other code edits those
+  corners between rebuilds and the full copy resets them. Left for a sim change with a film
+  check.

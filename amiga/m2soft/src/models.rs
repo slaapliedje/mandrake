@@ -34,6 +34,7 @@ pub struct MeshInput<'a> {
     pub engine: &'a EngineGeometry,
 }
 
+#[repr(C)]
 struct Tri {
     /// First of its three vertices (they are consecutive).
     first: u32,
@@ -41,6 +42,7 @@ struct Tri {
     surface: u32,
 }
 
+#[repr(C)]
 struct Surface {
     normal: [f32; 3],
     distance: f32,
@@ -300,7 +302,7 @@ impl ModelScene {
         // model's geometry space), their corners transformed, and the rows they cover. Model
         // corners are not shared between triangles, so back faces cost nothing past their test.
         let c0 = crate::cycle_count();
-        let mut front: Vec<(usize, usize)> = Vec::new();
+        let mut front: Vec<[u32; 2]> = Vec::new();
         self.clip.clear();
         self.screen.clear();
         let (sw, sh) = (fw as f32 * 0.5, fh as f32 * 0.5);
@@ -323,30 +325,40 @@ impl ModelScene {
                 e[1] * 512.0 + mesh.origin[2],
             ];
             stats.instances += 1;
-            for (ti, t) in mesh.tris.iter().enumerate() {
-                let s = &mesh.surfaces[t.surface as usize];
-                let side =
-                    s.normal[0] * eg[0] + s.normal[1] * eg[1] + s.normal[2] * eg[2] + s.distance;
-                if side <= 0.0 && !s.two_sided {
-                    continue;
-                }
-                let j = t.first as usize;
-                for &p in &mesh.pos[j..j + 3] {
-                    let c = mul_point(&mvp, p);
-                    if c[3] > MIN_W && c[2] >= 0.0 {
-                        let q = 1.0 / c[3];
-                        let y = (1.0 - c[1] * q) * sh;
-                        y0 = y0.min(y);
-                        y1 = y1.max(y);
-                        self.screen.push([(c[0] * q + 1.0) * sw, y, q]);
-                    } else {
-                        (y0, y1) = (0.0, fh as f32);
-                        self.screen.push([0.0; 3]);
-                    }
-                    self.clip.push(c);
-                }
-                front.push((i, ti));
+            let nt = mesh.tris.len();
+            self.screen.reserve(3 * nt);
+            self.clip.reserve(3 * nt);
+            front.reserve(nt);
+            let (ns, nf) = (self.screen.len(), front.len());
+            debug_assert_eq!(ns, self.clip.len());
+            let mut x = Xform {
+                mvp,
+                eg,
+                sw,
+                sh,
+                fh: fh as f32,
+                tris: mesh.tris.as_ptr(),
+                ntris: nt as u32,
+                surfaces: mesh.surfaces.as_ptr(),
+                pos: mesh.pos.as_ptr(),
+                // SAFETY: within the capacity just reserved.
+                screen: unsafe { self.screen.as_mut_ptr().add(ns) },
+                clip: unsafe { self.clip.as_mut_ptr().add(ns) },
+                front: unsafe { front.as_mut_ptr().add(nf) },
+                inst: i as u32,
+                y0,
+                y1,
+            };
+            // SAFETY: the outputs have room for every triangle's corners and entry (reserved
+            // above), and the mesh's triangles index its own surfaces and corners.
+            let k = unsafe { model_xform(&mut x) } as usize;
+            // SAFETY: the transform wrote exactly k triangles' corners and entries.
+            unsafe {
+                self.screen.set_len(ns + 3 * k);
+                self.clip.set_len(ns + 3 * k);
+                front.set_len(nf + k);
             }
+            (y0, y1) = (x.y0, x.y1);
         }
         let band = (
             y0.floor().clamp(0.0, fh as f32) as u32,
@@ -367,7 +379,8 @@ impl ModelScene {
         }
         let c2 = crate::cycle_count();
         let mut sp = Spans::begin(frame, depth, &mut self.dirty, &self.pages, self.w_near);
-        for (n, &(i, ti)) in front.iter().enumerate() {
+        for (n, &[i, ti]) in front.iter().enumerate() {
+            let (i, ti) = (i as usize, ti as usize);
             let inst = &self.instances[i];
             let mesh = &self.meshes[inst.mesh as usize];
             let t = &mesh.tris[ti];
@@ -836,6 +849,256 @@ pub fn model_setup_ref(s: &mut ModelSetup) {
         ..*s
     };
 }
+
+/// One instance's corner transform: the triangles facing the eye, each corner in clip space
+/// and on screen (x, y, 1/w), and the screen rows they reach. `m2soft_model_xform` (68080
+/// assembly) on the 68k, `model_xform_ref` elsewhere. Shared with the kernel: keep the layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Xform {
+    mvp: [[f32; 4]; 4],
+    /// The eye in the mesh's geometry space.
+    eg: [f32; 3],
+    sw: f32,
+    sh: f32,
+    fh: f32,
+    tris: *const Tri,
+    ntris: u32,
+    surfaces: *const Surface,
+    pos: *const [f32; 3],
+    /// Outputs, advanced past what was written: three corners and one entry per triangle.
+    screen: *mut [f32; 3],
+    clip: *mut [f32; 4],
+    front: *mut [u32; 2],
+    inst: u32,
+    /// The rows reached so far (a corner behind the eye makes it the whole height).
+    y0: f32,
+    y1: f32,
+}
+
+#[cfg(target_arch = "m68k")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(core::mem::size_of::<Xform>() == 128);
+    assert!(offset_of!(Xform, eg) == 64 && offset_of!(Xform, sw) == 76);
+    assert!(offset_of!(Xform, sh) == 80 && offset_of!(Xform, fh) == 84);
+    assert!(offset_of!(Xform, tris) == 88 && offset_of!(Xform, ntris) == 92);
+    assert!(offset_of!(Xform, surfaces) == 96 && offset_of!(Xform, pos) == 100);
+    assert!(offset_of!(Xform, screen) == 104 && offset_of!(Xform, clip) == 108);
+    assert!(offset_of!(Xform, front) == 112 && offset_of!(Xform, inst) == 116);
+    assert!(offset_of!(Xform, y0) == 120 && offset_of!(Xform, y1) == 124);
+    assert!(core::mem::size_of::<Tri>() == 12 && core::mem::size_of::<Surface>() == 18);
+    assert!(offset_of!(Surface, distance) == 12 && offset_of!(Surface, two_sided) == 16);
+};
+
+/// The reference for `m2soft_model_xform`; returns how many triangles face the eye.
+///
+/// # Safety
+/// `tris` holds `ntris` triangles whose surfaces and corners are in `surfaces` and `pos`, and
+/// the outputs have room for `3 * ntris` corners and `ntris` entries.
+unsafe fn model_xform_ref(x: &mut Xform) -> u32 {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let tris = core::slice::from_raw_parts(x.tris, x.ntris as usize);
+        let mut n = 0;
+        for (ti, t) in tris.iter().enumerate() {
+            let s = &*x.surfaces.add(t.surface as usize);
+            let side =
+                s.normal[0] * x.eg[0] + s.normal[1] * x.eg[1] + s.normal[2] * x.eg[2] + s.distance;
+            if side <= 0.0 && !s.two_sided {
+                continue;
+            }
+            for k in 0..3 {
+                let c = mul_point(&x.mvp, *x.pos.add(t.first as usize + k));
+                let scr = if c[3] > MIN_W && c[2] >= 0.0 {
+                    let q = 1.0 / c[3];
+                    let y = (1.0 - c[1] * q) * x.sh;
+                    x.y0 = x.y0.min(y);
+                    x.y1 = x.y1.max(y);
+                    [(c[0] * q + 1.0) * x.sw, y, q]
+                } else {
+                    (x.y0, x.y1) = (0.0, x.fh);
+                    [0.0; 3]
+                };
+                x.screen.write(scr);
+                x.screen = x.screen.add(1);
+                x.clip.write(c);
+                x.clip = x.clip.add(1);
+            }
+            x.front.write([x.inst, ti as u32]);
+            x.front = x.front.add(1);
+            n += 1;
+        }
+        n
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_model_xform(x: *mut Xform) -> u32;
+}
+
+/// # Safety
+/// As `model_xform_ref`.
+#[cfg(target_arch = "m68k")]
+unsafe fn model_xform(x: &mut Xform) -> u32 {
+    // SAFETY: as the caller promises.
+    unsafe { m2soft_model_xform(x) }
+}
+
+#[cfg(not(target_arch = "m68k"))]
+use model_xform_ref as model_xform;
+
+// `model_xform_ref` for the 68080. The rows reached are kept as float bits compared as integers:
+// the same as the float min and max for positive rows, and any negative row clamps to 0 later
+// either way. a0 the Xform, a1 the triangle, a3 its surface or corner, a4/a5/a6 the screen,
+// clip and entry outputs; d2 MIN_W's bits, d3 the triangle's number, d4 those left, d5 those
+// facing, d6/d7 the rows.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_model_xform",
+    "m2soft_model_xform:",
+    "    move.l 4(%sp),%a0",
+    "    fmovem.x %fp2-%fp7,-(%sp)",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    move.l 88(%a0),%a1",
+    "    move.l 92(%a0),%d4",
+    "    move.l 104(%a0),%a4",
+    "    move.l 108(%a0),%a5",
+    "    move.l 112(%a0),%a6",
+    "    move.l 120(%a0),%d6",
+    "    move.l 124(%a0),%d7",
+    "    moveq #0,%d3",
+    "    moveq #0,%d5",
+    "    move.l #0x3d880000,%d2",
+    "    tst.l %d4",
+    "    beq.w 9f",
+    // the side of the triangle's surface the eye is on (surfaces are 18 bytes on the 68k)
+    "1:  move.l 8(%a1),%d0",
+    "    move.l %d0,%d1",
+    "    lsl.l #4,%d0",
+    "    add.l %d1,%d1",
+    "    add.l %d1,%d0",
+    "    movea.l 96(%a0),%a3",
+    "    adda.l %d0,%a3",
+    "    fmove.s (%a3),%fp0",
+    "    fmul.s 64(%a0),%fp0",
+    "    fmove.s 4(%a3),%fp1",
+    "    fmul.s 68(%a0),%fp1",
+    "    fmove.s 8(%a3),%fp2",
+    "    fmul.s 72(%a0),%fp2",
+    "    fadd.x %fp1,%fp0",
+    "    fadd.x %fp2,%fp0",
+    "    fadd.s 12(%a3),%fp0",
+    "    fmove.s %fp0,%d0",
+    "    tst.l %d0",
+    "    bgt.s 2f",
+    "    tst.b 16(%a3)",
+    "    beq.w 8f",
+    "2:  move.l (%a1),%d0",
+    "    move.l %d0,%d1",
+    "    lsl.l #3,%d0",
+    "    lsl.l #2,%d1",
+    "    add.l %d1,%d0",
+    "    movea.l 100(%a0),%a3",
+    "    adda.l %d0,%a3",
+    "    bsr.w 5f",
+    "    bsr.w 5f",
+    "    bsr.w 5f",
+    "    move.l 116(%a0),(%a6)+",
+    "    move.l %d3,(%a6)+",
+    "    addq.l #1,%d5",
+    "8:  addq.l #1,%d3",
+    "    lea 12(%a1),%a1",
+    "    subq.l #1,%d4",
+    "    bne.w 1b",
+    "9:  move.l %a4,104(%a0)",
+    "    move.l %a5,108(%a0)",
+    "    move.l %a6,112(%a0)",
+    "    move.l %d6,120(%a0)",
+    "    move.l %d7,124(%a0)",
+    "    move.l %d5,%d0",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    fmovem.x (%sp)+,%fp2-%fp7",
+    "    rts",
+    // one corner at (a3): the four rows interleaved so the multiplies overlap
+    "5:  fmove.s (%a0),%fp0",
+    "    fmove.s 4(%a0),%fp1",
+    "    fmove.s 8(%a0),%fp2",
+    "    fmove.s 12(%a0),%fp3",
+    "    fmul.s (%a3),%fp0",
+    "    fmul.s (%a3),%fp1",
+    "    fmul.s (%a3),%fp2",
+    "    fmul.s (%a3),%fp3",
+    "    fmove.s 16(%a0),%fp4",
+    "    fmove.s 20(%a0),%fp5",
+    "    fmove.s 24(%a0),%fp6",
+    "    fmove.s 28(%a0),%fp7",
+    "    fmul.s 4(%a3),%fp4",
+    "    fmul.s 4(%a3),%fp5",
+    "    fmul.s 4(%a3),%fp6",
+    "    fmul.s 4(%a3),%fp7",
+    "    fadd.x %fp4,%fp0",
+    "    fadd.x %fp5,%fp1",
+    "    fadd.x %fp6,%fp2",
+    "    fadd.x %fp7,%fp3",
+    "    fmove.s 32(%a0),%fp4",
+    "    fmove.s 36(%a0),%fp5",
+    "    fmove.s 40(%a0),%fp6",
+    "    fmove.s 44(%a0),%fp7",
+    "    fmul.s 8(%a3),%fp4",
+    "    fmul.s 8(%a3),%fp5",
+    "    fmul.s 8(%a3),%fp6",
+    "    fmul.s 8(%a3),%fp7",
+    "    fadd.x %fp4,%fp0",
+    "    fadd.x %fp5,%fp1",
+    "    fadd.x %fp6,%fp2",
+    "    fadd.x %fp7,%fp3",
+    "    fadd.s 48(%a0),%fp0",
+    "    fadd.s 52(%a0),%fp1",
+    "    fadd.s 56(%a0),%fp2",
+    "    fadd.s 60(%a0),%fp3",
+    "    fmove.s %fp0,(%a5)+",
+    "    fmove.s %fp1,(%a5)+",
+    "    fmove.s %fp2,(%a5)+",
+    "    fmove.s %fp3,(%a5)+",
+    "    lea 12(%a3),%a3",
+    // w > MIN_W and z >= 0 (-0 included), else the whole height
+    "    move.l -4(%a5),%d0",
+    "    cmp.l %d2,%d0",
+    "    ble.s 6f",
+    "    move.l -8(%a5),%d0",
+    "    bpl.s 7f",
+    "    cmp.l #0x80000000,%d0",
+    "    bne.s 6f",
+    "7:  fmove.s #0x3f800000,%fp4",
+    "    fsdiv.x %fp3,%fp4",
+    "    fmul.x %fp4,%fp0",
+    "    fmul.x %fp4,%fp1",
+    "    fmove.s #0x3f800000,%fp5",
+    "    fadd.s #0x3f800000,%fp0",
+    "    fsub.x %fp1,%fp5",
+    "    fmul.s 76(%a0),%fp0",
+    "    fmul.s 80(%a0),%fp5",
+    "    fmove.s %fp0,(%a4)+",
+    "    fmove.s %fp5,(%a4)+",
+    "    fmove.s %fp4,(%a4)+",
+    "    move.l -8(%a4),%d0",
+    "    cmp.l %d6,%d0",
+    "    bge.s 3f",
+    "    move.l %d0,%d6",
+    "3:  cmp.l %d7,%d0",
+    "    ble.s 4f",
+    "    move.l %d0,%d7",
+    "4:  rts",
+    "6:  clr.l (%a4)+",
+    "    clr.l (%a4)+",
+    "    clr.l (%a4)+",
+    "    moveq #0,%d6",
+    "    move.l 84(%a0),%d7",
+    "    rts",
+);
 
 #[cfg(target_arch = "m68k")]
 unsafe extern "C" {
@@ -1844,6 +2107,144 @@ pub fn selftest_setup(n: usize) -> (usize, usize, usize, [u32; 3]) {
         }
     }
     (n, status, rows, worst)
+}
+
+/// A random mesh and matrix for the transform's test: `n` triangles, some facing away, some
+/// corners behind the eye.
+struct XformTest {
+    tris: Vec<Tri>,
+    surfaces: Vec<Surface>,
+    pos: Vec<[f32; 3]>,
+    mvp: [[f32; 4]; 4],
+}
+
+impl XformTest {
+    fn new(n: usize, behind: bool) -> Self {
+        let mut seed = 0x2468_ace1u32;
+        let mut rnd = |lo: f32, hi: f32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            lo + (hi - lo) * ((seed >> 8) as f32 / (1u32 << 24) as f32)
+        };
+        let surfaces: Vec<Surface> = (0..64)
+            .map(|k| Surface {
+                normal: [rnd(-1.0, 1.0), rnd(-1.0, 1.0), rnd(-1.0, 1.0)],
+                distance: rnd(-50.0, 50.0),
+                two_sided: k % 7 == 0,
+            })
+            .collect();
+        let pos: Vec<[f32; 3]> = (0..3 * n)
+            .map(|_| {
+                if behind {
+                    [rnd(-20.0, 20.0), rnd(-20.0, 20.0), rnd(-3.0, 40.0)]
+                } else {
+                    // On screen: |x|, |y| within w (about z).
+                    let z = rnd(2.0, 40.0);
+                    [rnd(-0.6, 0.6) * z, rnd(-0.3, 0.6) * z, z]
+                }
+            })
+            .collect();
+        let tris = (0..n)
+            .map(|k| Tri {
+                first: 3 * k as u32,
+                image: 0,
+                surface: (k % 64) as u32,
+            })
+            .collect();
+        // A perspective projection (w = z) with a little rotation and offset.
+        let mvp = [
+            [0.9, 0.1, 0.0, 0.0],
+            [-0.1, 1.2, 0.0, 0.0],
+            [0.05, -0.02, 1.0, 1.0],
+            [0.3, -0.2, -0.5, 0.0],
+        ];
+        Self {
+            tris,
+            surfaces,
+            pos,
+            mvp,
+        }
+    }
+
+    /// Runs `f` over the whole mesh: (facing, screen, clip, entries, y0, y1).
+    #[allow(clippy::type_complexity)]
+    fn run(
+        &self,
+        f: unsafe fn(&mut Xform) -> u32,
+    ) -> (u32, Vec<[f32; 3]>, Vec<[f32; 4]>, Vec<[u32; 2]>, f32, f32) {
+        let n = self.tris.len();
+        let (mut screen, mut clip, mut front) = (
+            Vec::with_capacity(3 * n),
+            Vec::with_capacity(3 * n),
+            Vec::with_capacity(n),
+        );
+        let mut x = Xform {
+            mvp: self.mvp,
+            eg: [3.0, -2.0, 1.0],
+            sw: 320.0,
+            sh: 240.0,
+            fh: 480.0,
+            tris: self.tris.as_ptr(),
+            ntris: n as u32,
+            surfaces: self.surfaces.as_ptr(),
+            pos: self.pos.as_ptr(),
+            screen: screen.as_mut_ptr(),
+            clip: clip.as_mut_ptr(),
+            front: front.as_mut_ptr(),
+            inst: 7,
+            y0: 480.0,
+            y1: 0.0,
+        };
+        // SAFETY: room for every triangle; the mesh indexes only its own data.
+        let k = unsafe { f(&mut x) };
+        // SAFETY: k triangles were written.
+        unsafe {
+            screen.set_len(3 * k as usize);
+            clip.set_len(3 * k as usize);
+            front.set_len(k as usize);
+        }
+        (k, screen, clip, front, x.y0, x.y1)
+    }
+}
+
+/// Checks the transform against its reference over `n` random triangles (with corners behind
+/// the eye, or all in front): how many there were, whether the facing triangles and their
+/// entries agree, and the largest relative difference in clip and screen values and in the
+/// rows reached (as floored, clamped rows: reference, kernel).
+#[doc(hidden)]
+pub fn selftest_xform(n: usize, behind: bool) -> (usize, bool, f32, f32, (u32, u32), (u32, u32)) {
+    let t = XformTest::new(n, behind);
+    let a = t.run(model_xform_ref);
+    let b = t.run(model_xform);
+    let same = a.0 == b.0 && a.3 == b.3;
+    let rel = |p: f32, q: f32| (p - q).abs() / p.abs().max(1.0);
+    let mut wc = 0.0f32;
+    for (p, q) in a.2.iter().zip(&b.2) {
+        for k in 0..4 {
+            wc = wc.max(rel(p[k], q[k]));
+        }
+    }
+    let mut ws = 0.0f32;
+    for (p, q) in a.1.iter().zip(&b.1) {
+        for k in 0..3 {
+            ws = ws.max(rel(p[k], q[k]));
+        }
+    }
+    let row = |y: f32| y.floor().clamp(0.0, 480.0) as u32;
+    (n, same, wc, ws, (row(a.4), row(b.4)), (row(a.5), row(b.5)))
+}
+
+/// Microseconds per triangle for `model_xform` (the kernel on the 68k) and `model_xform_ref`.
+#[doc(hidden)]
+pub fn bench_xform(n: usize) -> (f64, f64) {
+    let t = XformTest::new(n, true);
+    let time = |f: unsafe fn(&mut Xform) -> u32| {
+        let s = std::time::Instant::now();
+        for _ in 0..4 {
+            core::hint::black_box(t.run(f));
+        }
+        s.elapsed().as_secs_f64() * 1e6 / (4 * n) as f64
+    };
+    (time(model_xform), time(model_xform_ref))
 }
 
 /// Microseconds per `model_setup` (the kernel on the 68k) and per `model_setup_ref`.

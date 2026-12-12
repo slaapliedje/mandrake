@@ -8,6 +8,16 @@ fn main() {
          edges {}/65536 px, texture {}/65536 texel, depth {}/65536",
         worst[0], worst[1], worst[2]
     );
+    for behind in [true, false] {
+        let (n, same, wc, ws, r0, r1) = m2soft::models::selftest_xform(20_000, behind);
+        println!(
+            "{n} transform triangles (corners behind: {behind}): facing and entries {}; largest \
+             relative differences: clip {wc:e}, screen {ws:e}; rows {r0:?} {r1:?}",
+            if same { "agree" } else { "DIFFER" }
+        );
+    }
+    let (k, r) = m2soft::models::bench_xform(5000);
+    println!("transform per triangle: kernel {k:.2} us, Rust {r:.2} us");
     let (k, r) = m2soft::models::bench_setup(5000);
     println!("set-up per triangle: kernel {k:.2} us, Rust {r:.2} us");
     if let Some(out) = std::env::args().nth(1) {
