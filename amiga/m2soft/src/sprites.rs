@@ -584,6 +584,7 @@ pub fn draw_sprites(
     let right = normalize([c[0][0], c[1][0], c[2][0]]);
     let fwd = normalize([c[0][3], c[1][3], c[2][3]]);
     let up = cross(right, fwd);
+    let axes = QuadAxes::new(vp, right, up, fwd);
     let mut stats = SpriteStats::default();
     let mut maggie_used = None;
     let ranges = [order.sorted.clone(), order.overlay.clone()];
@@ -612,16 +613,7 @@ pub fn draw_sprites(
             continue;
         };
         if b.flags & QUAD_FLAGS != 0 {
-            if world_quad(
-                frame,
-                vp,
-                (right, up, fwd),
-                b,
-                src,
-                layer,
-                size,
-                depth.as_mut(),
-            ) {
+            if world_quad(frame, vp, &axes, b, src, layer, size, depth.as_mut()) {
                 stats.drawn += 1;
                 if let Sprites::Maggie(p) = src {
                     maggie_used = Some(p);
@@ -661,6 +653,32 @@ pub fn draw_sprites(
     stats
 }
 
+/// The view axes for quad sprites, and their images in clip space (the view-projection without
+/// its translation), so a corner offset along them is added in clip space directly.
+struct QuadAxes {
+    cr: [f32; 4],
+    cu: [f32; 4],
+    cf: [f32; 4],
+}
+
+impl QuadAxes {
+    fn new(vp: &Mat4, right: [f32; 3], up: [f32; 3], fwd: [f32; 3]) -> Self {
+        let c = &vp.cols;
+        let dir = |d: [f32; 3]| {
+            let mut o = [0.0; 4];
+            for (r, o) in o.iter_mut().enumerate() {
+                *o = c[0][r] * d[0] + c[1][r] * d[1] + c[2][r] * d[2];
+            }
+            o
+        };
+        Self {
+            cr: dir(right),
+            cu: dir(up),
+            cf: dir(fwd),
+        }
+    }
+}
+
 /// A sprite drawn as a quad of four world corners, as the billboard shader's branches:
 /// - a connector strip segment (a fence's rails, a rope): vertical, from `position` along
 ///   `(anchor.x, size.x, anchor.y)`, `size.y` high, the image's left edge at the segment's right
@@ -668,77 +686,310 @@ pub fn draw_sprites(
 /// - a velocity quad (rain, streaking projectiles): stretched along `media.xyz` in the view;
 /// - a world quad: corners `position`, `media.xy`, `anchor`, `size` at `position.y`.
 ///
-/// Drawn as two triangles, affine, one span a row. Whether any of it was drawn.
+/// Drawn as two triangles, affine, one span a row. Whether any of it was drawn. Written as plain
+/// loops: on the 68k the array `map` closures this used were not inlined (rain spent ~4% of the
+/// CPU in them).
 #[allow(clippy::too_many_arguments)]
 fn world_quad(
     frame: &mut Frame16,
     vp: &Mat4,
-    (right, up, fwd): ([f32; 3], [f32; 3], [f32; 3]),
+    axes: &QuadAxes,
     b: &BillboardInstance,
     src: Sprites<'_>,
     layer: u32,
     (iw, ih): (u32, u32),
     mut depth: Option<&mut DepthBand<'_>>,
 ) -> bool {
-    // World corners in order around the quad, and each one's image position (0..1, v down).
+    // Clip-space corners in order around the quad, and each one's image position (0..1, v down).
     let p0 = b.position;
-    let (world, uv): ([[f32; 3]; 4], Option<[[f32; 2]; 4]>) = if b.flags & FLAG_CONNECTOR != 0 {
+    let mut corners = [[0.0f32; 4]; 4];
+    let uv: Option<[[f32; 2]; 4]> = if b.flags & FLAG_CONNECTOR != 0 {
         let p1 = [p0[0] + b.anchor[0], p0[1] + b.size[0], p0[2] + b.anchor[1]];
-        let lift = |p: [f32; 3]| [p[0], p[1] + b.size[1], p[2]];
-        ([p0, p1, lift(p1), lift(p0)], None)
+        let world = [
+            p0,
+            p1,
+            [p1[0], p1[1] + b.size[1], p1[2]],
+            [p0[0], p0[1] + b.size[1], p0[2]],
+        ];
+        for (c, p) in corners.iter_mut().zip(world) {
+            *c = clip(vp, p);
+        }
+        None
     } else if b.flags & FLAG_VELOCITY_QUAD != 0 {
         let u = [b.media[0], b.media[1], b.media[2]];
-        let corner = |cx: usize, cy: usize| {
-            let a = [b.size[0], b.size[1]][cx];
-            let bb = [b.anchor[1], b.anchor[0]][cy];
-            let v = [-a * u[0] - bb * u[1], -a * u[1] + bb * u[0], -a * u[2]];
-            [0, 1, 2].map(|k| p0[k] + right[k] * v[0] + up[k] * v[1] - fwd[k] * v[2])
-        };
-        (
-            [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)],
-            Some([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
-        )
+        let c0 = clip(vp, p0);
+        // Corners (cx, cy): (0, 0), (1, 0), (1, 1), (0, 1).
+        for (k, c) in corners.iter_mut().enumerate() {
+            let a = if k == 1 || k == 2 {
+                b.size[1]
+            } else {
+                b.size[0]
+            };
+            let bb = if k >= 2 { b.anchor[0] } else { b.anchor[1] };
+            let (v0, v1, v2) = (-a * u[0] - bb * u[1], -a * u[1] + bb * u[0], -a * u[2]);
+            for r in 0..4 {
+                c[r] = c0[r] + axes.cr[r] * v0 + axes.cu[r] * v1 - axes.cf[r] * v2;
+            }
+        }
+        Some([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
     } else {
         let y = p0[1];
-        (
-            [
-                p0,
-                [b.media[0], y, b.media[1]],
-                [b.anchor[0], y, b.anchor[1]],
-                [b.size[0], y, b.size[1]],
-            ],
-            Some([[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0]]),
-        )
+        let world = [
+            p0,
+            [b.media[0], y, b.media[1]],
+            [b.anchor[0], y, b.anchor[1]],
+            [b.size[0], y, b.size[1]],
+        ];
+        for (c, p) in corners.iter_mut().zip(world) {
+            *c = clip(vp, p);
+        }
+        Some([[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
     };
-    let corners = world.map(|p| clip(vp, p));
     if corners.iter().any(|c| c[3] <= MIN_W) {
         return false;
     }
-    let (w, h) = (frame.width as f32, frame.height as f32);
-    let scr = corners.map(|c| [(c[0] / c[3] + 1.0) * 0.5 * w, (1.0 - c[1] / c[3]) * 0.5 * h]);
+    let (hw, hh) = (frame.width as f32 * 0.5, frame.height as f32 * 0.5);
+    let mut scr = [[0.0f32; 2]; 4];
+    for (s, c) in scr.iter_mut().zip(&corners) {
+        let iw = 1.0 / c[3];
+        *s = [(c[0] * iw + 1.0) * hw, (1.0 - c[1] * iw) * hh];
+    }
     let uv = uv.unwrap_or_else(|| {
         let end_left = scr[1][0] < scr[0][0] || scr[2][0] < scr[3][0];
         let (s, e) = if end_left { (0.0, 1.0) } else { (1.0, 0.0) };
         [[s, 1.0], [e, 1.0], [e, 0.0], [s, 0.0]]
     });
     // Per corner: screen x, y, and texel u, v in the image (half a texel in from the edges).
-    let (iwf, ihf) = (iw as f32, ih as f32);
-    let q: [[f32; 4]; 4] = std::array::from_fn(|k| {
-        [
+    let (iwf, ihf) = (iw as f32 - 1.0, ih as f32 - 1.0);
+    let mut q = [[0.0f32; 4]; 4];
+    for k in 0..4 {
+        q[k] = [
             scr[k][0],
             scr[k][1],
-            0.5 + uv[k][0] * (iwf - 1.0),
-            0.5 + uv[k][1] * (ihf - 1.0),
-        ]
-    });
+            0.5 + uv[k][0] * iwf,
+            0.5 + uv[k][1] * ihf,
+        ];
+    }
     let z = depth.as_ref().map_or(0, |d| {
-        d.depth_of(corners.iter().map(|c| c[3]).sum::<f32>() * 0.25)
+        d.depth_of((corners[0][3] + corners[1][3] + corners[2][3] + corners[3][3]) * 0.25)
     });
+    #[cfg(target_arch = "m68k")]
+    if let Some(drew) = affine_quad_maggie(frame, &q, src, layer, z, depth.as_deref_mut()) {
+        return drew;
+    }
     let mut any = false;
     for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
         any |= affine_triangle(frame, &tri, src, layer, z, depth.as_deref_mut());
     }
     any
+}
+
+/// The rows of a convex quad (screen x, y and texel u, v of each corner, in order around it), as
+/// one polygon: each row's left and right edge in 16.16 at the row's centre, and u, v (16.16) at
+/// x = 0 of that row. The texture's plane comes from the first three corners, as the two
+/// triangles' first one's did.
+#[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+struct QuadWalk {
+    corners: [[f32; 4]; 4],
+    bot: usize,
+    ya: i32,
+    yb: i32,
+    du: i32,
+    dv: i32,
+    u_row: i32,
+    v_row: i32,
+    du_row: i32,
+    dv_row: i32,
+    // One chain of edges each way round from the top corner to the bottom one: the corner it
+    // has reached, that corner's first row, and x at the row's centre with its step a row.
+    chains: [(usize, i32, i32, i32); 2],
+}
+
+#[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+fn quad_fx(a: f32) -> i32 {
+    (a * 65536.0) as i32
+}
+
+/// The first row whose centre is at or below `y` (ceil(y - 0.5)).
+#[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+fn quad_first_row(y: f32) -> i32 {
+    (quad_fx(y) - 0x8000 + 0xffff) >> 16
+}
+
+#[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+impl QuadWalk {
+    fn new(c: &[[f32; 4]; 4], fh: i32) -> Option<Self> {
+        let (e1x, e1y, e2x, e2y) = (
+            c[1][0] - c[0][0],
+            c[1][1] - c[0][1],
+            c[2][0] - c[0][0],
+            c[2][1] - c[0][1],
+        );
+        let area = e1x * e2y - e2x * e1y;
+        if area.abs() < 1e-3 || c.iter().any(|p| p[0].abs() > 8192.0 || p[1].abs() > 8192.0) {
+            return None;
+        }
+        let inv = 1.0 / area;
+        let plane = |n: usize| {
+            let (a, b) = (c[1][n] - c[0][n], c[2][n] - c[0][n]);
+            let gx = (a * e2y - b * e1y) * inv;
+            let gy = (b * e1x - a * e2x) * inv;
+            (c[0][n] - gx * c[0][0] - gy * c[0][1], gx, gy)
+        };
+        let (pu, pv) = (plane(2), plane(3));
+        let (mut top, mut bot) = (0usize, 0usize);
+        for k in 1..4 {
+            if c[k][1] < c[top][1] {
+                top = k;
+            }
+            if c[k][1] > c[bot][1] {
+                bot = k;
+            }
+        }
+        let ya = quad_first_row(c[top][1]).max(0);
+        let yb = quad_first_row(c[bot][1]).min(fh);
+        let yc = ya as f32 + 0.5;
+        let mut w = Self {
+            corners: *c,
+            bot,
+            ya,
+            yb,
+            du: quad_fx(pu.1),
+            dv: quad_fx(pv.1),
+            u_row: quad_fx(pu.0 + pu.2 * yc),
+            v_row: quad_fx(pv.0 + pv.2 * yc),
+            du_row: quad_fx(pu.2),
+            dv_row: quad_fx(pv.2),
+            chains: [(top, ya, 0, 0); 2],
+        };
+        w.advance(0, ya);
+        w.advance(1, ya);
+        Some(w)
+    }
+
+    /// Moves chain `k` (0 forwards round the corners, 1 backwards) on to the edge covering row
+    /// `y`.
+    fn advance(&mut self, k: usize, y: i32) {
+        let step = if k == 0 { 1 } else { 3 };
+        let c = &self.corners;
+        let ch = &mut self.chains[k];
+        while ch.1 <= y && ch.0 != self.bot {
+            let from = ch.0;
+            let to = (from + step) & 3;
+            let (p, q) = (c[from], c[to]);
+            let dy = q[1] - p[1];
+            let slope = if dy > 1e-6 {
+                ((q[0] - p[0]) / dy).clamp(-8192.0, 8192.0)
+            } else {
+                0.0
+            };
+            *ch = (
+                to,
+                quad_first_row(q[1]),
+                quad_fx(p[0] + (y as f32 + 0.5 - p[1]) * slope),
+                quad_fx(slope),
+            );
+        }
+    }
+
+    /// Row `y` (called for each row from `ya` up): its left and right edges, and u, v at x = 0.
+    #[inline(always)]
+    fn row(&mut self, y: i32) -> (i32, i32, i32, i32) {
+        if self.chains[0].1 <= y {
+            self.advance(0, y);
+        }
+        if self.chains[1].1 <= y {
+            self.advance(1, y);
+        }
+        let (a, b) = (self.chains[0].2, self.chains[1].2);
+        self.chains[0].2 = a.wrapping_add(self.chains[0].3);
+        self.chains[1].2 = b.wrapping_add(self.chains[1].3);
+        let (u, v) = (self.u_row, self.v_row);
+        self.u_row = u.wrapping_add(self.du_row);
+        self.v_row = v.wrapping_add(self.dv_row);
+        let (l, r) = if a < b { (a, b) } else { (b, a) };
+        (l, r, u, v)
+    }
+}
+
+/// A convex quad on Maggie as one polygon ([`QuadWalk`]): one span a row instead of the two
+/// triangles' two. Rain streaks are about two pixels wide, so their cost is the rows. `None`
+/// where the triangles' general path is needed: a CPU image, or a depth band that does not cover
+/// every row.
+#[cfg(target_arch = "m68k")]
+fn affine_quad_maggie(
+    frame: &mut Frame16,
+    c: &[[f32; 4]; 4],
+    src: Sprites<'_>,
+    layer: u32,
+    z: u32,
+    depth: Option<&mut DepthBand<'_>>,
+) -> Option<bool> {
+    use crate::maggie::regs::*;
+    let Sprites::Maggie(pages) = src else {
+        return None;
+    };
+    let (fw, fh) = (frame.width as i32, frame.height as i32);
+    let mut walk = QuadWalk::new(c, fh)?;
+    let (ya, yb) = (walk.ya, walk.yb);
+    if ya >= yb {
+        return Some(false);
+    }
+    let fast_band = match depth {
+        None => None,
+        Some(d) if d.rows.contains(&(ya as u32)) && d.rows.contains(&(yb as u32 - 1)) => {
+            Some(d.row_ptr(ya as u32))
+        }
+        Some(_) => return None,
+    };
+    let Some(pl) = pages.place(pages.frames[layer as usize]) else {
+        return Some(false);
+    };
+    let (du, dv) = (walk.du, walk.dv);
+    w32(TEXTURE, pages.page_ptr(pl.page) as u32);
+    w16(TEX_SIZE, PAGE_LOG2);
+    w32(U_DELTA, (du >> 2) as u32);
+    w32(V_DELTA, (dv >> 2) as u32);
+    w16(LIGHT, 0xffff);
+    w32(LIGHT_RGBA, 0x00ff_ffff);
+    match fast_band {
+        Some(_) => {
+            w16(MODE, 0x000e);
+            w32(DEPTH_START, z);
+            w32(DEPTH_DELTA, 0);
+        }
+        None => w16(MODE, 0x0004),
+    }
+    let (pu0, pv0) = (i32::from(pl.x) << 16, i32::from(pl.y) << 16);
+    let fwu = fw as usize;
+    let base = frame.pixels_mut().as_mut_ptr();
+    let mut row_px = ya as usize * fwu;
+    let mut row_z = 0usize;
+    let mut drew = false;
+    for y in ya..yb {
+        let (xl, xr, u0, v0) = walk.row(y);
+        let x0 = ((xl - 0x8000 + 0xffff) >> 16).max(0);
+        let x1 = ((xr - 0x8000 + 0xffff) >> 16).min(fw);
+        if x1 > x0 {
+            drew = true;
+            let u = u0.wrapping_add(du.wrapping_mul(x0)).wrapping_add(du >> 1) + pu0;
+            let v = v0.wrapping_add(dv.wrapping_mul(x0)).wrapping_add(dv >> 1) + pv0;
+            if let Some((zp, _)) = fast_band {
+                // SAFETY: the row is in the band, x0..x1 inside its width.
+                w32(DEPTH_DEST, unsafe { zp.add(row_z + x0 as usize) } as u32);
+            }
+            // SAFETY: row y is in the frame and x0..x1 inside its width.
+            w32(PIX_DEST, unsafe { base.add(row_px + x0 as usize) } as u32);
+            w32(U_COORD, (u >> 2) as u32);
+            w32(V_COORD, (v >> 2) as u32);
+            w16(START_LENGTH, (x1 - x0) as u16);
+        }
+        row_px += fwu;
+        if let Some((_, zstride)) = fast_band {
+            row_z += zstride;
+        }
+    }
+    Some(drew)
 }
 
 /// A triangle of an image: screen x, y and texel u, v of each corner. Each row's span gets u, v
@@ -1264,6 +1515,101 @@ mod tests {
             assert!(
                 ch(half, shift, mask).abs_diff(want) <= 1,
                 "channel at {shift}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod quad_walk_tests {
+    use super::*;
+
+    /// The pixels of row `y` a convex polygon covers, by intersecting the row's centre line with
+    /// its edges (the same ceil(x - 0.5) rule).
+    fn reference(c: &[[f32; 4]; 4], y: i32) -> Option<(i32, i32)> {
+        let yc = y as f32 + 0.5;
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for k in 0..4 {
+            let (p, q) = (c[k], c[(k + 1) & 3]);
+            let (a, b) = if p[1] < q[1] { (p, q) } else { (q, p) };
+            if a[1] <= yc && yc < b[1] {
+                let x = a[0] + (yc - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        (lo <= hi).then(|| ((lo - 0.5).ceil() as i32, (hi - 0.5).ceil() as i32))
+    }
+
+    #[test]
+    fn rows_match_a_scanline_reference() {
+        let mut seed = 0x2545_f491u32;
+        let mut rnd = |lo: f32, hi: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            lo + (seed >> 8) as f32 / (1u32 << 24) as f32 * (hi - lo)
+        };
+        let mut rows = 0;
+        for _ in 0..2000 {
+            // A parallelogram (a projected streak or tile): a corner and two sides.
+            let (x, y) = (rnd(-20.0, 660.0), rnd(-20.0, 500.0));
+            let (ax, ay, bx, by) = (
+                rnd(-40.0, 40.0),
+                rnd(-40.0, 40.0),
+                rnd(-6.0, 6.0),
+                rnd(-6.0, 6.0),
+            );
+            let mut c = [
+                [x, y, 0.5, 0.5],
+                [x + ax, y + ay, 7.5, 0.5],
+                [x + ax + bx, y + ay + by, 7.5, 31.5],
+                [x + bx, y + by, 0.5, 31.5],
+            ];
+            if rnd(0.0, 1.0) < 0.5 {
+                c.reverse();
+            }
+            let Some(mut w) = QuadWalk::new(&c, 480) else {
+                continue;
+            };
+            for y in w.ya..w.yb {
+                let (l, r, _, _) = w.row(y);
+                let got = ((l - 0x8000 + 0xffff) >> 16, (r - 0x8000 + 0xffff) >> 16);
+                let want = reference(&c, y).unwrap_or(got);
+                // 16.16 stepping may move an edge by a pixel where it passes a pixel centre.
+                assert!(
+                    (got.0 - want.0).abs() <= 1 && (got.1 - want.1).abs() <= 1,
+                    "{c:?} row {y}: {got:?} vs {want:?}"
+                );
+                rows += 1;
+            }
+        }
+        assert!(rows > 10_000, "{rows} rows");
+    }
+
+    #[test]
+    fn texture_matches_the_corners() {
+        let c = [
+            [100.0, 100.0, 0.5, 0.5],
+            [140.0, 110.0, 7.5, 0.5],
+            [141.0, 140.0, 7.5, 31.5],
+            [101.0, 130.0, 0.5, 31.5],
+        ];
+        let w = QuadWalk::new(&c, 480).unwrap();
+        // u, v at a corner from the plane: u = u_row(y) + du * x, back at the first row.
+        let y0 = w.ya as f32 + 0.5;
+        let at = |x: f32, y: f32| {
+            let dy = y - y0;
+            (
+                (w.u_row as f32 + w.du_row as f32 * dy + w.du as f32 * x) / 65536.0,
+                (w.v_row as f32 + w.dv_row as f32 * dy + w.dv as f32 * x) / 65536.0,
+            )
+        };
+        for p in &c[..3] {
+            let (u, v) = at(p[0], p[1]);
+            assert!(
+                (u - p[2]).abs() < 0.01 && (v - p[3]).abs() < 0.01,
+                "{p:?}: {u} {v}"
             );
         }
     }

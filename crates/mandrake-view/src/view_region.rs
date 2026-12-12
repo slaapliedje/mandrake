@@ -19,9 +19,9 @@ impl ViewIntegers<'_> {
     // Written out without array `map`s: on the 68k build those cost several times the
     // arithmetic, and this runs for every landscape vertex and particle.
     pub fn view_coords(&self, p: [f32; 3]) -> [i32; 3] {
-        let d0 = p[0] as i32 - self.eye[0];
-        let d1 = p[1] as i32 - self.eye[1];
-        let d2 = p[2] as i32 - self.eye[2];
+        let d0 = crate::f32_to_i32(p[0]) - self.eye[0];
+        let d1 = crate::f32_to_i32(p[1]) - self.eye[1];
+        let d2 = crate::f32_to_i32(p[2]) - self.eye[2];
         let r = &self.rotation;
         let row = |a: &[i32; 3]| {
             a[0].wrapping_mul(d0)
@@ -38,8 +38,8 @@ impl ViewIntegers<'_> {
             return None;
         }
         let k = self.view.focal / depth as f32;
-        let sx = (self.view.center[0] as f32 - right as f32 * k) as i32;
-        let sy = (k * up as f32 + self.view.center[1] as f32) as i32;
+        let sx = crate::f32_to_i32(self.view.center[0] as f32 - right as f32 * k);
+        let sy = crate::f32_to_i32(k * up as f32 + self.view.center[1] as f32);
         if sx != i32::from(sx as i16) || sy != i32::from(sy as i16) {
             return None;
         }

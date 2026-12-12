@@ -339,6 +339,7 @@ impl ParticleField {
         let def = &self.definition;
         let n = i32::from(def.grid);
         let ints = view.integers();
+        let wind_v = wind.unwrap_or([0; 3]);
         let mut out = Vec::new();
         for row in region.first_row..region.last_row {
             let Some((first, last)) = region.span(row) else {
@@ -349,10 +350,13 @@ impl ParticleField {
                 while next >= 0 {
                     let p = &self.particles[next as usize];
                     next = p.next;
-                    let moved = [0, 1, 2].map(|k| {
-                        let v = p.velocity[k].wrapping_add(wind.map_or(0, |w| w[k]));
-                        p.position[k] + ((i64::from(v) * i64::from(fraction)) >> 32) as i32
-                    });
+                    // A loop, not an array `map`: on the 68k the closure was not inlined.
+                    let mut moved = [0i32; 3];
+                    for k in 0..3 {
+                        let v = p.velocity[k].wrapping_add(wind_v[k]);
+                        moved[k] =
+                            p.position[k] + ((i64::from(v) * i64::from(fraction)) >> 32) as i32;
+                    }
                     let world = [
                         (((col / n) * n) << def.cell_shift) + moved[0],
                         (((row / n) * n) << def.cell_shift) + moved[1],
@@ -468,10 +472,10 @@ fn particle_surface_with(
     let scaled = |word: i16| (i32::from(word) * scale) >> 8;
     let k = view.focal / depth as f32;
     let [cx, cy] = view.center.map(|c| c as f32);
-    let x0 = (cx - (right + scaled(bitmap.rect.left)) as f32 * k) as i32;
-    let x1 = (cx - (right + scaled(bitmap.rect.right)) as f32 * k) as i32;
-    let y0 = ((up + scaled(bitmap.rect.top)) as f32 * k + cy) as i32;
-    let y1 = ((up + scaled(bitmap.rect.bottom)) as f32 * k + cy) as i32;
+    let x0 = mandrake_view::f32_to_i32(cx - (right + scaled(bitmap.rect.left)) as f32 * k);
+    let x1 = mandrake_view::f32_to_i32(cx - (right + scaled(bitmap.rect.right)) as f32 * k);
+    let y0 = mandrake_view::f32_to_i32((up + scaled(bitmap.rect.top)) as f32 * k + cy);
+    let y1 = mandrake_view::f32_to_i32((up + scaled(bitmap.rect.bottom)) as f32 * k + cy);
     if x0 <= 0 || x1 >= view.size[0] || y0 <= 0 || y1 >= view.size[1] || x0 >= x1 || y0 >= y1 {
         return None;
     }
@@ -598,7 +602,8 @@ impl ParticleSprites {
             let Some(bitmap) = self.bitmap(s.view, s.frame) else {
                 continue;
             };
-            let position = frame.from_engine(s.world.map(|c| c as f32));
+            let w = s.world;
+            let position = frame.from_engine([w[0] as f32, w[1] as f32, w[2] as f32]);
             let (size, flip) = match s.shape {
                 ParticleShape::Streak(_) => (bitmap.world_size, false),
                 ParticleShape::Rectangle => (

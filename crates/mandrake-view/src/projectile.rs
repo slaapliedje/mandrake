@@ -173,10 +173,17 @@ impl VelocityQuad {
         if reflection {
             sprite.flags |= BILLBOARD_FLAG_REFLECTION;
         }
-        sprite.size = self.a.map(|v| v as f32 / WORLD_ONE);
-        sprite.anchor = self.b.map(|v| v as f32 / WORLD_ONE);
-        let [x, y, z] = self.direction.map(|c| c as f32 / 65536.0);
-        sprite.media = [x, y, z, 0.0];
+        // Written out, not array `map`s: on the 68k those closures were not inlined, and this
+        // runs for every raindrop.
+        let (a, b, d) = (self.a, self.b, self.direction);
+        sprite.size = [a[0] as f32 / WORLD_ONE, a[1] as f32 / WORLD_ONE];
+        sprite.anchor = [b[0] as f32 / WORLD_ONE, b[1] as f32 / WORLD_ONE];
+        sprite.media = [
+            d[0] as f32 / 65536.0,
+            d[1] as f32 / 65536.0,
+            d[2] as f32 / 65536.0,
+            0.0,
+        ];
         sprite
     }
 }

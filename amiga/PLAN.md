@@ -1217,3 +1217,26 @@ Findings:
   Willow Creek per frame: billboards 5.97 -> 4.68 ms, sort 2.29 -> 1.80 ms, drawn_world 2.46 ->
   2.29 ms (the phase timers themselves read the clock).
 - The usage line in m2view was missing `--weather`; the film is a positional argument.
+
+## Rain (2026-12-12)
+
+cr01 with rain, same boot: 12.6 fps before (after the clock change), 14.3 with the first three
+changes below, 15.3 with the quad walker. Per frame: sprite list 25.2 -> 18.9 ms, sprite drawing
+13.5 -> 8.9 ms.
+
+- `mandrake_view::f32_to_i32`: `as i32` with the range check on the float's bits. The saturating
+  cast compiles to float compares and branches (~15 cycles each on the 68080); `clip_word` made
+  five a vertex. Exact for every input (test: 100,000 random bit patterns plus the edges). Used in
+  `ViewIntegers::view_coords`, `screen_point_and_depth` and the particles' screen rectangle.
+- Array `map` closures written out in `ParticleField::surfaces`, `ParticleSprites::instances`,
+  `VelocityQuad::instance` and `world_quad` (not inlined on the 68k). `world_quad`'s velocity
+  corners are added in clip space (the view axes' images precomputed once a frame).
+- `world_quad` on Maggie draws a quad as one polygon (`QuadWalk`): one span a row, not the two
+  triangles' two. Streaks are about two pixels wide, so the rows are the cost. Tested on the PC
+  against a scanline reference (2000 random parallelograms).
+- **Possible compiler bug**: the first version of the walker, with its edge chains stepped by
+  closures (`let advance = |ch: &mut Chain, step, y| ...` capturing other closures), drew no rain
+  at all on the V4, and the frame's sprite-list phase (unchanged code) went from 21 to 39 ms,
+  reproducibly. The same logic as methods on a struct works. Not reduced to a test case.
+- Left: the view region (`clip_word`, the mesh vertex and region closures) is still ~13% of the
+  CPU with rain; the particles' list ~5%.
