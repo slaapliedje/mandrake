@@ -1710,11 +1710,13 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 false,
             )
         };
-        billboards.extend(
-            dynamic
-                .into_iter()
-                .filter(|b| !cull || near_screen(b.position)),
-        );
+        // Filtered in place and appended in one bulk copy: an `extend` over a filter moves each
+        // 112-byte instance through several temporaries (one memcpy call each on the 68k).
+        let mut dynamic = dynamic;
+        if cull {
+            dynamic.retain(|b| near_screen(b.position));
+        }
+        billboards.append(&mut dynamic);
         // The view region is built only when there are particles to list (it costs ~16 ms).
         if let Some(field) = particle_field.as_ref().filter(|f| f.active() > 0)
             && let Some((view, region)) = mandrake_sprites::region_view::frame_view_parts(
@@ -1726,19 +1728,19 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 mandrake_sprites::media::local_time(game.sim.current_tick),
             )
         {
-            billboards.extend(
-                mandrake_sprites::effects::particle_billboards(
-                    field,
-                    &sprites,
-                    &game.sim,
-                    cam,
-                    &game.mesh,
-                    (&view, &region),
-                    animator.fraction(),
-                )
-                .into_iter()
-                .filter(|b| !cull || near_screen(b.position)),
+            let mut drops = mandrake_sprites::effects::particle_billboards(
+                field,
+                &sprites,
+                &game.sim,
+                cam,
+                &game.mesh,
+                (&view, &region),
+                animator.fraction(),
             );
+            if cull {
+                drops.retain(|b| near_screen(b.position));
+            }
+            billboards.append(&mut drops);
         }
         lap(&mut t, &mut frame_parts[1]);
         finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);

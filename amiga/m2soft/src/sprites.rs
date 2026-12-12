@@ -818,7 +818,31 @@ fn quad_first_row(y: f32) -> i32 {
 
 #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
 impl QuadWalk {
+    const EMPTY: Self = Self {
+        corners: [[0.0; 4]; 4],
+        bot: 0,
+        ya: 0,
+        yb: 0,
+        du: 0,
+        dv: 0,
+        u_row: 0,
+        v_row: 0,
+        du_row: 0,
+        dv_row: 0,
+        chains: [(0, 0, 0, 0); 2],
+    };
+
+    #[cfg(test)]
     fn new(c: &[[f32; 4]; 4], fh: i32) -> Option<Self> {
+        let mut w = Self::EMPTY;
+        w.start(c, fh).then_some(w)
+    }
+
+    /// Sets the walker up for the quad `c` (false: nothing to walk). Filled in place, field by
+    /// field: built as a value and returned, the 132-byte walker was copied twice a quad (two
+    /// memcpy calls on the 68k).
+    #[inline(always)]
+    fn start(&mut self, c: &[[f32; 4]; 4], fh: i32) -> bool {
         let (e1x, e1y, e2x, e2y) = (
             c[1][0] - c[0][0],
             c[1][1] - c[0][1],
@@ -827,7 +851,7 @@ impl QuadWalk {
         );
         let area = e1x * e2y - e2x * e1y;
         if area.abs() < 1e-3 || c.iter().any(|p| p[0].abs() > 8192.0 || p[1].abs() > 8192.0) {
-            return None;
+            return false;
         }
         let inv = 1.0 / area;
         let plane = |n: usize| {
@@ -849,22 +873,25 @@ impl QuadWalk {
         let ya = quad_first_row(c[top][1]).max(0);
         let yb = quad_first_row(c[bot][1]).min(fh);
         let yc = ya as f32 + 0.5;
-        let mut w = Self {
-            corners: *c,
-            bot,
-            ya,
-            yb,
-            du: quad_fx(pu.1),
-            dv: quad_fx(pv.1),
-            u_row: quad_fx(pu.0 + pu.2 * yc),
-            v_row: quad_fx(pv.0 + pv.2 * yc),
-            du_row: quad_fx(pu.2),
-            dv_row: quad_fx(pv.2),
-            chains: [(top, ya, 0, 0); 2],
-        };
-        w.advance(0, ya);
-        w.advance(1, ya);
-        Some(w)
+        for k in 0..4 {
+            for n in 0..4 {
+                self.corners[k][n] = c[k][n];
+            }
+        }
+        self.bot = bot;
+        self.ya = ya;
+        self.yb = yb;
+        self.du = quad_fx(pu.1);
+        self.dv = quad_fx(pv.1);
+        self.u_row = quad_fx(pu.0 + pu.2 * yc);
+        self.v_row = quad_fx(pv.0 + pv.2 * yc);
+        self.du_row = quad_fx(pu.2);
+        self.dv_row = quad_fx(pv.2);
+        self.chains[0] = (top, ya, 0, 0);
+        self.chains[1] = (top, ya, 0, 0);
+        self.advance(0, ya);
+        self.advance(1, ya);
+        true
     }
 
     /// Moves chain `k` (0 forwards round the corners, 1 backwards) on to the edge covering row
@@ -930,7 +957,10 @@ fn affine_quad_maggie(
         return None;
     };
     let (fw, fh) = (frame.width as i32, frame.height as i32);
-    let mut walk = QuadWalk::new(c, fh)?;
+    let mut walk = QuadWalk::EMPTY;
+    if !walk.start(c, fh) {
+        return None;
+    }
     let (ya, yb) = (walk.ya, walk.yb);
     if ya >= yb {
         return Some(false);

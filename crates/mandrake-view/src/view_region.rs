@@ -19,9 +19,19 @@ impl ViewIntegers<'_> {
     // Written out without array `map`s: on the 68k build those cost several times the
     // arithmetic, and this runs for every landscape vertex and particle.
     pub fn view_coords(&self, p: [f32; 3]) -> [i32; 3] {
-        let d0 = crate::f32_to_i32(p[0]) - self.eye[0];
-        let d1 = crate::f32_to_i32(p[1]) - self.eye[1];
-        let d2 = crate::f32_to_i32(p[2]) - self.eye[2];
+        self.view_coords_i([
+            crate::f32_to_i32(p[0]),
+            crate::f32_to_i32(p[1]),
+            crate::f32_to_i32(p[2]),
+        ])
+    }
+
+    /// [`Self::view_coords`] for a point already in integer world units.
+    #[inline(always)]
+    pub fn view_coords_i(&self, p: [i32; 3]) -> [i32; 3] {
+        let d0 = p[0] - self.eye[0];
+        let d1 = p[1] - self.eye[1];
+        let d2 = p[2] - self.eye[2];
         let r = &self.rotation;
         let row = |a: &[i32; 3]| {
             a[0].wrapping_mul(d0)
@@ -33,7 +43,11 @@ impl ViewIntegers<'_> {
     }
 
     pub(crate) fn screen_point_and_depth(&self, p: [f32; 3]) -> Option<([i32; 2], i32)> {
-        let [right, up, depth] = self.view_coords(p);
+        self.screen_of_view_coords(self.view_coords(p))
+    }
+
+    #[inline(always)]
+    fn screen_of_view_coords(&self, [right, up, depth]: [i32; 3]) -> Option<([i32; 2], i32)> {
         if depth >= 0 {
             return None;
         }
@@ -51,7 +65,18 @@ impl ViewIntegers<'_> {
     }
 
     fn clip_word(&self, p: [f32; 3], top: i32, near_media: bool) -> u16 {
-        let Some([sx, sy]) = self.screen_point(p) else {
+        self.clip_word_of_view_coords(self.view_coords(p), top, near_media)
+    }
+
+    /// [`RegionView::clip_word`] for a point in integer world units (as the engine's vertices are).
+    #[inline(always)]
+    pub fn clip_word_i(&self, p: [i32; 3], top: i32, near_media: bool) -> u16 {
+        self.clip_word_of_view_coords(self.view_coords_i(p), top, near_media)
+    }
+
+    #[inline(always)]
+    fn clip_word_of_view_coords(&self, v: [i32; 3], top: i32, near_media: bool) -> u16 {
+        let Some(([sx, sy], _)) = self.screen_of_view_coords(v) else {
             return 0x700;
         };
         if near_media {
@@ -504,7 +529,10 @@ pub fn build_view_region(view: &RegionView, map: &RegionMap<'_>) -> ViewRegion {
     })
 }
 
-pub fn final_spans(walked: &WalkedRegion, counts: &dyn Fn(i32, i32) -> bool) -> ViewRegion {
+pub fn final_spans<F: Fn(i32, i32) -> bool + ?Sized>(
+    walked: &WalkedRegion,
+    counts: &F,
+) -> ViewRegion {
     let (first_row, last_row) = walked.rows;
     if walked.hull.is_empty() || last_row < first_row {
         return ViewRegion::default();
@@ -765,6 +793,34 @@ mod tests {
         let mut cells = Vec::new();
         dda(2, 3, 2, 3, |x, y| cells.push((x, y)));
         assert_eq!(cells, vec![(2, 3)]);
+    }
+
+    #[test]
+    fn integer_clip_word_matches_the_float_one() {
+        let v = engine_view();
+        let ints = v.integers();
+        let mut x: u32 = 0x1234_5678;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for _ in 0..100_000 {
+            let p = [
+                v.eye[0] as i32 + (next() % 60_000) as i32 - 30_000,
+                v.eye[1] as i32 + (next() % 60_000) as i32 - 30_000,
+                (next() % 8_000) as i32 - 2_000,
+            ];
+            let top = if next() & 1 == 0 { 0 } else { v.dynamic_top() };
+            let near = next() & 7 == 0;
+            let pf = p.map(|c| c as f32);
+            assert_eq!(
+                ints.clip_word_i(p, top, near),
+                v.clip_word(pf, top, near),
+                "{p:?}"
+            );
+        }
     }
 
     #[test]

@@ -1240,3 +1240,20 @@ changes below, 15.3 with the quad walker. Per frame: sprite list 25.2 -> 18.9 ms
   reproducibly. The same logic as methods on a struct works. Not reduced to a test case.
 - Left: the view region (`clip_word`, the mesh vertex and region closures) is still ~13% of the
   CPU with rain; the particles' list ~5%.
+
+Second pass, same day: cr01 with rain 15.4 -> 16.9 fps (two runs each, same boot; sprite list
+18.65 -> 13.85 ms a frame).
+
+- **View region**: `engine_view_region` does `build_view_region`'s test for each vertex in one
+  closure (no chain of `dyn` calls; integer world points through `ViewIntegers::clip_word_i`, no
+  float round trip; `final_spans` generic so it can inline). 10.7% -> 5.8% of the CPU, 2.7 ms a
+  frame. Checked on the V4 against the old function every frame of a 30 s run: 0 of 428 regions
+  differed. Test: `clip_word_i` equals `clip_word` on 100,000 random points.
+- **memcpy** (profiled with `AMIGA_RT_PROFILE_MEMCPY`): each raindrop's 112-byte
+  `BillboardInstance` was copied about 16 times a frame. m2view now filters the scenery and
+  particle lists with `retain` and `append`s them (an `extend` over a filter cost five copies a
+  drop), and `QuadWalk` is filled in place (`start`) instead of returned as an `Option` (two
+  132-byte copies a quad).
+- Left: `BillboardInstance` copies in `ParticleSprites::instances` (3), `place_sprites_in_engine_view`
+  (2), `order_for_sprite_pass_into` (2), `in_engine_view` and `create_instance_with_world_size`
+  (1 each), all shared code; the region test itself (5.8%); `ParticleField::surfaces` (4.9%).

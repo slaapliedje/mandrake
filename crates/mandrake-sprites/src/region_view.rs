@@ -106,7 +106,10 @@ pub fn engine_view_region(
     local_time: i32,
     dynamic_features: bool,
 ) -> mandrake_view::view_region::ViewRegion {
-    use mandrake_view::view_region::{RegionMap, build_view_region};
+    use mandrake_view::media::{
+        MESH_FLAG_MODEL_CELLS_NOT_MEDIA, is_media_vertex, mesh_vertex_height,
+    };
+    use mandrake_view::view_region::{REFLECTIVE_MEDIA_REACH, RegionMap, final_spans, walk_region};
     let (cw, ch) = (
         i32::from(mesh_tag.cell_width),
         i32::from(mesh_tag.cell_height),
@@ -114,31 +117,64 @@ pub fn engine_view_region(
     let index = |c: i32, r: i32| (r.clamp(0, ch - 1) * cw + c.clamp(0, cw - 1)) as usize;
     let model_of = |c: i32, r: i32| map.cell_models.get(index(c, r)).copied().unwrap_or(-1);
     let mesh_flags = map.surface.mesh_flags;
+    let models_not_media = mesh_flags & MESH_FLAG_MODEL_CELLS_NOT_MEDIA != 0;
     let vertex = engine_mesh_vertex(mesh_tag, map, local_time);
-    let model_vertex = |c: i32, r: i32| {
-        model_of(c, r) != -1
-            && mesh_flags & mandrake_view::media::MESH_FLAG_MODEL_CELLS_NOT_MEDIA != 0
-    };
+    let model_vertex = |c: i32, r: i32| model_of(c, r) != -1 && models_not_media;
     let near_reflective_media = |c: i32, r: i32| {
         model_of(c, r) != -1
             && map
                 .reflective_media_distance
                 .get(index(c, r))
-                .is_some_and(|&d| d <= mandrake_view::view_region::REFLECTIVE_MEDIA_REACH)
+                .is_some_and(|&d| d <= REFLECTIVE_MEDIA_REACH)
     };
-    build_view_region(
-        view,
-        &RegionMap {
-            width: cw,
-            height: ch,
-            min_cell_height: map.min_cell_height,
-            small_region: false,
-            vertex: &vertex,
-            model_vertex: &model_vertex,
-            dynamic_features,
-            near_reflective_media: &near_reflective_media,
-        },
-    )
+    let region_map = RegionMap {
+        width: cw,
+        height: ch,
+        min_cell_height: map.min_cell_height,
+        small_region: false,
+        vertex: &vertex,
+        model_vertex: &model_vertex,
+        dynamic_features,
+        near_reflective_media: &near_reflective_media,
+    };
+    let walked = walk_region(view, &region_map);
+    // `build_view_region`'s test for each vertex, written out in one place: through its chain of
+    // `dyn` closures it took about 10% of the V4's time with rain on. Same values, same answers.
+    let top = if dynamic_features {
+        view.dynamic_top()
+    } else {
+        0
+    };
+    let integers = view.integers();
+    let sine = &mandrake_math::engine::trig_tables().sine;
+    final_spans(&walked, &|c: i32, r: i32| {
+        let i = index(c, r);
+        let model = map.cell_models.get(i).copied().unwrap_or(-1);
+        if model != -1 && models_not_media {
+            return true;
+        }
+        let near_media = dynamic_features
+            && model != -1
+            && map
+                .reflective_media_distance
+                .get(i)
+                .is_some_and(|&d| d <= REFLECTIVE_MEDIA_REACH);
+        let cell = map.cells[i];
+        let z = mesh_vertex_height(
+            cell.physical_height,
+            cell.media_height,
+            cell.flags,
+            model,
+            mesh_flags,
+        );
+        let o = if is_media_vertex(cell.flags, model, mesh_flags) {
+            map.surface.wobble.offset(c, r, local_time, sine)
+        } else {
+            [0; 3]
+        };
+        let p = [(c << 9) + o[0], (r << 9) + o[1], i32::from(z) + o[2]];
+        integers.clip_word_i(p, top, near_media) & 0x115 == 0
+    })
 }
 
 pub fn engine_ground_pick(
