@@ -616,25 +616,26 @@ impl ParticleSprites {
             else {
                 continue;
             };
-            let mut instance = match s.shape {
+            // Finished in place in the list: each move of the 112-byte instance is a memcpy call
+            // on the 68k, and this runs for every raindrop.
+            out.push(base);
+            let instance = out.last_mut().expect("just pushed");
+            match s.shape {
                 ParticleShape::Streak(velocity) => {
                     VelocityQuad::new(&rows, velocity, bitmap.rect, self.scale, false)
-                        .instance(base, false)
+                        .apply(instance, false);
                 }
                 ParticleShape::Rectangle => {
-                    let mut i = base;
                     if bitmap.flags & 2 != 0 {
-                        i.flags |= BILLBOARD_FLAG_MIRROR_Y;
+                        instance.flags |= BILLBOARD_FLAG_MIRROR_Y;
                     }
-                    i
                 }
-            };
-            instance = instance.with_shade(shade);
+            }
+            instance.apply_shade(shade);
             instance.flags |= BILLBOARD_FLAG_PRERENDER_LAYER;
             if s.transparency != 0 {
                 instance.tint[3] *= mandrake_view::media::surface_opacity(s.transparency);
             }
-            out.push(instance);
         }
         out
     }

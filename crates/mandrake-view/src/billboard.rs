@@ -65,7 +65,7 @@ pub fn place_sprites_in_engine_view(
 ) {
     let view = EngineSpriteView::of(camera);
     for instance in instances {
-        *instance = instance.in_engine_view(&view);
+        instance.place_in_engine_view(&view);
     }
 }
 
@@ -348,13 +348,20 @@ impl BillboardInstance {
     }
 
     pub fn in_engine_view(mut self, view: &EngineSpriteView) -> Self {
+        self.place_in_engine_view(view);
+        self
+    }
+
+    /// [`Self::in_engine_view`] in place (a 112-byte value moved in and out costs two memcpy
+    /// calls on the 68k).
+    pub fn place_in_engine_view(&mut self, view: &EngineSpriteView) {
         const NOT_OBJECT: u32 = BILLBOARD_FLAG_INTERFACE_RECT
             | BILLBOARD_FLAG_CENTERED
             | BILLBOARD_FLAG_FACING_ARROW
             | BILLBOARD_FLAG_CONNECTOR
             | BILLBOARD_FLAG_SCREEN_OVERLAY;
         if self.flags & BILLBOARD_FLAG_SCREEN_ALIGNED == 0 || self.flags & NOT_OBJECT != 0 {
-            return self;
+            return;
         }
         let [x, _, z] = self.position;
         let [vx, vy, vz] = view.engine.view_coords(self.position);
@@ -403,7 +410,6 @@ impl BillboardInstance {
                 self.media[1] = height(self.media[1]);
             }
         }
-        self
     }
 
     pub fn with_tint(mut self, tint: [f32; 4]) -> Self {
@@ -487,11 +493,15 @@ impl BillboardInstance {
     }
 
     pub fn with_shade(mut self, tint: [u8; 8]) -> Self {
+        self.apply_shade(tint);
+        self
+    }
+
+    pub fn apply_shade(&mut self, tint: [u8; 8]) {
         let (kpqr, xyz) = crate::media::tint_factors(tint);
         self.flags |= BILLBOARD_FLAG_SHADE;
         self.shade_kpqr = kpqr;
         self.shade_xyz = [xyz[0], xyz[1], xyz[2], self.shade_xyz[3]];
-        self
     }
 
     pub fn reflection(&self, surface_y: f32, ripple: f32, clip: bool, tint: [u8; 8]) -> Self {
@@ -1371,18 +1381,22 @@ pub fn order_for_sprite_pass_into(
     if scratch.reordered.capacity() < len {
         scratch.reordered.reserve(len - scratch.reordered.len());
     }
+    // `extend_from_slice` of one element: a single copy each (on the 68k a `push` of an indexed
+    // element went through a temporary, two memcpy calls).
+    let one = |idx: u32| std::slice::from_ref(&instances[idx as usize]);
     for &(k, idx) in &scratch.sorted_idx {
-        let inst = instances[idx as usize];
         order.keys.push(k);
-        order.interface.push(inst.is_interface_rect());
-        scratch.reordered.push(inst);
+        order
+            .interface
+            .push(instances[idx as usize].is_interface_rect());
+        scratch.reordered.extend_from_slice(one(idx));
     }
     for &idx in &scratch.overlay_idx {
-        scratch.reordered.push(instances[idx as usize]);
+        scratch.reordered.extend_from_slice(one(idx));
     }
     for &(k, idx) in &scratch.refl_idx {
         order.reflection_keys.push(k);
-        scratch.reordered.push(instances[idx as usize]);
+        scratch.reordered.extend_from_slice(one(idx));
     }
     std::mem::swap(instances, &mut scratch.reordered);
     order.sorted = 0..n1;

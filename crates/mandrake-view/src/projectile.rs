@@ -168,6 +168,12 @@ impl VelocityQuad {
     }
 
     pub fn instance(&self, mut sprite: BillboardInstance, reflection: bool) -> BillboardInstance {
+        self.apply(&mut sprite, reflection);
+        sprite
+    }
+
+    /// [`Self::instance`] in place.
+    pub fn apply(&self, sprite: &mut BillboardInstance, reflection: bool) {
         sprite.flags |= BILLBOARD_FLAG_VELOCITY_QUAD;
         sprite.flags &= !crate::billboard::BILLBOARD_FLAG_SCREEN_ALIGNED;
         if reflection {
@@ -184,7 +190,6 @@ impl VelocityQuad {
             d[2] as f32 / 65536.0,
             0.0,
         ];
-        sprite
     }
 }
 

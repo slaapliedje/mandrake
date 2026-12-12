@@ -1254,6 +1254,9 @@ Second pass, same day: cr01 with rain 15.4 -> 16.9 fps (two runs each, same boot
   particle lists with `retain` and `append`s them (an `extend` over a filter cost five copies a
   drop), and `QuadWalk` is filled in place (`start`) instead of returned as an `Option` (two
   132-byte copies a quad).
-- Left: `BillboardInstance` copies in `ParticleSprites::instances` (3), `place_sprites_in_engine_view`
-  (2), `order_for_sprite_pass_into` (2), `in_engine_view` and `create_instance_with_world_size`
-  (1 each), all shared code; the region test itself (5.8%); `ParticleField::surfaces` (4.9%).
+- Shared code, in place: `BillboardInstance::place_in_engine_view` and `apply_shade`,
+  `VelocityQuad::apply`, `ParticleSprites::instances` finishing each instance in its list, and
+  the sprite-pass sort copying each instance once (`extend_from_slice` of one). PC client
+  byte-identical (cr01 screenshot, unit draw log and sprite log at ticks 300 and 900). V4: sort
+  1.85 -> 1.46 ms a frame, 16.9 -> 17.0 fps (two runs each).
+- Left: the region test itself (5.8%); `ParticleField::surfaces` (4.9%).
