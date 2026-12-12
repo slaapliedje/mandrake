@@ -471,6 +471,82 @@ static void rt_timer_close(void)
     }
 }
 
+/* EClock time in nanoseconds. Three 64-bit divisions per call were measurable (software divide),
+ * so keep the EClock value at the start of the current second: the remainder is then below the
+ * frequency (32 bits), and nanoseconds come from a 20.12 fixed-point multiply. */
+static unsigned long long rt_eclock_ns(void)
+{
+    static unsigned long long base_t;
+    static unsigned long base_s, base_freq, mult;
+    struct EClockVal ev;
+    unsigned long freq = ReadEClock(&ev);
+    unsigned long long t = ((unsigned long long)ev.ev_hi << 32) | ev.ev_lo;
+    if (freq != base_freq) {
+        base_freq = freq;
+        base_s = (unsigned long)(t / freq);
+        base_t = (unsigned long long)base_s * freq;
+        mult = (unsigned long)((1000000000ULL << 12) / freq);
+    }
+    unsigned long long d = t - base_t;
+    while (d >= freq) {
+        d -= freq;
+        base_t += freq;
+        base_s++;
+    }
+    return (unsigned long long)base_s * 1000000000ULL + (((unsigned long long)(unsigned long)d * mult) >> 12);
+}
+
+static unsigned long rt_ccc(void)
+{
+    unsigned long c;
+    __asm__ volatile(".short 0x4e7a,0x0809\n\tmove.l %%d0,%0" : "=d"(c) : : "d0");
+    return c;
+}
+
+/* ReadEClock costs about 1450 cycles (measured on the V4), and m2view reads the clock a few dozen
+ * times a frame. On the 68080 the CCC register counts CPU cycles (2 cycles to read, still counting
+ * while the CPU idles, 99.3 MHz on a V4SA), so between EClock reads the time is extrapolated from
+ * it. EClock is read again once a quarter second of cycles has passed, and the cycle rate is
+ * recalibrated from each such interval. CCC wraps after about 43 s: if the clock is not read for
+ * that long, one reading comes out short; the next resync corrects it, and the result never goes
+ * backwards. */
+#define RT_SYNC_CYCLES 25000000UL
+static unsigned long long rt_now_ns(void)
+{
+    static int use_ccc = -1;
+    static unsigned long long sync_ns, last_ns;
+    static unsigned long sync_ccc, ns_per_cycle = 659936; /* 16.16: 1e9 / 99.3e6 */
+    static int synced;
+    unsigned long long t;
+    if (use_ccc < 0)
+        use_ccc = (SysBase->AttnFlags & (1 << 10)) != 0; /* AFF_68080 */
+    if (!use_ccc)
+        return rt_eclock_ns();
+    unsigned long d = rt_ccc() - sync_ccc;
+    if (!synced || d >= RT_SYNC_CYCLES) {
+        unsigned long long e = rt_eclock_ns();
+        unsigned long c = rt_ccc();
+        if (synced) {
+            unsigned long dc = c - sync_ccc;
+            if (dc >= RT_SYNC_CYCLES && e > sync_ns) {
+                unsigned long m = (unsigned long)(((e - sync_ns) << 16) / dc);
+                if (m > 400000 && m < 1000000) /* 65-160 MHz: otherwise a wrapped or odd interval */
+                    ns_per_cycle = m;
+            }
+        }
+        sync_ns = e;
+        sync_ccc = c;
+        synced = 1;
+        t = e;
+    } else {
+        t = sync_ns + (((unsigned long long)d * ns_per_cycle) >> 16);
+    }
+    if (t < last_ns)
+        t = last_ns;
+    last_ns = t;
+    return t;
+}
+
 void __amiga_rt_monotonic(unsigned long *secs, unsigned long *nanos)
 {
     if (rt_timer_state == 0) {
@@ -484,29 +560,21 @@ void __amiga_rt_monotonic(unsigned long *secs, unsigned long *nanos)
         }
     }
     if (rt_timer_state == 1) {
-        /* Three 64-bit divisions per call were measurable (software divide; m2view reads the
-         * clock a few dozen times a frame). Keep the EClock value at the start of the current
-         * second instead: the remainder is then below the frequency (32 bits), and nanoseconds
-         * come from a 20.12 fixed-point multiply. Monotonic, and below 1e9 at freq - 1. */
-        static unsigned long long base_t;
-        static unsigned long base_s, base_freq, mult;
-        struct EClockVal ev;
-        unsigned long freq = ReadEClock(&ev);
-        unsigned long long t = ((unsigned long long)ev.ev_hi << 32) | ev.ev_lo;
-        if (freq != base_freq) {
-            base_freq = freq;
-            base_s = (unsigned long)(t / freq);
-            base_t = (unsigned long long)base_s * freq;
-            mult = (unsigned long)((1000000000ULL << 12) / freq);
+        /* Split into seconds without a 64-bit divide per call (software on the 68k): the time only
+         * moves forward, so step the current second, dividing only after a jump. */
+        static unsigned long long sec_ns;
+        static unsigned long sec;
+        unsigned long long t = rt_now_ns();
+        if (t - sec_ns >= 2000000000ULL) {
+            sec = (unsigned long)(t / 1000000000ULL);
+            sec_ns = (unsigned long long)sec * 1000000000ULL;
         }
-        unsigned long long d = t - base_t;
-        while (d >= freq) {
-            d -= freq;
-            base_t += freq;
-            base_s++;
+        while (t - sec_ns >= 1000000000ULL) {
+            sec_ns += 1000000000ULL;
+            sec++;
         }
-        *secs = base_s;
-        *nanos = (unsigned long)(((unsigned long long)(unsigned long)d * mult) >> 12);
+        *secs = sec;
+        *nanos = (unsigned long)(t - sec_ns);
         return;
     }
     struct timeval tv;

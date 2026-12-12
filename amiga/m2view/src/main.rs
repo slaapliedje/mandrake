@@ -356,7 +356,7 @@ fn parse_args() -> Result<Opts, String> {
             _ => pos.push(a),
         }
     }
-    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --restore SAVE | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--hud on|off] [--scores on|off] [--log FILE]";
+    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --restore SAVE | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--weather on|off] [--hud on|off] [--scores on|off] [--log FILE]";
     let want = if o.play.is_some() || o.restore.is_some() || o.menu || o.cutscene.is_some() {
         1
     } else {
@@ -537,7 +537,7 @@ fn static_scenery(
 }
 
 /// The static scenery in blocks of 24 by 24 cells, for the per-frame on-screen test: each block's
-/// box around its sprites' positions, and each sprite's block.
+/// box (centre and half size) around its sprites' positions, and each sprite's block.
 struct SceneryBlocks {
     boxes: Vec<([f32; 3], [f32; 3])>,
     of: Vec<u16>,
@@ -553,17 +553,17 @@ enum BlockState {
 impl SceneryBlocks {
     fn new(sprites: &[mandrake_view::billboard::BillboardInstance]) -> Self {
         let mut index = std::collections::BTreeMap::new();
-        let mut boxes: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut bounds: Vec<([f32; 3], [f32; 3])> = Vec::new();
         let of = sprites
             .iter()
             .map(|b| {
                 let p = b.position;
                 let key = ((p[0] / 24.0).floor() as i32, (p[2] / 24.0).floor() as i32);
                 let k = *index.entry(key).or_insert_with(|| {
-                    boxes.push((p, p));
-                    boxes.len() - 1
+                    bounds.push((p, p));
+                    bounds.len() - 1
                 });
-                let (lo, hi) = &mut boxes[k];
+                let (lo, hi) = &mut bounds[k];
                 for i in 0..3 {
                     lo[i] = lo[i].min(p[i]);
                     hi[i] = hi[i].max(p[i]);
@@ -571,43 +571,57 @@ impl SceneryBlocks {
                 k.min(usize::from(u16::MAX)) as u16
             })
             .collect();
+        let boxes = bounds
+            .iter()
+            .map(|(lo, hi)| {
+                let mut c = [0.0; 3];
+                let mut e = [0.0; 3];
+                for i in 0..3 {
+                    c[i] = (lo[i] + hi[i]) * 0.5;
+                    e[i] = (hi[i] - lo[i]) * 0.5;
+                }
+                (c, e)
+            })
+            .collect();
         Self { boxes, of }
     }
 
     /// Each block: all its sprites are near the screen, none are, or each must be tested.
     /// `near_screen` is an intersection of five half-spaces of the position (w > 0,
-    /// |x| <= 1.3 w, -1.8 w <= y <= 1.05 w in clip space), so a box whose eight corners are all
-    /// inside holds only positions inside, and one whose corners all fail the same half-space
-    /// only positions outside.
+    /// |x| <= 1.3 w, -1.8 w <= y <= 1.05 w in clip space). Each is a plane in world space, so a
+    /// box lies wholly inside all five (In) or wholly outside one (Out) when its centre's distance
+    /// clears the box's extent along that plane's normal; otherwise it is on an edge. The margins
+    /// are kept strict, so a box at exactly a boundary is tested per sprite.
     fn states(&self, vp: &mandrake_view::camera::Mat4, out: &mut Vec<BlockState>) {
         let m = &vp.cols;
+        let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
+        let (x, y, w) = (row(0), row(1), row(3));
+        // f(p) = g . (p, 1) > 0 means the position fails that half-space.
+        let mut planes = [[0.0f32; 4]; 5];
+        for i in 0..4 {
+            planes[0][i] = -w[i];
+            planes[1][i] = x[i] - 1.3 * w[i];
+            planes[2][i] = -x[i] - 1.3 * w[i];
+            planes[3][i] = y[i] - 1.05 * w[i];
+            planes[4][i] = -y[i] - 1.8 * w[i];
+        }
         out.clear();
-        out.extend(self.boxes.iter().map(|&(lo, hi)| {
-            let (mut all_fail, mut any_fail) = (0x1f_u8, 0_u8);
-            for k in 0..8 {
-                let p = [
-                    if k & 1 == 0 { lo[0] } else { hi[0] },
-                    if k & 2 == 0 { lo[1] } else { hi[1] },
-                    if k & 4 == 0 { lo[2] } else { hi[2] },
-                ];
-                let c = |r: usize| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r];
-                let (x, y, w) = (c(0), c(1), c(3));
-                let fails = u8::from(w <= 0.0)
-                    | u8::from(x > 1.3 * w) << 1
-                    | u8::from(-x > 1.3 * w) << 2
-                    | u8::from(y > 1.05 * w) << 3
-                    | u8::from(y < -1.8 * w) << 4;
-                all_fail &= fails;
-                any_fail |= fails;
+        out.reserve(self.boxes.len());
+        for &(c, e) in &self.boxes {
+            let mut state = BlockState::In;
+            for g in &planes {
+                let mid = g[0] * c[0] + g[1] * c[1] + g[2] * c[2] + g[3];
+                let ext = g[0].abs() * e[0] + g[1].abs() * e[1] + g[2].abs() * e[2];
+                if mid - ext > 0.0 {
+                    state = BlockState::Out;
+                    break;
+                }
+                if mid + ext >= 0.0 {
+                    state = BlockState::Edge;
+                }
             }
-            if any_fail == 0 {
-                BlockState::In
-            } else if all_fail != 0 {
-                BlockState::Out
-            } else {
-                BlockState::Edge
-            }
-        }));
+            out.push(state);
+        }
     }
 }
 

@@ -1195,3 +1195,25 @@ Findings:
   phase by 0.1 ms or less, and repeated runs agree within 0.1 fps. The billboards phase's
   5.47 → 6.07 ms after the model rows commit is therefore not code placement (maybe data
   placement); not explained.
+
+## Clock and block culling (2026-12-12)
+
+- **Clock**: `Instant::now()` cost about 1450 cycles (timer.device `ReadEClock`, measured with a
+  probe). The runtime now extrapolates from the 68080's CCC cycle counter (2 cycles to read; it
+  keeps counting while the CPU idles; 99.31 MHz on this V4SA) and reads EClock again every quarter
+  second of cycles, recalibrating the rate from each interval. Other CPUs (the emulator's 68020)
+  keep the EClock path (`AttnFlags` bit 10). CCC wraps after ~43 s: a clock not read for that long
+  gives one short reading, corrected at the next resync; the time never goes backwards.
+- **Scenery blocks**: each block's box is tested against the five clip half-spaces as planes
+  (centre distance against the box's extent along the normal) instead of projecting 8 corners.
+- Same boot, two runs each (identical both times):
+
+| Scene | Before | After |
+|---|---|---|
+| Willow Creek (`--play village --seed 7`) | 13.3 fps | 14.0 fps |
+| cr01, `--weather off` | 30.2 fps | 32.5 fps |
+| 23b1 | 23.9 fps | 26.5 fps |
+
+  Willow Creek per frame: billboards 5.97 -> 4.68 ms, sort 2.29 -> 1.80 ms, drawn_world 2.46 ->
+  2.29 ms (the phase timers themselves read the clock).
+- The usage line in m2view was missing `--weather`; the film is a positional argument.
