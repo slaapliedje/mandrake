@@ -600,7 +600,111 @@ struct ZRows {
 #[cfg(target_arch = "m68k")]
 unsafe extern "C" {
     fn m2soft_z_rows(st: *mut ZRows);
+    fn m2soft_model_rows(
+        s: *const ModelSetup,
+        st: *mut ZRows,
+        pixels: *mut u16,
+        dirty: *mut u16,
+    ) -> u32;
 }
+
+// `Spans::int_rows` for the 68080: a set-up triangle (`ModelSetup`, status 0) into the walker
+// state (`ZRows`, whose row_bytes, w and zoff the caller has set), Maggie's per-triangle deltas,
+// then `m2soft_z_rows` for each half. Arguments: setup, state, the frame's first pixel, the dirty
+// list's first entry; returns the spans. a2 = setup, a3 = state, d4 = the long edge's x.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_model_rows",
+    "m2soft_model_rows:",
+    "    movem.l %d2-%d4/%a2-%a3,-(%sp)",
+    "    move.l 24(%sp),%a2",
+    "    move.l 28(%sp),%a3",
+    "    move.l 32(%sp),%a0",
+    "    move.l 36(%sp),%a1",
+    "    move.l 100(%a2),%d0",
+    "    move.l 20(%a3),%d1",
+    "    muls.l %d0,%d1",
+    "    add.l %d1,%a0",
+    "    move.l %a0,64(%a3)",
+    "    lea (%a1,%d0.l*4),%a1",
+    "    move.l %a1,72(%a3)",
+    "    clr.l 76(%a3)",
+    "    move.l 152(%a2),8(%a3)",
+    "    move.l 164(%a2),12(%a3)",
+    "    move.l 176(%a2),16(%a3)",
+    "    move.l 140(%a2),%d2",
+    // u: delta to Maggie (8:24 from 16.16 texels of a 1024 page), plane at column 0
+    "    move.l 148(%a2),%d0",
+    "    move.l %d0,52(%a3)",
+    "    move.l %d0,%d1",
+    "    asr.l #2,%d1",
+    "    move.l %d1,0xdff278",
+    "    muls.l %d2,%d0",
+    "    move.l 144(%a2),%d1",
+    "    sub.l %d0,%d1",
+    "    move.l %d1,40(%a3)",
+    // v
+    "    move.l 160(%a2),%d0",
+    "    move.l %d0,56(%a3)",
+    "    move.l %d0,%d1",
+    "    asr.l #2,%d1",
+    "    move.l %d1,0xdff27c",
+    "    muls.l %d2,%d0",
+    "    move.l 156(%a2),%d1",
+    "    sub.l %d0,%d1",
+    "    move.l %d1,44(%a3)",
+    // depth
+    "    move.l 172(%a2),%d0",
+    "    move.l %d0,60(%a3)",
+    "    move.l %d0,%d1",
+    "    lsl.l #2,%d1",
+    "    move.l %d1,0xdff28c",
+    "    muls.l %d2,%d0",
+    "    move.l 168(%a2),%d1",
+    "    sub.l %d0,%d1",
+    "    move.l %d1,48(%a3)",
+    // the halves: rows ya..ym with the top edge, ym..yb with the bottom one
+    "    move.l 116(%a2),%d4",
+    "    move.l 100(%a2),%d2",
+    "    move.l 104(%a2),%d3",
+    "    move.l 124(%a2),%d0",
+    "    move.l 128(%a2),%d1",
+    "    bsr.s 1f",
+    "    move.l 104(%a2),%d2",
+    "    move.l 108(%a2),%d3",
+    "    move.l 132(%a2),%d0",
+    "    move.l 136(%a2),%d1",
+    "    bsr.s 1f",
+    "    move.l 76(%a3),%d0",
+    "    movem.l (%sp)+,%d2-%d4/%a2-%a3",
+    "    rts",
+    // d2 first row, d3 end row, d0/d1 the short edge's x and step
+    "1:  sub.l %d2,%d3",
+    "    ble.s 9f",
+    "    tst.l 112(%a2)",
+    "    beq.s 2f",
+    "    move.l %d4,32(%a3)",
+    "    move.l 120(%a2),(%a3)",
+    "    move.l %d0,36(%a3)",
+    "    move.l %d1,4(%a3)",
+    "    bra.s 3f",
+    "2:  move.l %d0,32(%a3)",
+    "    move.l %d1,(%a3)",
+    "    move.l %d4,36(%a3)",
+    "    move.l 120(%a2),4(%a3)",
+    "3:  muls.l 20(%a3),%d3",
+    "    add.l 64(%a3),%d3",
+    "    move.l %d3,24(%a3)",
+    "    move.l %a3,-(%sp)",
+    "    bsr m2soft_z_rows",
+    "    addq.l #4,%sp",
+    "    move.l 32(%a3),%d4",
+    "    tst.l 112(%a2)",
+    "    bne.s 9f",
+    "    move.l 36(%a3),%d4",
+    "9:  rts",
+);
 
 // `Spans::z_rows` for the 68080, writing Maggie's registers ($DFF250 + offset): pixDest (4),
 // depthDest (8), uCoord (32), vCoord (36), depthStart (56), then startLength (14), which starts
@@ -1601,6 +1705,14 @@ struct Spans<'a> {
     texture: u32,
     float_triangles: u32,
     float_spans: u32,
+    /// The set-up's input and output, its per-frame and per-image fields filled once.
+    setup: ModelSetup,
+    /// The image `setup` holds and its place.
+    image: u32,
+    place: Place,
+    /// The walker's state, its per-frame fields filled once (the 68k path).
+    #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+    zr: ZRows,
 }
 
 impl<'a> Spans<'a> {
@@ -1622,8 +1734,33 @@ impl<'a> Spans<'a> {
             w16(MODULO, 2);
         }
         let (width, height) = (frame.width as i32, frame.height as i32);
+        let dscale = DEPTH_MAX * 16384.0;
+        let pixels = frame.pixels_mut();
+        let zr = ZRows {
+            dxl: 0,
+            dxr: 0,
+            dudy: 0,
+            dvdy: 0,
+            dddy: 0,
+            row_bytes: width * 2,
+            row_end: core::ptr::null_mut(),
+            w: width,
+            xl: 0,
+            xr: 0,
+            ur: 0,
+            vr: 0,
+            dr: 0,
+            dudx: 0,
+            dvdx: 0,
+            dddx: 0,
+            row: core::ptr::null_mut(),
+            // Used by the 68k kernel only (32-bit addresses there).
+            zoff: (depth.as_ptr() as isize).wrapping_sub(pixels.as_ptr() as isize) as i32,
+            dirty: core::ptr::null_mut(),
+            spans: 0,
+        };
         Self {
-            pixels: frame.pixels_mut(),
+            pixels,
             dirty,
             width,
             height,
@@ -1633,6 +1770,21 @@ impl<'a> Spans<'a> {
             texture: u32::MAX,
             float_triangles: 0,
             float_spans: 0,
+            setup: ModelSetup {
+                dscale,
+                dscale_wn: dscale * w_near,
+                h: height,
+                ..Default::default()
+            },
+            image: u32::MAX,
+            place: Place {
+                page: 0,
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            zr,
         }
     }
 
@@ -1644,30 +1796,49 @@ impl<'a> Spans<'a> {
     /// drew. Most go to the integer walker (`int_rows`) after `model_setup`; those with a large
     /// depth range or huge coordinates to the float walker.
     fn triangle(&mut self, v: &[[f32; 5]; 3], image: u32) -> u32 {
-        let Some(pl) = self.pages.place(image) else {
-            return 0;
-        };
-        let (iw, ih) = (f32::from(pl.w), f32::from(pl.h));
-        let dscale = DEPTH_MAX * 16384.0;
-        let mut s = ModelSetup {
-            c: *v,
-            ix: f32::from(pl.x),
-            iy: f32::from(pl.y),
-            iw,
-            ih,
-            iw_hi: iw - 0.5,
-            ih_hi: ih - 0.5,
-            dscale,
-            dscale_wn: dscale * self.w_near,
-            h: self.height,
-            ..Default::default()
-        };
-        model_setup(&mut s);
-        match s.status {
-            0 => self.int_rows(&s, image, pl.page),
+        if image != self.image {
+            let Some(pl) = self.pages.place(image) else {
+                return 0;
+            };
+            let (iw, ih) = (f32::from(pl.w), f32::from(pl.h));
+            let s = &mut self.setup;
+            (s.ix, s.iy, s.iw, s.ih) = (f32::from(pl.x), f32::from(pl.y), iw, ih);
+            (s.iw_hi, s.ih_hi) = (iw - 0.5, ih - 0.5);
+            self.image = image;
+            self.place = pl;
+        }
+        self.setup.c = *v;
+        model_setup(&mut self.setup);
+        let pl = self.place;
+        match self.setup.status {
+            0 => {
+                self.set_texture(image, pl.page);
+                self.rows(pl.page)
+            }
             -1 => self.float_triangle(v, image, pl),
             _ => 0,
         }
+    }
+
+    /// The rows of the set-up triangle in `setup` (status 0), its texture set.
+    #[cfg(target_arch = "m68k")]
+    fn rows(&mut self, _page: u16) -> u32 {
+        // SAFETY: status 0 keeps the rows inside the frame (and the dirty list); the state's
+        // per-frame fields are this frame's.
+        unsafe {
+            m2soft_model_rows(
+                &self.setup,
+                &mut self.zr,
+                self.pixels.as_mut_ptr(),
+                self.dirty.as_mut_ptr().cast(),
+            )
+        }
+    }
+
+    #[cfg(not(target_arch = "m68k"))]
+    fn rows(&mut self, page: u16) -> u32 {
+        let s = self.setup;
+        self.int_rows(&s, page)
     }
 
     fn set_texture(&mut self, image: u32, page: u16) {
@@ -1685,8 +1856,8 @@ impl<'a> Spans<'a> {
 
     /// The rows of a set-up triangle (`model_setup` status 0), in 16.16 integers: the edges step
     /// per row, and u, v and depth come from their planes at each span's first pixel.
-    fn int_rows(&mut self, s: &ModelSetup, image: u32, page: u16) -> u32 {
-        self.set_texture(image, page);
+    #[cfg_attr(target_arch = "m68k", allow(dead_code))]
+    fn int_rows(&mut self, s: &ModelSetup, page: u16) -> u32 {
         let fwi = self.width;
         // u, v and depth at column 0 of the first row (the sums wrap exactly).
         let at0 = |row: i32, dx: i32| row.wrapping_sub(dx.wrapping_mul(s.xt));

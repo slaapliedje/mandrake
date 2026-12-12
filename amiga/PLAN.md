@@ -1127,6 +1127,16 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
   output to the reference over 40,000 random triangles (with and without corners behind the
   eye), 4.50 → 2.30 µs a triangle. Willow Creek, same boot: transform 3.37 → 1.68 ms a frame,
   13.0 → 13.3 fps. (`Surface` is 18 bytes on the 68k: f32 is 2-byte aligned there.)
+- **Model triangle rows in assembly** (`m2soft_model_rows`): the per-triangle Rust between the
+  set-up and `m2soft_z_rows` (walker state, Maggie's deltas, the two halves) is one assembly
+  call, and `Spans` keeps the set-up struct and the image's place between triangles instead of
+  building them for each. Willow Creek, same boot, two runs each: models 11.11 → 10.75 ms a
+  frame (triangles 8.41 → 7.93), but billboards 5.47 → 6.07 ms and the transform 1.68 → 1.79,
+  so 13.3 → 13.2 fps: no net gain. Maggie has one span in flight, so it can't be the billboards
+  waiting on it; most likely code placement (the cache). Kept, as it is less work. The test draw
+  (`modtest`) differs from the old build in 5 of 307,200 pixels, all on texel edges; the old Rust
+  loop with the new set-up caching differs from both (4 and 1 pixels) although its integer
+  arithmetic is the same, so those pixels follow Maggie's timing, not the code.
 - **Terrain rebuilds** (`Simulation::take_cells_change`): every cell change (Willow Creek's
   animated models, about one tick in five) re-copies every cell's height and flags into the
   flight terrains, ~1 ms a copy, ~1.7 ms a frame on average. The loop is already tight (memory
