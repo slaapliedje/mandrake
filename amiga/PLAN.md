@@ -1113,5 +1113,11 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
   triangles: same statuses and rows as the reference; edges within 0.003 px, texture within
   0.03 texel). Willow Creek: triangles 10.5 → 8.3 ms a frame, 12.5 → 13.1 fps. Only 5 of 342
   model triangles a frame still take the float walker. The rest of the 8.3 ms is mostly waiting
-  for Maggie's z-tested spans; overlapping the next triangle's set-up with them (as the
-  landscape's `m2soft_pend_row` does) is the next step there.
+  for Maggie's z-tested spans.
+- **Tried and dropped: overlapping model set-up with Maggie.** Holding back each triangle's last
+  half and issuing its rows one at a time from inside `m2soft_model_setup` (as the landscape's
+  `m2soft_pend_row` does) made Willow Creek slower on the same boot: triangles 8.34 → 9.28 ms,
+  13.1 → 12.9 fps. Model spans are a few pixels, so Maggie is idle again long before the next
+  set-up ends; there is nothing to hide, and the per-row call is pure cost. (Also seen: with
+  spans back to back, 9 of 307,200 edge pixels in the test draw went to the later triangle where
+  two depths were nearly equal.) The landscape gains from it because its spans are long.
