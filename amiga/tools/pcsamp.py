@@ -8,6 +8,7 @@ binutils 2.45's c++filt, and generic hashes are dropped; --crate groups by crate
 
 --skip drops the first SEC seconds (loading), --last keeps only the final SEC seconds, --span keeps
 only SEC seconds from there.
+--dump FILE writes every kept sample's offset and function, one per line.
 --hot N lists, for the N heaviest functions, their heaviest B-byte address buckets (default 32)
 with the disassembly of each, which separates inlined code inside a big function.
 Samples outside the program's segments are counted as "outside" (ROM, libraries, interrupts).
@@ -30,6 +31,7 @@ ap.add_argument('--hot', type=int, default=3)
 ap.add_argument('--bucket', type=int, default=32)
 ap.add_argument('--rust-o', help='rust.o kept by the linker (AMIGA_LINK_KEEP=1): its local symbols name functions the final link dropped')
 ap.add_argument('--crate', action='store_true', help='also total the samples by crate')
+ap.add_argument('--dump', help='write each kept sample as "OFFSET<tab>FUNCTION" (OFFSET in hunk 0, -1 outside the program) for further analysis')
 o = ap.parse_args()
 
 data = open(o.samples, 'rb').read()
@@ -101,6 +103,12 @@ for pc in pcs:
             byfn[key] = byfn.get(key, 0) + 1
         else:
             outside += 1
+
+if o.dump:
+    with open(o.dump, 'w') as f:
+        for pc in pcs:
+            off = pc - text0
+            f.write('%d\t%s\n' % ((off, fname(pc)) if 0 <= off < size0 else (-1, '(outside)')))
 
 total = len(pcs) or 1
 print('outside the program: %d (%.1f%%)' % (outside, 100.0 * outside / total))

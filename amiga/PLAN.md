@@ -1143,3 +1143,55 @@ Willow Creek, `--play village --seed 7`, 30 s on the V4 (CoffinOS, one boot): 8.
   bound); copying only the changed cells would need care, since other code edits those
   corners between rebuilds and the full copy resets them. Left for a sim change with a film
   check.
+
+## Deep profile (2026-12-11, commit 96133a2)
+
+Four scenes on the V4, 30 s each under `pcsamp` (2 kHz, last 20 s analysed), split by area with
+`tools/pcsareas.py` (which also counts the CPU's waits for Maggie), plus a `memcpy` caller
+profile and a code-placement check. Numbers are shares of CPU time; the simulation runs 30 ticks
+a second whatever the frame rate, so it is a fixed cost per second.
+
+| | Willow Creek (`--play village`) | cr01 film, rain | cr01, `--weather off` | 23b1 film |
+|---|---|---|---|---|
+| fps | 12.9 | 11.6 | 29.4 | 23.1 |
+| simulation | 20% | 9% | 9% | 20% |
+| animator and sprite list (client) | 14% | 22% | 14% | 18% |
+| landscape, CPU side | 19% | 14% | 35% | 18% |
+| Maggie waits | 5% | 7% | 17% | 11% |
+| models | 12% | 0% | 0% | 0% |
+| rain-only code (view-region clipping, quads, particles) | - | ~42% | - | - |
+| memcpy / memset / memcmp | 7% | 7% | 5% | 9% |
+| outside the program (timer.device, interrupts, idle) | 9% | 8% | 9% | 9% |
+
+Findings:
+- **The CPU is the limit almost everywhere.** Maggie waits are 5-17%; even with rain off in cr01
+  (the heaviest landscape) the landscape's CPU side is twice its waits. The landscape triangle
+  phase (13.3 ms for 275,000 pixels, 48 ns a pixel) keeps Maggie busy most of the time, though:
+  at Maggie's 31 ns a pixel the floor is ~8.5 ms, so ~4.8 ms is texture-cache misses and span
+  overhead. Measure with `--mip` and smaller tiles before changing it.
+- **Rain costs 416 ms of CPU a second** (42%): `world_quad` 73 ms, the view-region test of
+  each drop (`ViewIntegers::clip_word`, `build_view_region`, `engine_view_region` closures)
+  ~120 ms, `ParticleField::surfaces` 37 ms, `[T; N]::map` closures ~60 ms, memcpy 20 ms.
+- **Simulation**: ~240 ms a second in Willow Creek and 23b1, flat. Largest: projectile flight in
+  23b1 (`update_projectile_flight` 38 ms/s, `move_object` 13, `FlightProjectile::update` 9),
+  the terrain copies in Willow Creek (`FlightTerrain::with_heights` + `with_cell_flags` 23 ms/s),
+  `update_monster` 13-18, `fill_objects_in_box` 15, `new_path` 14. Changes need a film check.
+- **Small array helpers aren't inlined**: `[T; N]::map` and `try_map` closures appear as
+  functions of their own (`core::array::drain::Drain ... call_mut`), most in mandrake-view and
+  mandrake-sprites, which are built with several code-generation units (one unit misplaced
+  scenery, `rust/bugs/codegen-units-1.md`).
+- **The clock**: `Instant::now()` goes through timer.device's `ReadEClock` (interrupts off, CIA
+  reads over the chip bus): ~3% of all time, from m2view's own timing. The CCC cycle counter
+  (99.2 MHz, `cycle_count()`) would do.
+- **Scenery block culling** (`SceneryBlocks::states`): 8 projected corners and 40 float
+  compares a block every frame, 14.5 ms/s in Willow Creek and 29 ms/s in 23b1; a box-against-
+  planes test needs one centre and extent per plane.
+- **Hashing**: SipHash (`RandomState::hash_one`) for u32 and FourCC keys in the animator's maps,
+  3.5-10 ms/s.
+- **memcpy** is libc's unrolled long-word copy and its samples sit in the loop: the cost is the
+  volume (per-tick 60-112-byte struct copies in the sprite code, 86 KB terrain copies, marker
+  snapshots), not calls. A 68080 copy would save perhaps a third of it.
+- **Code placement is not a source of noise**: Willow Creek with 48 bytes of padding moved every
+  phase by 0.1 ms or less, and repeated runs agree within 0.1 fps. The billboards phase's
+  5.47 → 6.07 ms after the model rows commit is therefore not code placement (maybe data
+  placement); not explained.
