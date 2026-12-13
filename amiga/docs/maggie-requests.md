@@ -9,8 +9,9 @@ would help, with the code as it is today and a sketch of what it could be.
 Rain is the game's particle system: a field of drops kept around the camera, moved each tick.
 Each drop is drawn as a thin textured streak, a parallelogram stretched along its motion, about **2 pixels
 wide and 10-30 rows tall**. There are a few hundred on screen. Every streak is depth-tested against
-the 3D models, so the z-buffer is on. On the PC the streaks are translucent (their tint carries an
-alpha); on the V4 they are drawn opaque, because Maggie does not blend on the cores we have probed.
+the 3D models, so the z-buffer is on. On the PC the drops fade out with distance (their tint
+carries an alpha); on the V4 they are drawn opaque, because Maggie does not blend on the cores we
+have probed. Near drops are almost opaque anyway, so for rain this is a small difference.
 
 ## Where the time goes (V4 profile, cr01 with rain)
 
@@ -54,13 +55,16 @@ for (y = ya; y < yb; y++) {
 }
 ```
 
+We also tried drawing the streaks with the CPU (it can blend): 15.3 fps against Maggie's 17.1.
+The streaks' quads are mostly transparent texels, which Maggie skips cheaply and the CPU cannot.
+
 ## What would help, most useful first
 
-### 1. Blending (correctness, not speed)
+### 1. Blending (the look, not speed)
 
 `MAG_DRAWMODE_BLEND_ADD` / `_MUL` (mode bits 6/7) give the same pixels as a plain copy on core
-12846, in 16- and 32-bit output (`magprobe deep`). Rain, fog, smoke, fire, explosions and the
-selection circles all want it. Even a single fixed 50% mode would do for rain:
+12846, in 16- and 32-bit output (`magprobe deep`). Fog, smoke, fire, explosions, the selection
+circles and distant rain all want it. Even a single fixed 50% mode would help:
 
 ```c
 /* wished for: dest = (dest + texel * light) / 2, z tested, no z write */

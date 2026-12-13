@@ -1260,3 +1260,11 @@ Second pass, same day: cr01 with rain 15.4 -> 16.9 fps (two runs each, same boot
   byte-identical (cr01 screenshot, unit draw log and sprite log at ticks 300 and 900). V4: sort
   1.85 -> 1.46 ms a frame, 16.9 -> 17.0 fps (two runs each).
 - Left: the region test itself (5.8%); `ParticleField::surfaces` (4.9%).
+
+Tried (2026-12-12), reverted: rain streaks drawn by the CPU instead of Maggie (`--rain-draw cpu`):
+decoded once from the pages, nearest texel, depth-tested, blended by the tint's alpha as the PC,
+Maggie flushed before each streak that followed Maggie work. cr01 with rain, two runs each, same
+boot: 17.1 fps with Maggie, 15.3 with the CPU (sprite drawing 8.5 -> 13.7 ms a frame). The
+streaks' quads are mostly transparent texels, which Maggie skips for nothing and the CPU loop
+visits one by one (10.6% of the CPU in that loop). The screenshots look the same: near drops are
+almost opaque on the PC too (their alpha is the distance fade), so blending buys little for rain.
