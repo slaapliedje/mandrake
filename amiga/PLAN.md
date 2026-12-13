@@ -1344,4 +1344,8 @@ pixel toward the fog colour F by depth: `c·f + F·(1 − f)`. Maggie can only d
   ground. Each cell is now clamped to its triangle's own range of corner places (a test keeps
   cr01's sliver). Triangles crossing the near plane or beyond the guard band are clipped and
   rasterised as drawn, in Rust (few, and near).
-- **Left**: the rain drops are not fogged.
+- **Rain** takes the fog of each drop's own depth (the ground behind a drop is farther, so the
+  map's fog would be too much): each drop image keeps its colours in 32 bands from clear to all
+  fog, made at load (`RainArt::set_fog`), and a drop picks its band from a depth table. The
+  pixel loop is unchanged: no cost measured (cr01 with rain, 30 s: 18.5 fps with fog, 25.8
+  without, 82 drops a frame either way).

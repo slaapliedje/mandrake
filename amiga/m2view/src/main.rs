@@ -1012,8 +1012,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             .and_then(mandrake_tag::InterfaceColorTable::from_collection);
     }
     // The drops' images for the CPU's rain (`--rain-draw cpu`). Unshaded, as m2view's other
-    // sprites: the client's night shade (cr01: a quarter of the brightness) is lifted again by its
-    // fog, which m2view doesn't draw yet; shaded alone, the drops all but vanish.
+    // sprites (the client's night shade, cr01: a quarter of the brightness, is lifted again by its
+    // fog; shaded alone, the drops all but vanish). Fogged by their own depth.
     let rain_art = (!o.rain_maggie)
         .then_some(sprites.particle_sprites.as_ref())
         .flatten()
@@ -1028,7 +1028,13 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 m2soft::rain::UNSHADED,
             )
         })
-        .filter(|a| !a.is_empty());
+        .filter(|a| !a.is_empty())
+        .map(|mut a| {
+            if let Some(f) = &fog {
+                a.set_fog(f, mandrake_view::model_surfaces::WORLD_ONE);
+            }
+            a
+        });
     let mut streaks = Vec::new();
     let (mut rain_drops, mut rain_pixels) = (0u64, 0u64);
     drop(builder);

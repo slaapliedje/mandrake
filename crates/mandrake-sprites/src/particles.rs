@@ -624,6 +624,7 @@ impl ParticleField {
                     out.push(ScreenStreak {
                         bitmap: q.index as u16,
                         transparency,
+                        depth: ahead,
                         shape,
                     });
                 }
@@ -660,11 +661,13 @@ pub enum StreakShape {
 }
 
 /// A drop on the screen: its image (an index for [`ParticleSprites::atlas_index`]), its fade
-/// (0 opaque, 65535 gone) and its shape. Positions are pixels in the view.
+/// (0 opaque, 65535 gone), how far ahead of the eye it is (world units, for fog) and its shape.
+/// Positions are pixels in the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenStreak {
     pub bitmap: u16,
     pub transparency: u16,
+    pub depth: i32,
     pub shape: StreakShape,
 }
 

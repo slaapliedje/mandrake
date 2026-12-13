@@ -101,6 +101,14 @@ impl Fog {
         self.table[index(!key & 0x7fff_ffff)]
     }
 
+    /// `rgb` with `f` of its own colour left and the rest the fog's (`factor`'s mix).
+    pub fn mix(&self, rgb: [u8; 3], f: f32) -> [u8; 3] {
+        [0, 1, 2].map(|k| {
+            let c = f32::from(rgb[k]) * f + self.color[k] * 255.0 * (1.0 - f);
+            (c + 0.5).clamp(0.0, 255.0) as u8
+        })
+    }
+
     /// The fog's colour as RGB565, and the colour of `c` at depth w (for CPU drawing).
     pub fn color565(&self) -> u16 {
         let q = |k: usize, max: f32| (self.color[k] * max + 0.5) as u16;

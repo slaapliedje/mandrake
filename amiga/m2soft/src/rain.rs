@@ -7,32 +7,48 @@
 //! short line in the colours of the game's own drop image, blended (Maggie cannot blend), found
 //! by [`ParticleField::screen_streaks`](mandrake_sprites::particles::ParticleField::screen_streaks)
 //! without the cell search. Drops are drawn over everything, as the PC's pre-render layer does,
-//! and not hidden by hills.
+//! and not hidden by hills. With fog, a drop takes the fog of its own depth (the fog pass has
+//! already run, and the ground behind a drop is farther than the drop): its colours are kept in
+//! 32 bands from clear to all fog, so the pixel loop is the same.
 
 use mandrake_sprites::particles::{ScreenStreak, StreakShape};
 
 use crate::fast::Frame16;
 use crate::fast::rgb565;
+use crate::fog::Fog;
 use crate::sprites::{blend565, spread565};
 
 /// One drop image, shaded: for lines, a colour and coverage per column (the image's x runs
 /// along the streak); for upright drops (snow), the image itself.
 struct Art {
+    /// Spread colours per column, a row of them per fog band (one band without fog).
     colour: Vec<u32>,
     cover: Vec<u8>,
+    /// The columns' and texels' shaded colours, for the fog bands.
+    rgb: Vec<[u8; 3]>,
+    texel_rgb: Vec<Option<[u8; 3]>>,
     /// The part of the image's height that has solid texels: a line is that much of the
     /// image's width across.
     solid: f32,
     w: u32,
     h: u32,
-    /// Shaded texels, spread (see `spread565`); `u32::MAX` is transparent.
+    /// Shaded texels, spread (see `spread565`); `u32::MAX` is transparent. A copy per band.
     texels: Vec<u32>,
 }
+
+/// The fog's bands: 0 all fog .. `BANDS - 1` clear.
+const BANDS: usize = 32;
+/// The depth steps of [`RainArt::set_fog`]'s band table (world units; 1/8 of a cell), and how
+/// many (beyond, the last).
+const DEPTH_SHIFT: u32 = 6;
+const DEPTH_STEPS: usize = 4096;
 
 /// The drop images of a map's weather, ready for [`draw_rain`].
 #[derive(Default)]
 pub struct RainArt {
     arts: Vec<Option<Art>>,
+    /// The fog band per depth step; empty without fog.
+    band_of: Vec<u8>,
 }
 
 /// A shade that leaves the image's colours as they are.
@@ -79,7 +95,7 @@ impl RainArt {
                     .collect();
                 let (top, bottom) = (*rows.first()?, *rows.last()?);
                 let band = bottom - top + 1;
-                let (mut colour, mut cover) = (Vec::new(), Vec::new());
+                let (mut colour, mut cover, mut rgb) = (Vec::new(), Vec::new(), Vec::new());
                 for x in 0..w {
                     let (mut sum, mut n) = ([0f32; 3], 0u32);
                     for c in (top..=bottom).filter_map(|y| texel(x, y)) {
@@ -90,15 +106,22 @@ impl RainArt {
                     }
                     let mean = sum.map(|s| s / n.max(1) as f32);
                     colour.push(spread(mean));
+                    rgb.push(shaded(mean, shade));
                     cover.push((n * 32 / band) as u8);
                 }
-                let texels = (0..h)
+                let texel_rgb: Vec<_> = (0..h)
                     .flat_map(|y| (0..w).map(move |x| (x, y)))
-                    .map(|(x, y)| texel(x, y).map_or(u32::MAX, spread))
+                    .map(|(x, y)| texel(x, y).map(|c| shaded(c, shade)))
+                    .collect();
+                let texels = texel_rgb
+                    .iter()
+                    .map(|c| c.map_or(u32::MAX, |[r, g, b]| spread565(rgb565(r, g, b))))
                     .collect();
                 Some(Art {
                     colour,
                     cover,
+                    rgb,
+                    texel_rgb,
                     solid: band as f32 / h as f32,
                     w,
                     h,
@@ -106,7 +129,42 @@ impl RainArt {
                 })
             })
             .collect();
-        Self { arts }
+        Self {
+            arts,
+            band_of: Vec::new(),
+        }
+    }
+
+    /// Fogs the drops with `fog`; `units_per_w` is world units per unit of the fog's depth w.
+    pub fn set_fog(&mut self, fog: &Fog, units_per_w: f32) {
+        self.band_of = (0..DEPTH_STEPS)
+            .map(|i| {
+                let depth = ((i << DEPTH_SHIFT) + (1 << (DEPTH_SHIFT - 1))) as f32;
+                let f = fog.factor(depth / units_per_w);
+                (f * (BANDS - 1) as f32 + 0.5) as u8
+            })
+            .collect();
+        let band = |b: usize| b as f32 / (BANDS - 1) as f32;
+        let spread = |[r, g, b]: [u8; 3]| spread565(rgb565(r, g, b));
+        for a in self.arts.iter_mut().flatten() {
+            a.colour = (0..BANDS)
+                .flat_map(|b| a.rgb.iter().map(move |&c| (b, c)))
+                .map(|(b, c)| spread(fog.mix(c, band(b))))
+                .collect();
+            a.texels = (0..BANDS)
+                .flat_map(|b| a.texel_rgb.iter().map(move |&c| (b, c)))
+                .map(|(b, c)| c.map_or(u32::MAX, |c| spread(fog.mix(c, band(b)))))
+                .collect();
+        }
+    }
+
+    /// The fog band of a drop `depth` world units ahead (0 without fog).
+    fn band(&self, depth: i32) -> usize {
+        if self.band_of.is_empty() {
+            return 0;
+        }
+        let i = (depth.max(0) >> DEPTH_SHIFT) as usize;
+        usize::from(self.band_of[i.min(DEPTH_STEPS - 1)])
     }
 
     pub fn is_empty(&self) -> bool {
@@ -132,11 +190,25 @@ pub fn draw_rain(frame: &mut Frame16, streaks: &[ScreenStreak], art: &RainArt) -
         };
         // Opacity in 256ths: the distance fade.
         let opacity = (65536 - u32::from(s.transparency)) >> 8;
+        let band = art.band(s.depth);
         let drawn = match s.shape {
             StreakShape::Line { ends, width } => {
-                line(px, (w, h), ends, width * a.solid, a, opacity)
+                let n = a.cover.len();
+                let colours = &a.colour[band * n..(band + 1) * n];
+                line(
+                    px,
+                    (w, h),
+                    ends,
+                    width * a.solid,
+                    (colours, &a.cover),
+                    opacity,
+                )
             }
-            StreakShape::Sprite { x, y, mirror } => sprite(px, (w, h), x, y, mirror, a, opacity),
+            StreakShape::Sprite { x, y, mirror } => {
+                let n = (a.w * a.h) as usize;
+                let texels = &a.texels[band * n..(band + 1) * n];
+                sprite(px, (w, h), [x, y], mirror, a, texels, opacity)
+            }
         };
         if drawn > 0 {
             stats.drops += 1;
@@ -165,10 +237,10 @@ fn line(
     size: (i32, i32),
     ends: [[f32; 2]; 2],
     width: f32,
-    art: &Art,
+    ink: (&[u32], &[u8]),
     opacity: u32,
 ) -> u32 {
-    line_with(px, size, ends, width, art, opacity, true)
+    line_with(px, size, ends, width, ink, opacity, true)
 }
 
 /// [`line`]; `kernel` false draws with the Rust loop even on the 68k (for [`selftest`]).
@@ -177,7 +249,7 @@ fn line_with(
     (w, h): (i32, i32),
     [a, b]: [[f32; 2]; 2],
     width: f32,
-    art: &Art,
+    (colours, cover): (&[u32], &[u8]),
     opacity: u32,
     kernel: bool,
 ) -> u32 {
@@ -206,7 +278,7 @@ fn line_with(
     if i1 < i0 {
         return 0;
     }
-    let last = art.colour.len() as i32 - 1;
+    let last = cover.len() as i32 - 1;
     // 16.16 steps: position and the image column (no divide in the loop: one cost a fifth
     // of the V4's time here).
     let (sx, sy) = ((dx / n * 65536.0) as i32, (dy / n * 65536.0) as i32);
@@ -227,9 +299,9 @@ fn line_with(
         thick,
     };
     let steps = if kernel {
-        run.draw(px, art)
+        run.draw(px, colours, cover)
     } else {
-        run.draw_rust(px, art)
+        run.draw_rust(px, colours, cover)
     };
     steps * thick as u32
 }
@@ -257,12 +329,12 @@ struct Run {
 impl Run {
     /// Draws the run; returns the steps drawn (each `thick` pixels).
     #[cfg(not(target_arch = "m68k"))]
-    fn draw(&self, px: &mut [u16], art: &Art) -> u32 {
-        self.draw_rust(px, art)
+    fn draw(&self, px: &mut [u16], colours: &[u32], cover: &[u8]) -> u32 {
+        self.draw_rust(px, colours, cover)
     }
 
     #[cfg(target_arch = "m68k")]
-    fn draw(&self, px: &mut [u16], art: &Art) -> u32 {
+    fn draw(&self, px: &mut [u16], colours: &[u32], cover: &[u8]) -> u32 {
         // The kernel doesn't check: the corners of the run must be in the frame.
         let ends = |k: i32| {
             let (x, y) = ((self.x + self.sx * k) >> 16, (self.y + self.sy * k) >> 16);
@@ -274,7 +346,8 @@ impl Run {
             ends(0)
                 && ends(self.count as i32 - 1)
                 && self.c >= 0
-                && (last_col as usize) < art.cover.len()
+                && (last_col as usize) < cover.len()
+                && colours.len() == cover.len()
         );
         let args = RunArgs {
             px: px.as_mut_ptr().wrapping_offset(self.start as isize),
@@ -288,20 +361,20 @@ impl Run {
             count: self.count,
             opacity: self.opacity,
             across: self.across * 2,
-            colours: art.colour.as_ptr(),
-            cover: art.cover.as_ptr(),
+            colours: colours.as_ptr(),
+            cover: cover.as_ptr(),
             span: self.thick * self.across * 2,
         };
         // SAFETY: the run's ends, and so all of it (it is a straight line), are inside `px`.
         unsafe { m2soft_rain_run(&args) }
     }
 
-    fn draw_rust(&self, px: &mut [u16], art: &Art) -> u32 {
+    fn draw_rust(&self, px: &mut [u16], colours: &[u32], cover: &[u8]) -> u32 {
         let (mut x, mut y, mut c) = (self.x, self.y, self.c);
         let mut drawn = 0;
         for _ in 0..self.count {
             let col = (c >> 16) as usize;
-            let alpha = (u32::from(art.cover[col]) * self.opacity) >> 8;
+            let alpha = (u32::from(cover[col]) * self.opacity) >> 8;
             let centre = (y >> 16) * self.pitch + (x >> 16) + self.start;
             x += self.sx;
             y += self.sy;
@@ -309,7 +382,7 @@ impl Run {
             if alpha == 0 {
                 continue;
             }
-            let colour = art.colour[col];
+            let colour = colours[col];
             let mut i = centre;
             for _ in 0..self.thick {
                 if let Some(p) = px.get_mut(i as usize) {
@@ -434,6 +507,8 @@ pub fn selftest(n: usize) -> usize {
     let art = Art {
         colour,
         cover,
+        rgb: Vec::new(),
+        texel_rgb: Vec::new(),
         solid: 1.0,
         w: 32,
         h: 1,
@@ -454,8 +529,9 @@ pub fn selftest(n: usize) -> usize {
         let width = next(50) as f32 / 10.0;
         let opacity = next(257);
         let (mut one, mut two) = (background.clone(), background);
-        let d1 = line_with(&mut one, (w, h), [a, b], width, &art, opacity, true);
-        let d2 = line_with(&mut two, (w, h), [a, b], width, &art, opacity, false);
+        let ink = (art.colour.as_slice(), art.cover.as_slice());
+        let d1 = line_with(&mut one, (w, h), [a, b], width, ink, opacity, true);
+        let d2 = line_with(&mut two, (w, h), [a, b], width, ink, opacity, false);
         if d1 != d2 || one != two {
             bad += 1;
         }
@@ -465,10 +541,10 @@ pub fn selftest(n: usize) -> usize {
 fn sprite(
     px: &mut [u16],
     (w, h): (i32, i32),
-    x: [f32; 2],
-    y: [f32; 2],
+    [x, y]: [[f32; 2]; 2],
     mirror: bool,
     art: &Art,
+    texels: &[u32],
     opacity: u32,
 ) -> u32 {
     let (x0, x1) = (x[0].min(x[1]), x[0].max(x[1]));
@@ -491,7 +567,7 @@ fn sprite(
             if mirror {
                 u = art.w - 1 - u;
             }
-            let c = art.texels[(v * art.w + u) as usize];
+            let c = texels[(v * art.w + u) as usize];
             if c == u32::MAX {
                 continue;
             }
@@ -543,6 +619,7 @@ mod tests {
         let line = ScreenStreak {
             bitmap: 0,
             transparency: 0,
+            depth: 0,
             shape: StreakShape::Line {
                 ends: [[4.0, -4.0], [4.0, 10.0]],
                 width: 2.0,
@@ -567,6 +644,7 @@ mod tests {
         let line = |ends, width| ScreenStreak {
             bitmap: 0,
             transparency: 0,
+            depth: 0,
             shape: StreakShape::Line { ends, width },
         };
         // Along the bottom row, three wide: the thickness would leave the frame.
@@ -586,6 +664,35 @@ mod tests {
     }
 
     #[test]
+    fn far_drops_take_the_fog() {
+        let img = image();
+        let mut art = RainArt::new(1, |_| Some((8, 2, img.as_slice())), PLAIN);
+        // A white fog, thick enough that 40 cells away little of the drop's grey is left.
+        let fog = Fog::new([65535; 3], 0.0002).unwrap();
+        art.set_fog(&fog, 512.0);
+        let at = |depth: i32| {
+            let mut frame = Frame16::new(16, 16);
+            let line = ScreenStreak {
+                bitmap: 0,
+                transparency: 0,
+                depth,
+                shape: StreakShape::Line {
+                    ends: [[4.0, 0.0], [4.0, 10.0]],
+                    width: 2.0,
+                },
+            };
+            draw_rain(&mut frame, &[line], &art);
+            frame.pixels_mut()[10 * 16 + 4]
+        };
+        // Grey (128) near; nearly the fog's white far; the grey band in between.
+        let (near, mid, far) = (at(0), at(4 * 512), at(40 * 512));
+        let green = |c: u16| (c >> 5) & 63;
+        assert_eq!(near, rgb565(128, 128, 128));
+        assert!(green(near) < green(mid) && green(mid) < green(far), "{near:x} {mid:x} {far:x}");
+        assert!(green(far) >= 60);
+    }
+
+    #[test]
     fn kernel_and_loop_agree() {
         assert_eq!(selftest(2000), 0);
     }
@@ -598,6 +705,7 @@ mod tests {
         let gone = ScreenStreak {
             bitmap: 0,
             transparency: 65535,
+            depth: 0,
             shape: StreakShape::Line {
                 ends: [[4.0, 0.0], [4.0, 10.0]],
                 width: 1.0,
