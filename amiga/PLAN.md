@@ -1323,17 +1323,25 @@ pixel toward the fog colour F by depth: `c·f + F·(1 − f)`. Maggie can only d
   pixels (`m2soft_fog_add`: AMMX `load`/`paddw (a2)+`/`store`, 16 pixels a turn, from one map row
   expanded once per 4 pixel rows). Objects get the colour of the ground behind them, close for
   things standing on it. At a hill's edge up to 3 pixels take the other side's fog.
-- **Measured on the V4** (cr01, 30 s, `--weather off`): 20.7 fps with fog against 32.0 without.
-  The fog costs the pass's 3.4 ms, the map's 6.8 ms (346 front triangles, 3,861 rows, 17,200
-  cells a frame) and +2.2 ms in the landscape's spans.
+- **Measured on the V4** (cr01, 30 s, `--weather off`): 21.8 fps with fog against 31.6-32.0
+  without. The fog costs the pass's 3.5 ms, the map's ~5 ms (346 front triangles, 3,861 rows,
+  17,200 cells a frame; 6.8 ms in Rust) and +2 ms in the landscape's spans.
 - **Tried and dropped**: per-span work. A plane per triangle plus marking a quarter-resolution
   buffer of colours per span cost +10 ms in the landscape; adding the colour in place after each
   span about +20 ms (its pixels came from memory again); a full-size buffer of colours to add made
   the pass 8.6 ms; compositing each sprite row through a scratch row +10 ms. VPERM to repeat the
   cells' colours made the pass ~6.5 ms; the expanded row with `paddw (a2)+` 3.4 ms.
-- **Left**: the rasteriser's 6.8 ms is its per-triangle set-up (GCC's float code waits on each
-  result, ~1,300 cycles a triangle; the cell loop is ~9 cycles a cell and its writes are not the
-  cost: writing to a small cached buffer instead took as long). Most of cr01's triangles are
-  large (261 of 346 span 15 cells or more). Next: the set-up by hand in assembly (the model
-  drawer's equivalent went from 7.4 to 2.4 ms). The rain drops are not fogged.
-- Found on the way: the hub power cycle (`uhubctl`) does not reset a hung V4.
+- **The rasteriser** is `m2soft_fog_raster` (68k assembly, the Rust `raster_tri` on the PC):
+  the corners as 16.16 integers, the area and the plane on the FPU in a fixed order, the walk in
+  integers. Checked against the Rust on the V4 for whole frames: ~4% of cells differ (rounding to
+  nearest against truncation), none by 1% of the light. In Rust it was 6.8 ms, GCC's float
+  set-up waiting on each result (~1,300 cycles a triangle; writing the cells to a small cached
+  buffer instead took as long, so the writes were not the cost); by hand ~5 ms. Most of cr01's
+  triangles are large (261 of 346 span 15 cells or more), so rows and cells are much of what is
+  left.
+- **Slivers**: a triangle with its corners nearly in a line has a steep plane (clamped); at its
+  edge a cell centre took a place past the table's far end, one fully fogged 4x4 cell on the near
+  ground. Each cell is now clamped to its triangle's own range of corner places (a test keeps
+  cr01's sliver). Triangles crossing the near plane or beyond the guard band are clipped and
+  rasterised as drawn, in Rust (few, and near).
+- **Left**: the rain drops are not fogged.

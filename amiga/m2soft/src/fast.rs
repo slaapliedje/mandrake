@@ -1288,13 +1288,26 @@ pub fn draw_landscape_fast(
 
     stats.triangles_sorted = scratch.todo_tri.len() as u32;
     // Fog: the triangles' depths into the map, farthest first (the spans' light comes from it).
-    // Those needing clipping are near and left without fog.
+    // Those crossing the near plane or beyond the guard band are clipped first, as drawn (a far
+    // triangle behind them would otherwise keep their cells).
     if crate::fog::on() {
         let vtx = &scratch.vtx;
         for &ti in &scratch.todo_tri {
             let t = fast.tris[ti as usize];
             let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
             let (va, vb, vc) = (&vtx[a], &vtx[b], &vtx[c]);
+            #[cfg(target_arch = "m68k")]
+            if (va.code | vb.code | vc.code) & OUT_SLOW == 0 {
+                // SAFETY: the corners are Vtx (repr(C): clip at 0, screen at 16).
+                unsafe {
+                    crate::fog::m2soft_fog_raster(
+                        va.clip.as_ptr(),
+                        vb.clip.as_ptr(),
+                        vc.clip.as_ptr(),
+                    )
+                };
+            }
+            #[cfg(not(target_arch = "m68k"))]
             if (va.code | vb.code | vc.code) & OUT_SLOW == 0 {
                 crate::fog::raster_tri(
                     va.screen[0],
@@ -1307,6 +1320,29 @@ pub fn draw_landscape_fast(
                     vc.screen[1],
                     vc.clip[3],
                 );
+            }
+            if (va.code | vb.code | vc.code) & OUT_SLOW != 0 {
+                let corner = |v: &Vtx| ClipVertex {
+                    pos: v.clip,
+                    uv: [0.0; 2],
+                };
+                let (poly, n) = clip_near(&[corner(va), corner(vb), corner(vc)]);
+                for k in 1..n.saturating_sub(1) {
+                    let (p, q, r) = (&poly[0], &poly[k], &poly[k + 1]);
+                    let (sp, sq, sr) = (
+                        to_screen(p, frame.width, frame.height),
+                        to_screen(q, frame.width, frame.height),
+                        to_screen(r, frame.width, frame.height),
+                    );
+                    // Pieces this far off the screen would overflow the rasteriser's 16.16.
+                    let far = |c: &[f32; 5]| c[0].abs() > 32768.0 || c[1].abs() > 32768.0;
+                    if far(&sp) || far(&sq) || far(&sr) {
+                        continue;
+                    }
+                    crate::fog::raster_tri(
+                        sp[0], sp[1], p.pos[3], sq[0], sq[1], q.pos[3], sr[0], sr[1], r.pos[3],
+                    );
+                }
             }
         }
     }

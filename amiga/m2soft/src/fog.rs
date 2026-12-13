@@ -27,6 +27,8 @@ const FAR: f32 = 360.0;
 /// mantissa bits: steps under 1% of w). Nearer is clamped to the first entry, farther to the last.
 const FIRST: u32 = 0x3f00; // 0.5
 const ENTRIES: usize = 0x4380 - 0x3f00; // to 256.0
+/// The last table place, 24.8.
+const TOP: i32 = ((ENTRIES - 1) << 8) as i32;
 
 /// The fog of one map: for each depth bucket, Maggie's light (high half) and the RGB565 colour
 /// to add (low half).
@@ -319,10 +321,12 @@ pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32,
     if det > -1e-4 {
         return;
     }
-    const TOP: i32 = ((ENTRIES - 1) << 8) as i32;
     // Table places, 24.8 (w > 0 in front of the near plane): from the float bits, as `index`.
     let pl = |w: f32| (((w.to_bits() as i32) - ((FIRST << 16) as i32)) >> 8).clamp(0, TOP);
     let (p0, p1, p2) = (pl(w0), pl(w1), pl(w2));
+    // Inside the triangle the depth is between its corners': clamping to them keeps a sliver's
+    // steep (clamped) plane from reaching far past them at its edges.
+    let (lo, hi) = (p0.min(p1).min(p2), p0.max(p1).max(p2));
     let (al, bl) = ((p1 - p0) as f32, (p2 - p0) as f32);
     let inv = 1.0 / det;
     // SAFETY (the casts here and below): finite values inside i32, the corners being inside the
@@ -395,7 +399,7 @@ pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32,
             unsafe {
                 let mut cell = line.add(c0 as usize);
                 let stop = line.add(c1 as usize);
-                if (0..=TOP).contains(&lv) && (0..=TOP).contains(&last) {
+                if (lo..=hi).contains(&lv) && (lo..=hi).contains(&last) {
                     // The plane is linear along the row: both ends inside, all inside.
                     while cell != stop {
                         *cell = *table.add((lv >> 8) as usize);
@@ -404,7 +408,7 @@ pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32,
                     }
                 } else {
                     while cell != stop {
-                        *cell = *table.add((lv.clamp(0, TOP) >> 8) as usize);
+                        *cell = *table.add((lv.clamp(lo, hi) >> 8) as usize);
                         cell = cell.add(1);
                         lv += ldx;
                     }
@@ -418,6 +422,369 @@ pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32,
         lrow += ldy;
     }
 }
+
+// `raster_tri` for the 68080 (`m2soft_fog_raster(a, b, c)`, the corners' `Vtx`: clip w at 12,
+// screen x, y at 16, 20). GCC's float set-up waited on each result (~1,300 cycles a triangle);
+// here the set-up is ordered by hand and the walk is in integers. Corners as 16.16 cell units
+// (x * 16384, rounded); the plane per cell in 24.8 table places; float constants as bits.
+// Scratch on the stack: 0 ldx, 4 ldy, 8 map row bytes, 12 columns, 16 b's y (0x7fffffff once
+// the short edge has turned), 20 b's x, 24 slope bc, 28 slope ac, 32 end row, 36 first row,
+// 40 and 44 the corners' lowest and highest places.
+// Row loop: d2 long edge x, d3 short edge x, d5 its slope, d6 row, a3 the plane at the row's
+// cell 0, a4 the map row, a5 the table, a6 ldx, fp6 b-c's x per row (for the turn).
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2soft_fog_raster",
+    "m2soft_fog_raster:",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    fmovem.x %fp2-%fp7,-(%sp)",
+    "    lea -64(%sp),%sp",
+    "    tst.l m2soft_fog+36",
+    "    beq.w 99f",
+    "    move.l 184(%sp),%a0",
+    "    move.l 188(%sp),%a1",
+    "    move.l 192(%sp),%a2",
+    "    fmove.s 16(%a0),%fp0",
+    "    fmove.s 20(%a0),%fp1",
+    "    fmove.s 16(%a1),%fp2",
+    "    fmove.s 20(%a1),%fp3",
+    "    fmove.s 16(%a2),%fp4",
+    "    fmove.s 20(%a2),%fp5",
+    // The corners in 16.16 cells: d2/d3 a, d4/d5 b, d6/d7 c.
+    "    fmove.x %fp0,%fp6",
+    "    fmove.x %fp1,%fp7",
+    "    fmul.s #0x46800000,%fp6",
+    "    fmul.s #0x46800000,%fp7",
+    "    fmove.l %fp6,%d2",
+    "    fmove.l %fp7,%d3",
+    "    fmove.x %fp2,%fp6",
+    "    fmove.x %fp3,%fp7",
+    "    fmul.s #0x46800000,%fp6",
+    "    fmul.s #0x46800000,%fp7",
+    "    fmove.l %fp6,%d4",
+    "    fmove.l %fp7,%d5",
+    "    fmove.x %fp4,%fp6",
+    "    fmove.x %fp5,%fp7",
+    "    fmul.s #0x46800000,%fp6",
+    "    fmul.s #0x46800000,%fp7",
+    "    fmove.l %fp6,%d6",
+    "    fmove.l %fp7,%d7",
+    // Edges in pixels and the area; front faces are negative (y down), slivers dropped.
+    "    fsub.x %fp0,%fp2",
+    "    fsub.x %fp1,%fp3",
+    "    fsub.x %fp0,%fp4",
+    "    fsub.x %fp1,%fp5",
+    "    fmove.x %fp2,%fp6",
+    "    fmove.x %fp4,%fp7",
+    "    fmul.x %fp5,%fp6",
+    "    fmul.x %fp3,%fp7",
+    "    fsub.x %fp7,%fp6",
+    "    fmove.s %fp6,%d0",
+    "    tst.l %d0",
+    "    bpl.w 99f",
+    "    and.l #0x7fffffff,%d0",
+    "    cmp.l #0x3ad1b717,%d0",
+    "    bls.w 99f",
+    // Table places, 24.8, from w's bits: a3 p0, d1 p1 - p0, d0 p2 - p0.
+    "    move.l 12(%a0),%d0",
+    "    sub.l #0x3f000000,%d0",
+    "    asr.l #8,%d0",
+    "    bpl.s 1f",
+    "    moveq #0,%d0",
+    "1:  cmp.l #{top},%d0",
+    "    ble.s 2f",
+    "    move.l #{top},%d0",
+    "2:  move.l %d0,%a3",
+    "    move.l 12(%a1),%d1",
+    "    sub.l #0x3f000000,%d1",
+    "    asr.l #8,%d1",
+    "    bpl.s 1f",
+    "    moveq #0,%d1",
+    "1:  cmp.l #{top},%d1",
+    "    ble.s 2f",
+    "    move.l #{top},%d1",
+    "2:  move.l 12(%a2),%d0",
+    "    sub.l #0x3f000000,%d0",
+    "    asr.l #8,%d0",
+    "    bpl.s 1f",
+    "    moveq #0,%d0",
+    "1:  cmp.l #{top},%d0",
+    "    ble.s 2f",
+    "    move.l #{top},%d0",
+    // The corners' range (40 lo, 44 hi): inside the triangle the plane stays in it.
+    "2:  move.l %a3,%a0",
+    "    move.l %a3,%a1",
+    "    cmp.l %d1,%a0",
+    "    ble.s 1f",
+    "    move.l %d1,%a0",
+    "1:  cmp.l %d0,%a0",
+    "    ble.s 1f",
+    "    move.l %d0,%a0",
+    "1:  cmp.l %d1,%a1",
+    "    bge.s 1f",
+    "    move.l %d1,%a1",
+    "1:  cmp.l %d0,%a1",
+    "    bge.s 1f",
+    "    move.l %d0,%a1",
+    "1:  move.l %a0,40(%sp)",
+    "    move.l %a1,44(%sp)",
+    "    sub.l %a3,%d1",
+    "    sub.l %a3,%d0",
+    // The plane: dl/dx = (al by - bl ay) / det, dl/dy = (bl ax - al bx) / det, in 24.8 (as the
+    // places) per cell (x4: the edges are in pixels).
+    "    fmove.s #0x3f800000,%fp7",
+    "    fdiv.x %fp6,%fp7",
+    "    fmove.l %d1,%fp6",
+    "    fmul.x %fp5,%fp6",
+    "    fmove.l %d0,%fp5",
+    "    fmul.x %fp3,%fp5",
+    "    fsub.x %fp5,%fp6",
+    "    fmove.l %d0,%fp3",
+    "    fmul.x %fp2,%fp3",
+    "    fmove.l %d1,%fp2",
+    "    fmul.x %fp4,%fp2",
+    "    fsub.x %fp2,%fp3",
+    "    fmul.x %fp7,%fp6",
+    "    fmul.x %fp7,%fp3",
+    "    fmul.s #0x40800000,%fp6",
+    "    fmul.s #0x40800000,%fp3",
+    "    fmove.l %fp6,%d0",
+    "    fmove.l %fp3,%d1",
+    "    cmp.l #30720,%d0",
+    "    ble.s 1f",
+    "    move.l #30720,%d0",
+    "1:  cmp.l #-30720,%d0",
+    "    bge.s 2f",
+    "    move.l #-30720,%d0",
+    "2:  cmp.l #30720,%d1",
+    "    ble.s 1f",
+    "    move.l #30720,%d1",
+    "1:  cmp.l #-30720,%d1",
+    "    bge.s 2f",
+    "    move.l #-30720,%d1",
+    "2:  move.l %d0,0(%sp)",
+    "    move.l %d1,4(%sp)",
+    // At cell (0, 0)'s centre: a3 = p0 + ldx (0.5 - x0 / 4) + ldy (0.5 - y0 / 4).
+    "    fmul.s #0x3e800000,%fp0",
+    "    fmul.s #0x3e800000,%fp1",
+    "    fmove.s #0x3f000000,%fp2",
+    "    fmove.s #0x3f000000,%fp3",
+    "    fsub.x %fp0,%fp2",
+    "    fsub.x %fp1,%fp3",
+    "    fmul.l %d0,%fp2",
+    "    fmul.l %d1,%fp3",
+    "    fadd.x %fp3,%fp2",
+    "    fmove.l %fp2,%d0",
+    "    add.l %a3,%d0",
+    "    move.l %d0,%a3",
+    // Corners sorted by y.
+    "    cmp.l %d3,%d5",
+    "    bge.s 1f",
+    "    exg %d2,%d4",
+    "    exg %d3,%d5",
+    "1:  cmp.l %d5,%d7",
+    "    bge.s 2f",
+    "    exg %d4,%d6",
+    "    exg %d5,%d7",
+    "2:  cmp.l %d3,%d5",
+    "    bge.s 3f",
+    "    exg %d2,%d4",
+    "    exg %d3,%d5",
+    // Rows whose centre is inside [ya, yc): first (d0) .. end.
+    "3:  move.l %d3,%d0",
+    "    add.l #0x7fff,%d0",
+    "    swap %d0",
+    "    ext.l %d0",
+    "    bpl.s 1f",
+    "    moveq #0,%d0",
+    "1:  move.l %d7,%d1",
+    "    add.l #0x7fff,%d1",
+    "    swap %d1",
+    "    ext.l %d1",
+    "    cmp.l m2soft_fog+48,%d1",
+    "    ble.s 2f",
+    "    move.l m2soft_fog+48,%d1",
+    "2:  cmp.l %d1,%d0",
+    "    bge.w 99f",
+    "    move.l %d1,32(%sp)",
+    "    move.l %d0,36(%sp)",
+    // x per row along a-c (fp4), a-b (fp5), b-c (fp6); 0 for an edge under 1/256 row tall.
+    "    move.l %d6,%d1",
+    "    sub.l %d2,%d1",
+    "    fmove.l %d1,%fp4",
+    "    move.l %d7,%d1",
+    "    sub.l %d3,%d1",
+    "    cmp.l #256,%d1",
+    "    bge.s 1f",
+    "    fmove.s #0,%fp4",
+    "    bra.s 2f",
+    "1:  fdiv.l %d1,%fp4",
+    "2:  move.l %d4,%d1",
+    "    sub.l %d2,%d1",
+    "    fmove.l %d1,%fp5",
+    "    move.l %d5,%d1",
+    "    sub.l %d3,%d1",
+    "    cmp.l #256,%d1",
+    "    bge.s 1f",
+    "    fmove.s #0,%fp5",
+    "    bra.s 2f",
+    "1:  fdiv.l %d1,%fp5",
+    "2:  move.l %d6,%d1",
+    "    sub.l %d4,%d1",
+    "    fmove.l %d1,%fp6",
+    "    move.l %d7,%d1",
+    "    sub.l %d5,%d1",
+    "    cmp.l #256,%d1",
+    "    bge.s 1f",
+    "    fmove.s #0,%fp6",
+    "    bra.s 2f",
+    "1:  fdiv.l %d1,%fp6",
+    // The slopes in 16.16: 28 ac, 24 bc, a1 ab.
+    "2:  fmove.x %fp4,%fp0",
+    "    fmove.x %fp6,%fp1",
+    "    fmove.x %fp5,%fp2",
+    "    fmul.s #0x47800000,%fp0",
+    "    fmul.s #0x47800000,%fp1",
+    "    fmul.s #0x47800000,%fp2",
+    "    fmove.l %fp0,28(%sp)",
+    "    fmove.l %fp1,24(%sp)",
+    "    fmove.l %fp2,%d1",
+    "    move.l %d1,%a1",
+    "    move.l %d4,20(%sp)",
+    "    move.l %d5,16(%sp)",
+    // The edges' x at the first row's centre (d0): long (a0), short (a2) and its slope (a1).
+    "    swap %d0",
+    "    clr.w %d0",
+    "    add.l #0x8000,%d0",
+    "    move.l %d0,%d1",
+    "    sub.l %d3,%d1",
+    "    fmove.l %d1,%fp0",
+    "    fmul.x %fp4,%fp0",
+    "    fmove.l %fp0,%d1",
+    "    add.l %d2,%d1",
+    "    move.l %d1,%a0",
+    "    cmp.l %d5,%d0",
+    "    bge.s 7f",
+    "    move.l %d0,%d1",
+    "    sub.l %d3,%d1",
+    "    fmove.l %d1,%fp0",
+    "    fmul.x %fp5,%fp0",
+    "    fmove.l %fp0,%d1",
+    "    add.l %d2,%d1",
+    "    move.l %d1,%a2",
+    "    bra.s 8f",
+    "7:  move.l %d0,%d1",
+    "    sub.l %d5,%d1",
+    "    fmove.l %d1,%fp0",
+    "    fmul.x %fp6,%fp0",
+    "    fmove.l %fp0,%d1",
+    "    add.l %d4,%d1",
+    "    move.l %d1,%a2",
+    "    move.l 24(%sp),%a1",
+    "    move.l #0x7fffffff,16(%sp)",
+    "8:  move.l %a0,%d2",
+    "    move.l %a2,%d3",
+    "    move.l %a1,%d5",
+    // The plane at the first row, its map row, the columns, the table, ldx.
+    "    move.l 36(%sp),%d6",
+    "    move.l 4(%sp),%d0",
+    "    muls.l %d6,%d0",
+    "    add.l %d0,%a3",
+    "    move.l m2soft_fog+40,%d0",
+    "    move.l %d0,8(%sp)",
+    "    move.l %d0,%d1",
+    "    asr.l #2,%d1",
+    "    move.l %d1,12(%sp)",
+    "    muls.l %d6,%d0",
+    "    add.l m2soft_fog+36,%d0",
+    "    move.l %d0,%a4",
+    "    move.l m2soft_fog+8,%a5",
+    "    move.l 0(%sp),%a6",
+    // The rows.
+    "10: move.l %d6,%d0",
+    "    swap %d0",
+    "    clr.w %d0",
+    "    add.l #0x8000,%d0",
+    "    cmp.l 16(%sp),%d0",
+    "    blt.s 11f",
+    // The short edge turns the corner at b.
+    "    sub.l 16(%sp),%d0",
+    "    fmove.l %d0,%fp0",
+    "    fmul.x %fp6,%fp0",
+    "    fmove.l %fp0,%d3",
+    "    add.l 20(%sp),%d3",
+    "    move.l 24(%sp),%d5",
+    "    move.l #0x7fffffff,16(%sp)",
+    "11: move.l %d2,%d0",
+    "    move.l %d3,%d1",
+    "    cmp.l %d1,%d0",
+    "    ble.s 12f",
+    "    exg %d0,%d1",
+    // Columns whose centre is inside [l, r): d0 .. d0 + d1.
+    "12: add.l #0x7fff,%d0",
+    "    swap %d0",
+    "    ext.l %d0",
+    "    bpl.s 13f",
+    "    moveq #0,%d0",
+    "13: add.l #0x7fff,%d1",
+    "    swap %d1",
+    "    ext.l %d1",
+    "    cmp.l 12(%sp),%d1",
+    "    ble.s 14f",
+    "    move.l 12(%sp),%d1",
+    "14: sub.l %d0,%d1",
+    "    ble.s 19f",
+    "    lea (%a4,%d0.l*4),%a0",
+    "    muls.l 0(%sp),%d0",
+    "    add.l %a3,%d0",
+    "    move.l %d1,%d7",
+    "    subq.l #1,%d7",
+    "    muls.l 0(%sp),%d7",
+    "    add.l %d0,%d7",
+    // Both ends inside the corners' range: all inside (the plane is linear), no clamp.
+    "    cmp.l 40(%sp),%d0",
+    "    blt.s 16f",
+    "    cmp.l 44(%sp),%d0",
+    "    bgt.s 16f",
+    "    cmp.l 40(%sp),%d7",
+    "    blt.s 16f",
+    "    cmp.l 44(%sp),%d7",
+    "    bgt.s 16f",
+    "15: move.l %d0,%d4",
+    "    asr.l #8,%d4",
+    "    move.l (%a5,%d4.l*4),(%a0)+",
+    "    add.l %a6,%d0",
+    "    subq.l #1,%d1",
+    "    bne.s 15b",
+    "    bra.s 19f",
+    "16: move.l %d0,%d4",
+    "    cmp.l 40(%sp),%d4",
+    "    bge.s 17f",
+    "    move.l 40(%sp),%d4",
+    "    bra.s 18f",
+    "17: cmp.l 44(%sp),%d4",
+    "    ble.s 18f",
+    "    move.l 44(%sp),%d4",
+    "18: asr.l #8,%d4",
+    "    move.l (%a5,%d4.l*4),(%a0)+",
+    "    add.l %a6,%d0",
+    "    subq.l #1,%d1",
+    "    bne.s 16b",
+    "19: add.l 28(%sp),%d2",
+    "    add.l %d5,%d3",
+    "    add.l 8(%sp),%a4",
+    "    add.l 4(%sp),%a3",
+    "    addq.l #1,%d6",
+    "    cmp.l 32(%sp),%d6",
+    "    blt.w 10b",
+    "99: lea 64(%sp),%sp",
+    "    fmovem.x (%sp)+,%fp2-%fp7",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    rts",
+    top = const TOP,
+);
 
 /// Draw without fog from now on.
 pub fn end() {
@@ -562,6 +929,9 @@ fn add_row(row: &mut [u16], adds: &[u16]) {
 
 #[cfg(target_arch = "m68k")]
 unsafe extern "C" {
+    /// [`raster_tri`] for corners at `a`, `b`, `c`: each a `fast::Vtx` (clip w at 12, screen x,
+    /// y at 16, 20).
+    pub fn m2soft_fog_raster(a: *const f32, b: *const f32, c: *const f32);
     fn m2soft_fog_add(px: *mut u16, adds: *const u16, turns: u32);
     fn m2soft_fog_expand(row: *mut u16, cells: *const u32, n: u32);
 }
@@ -692,6 +1062,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_sliver_keeps_its_corners_depth() {
+        let fog = Fog::new([65535; 3], 0.0001).unwrap();
+        let mut frame = Frame16::new(640, 416);
+        let mut pass = FogPass::new(640, 416);
+        pass.begin(&fog, &mut frame);
+        // From cr01 (a cell at its edge went to the table's far end). Nearly in a line (the plane's slopes clamp), all at depths 11.5-12.7: no cell may get
+        // a depth outside that.
+        raster_tri(
+            611.6, 401.6, 11.58, 575.6, 338.8, 12.71, 571.2, 331.2, 11.54,
+        );
+        raster_tri(0.0, 0.0, 11.58, 3.0, 63.0, 12.71, 6.0, 0.5, 11.54);
+        let (lo, hi) = (fog.at_w(12.8) >> 16, fog.at_w(11.4) >> 16);
+        // SAFETY: the map is the pass's, 160x104 cells.
+        let st = state();
+        let cells = unsafe { core::slice::from_raw_parts((*st).map, 160 * 104) };
+        let near = fog.table[0];
+        for &e in cells.iter().filter(|&&e| e != near) {
+            assert!(
+                (lo..=hi).contains(&(e >> 16)),
+                "{:#x} outside {lo:#x}..{hi:#x}",
+                e >> 16
+            );
+        }
+        end();
     }
 
     #[test]
