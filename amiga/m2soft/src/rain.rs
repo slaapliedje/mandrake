@@ -688,7 +688,10 @@ mod tests {
         let (near, mid, far) = (at(0), at(4 * 512), at(40 * 512));
         let green = |c: u16| (c >> 5) & 63;
         assert_eq!(near, rgb565(128, 128, 128));
-        assert!(green(near) < green(mid) && green(mid) < green(far), "{near:x} {mid:x} {far:x}");
+        assert!(
+            green(near) < green(mid) && green(mid) < green(far),
+            "{near:x} {mid:x} {far:x}"
+        );
         assert!(green(far) >= 60);
     }
 
