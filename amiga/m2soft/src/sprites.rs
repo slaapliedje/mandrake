@@ -462,6 +462,19 @@ fn normalize(a: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// Where the sprites' projection puts world point `p` (the renderer's frame) in a view of `size`
+/// pixels; `None` at or behind the near limit.
+pub fn screen_point(vp: &Mat4, p: [f32; 3], (w, h): (u32, u32)) -> Option<[f32; 2]> {
+    let c = clip(vp, p);
+    (c[3] > MIN_W).then(|| {
+        let iw = 1.0 / c[3];
+        [
+            (c[0] * iw + 1.0) * w as f32 * 0.5,
+            (1.0 - c[1] * iw) * h as f32 * 0.5,
+        ]
+    })
+}
+
 fn clip(vp: &Mat4, p: [f32; 3]) -> [f32; 4] {
     let c = &vp.cols;
     let mut out = [0.0; 4];
@@ -1422,12 +1435,12 @@ pub fn draw_interface_rects(frame: &mut Frame16, billboards: &[BillboardInstance
 
 /// An RGB565 pixel with its green moved to the top half (`0b00000ggggggg00000rrrrr000000bbbbb`
 /// spread as `0x07E0_F81F`), so one multiply blends all three channels.
-fn spread565(c: u16) -> u32 {
+pub(crate) fn spread565(c: u16) -> u32 {
     (u32::from(c) | u32::from(c) << 16) & 0x07E0_F81F
 }
 
 /// `src` (spread) over `dst` with alpha `a` in 32nds.
-fn blend565(src: u32, dst: u16, a: u32) -> u16 {
+pub(crate) fn blend565(src: u32, dst: u16, a: u32) -> u16 {
     let d = spread565(dst);
     let mixed = ((src.wrapping_sub(d)).wrapping_mul(a) >> 5).wrapping_add(d) & 0x07E0_F81F;
     (mixed | mixed >> 16) as u16

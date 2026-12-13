@@ -1268,3 +1268,41 @@ boot: 17.1 fps with Maggie, 15.3 with the CPU (sprite drawing 8.5 -> 13.7 ms a f
 streaks' quads are mostly transparent texels, which Maggie skips for nothing and the CPU loop
 visits one by one (10.6% of the CPU in that loop). The screenshots look the same: near drops are
 almost opaque on the PC too (their alpha is the distance fade), so blending buys little for rain.
+
+## Rain for the V4, not the PC's method (2026-12-13)
+
+cr01 with rain, two runs each, same boot: 16.9 fps with the client's method (`--rain-draw
+maggie`), **26.1** with the V4's (the default); dry 32.3. Sprite phase 26.2 -> 11.0 ms a frame.
+
+The client lists drops through its view region, turns each into a 112-byte sprite record, sorts
+them with the sprites and draws a textured quad through Maggie: hundreds of quads about two pixels
+wide, so Maggie spent its time on one-pixel spans and the CPU on the region and the records. Now:
+
+- **Finding the drops** (`ParticleField::screen_streaks`, shared, no region): the field's tile is
+  repeated over the map within the fade distance, each repeat culled as a sphere, then each drop
+  by the original's own test (its image's upright rectangle inside the view). What doesn't depend
+  on the tile is done once per particle (the position between ticks, the image, the direction, the
+  offset in view coordinates: the view transform is linear), so a drop costs three additions
+  before its first test. The rectangle test is in integers (multiplied through by the depth):
+  most drops end there, and float compares cost ~15 cycles each.
+- **Which drops**: diffed against the client's list for whole frames on the PC. Matched only
+  after three fixes: drops are positioned with the sprites' camera matrix (the region view's
+  centre is the objects' one, ~20 px off); the original's rectangle test, much wider than the
+  streak (its 32x8 image lies flat); and a drop below the ground is left out (the field falls to
+  a fixed floor, so on high ground most drops are inside the hill, where the PC's depth test hides
+  them). The result is the client's list less those, give or take a few at the edges. The ground
+  under the drop must be on the screen (the region's rule, per drop).
+- **Drawing** (`m2soft::rain`, after Maggie's sprites, as the PC's pre-render layer is drawn
+  last): a short line from the image's left end to its right, the colour and coverage of each
+  image column (averaged over the solid rows), as wide as the solid rows project, blended (the
+  distance fade and the coverage). Unshaded like m2view's other sprites: the client's night
+  shade (cr01: a quarter of the brightness) is lifted again by its fog, which m2view doesn't draw
+  yet; shaded alone, the drops all but vanish. Snow-style upright drops are drawn as the image,
+  nearest texel, blended.
+- The pixel loop is `m2soft_rain_run` (68k assembly; `raintest`: 20,000 random runs equal to the
+  Rust loop on the V4). The Rust loop had a divide per step (the image column) and spilled to the
+  stack: 5.2% of the CPU for ~1000 pixels.
+- Found on the way: the float version of the rectangle test listed 49 drops a frame on the V4
+  against 84 on the PC (same film, same 30 s); the integer one gives 82 and 84.
+- Drops are not hidden behind hills (there is no landscape depth buffer). Left: the search
+  (~3.7 ms a frame more than dry, including the projections) and each streak's set-up (~1.8 ms).

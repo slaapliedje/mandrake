@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 mandrake-common.workspace = true
+mandrake-sprites.workspace = true
 mandrake-tag.workspace = true
 mandrake-view.workspace = true

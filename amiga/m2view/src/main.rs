@@ -46,6 +46,9 @@
 //!   --scenery  the map's scenery sprites (trees, stumps, fence posts) and the strips between them
 //!              (fence rails), as the client's (default on)
 //!   --weather  the map's rain or snow, as the client's particles (default on)
+//!   --rain-draw  how the drops are drawn: `cpu` (default), short blended lines straight into the
+//!              frame, found without the client's view region; `maggie`, the client's sprite
+//!              quads through Maggie, as before
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod arne;
@@ -93,6 +96,9 @@ const _: () =
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 /// Ticks stepped at most per drawn frame: past that the film runs slower than real time.
 const MAX_CATCH_UP: u32 = 4;
+/// How far the CPU's rain reaches (world units) on a map whose weather does not fade with
+/// distance; a fading one stops at its own fade distance.
+const RAIN_REACH: i32 = 32 << 9;
 
 #[derive(Clone)]
 struct Opts {
@@ -157,6 +163,8 @@ struct Opts {
     scenery: bool,
     /// `--weather`: the map's rain or snow.
     weather: bool,
+    /// `--rain-draw maggie`: the drops as the client's quads, through Maggie (default: CPU lines).
+    rain_maggie: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -196,6 +204,7 @@ fn parse_args() -> Result<Opts, String> {
         models: true,
         scenery: true,
         weather: true,
+        rain_maggie: false,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -256,6 +265,13 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--scenery on|off".into()),
+                }
+            }
+            "--rain-draw" => {
+                o.rain_maggie = match val("--rain-draw")?.as_str() {
+                    "cpu" => false,
+                    "maggie" => true,
+                    _ => return Err("--rain-draw cpu|maggie".into()),
                 }
             }
             "--weather" => {
@@ -969,6 +985,26 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             .as_ref()
             .and_then(mandrake_tag::InterfaceColorTable::from_collection);
     }
+    // The drops' images for the CPU's rain (`--rain-draw cpu`). Unshaded, as m2view's other
+    // sprites: the client's night shade (cr01: a quarter of the brightness) is lifted again by its
+    // fog, which m2view doesn't draw yet; shaded alone, the drops all but vanish.
+    let rain_art = (!o.rain_maggie)
+        .then_some(sprites.particle_sprites.as_ref())
+        .flatten()
+        .map(|p| {
+            m2soft::rain::RainArt::new(
+                p.bitmap_count(),
+                |i| {
+                    let f = builder.frame_refs.get(p.atlas_index(i)?)?;
+                    let img = builder.images.get(f.image_index)?;
+                    Some((img.width(), img.height(), img.as_raw().as_slice()))
+                },
+                m2soft::rain::UNSHADED,
+            )
+        })
+        .filter(|a| !a.is_empty());
+    let mut streaks = Vec::new();
+    let (mut rain_drops, mut rain_pixels) = (0u64, 0u64);
     drop(builder);
     let tex = game
         .tag(*b".256", game.mesh.landscape_tag)
@@ -1717,8 +1753,52 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             dynamic.retain(|b| near_screen(b.position));
         }
         billboards.append(&mut dynamic);
+        // The CPU's rain: the drops as lines on the screen, drawn after the sprites.
+        streaks.clear();
+        if let Some(field) = particle_field.as_ref().filter(|f| f.active() > 0)
+            && rain_art.is_some()
+            && let Some(p) = sprites.particle_sprites.as_ref()
+        {
+            let view = mandrake_sprites::region_view::engine_region_view(
+                cam,
+                &game.mesh,
+                (w, h),
+                (view_top as i32, (h - view_top - view_h) as i32),
+            );
+            // The sprites' projection (`m2soft::sprites`), so drops sit where its quads did.
+            let world = mandrake_view::model_surfaces::WorldFrame::new(
+                game.mesh.cell_width,
+                game.mesh.cell_height,
+            );
+            let project = |e: [i32; 3]| {
+                let q = world.from_engine([e[0] as f32, e[1] as f32, e[2] as f32]);
+                m2soft::sprites::screen_point(&vp, q, (w, view_h))
+            };
+            // The ground's height at a point: the height of its cell's corner (a drop below it is
+            // inside the hill).
+            let ground = |x: i32, y: i32| {
+                game.mesh
+                    .elevation_at((x >> 9) as usize, (y >> 9) as usize)
+                    .map_or(i32::MIN, i32::from)
+            };
+            field.screen_streaks(
+                &view,
+                &project,
+                &ground,
+                p,
+                animator.fraction(),
+                game.sim.engine.wind.as_ref().map(|w| w.velocity),
+                (
+                    i32::from(game.mesh.cell_width) << 9,
+                    i32::from(game.mesh.cell_height) << 9,
+                ),
+                RAIN_REACH,
+                &mut streaks,
+            );
+        }
         // The view region is built only when there are particles to list (it costs ~16 ms).
         if let Some(field) = particle_field.as_ref().filter(|f| f.active() > 0)
+            && rain_art.is_none()
             && let Some((view, region)) = mandrake_sprites::region_view::frame_view_parts(
                 cam,
                 &game.mesh,
@@ -1775,6 +1855,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 colors,
                 (w, view_h),
             ));
+        }
+        if let Some(art) = &rain_art {
+            let r = m2soft::rain::draw_rain(frame, &streaks, art);
+            rain_drops += u64::from(r.drops);
+            rain_pixels += u64::from(r.pixels);
         }
         m2soft::sprites::draw_interface_rects(frame, &billboards);
         sprite_count += u64::from(stats.drawn);
@@ -1945,6 +2030,13 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         "slowest frame {:.1} ms; {slow_frames} frames over 50 ms",
         frame_worst.as_secs_f64() * 1000.0
     );
+    if rain_art.is_some() {
+        println!(
+            "rain per frame: {:.0} drops, {:.0} pixels (CPU)",
+            rain_drops as f64 / f64::from(frames.max(1)),
+            rain_pixels as f64 / f64::from(frames.max(1))
+        );
+    }
     println!(
         "landscape per frame: {:.0} pixels ({:.2} times the view), {:.0} triangles",
         land_pixels as f64 / f64::from(frames.max(1)),

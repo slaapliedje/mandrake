@@ -1591,6 +1591,7 @@ name = "m2soft"
 version = "0.1.0"
 dependencies = [
  "mandrake-common",
+ "mandrake-sprites",
  "mandrake-tag",
  "mandrake-view",
 ]

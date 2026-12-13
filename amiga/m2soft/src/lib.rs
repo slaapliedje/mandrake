@@ -15,6 +15,7 @@
 pub mod fast;
 pub mod maggie;
 pub mod models;
+pub mod rain;
 pub mod sprites;
 
 use mandrake_tag::MeshTag;
