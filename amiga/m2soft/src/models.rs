@@ -387,6 +387,9 @@ impl ModelScene {
             let j = t.first as usize;
             let k0 = 3 * n;
             let (a, b, c) = (&self.screen[k0], &self.screen[k0 + 1], &self.screen[k0 + 2]);
+            // The fog at the triangle's corners' mean depth (clip w).
+            let (wa, wb, wc) = (self.clip[k0][3], self.clip[k0 + 1][3], self.clip[k0 + 2][3]);
+            crate::fog::set_w((wa + wb + wc) * (1.0 / 3.0));
             if a[2] > 0.0 && b[2] > 0.0 && c[2] > 0.0 {
                 let (ua, ub, uc) = (mesh.uv[j], mesh.uv[j + 1], mesh.uv[j + 2]);
                 let corners = [
@@ -2138,13 +2141,14 @@ impl<'a> Spans<'a> {
         {
             let tex = self.pages.decoded_page(page);
             let p = crate::sprites::PAGE as i32;
+            let light = crate::fog::light();
             let (mut u, mut v, mut d) = (u0, v0, d0);
             for (px, z) in dest.iter_mut().zip(zdest.iter_mut()) {
                 let zd = (d >> 16) as u16;
                 if zd <= *z {
                     let t = tex[(((v >> 16) & (p - 1)) * p + ((u >> 16) & (p - 1))) as usize];
                     if t != crate::sprites::TRANSPARENT {
-                        *px = t;
+                        *px = crate::fog::mul565(t, light);
                         *z = zd;
                     }
                 }

@@ -1,0 +1,728 @@
+//! The original engine's depth fog (the client's `--fog engine`), made for the V4.
+//!
+//! A pixel at view depth w (clip w, in cells) is mixed toward the map's fog colour F:
+//! `c·f + F·(1 − f)`, with `f = exp(−density · 512 · z)` and z the client's clip z,
+//! `far / (far − near) · (w − near)` (near 0.5, far 360). Maggie can only darken (texel × light),
+//! so:
+//! - before the landscape is drawn, the CPU rasterises its triangles' depths into a small map,
+//!   one table entry (light and colour to add) a 4x4 pixels;
+//! - the landscape's spans take Maggie's light from the map at their middle, sprites and models
+//!   from their own depth;
+//! - after the landscape, models and sprites, one pass adds each map cell's colour to its pixels.
+//!   Objects get the colour of the ground behind them: close, for things standing on it.
+//!
+//! The aim is the look, not the PC's exact pixels: at a hill's edge up to 3 pixels take the
+//! other side's fog. Measured on the V4 (cr01): work per span (a plane a triangle, marking the
+//! colours, adding in place) cost 10-20 ms a frame; the map is one lookup a span.
+//!
+//! The two parts cannot carry into the next colour field: each table entry's add is capped by
+//! its light.
+
+use crate::fast::Frame16;
+
+/// The client's camera planes, which its fog depth is measured with.
+const NEAR: f32 = 0.5;
+const FAR: f32 = 360.0;
+/// The table covers w from 0.5 to 256 cells by its float bits' top 16 (sign, exponent and 7
+/// mantissa bits: steps under 1% of w). Nearer is clamped to the first entry, farther to the last.
+const FIRST: u32 = 0x3f00; // 0.5
+const ENTRIES: usize = 0x4380 - 0x3f00; // to 256.0
+
+/// The fog of one map: for each depth bucket, Maggie's light (high half) and the RGB565 colour
+/// to add (low half).
+pub struct Fog {
+    table: Vec<u32>,
+    density: f32,
+    color: [f32; 3],
+}
+
+impl Fog {
+    /// The map's fog (`MeshFog`: colour as 16-bit channels, density per world unit). None when the
+    /// density is 0 (no fog).
+    pub fn new(color: [u16; 3], density: f32) -> Option<Self> {
+        // Also false for NaN.
+        if density.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        let color = color.map(|c| f32::from(c) / 65535.0);
+        let mut fog = Self {
+            table: Vec::with_capacity(ENTRIES),
+            density,
+            color,
+        };
+        for i in 0..ENTRIES as u32 {
+            // The bucket's middle.
+            let w = f32::from_bits(((FIRST + i) << 16) | 0x8000);
+            let e = fog.entry(fog.factor(w));
+            fog.table.push(e);
+        }
+        Some(fog)
+    }
+
+    /// How much of the pixel's own colour is left at depth w (1 near, falling with depth).
+    pub fn factor(&self, w: f32) -> f32 {
+        let z = FAR / (FAR - NEAR) * (w - NEAR);
+        (-self.density * 512.0 * z).exp().clamp(0.0, 1.0)
+    }
+
+    /// Light (floored) and the colour to add. Maggie's product c * light truncates; the add
+    /// makes up that loss as averaged over every channel value (5- and 6-bit apart), then
+    /// rounds (the add pass saturates, so the sum cannot carry into the next channel).
+    fn entry(&self, f: f32) -> u32 {
+        let light = ((f * 65536.0) as u32).min(0xffff);
+        let loss = |max: u32| {
+            if light == 0xffff {
+                return 0.0;
+            }
+            let lost: f32 = (0..=max)
+                .map(|c| (c * light) as f32 / 65536.0 - ((c * light) >> 16) as f32)
+                .sum();
+            lost / (max + 1) as f32
+        };
+        let (l5, l6) = (loss(31), loss(63));
+        // Capped so that full scale darkened plus the add stays in the field: no carries.
+        let add = |k: usize, max: f32, l: f32| {
+            let cap = max as u32 - ((max as u32 * light) >> 16);
+            ((self.color[k] * (1.0 - f) * max + l + 0.5) as u16).min(cap as u16)
+        };
+        let add565 = (add(0, 31.0, l5) << 11) | (add(1, 63.0, l6) << 5) | add(2, 31.0, l5);
+        (light << 16) | u32::from(add565)
+    }
+
+    /// The entry for depth w.
+    pub fn at_w(&self, w: f32) -> u32 {
+        self.table[index(w.max(0.0).to_bits())]
+    }
+
+    /// The entry for a landscape triangle's sort key (`far_first_key` of its nearest corner's w).
+    pub fn at_key(&self, key: u32) -> u32 {
+        self.table[index(!key & 0x7fff_ffff)]
+    }
+
+    /// The fog's colour as RGB565, and the colour of `c` at depth w (for CPU drawing).
+    pub fn color565(&self) -> u16 {
+        let q = |k: usize, max: f32| (self.color[k] * max + 0.5) as u16;
+        (q(0, 31.0) << 11) | (q(1, 63.0) << 5) | q(2, 31.0)
+    }
+}
+
+fn index(w_bits: u32) -> usize {
+    ((w_bits >> 16).saturating_sub(FIRST) as usize).min(ENTRIES - 1)
+}
+
+/// Maggie's light on an RGB565 colour: each channel times light / 65536, rounded down.
+#[inline(always)]
+pub fn mul565(c: u16, light: u16) -> u16 {
+    if light == 0xffff {
+        return c;
+    }
+    let l = u32::from(light);
+    let (r, g, b) = (
+        u32::from(c >> 11),
+        u32::from((c >> 5) & 63),
+        u32::from(c & 31),
+    );
+    (((r * l) >> 16) << 11 | ((g * l) >> 16) << 5 | ((b * l) >> 16)) as u16
+}
+
+/// What the span writers read. Keep the layout: the assembly reads it (`fast.rs`'s
+/// `m2soft_mag_rows` and `m2soft_fog_light`).
+#[repr(C)]
+pub struct FogState {
+    /// 0: non-zero while a frame is drawn with fog.
+    pub on: u32,
+    /// 4: the light and the colour to add of what is being drawn (a table entry's halves).
+    pub light: u16,
+    pub add: u16,
+    /// 8
+    pub table: *const u32,
+    pub unused: [u32; 4],
+    /// 28: the frame's view (a span's x and y from its address) and its row length in pixels.
+    pub base: *const u16,
+    pub width: i32,
+    /// 36: the map (table entries, one a 4x4 pixels), its row length in bytes, `m2soft_mag_rows`'s
+    /// row of it, its rows.
+    pub map: *mut u32,
+    pub map_row: i32,
+    pub cur: *const u32,
+    pub map_rows: i32,
+    pub pad: u32,
+    /// 56: `m2soft_mag_rows`'s pixel row and its step.
+    pub y: i32,
+    pub ystep: i32,
+}
+
+#[cfg(target_arch = "m68k")]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(offset_of!(FogState, light) == 4 && offset_of!(FogState, table) == 8);
+    assert!(offset_of!(FogState, base) == 28 && offset_of!(FogState, map) == 36);
+    assert!(offset_of!(FogState, cur) == 44 && offset_of!(FogState, y) == 56);
+    assert!(size_of::<FogState>() == 64);
+};
+
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".bss",
+    ".balign 4",
+    ".globl m2soft_fog",
+    "m2soft_fog:",
+    "    .space 64",
+    ".text",
+);
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    static mut m2soft_fog: FogState;
+}
+
+#[cfg(not(target_arch = "m68k"))]
+const OFF: FogState = FogState {
+    on: 0,
+    light: 0xffff,
+    add: 0,
+    table: core::ptr::null(),
+    unused: [0; 4],
+    base: core::ptr::null(),
+    width: 0,
+    map: core::ptr::null_mut(),
+    map_row: 0,
+    cur: core::ptr::null(),
+    map_rows: 0,
+    pad: 0,
+    y: 0,
+    ystep: 0,
+};
+
+#[cfg(all(not(target_arch = "m68k"), not(test)))]
+static mut M2SOFT_FOG: FogState = OFF;
+
+// Tests run in threads: each its own fog.
+#[cfg(all(not(target_arch = "m68k"), test))]
+std::thread_local! {
+    static M2SOFT_FOG: core::cell::UnsafeCell<FogState> = const { core::cell::UnsafeCell::new(OFF) };
+}
+
+#[inline(always)]
+pub fn state() -> *mut FogState {
+    #[cfg(target_arch = "m68k")]
+    {
+        &raw mut m2soft_fog
+    }
+    #[cfg(all(not(target_arch = "m68k"), not(test)))]
+    {
+        &raw mut M2SOFT_FOG
+    }
+    #[cfg(all(not(target_arch = "m68k"), test))]
+    {
+        M2SOFT_FOG.with(|f| f.get())
+    }
+}
+
+/// The map: a table entry a 4x4 pixels (66 KB at 640x416, inside the data cache).
+pub struct FogPass {
+    map: Vec<u32>,
+    w4: usize,
+    h4: usize,
+    /// One map row's colours, each four times: a pixel row's to add.
+    row: Vec<u16>,
+}
+
+impl FogPass {
+    pub fn new(width: u32, height: u32) -> Self {
+        let (w4, h4) = ((width as usize).div_ceil(4), (height as usize).div_ceil(4));
+        Self {
+            map: vec![0; w4 * h4],
+            w4,
+            h4,
+            row: vec![0; w4 * 4],
+        }
+    }
+
+    /// Start drawing `frame` with `fog`: the map holds the nearest entry (no fog) until the
+    /// landscape's triangles are rasterised into it ([`raster_tri`]).
+    pub fn begin(&mut self, fog: &Fog, frame: &mut Frame16) {
+        let w4 = (frame.width as usize).div_ceil(4);
+        let h4 = (frame.pixels_mut().len() / frame.width as usize).div_ceil(4);
+        if w4 * h4 > self.map.len() {
+            return;
+        }
+        self.map[..w4 * h4].fill(fog.table[0]);
+        let (s, base) = (state(), frame.pixels_mut().as_ptr());
+        // SAFETY: one thread draws.
+        unsafe {
+            (*s).on = 1;
+            (*s).table = fog.table.as_ptr();
+            (*s).base = base;
+            (*s).width = frame.width as i32;
+            (*s).map = self.map.as_mut_ptr();
+            (*s).map_row = (w4 * 4) as i32;
+            (*s).map_rows = h4 as i32;
+        }
+        self.w4 = w4;
+        self.h4 = h4;
+        clear_entry();
+    }
+
+    /// Once the landscape, the models and the sprites are drawn (and Maggie has finished):
+    /// add each cell's colour to its pixels.
+    pub fn apply(&mut self, frame: &mut Frame16) {
+        if !on() {
+            return;
+        }
+        let w = frame.width as usize;
+        let px = frame.pixels_mut();
+        let rows = px.len() / w;
+        if w.div_ceil(4) != self.w4 || rows.div_ceil(4) > self.h4 {
+            return;
+        }
+        for (y, row) in px.chunks_exact_mut(w).enumerate() {
+            if y & 3 == 0 {
+                expand(&mut self.row, &self.map[(y >> 2) * self.w4..][..self.w4]);
+            }
+            add_row(row, &self.row[..w]);
+        }
+    }
+}
+
+/// Rasterise a landscape triangle (screen corners x, y at depths w, as scalars: an array argument is
+/// a memcpy through the GCC backend) into the map: each cell
+/// whose centre it covers gets the entry of its depth there, the table place interpolated over
+/// the triangle (as a plane on screen: the table is a log scale of w, close to linear in screen
+/// space over a triangle). Farther triangles first, so the nearest one wins a cell; back faces
+/// (hidden by the hill in front of them) are skipped, as the drawer does.
+///
+/// The corners must be in front of the near plane and inside the guard band (none of `OUT_SLOW`):
+/// the casts below rely on it. Float compares cost the 68080 about 15 cycles each, so the set-up
+/// has few of them.
+#[allow(clippy::too_many_arguments)]
+pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32, y2: f32, w2: f32) {
+    let s = state();
+    // SAFETY: one thread draws.
+    let (map, table, map_row, rows) =
+        unsafe { ((*s).map, (*s).table, (*s).map_row, (*s).map_rows) };
+    if map.is_null() || table.is_null() {
+        return;
+    }
+    // Cell units (a cell is 4 pixels).
+    let (x0, y0, x1, y1, x2, y2) = (
+        x0 * 0.25,
+        y0 * 0.25,
+        x1 * 0.25,
+        y1 * 0.25,
+        x2 * 0.25,
+        y2 * 0.25,
+    );
+    let (ax, ay, bx, by) = (x1 - x0, y1 - y0, x2 - x0, y2 - y0);
+    let det = ax * by - bx * ay;
+    // Front faces have a negative area (y down); also drops slivers.
+    if det > -1e-4 {
+        return;
+    }
+    const TOP: i32 = ((ENTRIES - 1) << 8) as i32;
+    // Table places, 24.8 (w > 0 in front of the near plane): from the float bits, as `index`.
+    let pl = |w: f32| (((w.to_bits() as i32) - ((FIRST << 16) as i32)) >> 8).clamp(0, TOP);
+    let (p0, p1, p2) = (pl(w0), pl(w1), pl(w2));
+    let (al, bl) = ((p1 - p0) as f32, (p2 - p0) as f32);
+    let inv = 1.0 / det;
+    // SAFETY (the casts here and below): finite values inside i32, the corners being inside the
+    // guard band and the slopes bounded.
+    let ldx =
+        unsafe { ((al * by - bl * ay) * inv).to_int_unchecked::<i32>() }.clamp(-120 << 8, 120 << 8);
+    let ldy =
+        unsafe { ((bl * ax - al * bx) * inv).to_int_unchecked::<i32>() }.clamp(-120 << 8, 120 << 8);
+    // At cell (0, 0)'s centre.
+    let lc = p0
+        + unsafe { (ldx as f32 * (0.5 - x0) + ldy as f32 * (0.5 - y0)).to_int_unchecked::<i32>() };
+    let fx = |v: f32| unsafe { (v * 65536.0).to_int_unchecked::<i32>() };
+    // Corners sorted by y (scalars: an array swap is a memmove call through the GCC backend).
+    let (mut xa, mut ya, mut ia) = (x0, y0, fx(y0));
+    let (mut xb, mut yb, mut ib) = (x1, y1, fx(y1));
+    let (mut xc, mut yc, mut ic) = (x2, y2, fx(y2));
+    if ib < ia {
+        (xa, ya, ia, xb, yb, ib) = (xb, yb, ib, xa, ya, ia);
+    }
+    if ic < ib {
+        (xb, yb, ib, xc, yc, ic) = (xc, yc, ic, xb, yb, ib);
+    }
+    if ib < ia {
+        (xa, ya, ia, xb, yb, ib) = (xb, yb, ib, xa, ya, ia);
+    }
+    // Rows whose centre (cy + 0.5) is inside [ya, yc).
+    let first = ((ia - 0x8000 + 0xffff) >> 16).max(0);
+    let end = ((ic - 0x8000 + 0xffff) >> 16).min(rows);
+    if first >= end {
+        return;
+    }
+    // Slopes (x per row), 16.16; an edge less than 1/256 row tall crosses no row centre that
+    // matters.
+    let slope = |dx: f32, dy: f32, idy: i32| if idy < 256 { 0 } else { fx(dx / dy) };
+    let k_ac = slope(xc - xa, yc - ya, ic - ia);
+    let k_ab = slope(xb - xa, yb - ya, ib - ia);
+    let k_bc = slope(xc - xb, yc - yb, ic - ib);
+    // x at row cy's centre along the edge from (x, y), 16.16.
+    let at = |x: f32, y: f32, k: i32, cy: i32| {
+        fx(x + (cy as f32 + 0.5 - y) * (k as f32 * (1.0 / 65536.0)))
+    };
+    let mut long = at(xa, ya, k_ac, first);
+    let mut upper = (first << 16) + 0x8000 < ib;
+    let mut short = if upper {
+        at(xa, ya, k_ab, first)
+    } else {
+        at(xb, yb, k_bc, first)
+    };
+    let cols = map_row >> 2;
+    // SAFETY: first < rows.
+    let mut line = unsafe { map.byte_add((first * map_row) as usize) };
+    let mut lrow = lc + ldy * first;
+    for cy in first..end {
+        if upper && (cy << 16) + 0x8000 >= ib {
+            // The short edge turns the corner at b.
+            upper = false;
+            short = at(xb, yb, k_bc, cy);
+        }
+        let (l, r) = if long < short {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        let c0 = ((l - 0x8000 + 0xffff) >> 16).max(0);
+        let c1 = ((r - 0x8000 + 0xffff) >> 16).min(cols);
+        if c0 < c1 {
+            let mut lv = lrow + ldx * c0;
+            let last = lv + ldx * (c1 - c0 - 1);
+            // SAFETY: c0 .. c1 inside the row; the indices below ENTRIES.
+            unsafe {
+                let mut cell = line.add(c0 as usize);
+                let stop = line.add(c1 as usize);
+                if (0..=TOP).contains(&lv) && (0..=TOP).contains(&last) {
+                    // The plane is linear along the row: both ends inside, all inside.
+                    while cell != stop {
+                        *cell = *table.add((lv >> 8) as usize);
+                        cell = cell.add(1);
+                        lv += ldx;
+                    }
+                } else {
+                    while cell != stop {
+                        *cell = *table.add((lv.clamp(0, TOP) >> 8) as usize);
+                        cell = cell.add(1);
+                        lv += ldx;
+                    }
+                }
+            }
+        }
+        long += k_ac;
+        short += if upper { k_ab } else { k_bc };
+        // SAFETY: the next row is inside the map while cy + 1 < end <= rows.
+        line = unsafe { line.byte_add(map_row as usize) };
+        lrow += ldy;
+    }
+}
+
+/// Draw without fog from now on.
+pub fn end() {
+    let s = state();
+    // SAFETY: one thread draws.
+    unsafe {
+        (*s).on = 0;
+        (*s).table = core::ptr::null();
+        (*s).map = core::ptr::null_mut();
+    }
+    clear_entry();
+}
+
+/// Use entry `e` (light and colour to add) for what is drawn next, and set Maggie's light.
+#[inline(always)]
+pub fn set(e: u32) {
+    let s = state();
+    // SAFETY: one thread draws.
+    unsafe {
+        (*s).light = (e >> 16) as u16;
+        (*s).add = e as u16;
+    }
+    #[cfg(target_arch = "m68k")]
+    crate::maggie::regs::w16(crate::maggie::regs::LIGHT, (e >> 16) as u16);
+}
+
+/// Use the entry for depth w, if fog is on (sprites and models: one depth each).
+#[inline(always)]
+pub fn set_w(w: f32) {
+    // SAFETY: one thread draws; the table, when set, is the frame's fog's.
+    let table = unsafe { (*state()).table };
+    if !table.is_null() {
+        // SAFETY: index() is below ENTRIES, the table's length.
+        set(unsafe { *table.add(index(w.max(0.0).to_bits())) });
+    }
+}
+
+/// Back to no fog for what is drawn next (light full, nothing added).
+#[inline(always)]
+pub fn clear_entry() {
+    set(0xffff_0000);
+}
+
+/// Whether fog is on for the frame being drawn.
+#[inline(always)]
+pub fn on() -> bool {
+    // SAFETY: one thread draws.
+    unsafe { (*state()).on != 0 }
+}
+
+/// The light of what is being drawn (for the PC's stand-in for Maggie and the CPU's drawing).
+#[inline(always)]
+pub fn light() -> u16 {
+    let s = state();
+    // SAFETY: one thread draws. Before any fog the state is all zeros: full light then.
+    unsafe { if (*s).on == 0 { 0xffff } else { (*s).light } }
+}
+
+/// Before a landscape span of `len` pixels at `dest` (in the frame) is drawn: its light from the
+/// map at its middle (and Maggie's).
+///
+/// # Safety
+/// `dest .. dest + len` must be inside the frame the fog was started for.
+#[inline(always)]
+pub unsafe fn before(dest: *mut u16, len: usize) {
+    let s = state();
+    // SAFETY: the caller's contract; one thread draws.
+    unsafe {
+        if (*s).on == 0 || (*s).map.is_null() {
+            return;
+        }
+        let at = dest.offset_from((*s).base) as i32;
+        let (y, x) = (at / (*s).width, at % (*s).width);
+        let cx = (x + (len >> 1) as i32) >> 2;
+        let e = *(*s)
+            .map
+            .byte_add(((y >> 2) * (*s).map_row) as usize)
+            .add(cx as usize);
+        (*s).light = (e >> 16) as u16;
+        (*s).add = e as u16;
+        #[cfg(target_arch = "m68k")]
+        crate::maggie::regs::w16(crate::maggie::regs::LIGHT, (e >> 16) as u16);
+    }
+}
+
+/// After the CPU drew `len` landscape pixels at `dest` itself: darken them as Maggie's light
+/// would.
+///
+/// # Safety
+/// As [`before`].
+pub unsafe fn cpu_span(dest: *mut u16, len: usize) {
+    // SAFETY: as in `before`.
+    unsafe {
+        if !on() {
+            return;
+        }
+        before(dest, len);
+        let light = light();
+        for p in core::slice::from_raw_parts_mut(dest, len) {
+            *p = mul565(*p, light);
+        }
+    }
+}
+
+/// Each cell's colour (an entry's low half) four times into `row`.
+#[cfg(not(target_arch = "m68k"))]
+fn expand(row: &mut [u16], cells: &[u32]) {
+    for (r4, &e) in row.as_chunks_mut::<4>().0.iter_mut().zip(cells) {
+        r4.fill(e as u16);
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+fn expand(row: &mut [u16], cells: &[u32]) {
+    let n = cells.len().min(row.len() / 4);
+    if n > 0 {
+        // SAFETY: n cells, 4n pixels.
+        unsafe { m2soft_fog_expand(row.as_mut_ptr(), cells.as_ptr(), n as u32) };
+    }
+}
+
+/// `row += adds`, pixel by pixel.
+#[cfg(not(target_arch = "m68k"))]
+fn add_row(row: &mut [u16], adds: &[u16]) {
+    for (p, &a) in row.iter_mut().zip(adds) {
+        *p = p.wrapping_add(a);
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+fn add_row(row: &mut [u16], adds: &[u16]) {
+    let n = row.len().min(adds.len());
+    let turns = n / 16;
+    if turns > 0 {
+        // SAFETY: turns of 16 pixels, inside both.
+        unsafe { m2soft_fog_add(row.as_mut_ptr(), adds.as_ptr(), turns as u32) };
+    }
+    for (p, &a) in row[turns * 16..n].iter_mut().zip(&adds[turns * 16..n]) {
+        *p = p.wrapping_add(a);
+    }
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_fog_add(px: *mut u16, adds: *const u16, turns: u32);
+    fn m2soft_fog_expand(row: *mut u16, cells: *const u32, n: u32);
+}
+
+// AMMX by hand (the assembler has no 68080 opcodes); encodings from the PRM:
+//   load (a0)+,dN                     $FE18 $0N01       (vea (a0)+; d N; op $01)
+//   paddw (a2)+,dN,dN                 $FE1A $NN11       (vea (a2)+; b N, d N)
+//   store dN,(a1)+                    $FE19 $N004
+// A turn: 16 pixels, the four loads first so that no instruction waits for the one before.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2soft_fog_add",
+    "m2soft_fog_add:",
+    "    movem.l %d3-%d6/%a2,-(%sp)",
+    "    move.l 24(%sp),%a0",
+    "    move.l 28(%sp),%a2",
+    "    move.l 32(%sp),%d0",
+    "    move.l %a0,%a1",
+    "1:",
+    "    .short 0xfe18,0x0301",
+    "    .short 0xfe18,0x0401",
+    "    .short 0xfe18,0x0501",
+    "    .short 0xfe18,0x0601",
+    "    .short 0xfe1a,0x3311",
+    "    .short 0xfe1a,0x4411",
+    "    .short 0xfe1a,0x5511",
+    "    .short 0xfe1a,0x6611",
+    "    .short 0xfe19,0x3004",
+    "    .short 0xfe19,0x4004",
+    "    .short 0xfe19,0x5004",
+    "    .short 0xfe19,0x6004",
+    "    subq.l #1,%d0",
+    "    bne.s 1b",
+    "    movem.l (%sp)+,%d3-%d6/%a2",
+    "    rts",
+    // Each entry's low word four times: two long writes of add | add.
+    ".globl m2soft_fog_expand",
+    "m2soft_fog_expand:",
+    "    move.l %d2,-(%sp)",
+    "    move.l 8(%sp),%a1",
+    "    move.l 12(%sp),%a0",
+    "    move.l 16(%sp),%d0",
+    "1:  move.l (%a0)+,%d1",
+    "    move.w %d1,%d2",
+    "    swap %d2",
+    "    move.w %d1,%d2",
+    "    move.l %d2,(%a1)+",
+    "    move.l %d2,(%a1)+",
+    "    subq.l #1,%d0",
+    "    bne.s 1b",
+    "    move.l (%sp)+,%d2",
+    "    rts",
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_factor_is_the_clients() {
+        let fog = Fog::new([52428; 3], 0.00003).unwrap();
+        // The client: exp(-d * 512 * clip z), clip z = 360 / 359.5 * (w - 0.5).
+        let w = 20.0f32;
+        let z = 360.0 / 359.5 * (w - 0.5);
+        assert!((fog.factor(w) - (-0.00003f32 * 512.0 * z).exp()).abs() < 1e-6);
+        assert_eq!(fog.factor(0.1), 1.0);
+    }
+
+    #[test]
+    fn darkened_plus_added_is_the_mix_on_average() {
+        // Over every 5-bit red: Maggie's floor(c * light) plus the add (saturating) is within
+        // half a step of the exact mix c f + F (1 - f) on average (the add is whole steps).
+        for color in [[0u16; 3], [65535; 3], [52428, 30000, 65535]] {
+            let fog = Fog::new(color, 0.0002).unwrap();
+            let fr = f32::from(color[0]) / 65535.0 * 31.0;
+            for w in [1.0f32, 5.0, 20.0, 60.0, 200.0] {
+                let f = fog.factor(w);
+                let e = fog.at_w(w);
+                let (light, add) = ((e >> 16) as u16, e as u16);
+                let (mut got, mut want) = (0.0f32, 0.0f32);
+                for c in 0..32u16 {
+                    let d = mul565(c << 11, light) >> 11;
+                    got += f32::from((d + (add >> 11)).min(31));
+                    want += (f32::from(c) * f + fr * (1.0 - f)).min(31.0);
+                }
+                let err = (got - want) / 32.0;
+                assert!(err.abs() <= 0.5, "{color:?} w {w}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_and_depths_find_the_same_entry() {
+        let fog = Fog::new([40000; 3], 0.00005).unwrap();
+        for w in [0.2f32, 0.5, 3.0, 17.25, 40.0, 300.0] {
+            let b = w.to_bits();
+            // far_first_key for a positive w.
+            let key = !(b | 0x8000_0000);
+            assert_eq!(fog.at_key(key), fog.at_w(w), "{w}");
+        }
+        // Nearer: less fog (more light, less added).
+        assert!(fog.at_w(5.0) >> 16 > fog.at_w(30.0) >> 16);
+    }
+
+    #[test]
+    fn darkened_plus_added_never_carries() {
+        // Any texel, any depth, any fog colour: floor(c * light) plus the entry's add stays
+        // inside each field, so adding two pixels at a time in one 32-bit add is exact.
+        for color in [
+            [0u16; 3],
+            [65535; 3],
+            [52428, 30000, 65535],
+            [65535, 0, 12000],
+        ] {
+            let fog = Fog::new(color, 0.0002).unwrap();
+            for e in fog.table.iter().copied() {
+                let (light, add) = ((e >> 16) as u16, e as u16);
+                for c in [0xffffu16, 0xf800, 0x07e0, 0x001f, 0x7bef, 0] {
+                    let d = mul565(c, light);
+                    let (r, g, b) = (
+                        u32::from(d >> 11) + u32::from(add >> 11),
+                        u32::from((d >> 5) & 63) + u32::from((add >> 5) & 63),
+                        u32::from(d & 31) + u32::from(add & 31),
+                    );
+                    assert!(r <= 31 && g <= 63 && b <= 31, "{color:?} {e:08x} {c:04x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_map_gives_spans_their_light_and_the_pass_their_colour() {
+        let fog = Fog::new([65535; 3], 0.0001).unwrap();
+        let mut frame = Frame16::new(16, 8);
+        let mut pass = FogPass::new(16, 8);
+        pass.begin(&fog, &mut frame);
+        // One flat triangle over the whole frame at depth 20, and one beyond it at 40 drawn
+        // first: the nearer one wins.
+        raster_tri(-50.0, -50.0, 40.0, -50.0, 100.0, 40.0, 100.0, -50.0, 40.0);
+        raster_tri(-50.0, -50.0, 20.0, -50.0, 100.0, 20.0, 100.0, -50.0, 20.0);
+        // A back face (the other winding) is skipped.
+        raster_tri(-50.0, -50.0, 5.0, 100.0, -50.0, 5.0, -50.0, 100.0, 5.0);
+        let e = fog.at_w(20.0);
+        let (light, add) = ((e >> 16) as u16, e as u16);
+        let p = frame.pixels_mut().as_mut_ptr();
+        // A span drawn by the CPU over pixels 17..21 (row 1).
+        for k in 17..21 {
+            frame.pixels_mut()[k] = 0x1234;
+        }
+        // SAFETY: inside the frame.
+        unsafe { cpu_span(p.add(17), 4) };
+        assert_eq!(super::light(), light);
+        pass.apply(&mut frame);
+        end();
+        let px = frame.pixels();
+        assert_eq!(px[17], mul565(0x1234, light) + add);
+        assert_eq!(px[0], add);
+        assert_eq!(px[127], add);
+        assert!(!on());
+        assert_eq!(super::light(), 0xffff);
+    }
+}

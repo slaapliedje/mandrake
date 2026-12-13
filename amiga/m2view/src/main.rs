@@ -49,6 +49,9 @@
 //!   --rain-draw  how the drops are drawn: `cpu` (default), short blended lines straight into the
 //!              frame, found without the client's view region; `maggie`, the client's sprite
 //!              quads through Maggie, as before
+//!   --fog      the map's fog: `engine` (default), the original's depth fog (the client's
+//!              `--fog engine`): a 4x4-pixel map of depths gives Maggie's light per span, then
+//!              one pass adds each cell's fog colour (`m2soft::fog`); `off`, none
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod arne;
@@ -165,6 +168,8 @@ struct Opts {
     weather: bool,
     /// `--rain-draw maggie`: the drops as the client's quads, through Maggie (default: CPU lines).
     rain_maggie: bool,
+    /// `--fog off`: no fog even where the map has some.
+    fog_off: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -205,6 +210,7 @@ fn parse_args() -> Result<Opts, String> {
         scenery: true,
         weather: true,
         rain_maggie: false,
+        fog_off: false,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -265,6 +271,13 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--scenery on|off".into()),
+                }
+            }
+            "--fog" => {
+                o.fog_off = match val("--fog")?.as_str() {
+                    "engine" => false,
+                    "off" => true,
+                    _ => return Err("--fog engine|off".into()),
                 }
             }
             "--rain-draw" => {
@@ -979,6 +992,19 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         ));
         println!("map media {} ms", t.elapsed().as_millis());
     }
+    let fog = {
+        let f = game.mesh.landscape_shading.fog;
+        let fog = (!o.fog_off)
+            .then(|| m2soft::fog::Fog::new(f.color, f.density()))
+            .flatten();
+        println!(
+            "map fog: colour {:?}, density {}{}",
+            f.color,
+            f.density(),
+            if fog.is_some() { "" } else { " (not drawn)" }
+        );
+        fog
+    };
     if live {
         // The selection frames' and bars' colours (the client's interface_setup.rs).
         sprites.set.interface_colors = interface
@@ -1139,6 +1165,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let (mut land_pixels, mut land_tris) = (0u64, 0u64);
     // CPU cycles (68k only): tiles, sort, triangles, and the frame clear.
     let mut land_cycles = [0u64; 4];
+    let mut fog_cycles = 0u64;
+    let mut fog_pass = fog.as_ref().map(|_| m2soft::fog::FogPass::new(w, h));
     // --cover-check: frames with undrawn pixels, their total and the most in one frame.
     let mut uncovered = (0u32, 0u64, 0usize);
     // Frames whose clear was skipped (`covers_view`), and of those (--cover-check) how many had
@@ -1615,6 +1643,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         }
         land_cycles[3] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
         covered_frames += u32::from(covered);
+        if let (Some(f), Some(p)) = (&fog, &mut fog_pass) {
+            p.begin(f, frame);
+        }
         let ls = draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
         if o.cover_check {
             // Maggie's last span tail first, or its last pixels read as undrawn.
@@ -1846,6 +1877,14 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             team_store.as_ref().map(|t| t.sprites()),
             model_scene.as_mut().and_then(|m| m.depth_band()),
         );
+        if let Some(p) = &mut fog_pass {
+            // The landscape's, the models' and the sprites' last spans land first.
+            mag.finish();
+            let cc = m2soft::cycle_count();
+            p.apply(frame);
+            fog_cycles += u64::from(m2soft::cycle_count().wrapping_sub(cc));
+            m2soft::fog::end();
+        }
         if let Some(p) = &play
             && let Some(colors) = &sprites.set.interface_colors
             && let Some(band) = p.band()
@@ -2049,6 +2088,12 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         println!(
             "cover check: {} frames with undrawn pixels, {} in all, at most {} in one",
             uncovered.0, uncovered.1, uncovered.2
+        );
+    }
+    if fog_cycles > 0 {
+        println!(
+            "fog pass per frame: {:.2} ms",
+            fog_cycles as f64 / 99_200.0 / f64::from(frames.max(1))
         );
     }
     if land_cycles[0] > 0 {

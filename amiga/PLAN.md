@@ -1055,8 +1055,7 @@ animated model markers on most maps (1-4 each: windmills, gates, the sim's movin
   in `world_quad` and `affine_triangle`; rows average 2 pixels). The particle field's update adds
   about 3.5 ms a tick. All for the profiling pass. A cheaper cell box around the view was tried:
   the engine's region is a trapezoid of ~865 cells and the box was 2-3 times that and missed a few.
-- **Fog** (cr01 only in the campaign, density from `landscape_shading.fog`): not done. Idea: a
-  per-row fog factor as Maggie's light, then a CPU pass adding the row's fog colour.
+- **Fog** (cr01 only in the campaign, density from `landscape_shading.fog`): done, see "Fog".
 
 ## The fade at a mission's end (2026-12-10)
 
@@ -1306,3 +1305,35 @@ wide, so Maggie spent its time on one-pixel spans and the CPU on the region and 
   against 84 on the PC (same film, same 30 s); the integer one gives 82 and 84.
 - Drops are not hidden behind hills (there is no landscape depth buffer). Left: the search
   (~3.7 ms a frame more than dry, including the projections) and each streak's set-up (~1.8 ms).
+
+## Fog (2026-12-13)
+
+`m2soft::fog`, `--fog engine` (the default; `off` keeps the old picture). The original mixes each
+pixel toward the fog colour F by depth: `c·f + F·(1 − f)`. Maggie can only darken, so:
+
+- **A map of depths**, one entry a 4x4 pixels (160x104 at 640x416): after the landscape's
+  triangles are sorted, the CPU rasterises their depth (the table place, a log scale of w, as a
+  plane on screen) into it, farthest first, back faces skipped. Each cell holds a table entry:
+  the light `f` (high half) and the colour to add `F(1 − f)` (low half, capped by the light so the
+  two never carry into the next colour field).
+- **Light**: each landscape span takes Maggie's light from the map at its middle
+  (`m2soft_mag_rows`, and `m2soft_fog_light` for the pending rows); sprites and models from their
+  own depth (one value each).
+- **Colour**: after the landscape, models and sprites, one pass adds each cell's colour to its
+  pixels (`m2soft_fog_add`: AMMX `load`/`paddw (a2)+`/`store`, 16 pixels a turn, from one map row
+  expanded once per 4 pixel rows). Objects get the colour of the ground behind them, close for
+  things standing on it. At a hill's edge up to 3 pixels take the other side's fog.
+- **Measured on the V4** (cr01, 30 s, `--weather off`): 20.7 fps with fog against 32.0 without.
+  The fog costs the pass's 3.4 ms, the map's 6.8 ms (346 front triangles, 3,861 rows, 17,200
+  cells a frame) and +2.2 ms in the landscape's spans.
+- **Tried and dropped**: per-span work. A plane per triangle plus marking a quarter-resolution
+  buffer of colours per span cost +10 ms in the landscape; adding the colour in place after each
+  span about +20 ms (its pixels came from memory again); a full-size buffer of colours to add made
+  the pass 8.6 ms; compositing each sprite row through a scratch row +10 ms. VPERM to repeat the
+  cells' colours made the pass ~6.5 ms; the expanded row with `paddw (a2)+` 3.4 ms.
+- **Left**: the rasteriser's 6.8 ms is its per-triangle set-up (GCC's float code waits on each
+  result, ~1,300 cycles a triangle; the cell loop is ~9 cycles a cell and its writes are not the
+  cost: writing to a small cached buffer instead took as long). Most of cr01's triangles are
+  large (261 of 346 span 15 cells or more). Next: the set-up by hand in assembly (the model
+  drawer's equivalent went from 7.4 to 2.4 ms). The rain drops are not fogged.
+- Found on the way: the hub power cycle (`uhubctl`) does not reset a hung V4.

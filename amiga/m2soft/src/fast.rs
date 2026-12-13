@@ -1287,6 +1287,29 @@ pub fn draw_landscape_fast(
     );
 
     stats.triangles_sorted = scratch.todo_tri.len() as u32;
+    // Fog: the triangles' depths into the map, farthest first (the spans' light comes from it).
+    // Those needing clipping are near and left without fog.
+    if crate::fog::on() {
+        let vtx = &scratch.vtx;
+        for &ti in &scratch.todo_tri {
+            let t = fast.tris[ti as usize];
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            let (va, vb, vc) = (&vtx[a], &vtx[b], &vtx[c]);
+            if (va.code | vb.code | vc.code) & OUT_SLOW == 0 {
+                crate::fog::raster_tri(
+                    va.screen[0],
+                    va.screen[1],
+                    va.clip[3],
+                    vb.screen[0],
+                    vb.screen[1],
+                    vb.clip[3],
+                    vc.screen[0],
+                    vc.screen[1],
+                    vc.clip[3],
+                );
+            }
+        }
+    }
     let c2 = crate::cycle_count();
     let skip = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed);
     let todo = core::mem::take(&mut scratch.todo_tri);
@@ -1566,6 +1589,13 @@ fn fill(f: &FastLandscape, frame: &mut Frame16, uv: &UvGrad, t: &[[f32; 5]; 3]) 
             u = u.wrapping_add(du);
             v = v.wrapping_add(dv);
         }
+        // SAFETY: xs..xe of row py is inside the frame.
+        unsafe {
+            crate::fog::cpu_span(
+                frame.pixels_mut()[row + xs as usize..].as_mut_ptr(),
+                (xe - xs) as usize,
+            )
+        };
     }
     n
 }
@@ -1775,6 +1805,11 @@ fn fill_fixed(
                         };
                     } else {
                         span_clamped(f, out, sx < xs, u, v, du, dv);
+                    }
+                    if !skip_pixels {
+                        let d = frame.pixels_mut()[r + xs as usize..].as_mut_ptr();
+                        // SAFETY: xs..xe of row py is inside the frame.
+                        unsafe { crate::fog::cpu_span(d, (xe - xs) as usize) };
                     }
                 }
             }
@@ -2769,10 +2804,14 @@ unsafe fn mag_rows(
 
 // The loop of `mag_rows` for the 68080, with Maggie's registers ($DFF250 + offset) written
 // directly: pixDest (4), uCoord (32), vCoord (36), then startLength (14), which starts the span.
-// a0 = state, a1 = row, a2 = Maggie, a4 = pixel count, a6 = the frame's width; d0 xl, d1 xr
+// a0 = state, a1 = row, a2 = Maggie, a4 = pixel count; the frame's width at 24(a0); d0 xl, d1 xr
 // (both plus 0x7fff while looping, so rounding is swap, ext.l; ext sets N for the clamp at 0),
-// d2 ur, d3 vr, d4 dudx, d5 dvdx; d6, d7, a3, a5 scratch. The left and right edges are worked
+// d2 ur, d3 vr, d4 dudx, d5 dvdx; d6, d7, a3, a5, a6 scratch. The left and right edges are worked
 // side by side for the 68080's two pipes.
+//
+// With fog (`m2soft_fog`, see fog.rs for its fields): before each span, Maggie's light (LIGHT, 48)
+// from the fog map's entry at the span's middle (the map row at 44, kept with the pixel row y at
+// 56 and its step at 60).
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
@@ -2782,9 +2821,25 @@ core::arch::global_asm!(
     "    move.l 48(%sp),%a0",
     "    movem.l 28(%a0),%d0-%d5",
     "    move.l 52(%a0),%a1",
-    "    move.l 24(%a0),%a6",
     "    lea 0xdff250,%a2",
     "    sub.l %a4,%a4",
+    // Fog: the first row's y (from its place in the view), rows a step, its map row.
+    "    tst.l m2soft_fog+36",
+    "    beq.w 20f",
+    "    move.l %a1,%d7",
+    "    sub.l m2soft_fog+28,%d7",
+    "    move.l m2soft_fog+32,%d6",
+    "    add.l %d6,%d6",
+    "    divs.l %d6,%d7",
+    "    move.l %d7,m2soft_fog+56",
+    "    asr.l #2,%d7",
+    "    muls.l m2soft_fog+40,%d7",
+    "    add.l m2soft_fog+36,%d7",
+    "    move.l %d7,m2soft_fog+44",
+    "    move.l 16(%a0),%d7",
+    "    divs.l %d6,%d7",
+    "    move.l %d7,m2soft_fog+60",
+    "20:",
     // Both edges kept biased by 0x7fff while looping: (x + 0x7fff) >> 16 is then swap, ext.l.
     "    add.l #0x7fff,%d0",
     "    add.l #0x7fff,%d1",
@@ -2798,14 +2853,25 @@ core::arch::global_asm!(
     "    bpl.s 2f",
     "    moveq #0,%d6",
     "2:",
-    "    cmp.l %a6,%d7",
+    "    cmp.l 24(%a0),%d7",
     "    ble.s 3f",
-    "    move.l %a6,%d7",
+    "    move.l 24(%a0),%d7",
     "3:",
     "    sub.l %d6,%d7",
-    "    ble.s 4f",
+    "    ble.w 4f",
     "    lea (%a1,%d6.l*2),%a3",
     "    move.l %d7,%a5",
+    // Fog, before the span: the map's entry at its middle cell gives the light.
+    "    tst.l m2soft_fog+36",
+    "    beq.s 10f",
+    "    lsr.l #1,%d7",
+    "    add.l %d6,%d7",
+    "    asr.l #2,%d7",
+    "    move.l m2soft_fog+44,%a6",
+    "    move.l (%a6,%d7.l*4),%d7",
+    "    swap %d7",
+    "    move.w %d7,48(%a2)",
+    "10:",
     "    move.l %d4,%d7",
     "    muls.l %d6,%d7",
     "    muls.l %d5,%d6",
@@ -2817,6 +2883,17 @@ core::arch::global_asm!(
     "    move.l %d6,36(%a2)",
     "    move.w %a5,14(%a2)",
     "4:",
+    // Fog: the next row's y and map row.
+    "    tst.l m2soft_fog+36",
+    "    beq.s 21f",
+    "    move.l m2soft_fog+56,%d7",
+    "    add.l m2soft_fog+60,%d7",
+    "    move.l %d7,m2soft_fog+56",
+    "    asr.l #2,%d7",
+    "    muls.l m2soft_fog+40,%d7",
+    "    add.l m2soft_fog+36,%d7",
+    "    move.l %d7,m2soft_fog+44",
+    "21:",
     "    add.l (%a0),%d0",
     "    add.l 4(%a0),%d1",
     "    add.l 8(%a0),%d2",
@@ -2831,6 +2908,35 @@ core::arch::global_asm!(
     "    move.l %a4,%d0",
     "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
     "    rts",
+);
+
+// Maggie's light for the span of d1 pixels at a1, from the fog map's entry at its middle, if
+// fog is on. Keeps every register (not the flags).
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_fog_light",
+    "m2soft_fog_light:",
+    "    tst.l m2soft_fog+36",
+    "    beq.s 9f",
+    "    movem.l %d0-%d2/%a0,-(%sp)",
+    "    move.l %d1,%d2",
+    "    move.l %a1,%d0",
+    "    sub.l m2soft_fog+28,%d0",
+    "    asr.l #1,%d0",
+    "    divsl.l m2soft_fog+32,%d1:%d0",
+    "    lsr.l #1,%d2",
+    "    add.l %d2,%d1",
+    "    asr.l #2,%d1",
+    "    asr.l #2,%d0",
+    "    muls.l m2soft_fog+40,%d0",
+    "    add.l m2soft_fog+36,%d0",
+    "    move.l %d0,%a0",
+    "    move.l (%a0,%d1.l*4),%d0",
+    "    swap %d0",
+    "    move.w %d0,0xdff280",
+    "    movem.l (%sp)+,%d0-%d2/%a0",
+    "9:  rts",
 );
 
 // Overlap of the CPU and Maggie, which holds one span: `m2soft_draw_run` leaves each triangle's
@@ -2868,7 +2974,7 @@ core::arch::global_asm!(
     "    ble.s 2f",
     "    move.l 24(%a0),%d1",
     "2:  sub.l %d0,%d1",
-    "    ble.s 3f",
+    "    ble.w 3f",
     "    add.l %d1,-4(%a0)",
     "    move.l 52(%a0),%a1",
     "    lea (%a1,%d0.l*2),%a1",
@@ -2880,6 +2986,7 @@ core::arch::global_asm!(
     "    muls.l 48(%a0),%d0",
     "    add.l 40(%a0),%d0",
     "    move.l %d0,0xdff274",
+    "    bsr.w m2soft_fog_light",
     "    move.w %d1,0xdff25e",
     "3:  move.l (%a0),%d0",
     "    add.l %d0,28(%a0)",

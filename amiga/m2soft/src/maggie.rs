@@ -417,6 +417,8 @@ impl MaggieSpans<'_> {
         _dudx: i32,
         _dvdx: i32,
     ) {
+        // SAFETY: the caller's contract (the span is inside the frame).
+        unsafe { crate::fog::before(dest, len as usize) };
         #[cfg(target_arch = "m68k")]
         {
             use regs::*;
@@ -427,6 +429,7 @@ impl MaggieSpans<'_> {
         }
         #[cfg(not(target_arch = "m68k"))]
         {
+            let light = crate::fog::light();
             // Maggie picks the level from the larger texture step along the span.
             let step = _dudx.unsigned_abs().max(_dvdx.unsigned_abs()) >> 16;
             let level = if self.land.mip {
@@ -440,7 +443,12 @@ impl MaggieSpans<'_> {
             let (mut u, mut v) = (u, v);
             for i in 0..len as usize {
                 // SAFETY: the caller's contract.
-                unsafe { *dest.add(i) = bilinear(tex, TILE >> level, u >> level, v >> level) };
+                unsafe {
+                    *dest.add(i) = crate::fog::mul565(
+                        bilinear(tex, TILE >> level, u >> level, v >> level),
+                        light,
+                    )
+                };
                 u = u.wrapping_add(_dudx);
                 v = v.wrapping_add(_dvdx);
             }

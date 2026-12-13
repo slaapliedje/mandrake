@@ -609,6 +609,9 @@ pub fn draw_sprites(
             stats.skipped += 1;
             continue;
         }
+        // The fog at the sprite's place (its depth: clip w).
+        let p = b.position;
+        crate::fog::set_w(c[0][3] * p[0] + c[1][3] * p[1] + c[2][3] * p[2] + c[3][3]);
         let src = if b.flags & TEAM_CACHE_FLAG != 0 {
             match team {
                 Some(t) => t,
@@ -993,7 +996,7 @@ fn affine_quad_maggie(
     w16(TEX_SIZE, PAGE_LOG2);
     w32(U_DELTA, (du >> 2) as u32);
     w32(V_DELTA, (dv >> 2) as u32);
-    w16(LIGHT, 0xffff);
+    w16(LIGHT, crate::fog::light());
     w32(LIGHT_RGBA, 0x00ff_ffff);
     match fast_band {
         Some(_) => {
@@ -1122,7 +1125,7 @@ fn affine_triangle(
         w16(TEX_SIZE, PAGE_LOG2);
         w32(U_DELTA, (du >> 2) as u32);
         w32(V_DELTA, (dv >> 2) as u32);
-        w16(LIGHT, 0xffff);
+        w16(LIGHT, crate::fog::light());
         w32(LIGHT_RGBA, 0x00ff_ffff);
     }
     let fwu = fw as usize;
@@ -1237,6 +1240,7 @@ fn strip_span(
     layer: u32,
     place: Option<Place>,
 ) {
+    let light = crate::fog::light();
     let zd = (z >> 16) as u16;
     match src {
         Sprites::Cpu(s) => {
@@ -1247,7 +1251,7 @@ fn strip_span(
                 let t =
                     img.px[((v >> 16).clamp(0, ih - 1) * iw + (u >> 16).clamp(0, iw - 1)) as usize];
                 if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
-                    *d = t;
+                    *d = crate::fog::mul565(t, light);
                 }
                 u = u.wrapping_add(du);
                 v = v.wrapping_add(dv);
@@ -1283,7 +1287,7 @@ fn strip_span(
                     let t = page[((v >> 16) as u32 & (PAGE - 1)) as usize * PAGE as usize
                         + ((u >> 16) as u32 & (PAGE - 1)) as usize];
                     if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
-                        *d = t;
+                        *d = crate::fog::mul565(t, light);
                     }
                     u = u.wrapping_add(du);
                     v = v.wrapping_add(dv);
@@ -1294,6 +1298,7 @@ fn strip_span(
 }
 
 fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image, mut depth: Option<&mut DepthBand<'_>>) {
+    let light = crate::fog::light();
     let z = depth.as_ref().map_or(0, |d| (d.depth_of(r.w) >> 16) as u16);
     let (iw, ih) = (img.w as i32, img.h as i32);
     let fw = frame.width as usize;
@@ -1315,7 +1320,7 @@ fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image, mut depth: Option<&mut D
             let col = if r.flip { iw - 1 - col } else { col } as usize;
             let t = src[col];
             if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| z <= zr[x]) {
-                *d = t;
+                *d = crate::fog::mul565(t, light);
             }
             u = u.wrapping_add(r.du);
         }
@@ -1333,6 +1338,8 @@ fn maggie_rect(
     mut depth: Option<&mut DepthBand<'_>>,
 ) {
     let z = depth.as_ref().map_or(0, |d| d.depth_of(r.w));
+    #[cfg(not(target_arch = "m68k"))]
+    let light = crate::fog::light();
     let (iw, ih) = (i32::from(pl.w), i32::from(pl.h));
     let ox = i32::from(pl.x) << 16;
     let (u_start, du) = if r.flip {
@@ -1349,7 +1356,7 @@ fn maggie_rect(
         w16(MODE, 0x0004);
         w32(U_DELTA, (du >> 2) as u32);
         w32(V_DELTA, 0);
-        w16(LIGHT, 0xffff);
+        w16(LIGHT, crate::fog::light());
         w32(LIGHT_RGBA, 0x00ff_ffff);
     }
     let fw = frame.width as usize;
@@ -1392,7 +1399,7 @@ fn maggie_rect(
             for (k, d) in dest.iter_mut().enumerate() {
                 let t = page[ty * PAGE as usize + ((u >> 16) as u32 & (PAGE - 1)) as usize];
                 if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
-                    *d = t;
+                    *d = crate::fog::mul565(t, light);
                 }
                 u = u.wrapping_add(du);
             }
