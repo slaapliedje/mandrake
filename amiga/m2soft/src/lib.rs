@@ -17,6 +17,7 @@ pub mod fog;
 pub mod maggie;
 pub mod models;
 pub mod rain;
+pub mod shade;
 pub mod sprites;
 
 use mandrake_tag::MeshTag;

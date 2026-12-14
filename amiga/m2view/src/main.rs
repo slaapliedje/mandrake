@@ -979,9 +979,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     };
     sprites.set.scenery_objects = std::mem::take(&mut game.scenery);
     let weather = o.weather && game.sim.engine.particles.is_some();
-    if live || weather {
-        // Picking the ground and the weather's view region need the map's media, as the client
-        // loads it (startup.rs).
+    {
+        // Picking the ground, the weather's view region and the map's tint (night) need the
+        // map's media, as the client loads it (startup.rs).
         let t = Instant::now();
         sprites.set.scenery_objects.media = Some(std::sync::Arc::new(
             mandrake_sprites::media::MapMedia::load(
@@ -1011,9 +1011,25 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             .as_ref()
             .and_then(mandrake_tag::InterfaceColorTable::from_collection);
     }
-    // The drops' images for the CPU's rain (`--rain-draw cpu`). Unshaded, as m2view's other
-    // sprites (the client's night shade, cr01: a quarter of the brightness, is lifted again by its
-    // fog; shaded alone, the drops all but vanish). Fogged by their own depth.
+    let global_tint = sprites
+        .set
+        .scenery_objects
+        .media
+        .as_ref()
+        .map_or_else(Default::default, |m| m.global_tint);
+    // The models take the map's tint too (the client's attach_model_media); a model with a core
+    // tint of its own is rare and takes the map's here.
+    let map_shade = m2soft::shade::of_tint(mandrake_view::media::slot0_tint(
+        global_tint.fraction,
+        global_tint.color,
+    ));
+    println!("map tint: {map_shade:06x}");
+    if let Some(scene) = model_scene.as_mut() {
+        scene.set_shade(map_shade);
+    }
+    // The drops' images for the CPU's rain (`--rain-draw cpu`), fogged by their own depth.
+    // Unshaded: the client's drops (`--fog engine`, `--lighting off`) stay light on cr01; with the
+    // particles' own shade (a quarter of the brightness) they all but vanish here.
     let rain_art = (!o.rain_maggie)
         .then_some(sprites.particle_sprites.as_ref())
         .flatten()

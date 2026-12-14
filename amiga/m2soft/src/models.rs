@@ -103,6 +103,8 @@ pub struct ModelScene {
     /// Per row, the columns whose depth was written last frame (start, end): only those are
     /// cleared again; the rest stays 0xFFFF.
     dirty: Vec<(u16, u16)>,
+    /// The map's tint as a colour multiply ([`crate::shade`]).
+    shade: u32,
 }
 
 /// Nearer than this (in clip w) nothing is drawn.
@@ -227,7 +229,13 @@ impl ModelScene {
             clip: Vec::new(),
             screen: Vec::new(),
             dirty: vec![(u16::MAX, 0); height as usize],
+            shade: crate::shade::WHITE,
         }
+    }
+
+    /// Tint every model by `m` (the map's tint, [`crate::shade::of_tint`]).
+    pub fn set_shade(&mut self, m: u32) {
+        self.shade = m;
     }
 
     pub fn instance_count(&self) -> usize {
@@ -378,7 +386,13 @@ impl ModelScene {
             *r = (u16::MAX, 0);
         }
         let c2 = crate::cycle_count();
-        let mut sp = Spans::begin(frame, depth, &mut self.dirty, &self.pages, self.w_near);
+        let mut sp = Spans::begin(
+            frame,
+            depth,
+            &mut self.dirty,
+            &self.pages,
+            (self.w_near, self.shade),
+        );
         for (n, &[i, ti]) in front.iter().enumerate() {
             let (i, ti) = (i as usize, ti as usize);
             let inst = &self.instances[i];
@@ -1705,6 +1719,8 @@ struct Spans<'a> {
     depth: &'a mut [u16],
     pages: &'a SpritePages,
     w_near: f32,
+    #[cfg_attr(target_arch = "m68k", allow(dead_code))]
+    shade: u32,
     texture: u32,
     float_triangles: u32,
     float_spans: u32,
@@ -1724,7 +1740,7 @@ impl<'a> Spans<'a> {
         depth: &'a mut [u16],
         dirty: &'a mut [(u16, u16)],
         pages: &'a SpritePages,
-        w_near: f32,
+        (w_near, shade): (f32, u32),
     ) -> Self {
         #[cfg(target_arch = "m68k")]
         {
@@ -1733,7 +1749,7 @@ impl<'a> Spans<'a> {
             w16(TEX_SIZE, crate::sprites::PAGE_LOG2);
             w16(LIGHT, 0xffff);
             w16(LIGHT_DELTA, 0);
-            w32(LIGHT_RGBA, 0x00ff_ffff);
+            w32(LIGHT_RGBA, shade);
             w16(MODULO, 2);
         }
         let (width, height) = (frame.width as i32, frame.height as i32);
@@ -1770,6 +1786,7 @@ impl<'a> Spans<'a> {
             depth,
             pages,
             w_near,
+            shade,
             texture: u32::MAX,
             float_triangles: 0,
             float_spans: 0,
@@ -2148,7 +2165,7 @@ impl<'a> Spans<'a> {
                 if zd <= *z {
                     let t = tex[(((v >> 16) & (p - 1)) * p + ((u >> 16) & (p - 1))) as usize];
                     if t != crate::sprites::TRANSPARENT {
-                        *px = crate::fog::mul565(t, light);
+                        *px = crate::shade::mul565(crate::fog::mul565(t, light), self.shade);
                         *z = zd;
                     }
                 }
@@ -2194,7 +2211,13 @@ pub fn draw_test_triangles(n: usize, seed: u32) -> Vec<u16> {
     frame.clear();
     let mut depth = vec![0xffffu16; (w * h) as usize];
     let mut dirty = vec![(u16::MAX, 0u16); h as usize];
-    let mut sp = Spans::begin(&mut frame, &mut depth, &mut dirty, &pages, MIN_W);
+    let mut sp = Spans::begin(
+        &mut frame,
+        &mut depth,
+        &mut dirty,
+        &pages,
+        (MIN_W, crate::shade::WHITE),
+    );
     for i in 0..n {
         let (cx, cy) = (rnd(-80.0, 720.0), rnd(-80.0, 560.0));
         let size = if i.is_multiple_of(13) {

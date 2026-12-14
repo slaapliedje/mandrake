@@ -1349,3 +1349,18 @@ pixel toward the fog colour F by depth: `c·f + F·(1 − f)`. Maggie can only d
   fog, made at load (`RainArt::set_fog`), and a drop picks its band from a depth table. The
   pixel loop is unchanged: no cost measured (cr01 with rain, 30 s: 18.5 fps with fog, 25.8
   without, 82 drops a frame either way).
+
+## Night shading (2026-12-14)
+
+The map's tint (the mesh's global tint; cr01's night) now darkens sprites and models, as the
+client's tinting shader (`c*k + a*pqr + lum(c)*xyz`) does. On the V4 it is one multiply per
+channel (`m2soft::shade`: `k + pqr + 1.2*xyz`, exact for grey texels), which Maggie applies for
+nothing through `LIGHT_RGBA`; the CPU paths multiply per pixel. Sprites take their own
+billboard's shade (`BILLBOARD_FLAG_SHADE`), models the map's (a model with a core tint of its own
+is rare and takes the map's). m2view now always loads the map's media, which carries the tint.
+
+- cr01: tint `b1b7b1`. Compared with the client at the same tick (`--fog engine --lighting off`):
+  the units now sit in the night as there; before they were full brightness.
+- The rain stays unshaded: the client's drops stay light on cr01, while the particles' own shade
+  (a quarter of the brightness) made them all but vanish under the V4's fog.
+- V4, cr01 with rain and fog, 30 s, two runs: 18.3 fps both (18.5 before): no cost measured.

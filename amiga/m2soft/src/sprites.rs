@@ -6,7 +6,7 @@
 //!   packed on 4-texel block boundaries, transparent texels in DXT1's three-colour mode). Off the
 //!   68k a software stand-in decodes the pages, so the PC shows what the V4 will.
 //!
-//! Not yet: tints and shading, translucency, media clipping, reflections, velocity and world
+//! The map's tint (night) is a colour multiply ([`crate::shade`]). Not yet: other shading, translucency, media clipping, reflections, velocity and world
 //! quads, connectors and facing arrows (those billboards are counted as skipped).
 
 use mandrake_view::billboard::{BillboardInstance, SpritePassOrder};
@@ -609,6 +609,7 @@ pub fn draw_sprites(
             stats.skipped += 1;
             continue;
         }
+        set_shade(crate::shade::of_billboard(b));
         // The fog at the sprite's place (its depth: clip w).
         let p = b.position;
         crate::fog::set_w(c[0][3] * p[0] + c[1][3] * p[1] + c[2][3] * p[2] + c[3][3]);
@@ -663,10 +664,25 @@ pub fn draw_sprites(
             }
         }
     }
+    set_shade(crate::shade::WHITE);
     if let Some(p) = maggie_used {
         p.finish();
     }
     stats
+}
+
+/// The tint multiply of the sprite being drawn (one thread draws).
+static mut SHADE: u32 = crate::shade::WHITE;
+
+fn set_shade(m: u32) {
+    // SAFETY: one thread draws.
+    unsafe { SHADE = m }
+}
+
+#[inline(always)]
+fn shade() -> u32 {
+    // SAFETY: one thread draws.
+    unsafe { SHADE }
 }
 
 /// The view axes for quad sprites, and their images in clip space (the view-projection without
@@ -997,7 +1013,7 @@ fn affine_quad_maggie(
     w32(U_DELTA, (du >> 2) as u32);
     w32(V_DELTA, (dv >> 2) as u32);
     w16(LIGHT, crate::fog::light());
-    w32(LIGHT_RGBA, 0x00ff_ffff);
+    w32(LIGHT_RGBA, shade());
     match fast_band {
         Some(_) => {
             w16(MODE, 0x000e);
@@ -1126,7 +1142,7 @@ fn affine_triangle(
         w32(U_DELTA, (du >> 2) as u32);
         w32(V_DELTA, (dv >> 2) as u32);
         w16(LIGHT, crate::fog::light());
-        w32(LIGHT_RGBA, 0x00ff_ffff);
+        w32(LIGHT_RGBA, shade());
     }
     let fwu = fw as usize;
     let pixels = frame.pixels_mut();
@@ -1251,7 +1267,7 @@ fn strip_span(
                 let t =
                     img.px[((v >> 16).clamp(0, ih - 1) * iw + (u >> 16).clamp(0, iw - 1)) as usize];
                 if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
-                    *d = crate::fog::mul565(t, light);
+                    *d = crate::shade::mul565(crate::fog::mul565(t, light), shade());
                 }
                 u = u.wrapping_add(du);
                 v = v.wrapping_add(dv);
@@ -1287,7 +1303,7 @@ fn strip_span(
                     let t = page[((v >> 16) as u32 & (PAGE - 1)) as usize * PAGE as usize
                         + ((u >> 16) as u32 & (PAGE - 1)) as usize];
                     if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
-                        *d = crate::fog::mul565(t, light);
+                        *d = crate::shade::mul565(crate::fog::mul565(t, light), shade());
                     }
                     u = u.wrapping_add(du);
                     v = v.wrapping_add(dv);
@@ -1320,7 +1336,7 @@ fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image, mut depth: Option<&mut D
             let col = if r.flip { iw - 1 - col } else { col } as usize;
             let t = src[col];
             if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| z <= zr[x]) {
-                *d = crate::fog::mul565(t, light);
+                *d = crate::shade::mul565(crate::fog::mul565(t, light), shade());
             }
             u = u.wrapping_add(r.du);
         }
@@ -1357,7 +1373,7 @@ fn maggie_rect(
         w32(U_DELTA, (du >> 2) as u32);
         w32(V_DELTA, 0);
         w16(LIGHT, crate::fog::light());
-        w32(LIGHT_RGBA, 0x00ff_ffff);
+        w32(LIGHT_RGBA, shade());
     }
     let fw = frame.width as usize;
     let pixels = frame.pixels_mut();
@@ -1399,7 +1415,7 @@ fn maggie_rect(
             for (k, d) in dest.iter_mut().enumerate() {
                 let t = page[ty * PAGE as usize + ((u >> 16) as u32 & (PAGE - 1)) as usize];
                 if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
-                    *d = crate::fog::mul565(t, light);
+                    *d = crate::shade::mul565(crate::fog::mul565(t, light), shade());
                 }
                 u = u.wrapping_add(du);
             }
