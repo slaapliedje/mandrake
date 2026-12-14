@@ -1,0 +1,60 @@
+//! Lays a fixed set of glows and prints what they touched, to compare the 68k build with the PC.
+use m2soft::fast::Frame16;
+use m2soft::glow::{Glow, GlowLight, GlowMask};
+use mandrake_view::camera::Mat4;
+
+fn main() {
+    // A tilted view over the ground (the renderer's y up, z away).
+    let vp = Mat4 {
+        cols: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.8, -0.3, -0.6],
+            [0.0, 0.6, 0.4, 0.8],
+            [0.0, 0.0, 2.0, 4.0],
+        ],
+    };
+    let ground = |x: i32, y: i32| [-(x as f32) / 512.0, 0.0, y as f32 / 512.0];
+    let pixels: Vec<u8> = (0..16u8)
+        .map(|i| {
+            if [0, 3, 12, 15].contains(&i) {
+                0
+            } else {
+                40 + i * 10
+            }
+        })
+        .collect();
+    let mut mask = GlowMask::new(640, 420);
+    mask.begin(&vp);
+    let (mut laid, mut touched) = (0, 0u32);
+    for (k, gy) in (-2048..2048).step_by(300).enumerate() {
+        for gx in (-2048..2048).step_by(300) {
+            let g = Glow {
+                x: gx,
+                y: gy,
+                width: 4,
+                height: 4,
+                pixels: &pixels,
+                intensity: 0xc000,
+            };
+            let before = mask.sums();
+            if let Some(n) = mask.add(&vp, &g, &ground) {
+                if std::env::args().any(|a| a == "-v") {
+                    let after = mask.sums();
+                    println!("{gx},{gy}: {n} {}", after.0 - before.0);
+                }
+                laid += 1;
+                touched += n;
+                if k == 7 && gx == -248 {
+                    println!("glow at {gx},{gy}: {n} pixels");
+                }
+            }
+        }
+    }
+    println!("mask sums {:?}", mask.sums());
+    let mut frame = Frame16::new(640, 420);
+    frame.clear();
+    mask.apply(&mut frame, &GlowLight::new([255, 161, 0], 0.2, 16));
+    let sum: u64 = frame.pixels().iter().map(|&p| u64::from(p)).sum();
+    let lit = frame.pixels().iter().filter(|&&p| p != 0).count();
+    println!("{laid} glows laid, {touched} mask pixels, {lit} lit, checksum {sum}");
+}

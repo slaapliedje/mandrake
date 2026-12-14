@@ -1387,6 +1387,38 @@ full-opacity path if smoke turns out heavy.
 In the game: images with at least half their visible texels partly see-through (`SoftSprites`;
 cr01 141, 23b1 362 images, 0.9 and 4.6 MB) are drawn blended by the CPU after Maggie's last span
 lands, their alpha times the billboard's opacity and their colour times the fog's light and the
-tint (as one grey). Not yet: their depth against the models, additive ("lighten") flames.
+tint (as one grey). Not yet: their depth against the models.
 - 23b1 at 60-75 s: a trail of soft puffs (as the client draws it), ~23-31 blended a frame.
 - V4 cr01, 60 s: 18.8 fps (no soft sprites on screen; no change).
+
+## Glows on the ground (2026-12-14)
+
+What looked like missing "additive flames" is the original's lighten overlays: the glow that
+burning projectiles and fires cast on the ground. The client (with `--fire off`) draws the flames
+themselves as ordinary alpha sprites, and paints the glows into the landscape's shading every
+frame (`ShadeOverlay::rasterize`, which raises the shade level; the levels above sunlit ground
+mix toward the map's light colour, at most 25/256 of it). Units' shadows are the same mechanism
+(darken); the V4 still draws neither those nor the scenery's moving overlays.
+
+The V4 draws the glows on the screen instead (`m2soft::glow`, `m2view --glow on|off`, default on):
+- `generate_unit_billboards_into` takes a `ShadowList { list, monsters }`: m2view asks for the
+  objects' overlays only, without the monsters' shadows (1.2 ms a frame on the V4), and keeps the
+  lighten ones.
+- Each glow's shade levels are added, saturating, into a half-resolution mask (one byte per 2x2
+  pixels), after the landscape and before the models and sprites; one pass then adds the map's
+  light colour to the frame (a ramp: 20% of the colour once the levels reach 16). On 23b1 the
+  client's glow lifts the sand from (176,152,98) to (222,183,99); ours to (231,190,90).
+- A sphere around each glow's middle against the view's four sides rejects the off-screen ones
+  (7.5 us each). Small glows (two cells or less; the projectiles' are 4x4 overlay pixels, half a
+  cell) are laid flat at their middle's height: three projected corners give the image's steps
+  and the screen rectangle is filled with them. Larger ones are laid over the ground in triangles.
+- Cost on the V4, 23b1: 70-80 glows a frame, of which 10-55 on screen; 72 us per glow on screen
+  (187 us with triangles for all), so 1-4 ms a frame, plus 0.2-2 ms for the colour pass. Run-to-run
+  differences are large there: the V4's sim runs behind, so the trail is at a different stage at
+  the same second.
+- pcsamp put the glow triangles under `m2soft_blend_row` and then `m2soft_rain_run`: a Rust
+  function without a symbol after a `global_asm!` block takes the block's name. Check a hot
+  `m2soft_*` kernel's size before believing it.
+- `m2soft/src/bin/glowtest` lays 190 fixed glows and prints a checksum: PC, volamos and V4 must
+  agree. It found a miscompile (`amiga/rust/bugs/f32-array-closure.md`): a closure over float arrays
+  returning the projected corners gave wrong glows on the 68k (in volamos too).

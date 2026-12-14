@@ -119,7 +119,10 @@ fn myth2_sprites(
         Some(&mut caches.unit_shadows),
         media_revision,
         &mut objects,
-        Some(&mut shadows),
+        Some(mandrake_sprites::unit_billboards::ShadowList {
+            list: &mut shadows,
+            monsters: true,
+        }),
     );
     local_projectile_overlays_from_surfaces_into(
         f.local_overlays,

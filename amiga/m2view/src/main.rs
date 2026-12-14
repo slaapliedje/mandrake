@@ -46,6 +46,7 @@
 //!   --scenery  the map's scenery sprites (trees, stumps, fence posts) and the strips between them
 //!              (fence rails), as the client's (default on)
 //!   --weather  the map's rain or snow, as the client's particles (default on)
+//!   --glow     the glow that fires and burning projectiles cast on the ground (default on)
 //!   --rain-draw  how the drops are drawn: `cpu` (default), short blended lines straight into the
 //!              frame, found without the client's view region; `maggie`, the client's sprite
 //!              quads through Maggie, as before
@@ -90,13 +91,18 @@ use mandrake_sprites::scenery_billboards::{
 use mandrake_sprites::shadows::ObjectShadow;
 use mandrake_sprites::sprite_manager::{SpriteManager, SpriteSet};
 use mandrake_sprites::unit_anim::{EngineIdleModel, UnitAnimator, unit_motions};
-use mandrake_sprites::unit_billboards::generate_unit_billboards_into;
+use mandrake_sprites::unit_billboards::{ShadowList, generate_unit_billboards_into};
 use mandrake_view::billboard::{SpritePassOrder, SpritePassScratch};
 use mandrake_view::camera::Camera;
 
 const _: () =
     assert!(m2soft::sprites::TEAM_CACHE_FLAG == mandrake_sprites::decode::TEAM_CACHE_FLAG);
 
+/// The share of the map's light colour that glows add at most, and the summed shade levels at
+/// which they reach it: calibrated against the client's glows, which raise the landscape's
+/// shading (its lightest level is a few levels above sunlit ground).
+const GLOW_SHARE: f32 = 0.2;
+const GLOW_FULL: u8 = 16;
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 /// Ticks stepped at most per drawn frame: past that the film runs slower than real time.
 const MAX_CATCH_UP: u32 = 4;
@@ -167,6 +173,7 @@ struct Opts {
     scenery: bool,
     /// `--weather`: the map's rain or snow.
     weather: bool,
+    glow: bool,
     /// `--rain-draw maggie`: the drops as the client's quads, through Maggie (default: CPU lines).
     rain_maggie: bool,
     /// `--fog off`: no fog even where the map has some.
@@ -210,6 +217,7 @@ fn parse_args() -> Result<Opts, String> {
         models: true,
         scenery: true,
         weather: true,
+        glow: true,
         rain_maggie: false,
         fog_off: false,
         cover_check: false,
@@ -286,6 +294,13 @@ fn parse_args() -> Result<Opts, String> {
                     "cpu" => false,
                     "maggie" => true,
                     _ => return Err("--rain-draw cpu|maggie".into()),
+                }
+            }
+            "--glow" => {
+                o.glow = match val("--glow")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--glow on|off".into()),
                 }
             }
             "--weather" => {
@@ -1332,6 +1347,16 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let mut window = (Instant::now(), 0u32);
     let mut billboards = Vec::new();
+    let mut ground_overlays: Vec<ObjectShadow> = Vec::new();
+    let glow_light = {
+        let c = game.mesh.landscape_shading.light_color;
+        m2soft::glow::GlowLight::new(c.map(|v| (v >> 8) as u8), GLOW_SHARE, GLOW_FULL)
+    };
+    let mut glow_mask = None::<m2soft::glow::GlowMask>;
+    let (mut glow_count, mut glow_laid, mut glow_pixels) = (0u64, 0u64, 0u64);
+    let mut glow_cycles = [0u64; 3];
+    // Cycles spent on glows found off screen, and on those laid.
+    let mut glow_each = [0u64; 2];
     // The map's scenery, as the client's `refresh_static_scenery`: the static billboards made once
     // (and again when the scenery changes), the animated ones each frame.
     let mut scenery_animator = SceneryAnimator::new(
@@ -1753,6 +1778,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         lap(&mut t, &mut frame_parts[0]);
         ftrace("drawn world built");
         billboards.clear();
+        ground_overlays.clear();
         generate_unit_billboards_into(
             &game.mesh,
             &world,
@@ -1766,8 +1792,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             None,
             0,
             &mut billboards,
-            // No shadows drawn yet: none made.
-            None,
+            // The objects' overlays, for their glows; the monsters' shadows are not drawn.
+            o.glow.then_some(ShadowList {
+                list: &mut ground_overlays,
+                monsters: false,
+            }),
         );
         if let Some(p) = &play {
             let now = mandrake_sprites::media::local_time(game.sim.current_tick);
@@ -1898,6 +1927,53 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);
         ftrace("sprite list sorted");
+        // The fires' glows on the ground, over the landscape and under everything else.
+        let glows = ground_overlays
+            .iter()
+            .map(ObjectShadow::overlay)
+            .filter(|g| g.mode == mandrake_view::landscape::OverlayMode::Lighten);
+        let mut any_glow = false;
+        let cc = m2soft::cycle_count();
+        for g in glows {
+            let mask = glow_mask
+                .get_or_insert_with(|| m2soft::glow::GlowMask::new(frame.width, frame.height));
+            if !any_glow {
+                mask.begin(&vp);
+            }
+            let glow = m2soft::glow::Glow {
+                x: g.x,
+                y: g.y,
+                width: g.width.max(0) as u16,
+                height: g.height.max(0) as u16,
+                pixels: g.pixels,
+                intensity: g.intensity,
+            };
+            let gc = m2soft::cycle_count();
+            let laid = mask.add(&vp, &glow, &|x, y| {
+                let (c, r) = (x as f32 / 512.0, y as f32 / 512.0);
+                [half_w - c, game.mesh.terrain_height_at(c, r), r - half_d]
+            });
+            let spent = u64::from(m2soft::cycle_count().wrapping_sub(gc));
+            if let Some(n) = laid {
+                glow_pixels += u64::from(n);
+                glow_laid += 1;
+                glow_each[1] += spent;
+            } else {
+                glow_each[0] += spent;
+            }
+            glow_count += 1;
+            any_glow = true;
+        }
+        glow_cycles[0] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
+        if any_glow && let Some(mask) = &mut glow_mask {
+            // Maggie's last landscape span lands before the CPU adds to the frame.
+            let cc = m2soft::cycle_count();
+            mag.finish();
+            glow_cycles[1] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
+            let cc = m2soft::cycle_count();
+            mask.apply(frame, &glow_light);
+            glow_cycles[2] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
+        }
         if let Some(m) = &mut model_scene {
             let ms = m.draw(frame, &vp, cam.eye_position());
             model_tris += u64::from(ms.triangles);
@@ -2110,6 +2186,21 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     println!(
         "blended sprites (smoke, snow): {:.1} a frame",
         blended_count as f64 / f64::from(frames.max(1))
+    );
+    println!(
+        "glows: {:.1} a frame, {:.1} of them on screen, {:.0} mask pixels a frame; ms a frame: \
+         {:.2} laying them, {:.2} waiting for Maggie, {:.2} colouring",
+        glow_count as f64 / f64::from(frames.max(1)),
+        glow_laid as f64 / f64::from(frames.max(1)),
+        glow_pixels as f64 / f64::from(frames.max(1)),
+        glow_cycles[0] as f64 / 99_200.0 / f64::from(frames.max(1)),
+        glow_cycles[1] as f64 / 99_200.0 / f64::from(frames.max(1)),
+        glow_cycles[2] as f64 / 99_200.0 / f64::from(frames.max(1))
+    );
+    println!(
+        "glow cost: {:.1} us off screen, {:.1} us laid, each",
+        glow_each[0] as f64 / 99.2 / (glow_count - glow_laid).max(1) as f64,
+        glow_each[1] as f64 / 99.2 / glow_laid.max(1) as f64
     );
     println!(
         "slowest frame {:.1} ms; {slow_frames} frames over 50 ms",

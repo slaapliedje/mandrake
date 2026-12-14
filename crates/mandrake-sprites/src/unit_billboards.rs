@@ -246,6 +246,13 @@ pub fn unit_original_vitality(
     unit.object().map_or(def.vitality as i16, |o| o.vitality)
 }
 
+/// Where [`generate_unit_billboards_into`] puts the ground overlays (shadows, glows) it makes.
+pub struct ShadowList<'a> {
+    pub list: &'a mut Vec<ObjectShadow>,
+    /// The monsters' shadows too, not only the other objects' overlays.
+    pub monsters: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_unit_billboards_into(
     mesh_tag: &MeshTag,
@@ -260,8 +267,12 @@ pub fn generate_unit_billboards_into(
     mut shadow_cache: Option<&mut UnitShadowCache>,
     media_revision: u64,
     instances: &mut Vec<BillboardInstance>,
-    mut shadows: Option<&mut Vec<ObjectShadow>>,
+    shadows: Option<ShadowList<'_>>,
 ) {
+    let (mut shadows, monster_shadows) = match shadows {
+        Some(s) => (Some(s.list), s.monsters),
+        None => (None, false),
+    };
     let projectile_frame = projectile_frame(view, camera, sprite_mgr);
     if let Some(cache) = shadow_cache.as_deref_mut() {
         cache.begin_frame(
@@ -283,9 +294,9 @@ pub fn generate_unit_billboards_into(
     let map_media = sprite_mgr.scenery_objects.media.as_deref();
 
     let mut monster_slot = 0usize;
-    // Without a list (a client that draws no shadows) the monsters' shadows are not made: this
-    // loop's only output is the list.
-    let monster_shadows = if shadows.is_some() {
+    // Without a list, or a list that leaves them out (a client that draws only the objects'
+    // glows), the monsters' shadows are not made: this loop's only output is the list.
+    let monster_shadows = if monster_shadows {
         &view.monsters[..]
     } else {
         &[]

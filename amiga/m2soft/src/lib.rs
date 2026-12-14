@@ -15,6 +15,7 @@
 pub mod blend;
 pub mod fast;
 pub mod fog;
+pub mod glow;
 pub mod maggie;
 pub mod models;
 pub mod rain;
