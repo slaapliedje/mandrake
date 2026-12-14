@@ -64,6 +64,7 @@ mod models;
 mod overlay;
 mod play;
 mod save;
+mod smoketest;
 mod sound;
 
 use std::path::Path;
@@ -971,6 +972,23 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let t_decode = t2.elapsed().as_millis();
     trace("sprite set built");
     let store = SpriteSource::new(&builder, o.cpu_sprites, cache.as_deref());
+    // Smoke and other soft images, blended by the CPU (Maggie cannot blend).
+    let soft = m2soft::blend::SoftSprites::new(
+        builder
+            .images
+            .iter()
+            .map(|i| (i.width(), i.height(), i.as_raw().as_slice())),
+        builder
+            .frame_refs
+            .iter()
+            .map(|f| f.image_index as u32)
+            .collect(),
+    );
+    println!(
+        "soft sprites: {} images, {} KB",
+        soft.count(),
+        soft.bytes() / 1024
+    );
     trace("sprite pages ready");
     let mut sprites = SpriteManager {
         set,
@@ -1345,6 +1363,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         *t = now;
     };
     let mut sprite_count = 0u64;
+    let mut blended_count = 0u64;
     let mut billboard_count = 0u64;
     let mut ended = false;
     let cull = o.cull;
@@ -1895,7 +1914,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             &vp,
             &billboards,
             &order,
-            store.sprites(),
+            (store.sprites(), Some(&soft)),
             team_store.as_ref().map(|t| t.sprites()),
             model_scene.as_mut().and_then(|m| m.depth_band()),
         );
@@ -1924,6 +1943,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         }
         m2soft::sprites::draw_interface_rects(frame, &billboards);
         sprite_count += u64::from(stats.drawn);
+        blended_count += u64::from(stats.blended);
         billboard_count += billboards.len() as u64;
         lap(&mut t, &mut frame_parts[3]);
         sprite_time += tsp.elapsed();
@@ -2088,6 +2108,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         game.sim.current_tick
     );
     println!(
+        "blended sprites (smoke, snow): {:.1} a frame",
+        blended_count as f64 / f64::from(frames.max(1))
+    );
+    println!(
         "slowest frame {:.1} ms; {slow_frames} frames over 50 ms",
         frame_worst.as_secs_f64() * 1000.0
     );
@@ -2241,6 +2265,21 @@ fn main() -> ExitCode {
         // SAFETY: fills the task's own unused stack below the current frame, for `--log`'s
         // "stack untouched" (about 3 ms for the 2 MB stack).
         unsafe { __amiga_rt_stack_fill(&mut size) };
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--smoke-test") {
+        let (Some(data), Some(bg), Some(prefix)) = (args.get(1), args.get(i + 1), args.get(i + 2))
+        else {
+            eprintln!("usage: m2view DATA_DIR --smoke-test BACKGROUND.ppm OUT_PREFIX");
+            return ExitCode::FAILURE;
+        };
+        return match smoketest::run(data, bg, prefix) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     match parse_args().and_then(|o| {
         if let Some(name) = &o.cutscene {

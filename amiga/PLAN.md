@@ -1364,3 +1364,29 @@ is rare and takes the map's). m2view now always loads the map's media, which car
 - The rain stays unshaded: the client's drops stay light on cr01, while the particles' own shade
   (a quarter of the brightness) made them all but vanish under the V4's fog.
 - V4, cr01 with rain and fog, 30 s, two runs: 18.3 fps both (18.5 before): no cost measured.
+
+## Smoke and other soft sprites (2026-12-14)
+
+Maggie cannot blend, and the sprite pages keep one bit of alpha (half or more drawn), so smoke,
+whose texels are mostly under half, all but vanished. A test (`m2view DATA --smoke-test BG.ppm
+PREFIX`, `m2soft::blend`) draws the effects collection's smoke (sequences 11 and 12, made grey: the
+collection's default palette is not the game's smoke colour) over a game frame four ways and times
+them. 24 large puffs, 84,306 pixels, on the V4:
+
+| Way | Look | V4 |
+|---|---|---|
+| Hard cut (the pages) | smoke vanishes, flecks left | 14.2 ms (Rust) |
+| Blend, alpha in 32nds | as the PC | 31.2 ms (Rust), **22.8 ms (assembly)** |
+| 4x4 ordered dither | reads as smoke, grainy | 30.0 ms (Rust) |
+| 2x2 checkerboard (3 levels) | solid blobs | 23.8 ms (Rust) |
+
+The assembly blend gives the PC's picture exactly (compared whole). It costs ~27 cycles a pixel,
+spread evenly over its instructions (no memory stall): room left for pairing two pixels and a
+full-opacity path if smoke turns out heavy.
+
+In the game: images with at least half their visible texels partly see-through (`SoftSprites`;
+cr01 141, 23b1 362 images, 0.9 and 4.6 MB) are drawn blended by the CPU after Maggie's last span
+lands, their alpha times the billboard's opacity and their colour times the fog's light and the
+tint (as one grey). Not yet: their depth against the models, additive ("lighten") flames.
+- 23b1 at 60-75 s: a trail of soft puffs (as the client draws it), ~23-31 blended a frame.
+- V4 cr01, 60 s: 18.8 fps (no soft sprites on screen; no change).

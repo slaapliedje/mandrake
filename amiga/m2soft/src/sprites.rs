@@ -6,8 +6,9 @@
 //!   packed on 4-texel block boundaries, transparent texels in DXT1's three-colour mode). Off the
 //!   68k a software stand-in decodes the pages, so the PC shows what the V4 will.
 //!
-//! The map's tint (night) is a colour multiply ([`crate::shade`]). Not yet: other shading, translucency, media clipping, reflections, velocity and world
-//! quads, connectors and facing arrows (those billboards are counted as skipped).
+//! The map's tint (night) is a colour multiply ([`crate::shade`]); soft images (smoke) are blended
+//! by the CPU ([`crate::blend`]). Not yet: other shading, translucency of hard images, media
+//! clipping, reflections, connectors and facing arrows (those billboards are counted as skipped).
 
 use mandrake_view::billboard::{BillboardInstance, SpritePassOrder};
 use mandrake_view::camera::Mat4;
@@ -443,6 +444,8 @@ pub struct SpriteStats {
     pub drawn: u32,
     pub skipped: u32,
     pub culled: u32,
+    /// Drawn blended by the CPU (soft images).
+    pub blended: u32,
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -589,7 +592,7 @@ pub fn draw_sprites(
     vp: &Mat4,
     billboards: &[BillboardInstance],
     order: &SpritePassOrder,
-    sprites: Sprites<'_>,
+    (sprites, soft): (Sprites<'_>, Option<&crate::blend::SoftSprites>),
     team: Option<Sprites<'_>>,
     mut depth: Option<DepthBand<'_>>,
 ) -> SpriteStats {
@@ -629,6 +632,28 @@ pub fn draw_sprites(
             stats.skipped += 1;
             continue;
         };
+        // A soft image (smoke, snow) is blended by the CPU: the pages' one-bit alpha would cut
+        // most of it away.
+        if let Some(img) = soft
+            .filter(|_| b.flags & (TEAM_CACHE_FLAG | QUAD_FLAGS) == 0)
+            .and_then(|s| s.get(layer))
+        {
+            match place((frame.width, frame.height), vp, (right, up), b, size) {
+                Placed::Culled => stats.culled += 1,
+                Placed::Offscreen => stats.drawn += 1,
+                Placed::On(r) => {
+                    if let Sprites::Maggie(p) = sprites {
+                        // Maggie's last span (the landscape's too) lands before the CPU reads
+                        // the frame.
+                        p.finish();
+                    }
+                    soft_rect(frame, &r, img, b);
+                    stats.drawn += 1;
+                    stats.blended += 1;
+                }
+            }
+            continue;
+        }
         if b.flags & QUAD_FLAGS != 0 {
             if world_quad(frame, vp, &axes, b, src, layer, size, depth.as_mut()) {
                 stats.drawn += 1;
@@ -669,6 +694,53 @@ pub fn draw_sprites(
         p.finish();
     }
     stats
+}
+
+/// A soft image blended into the frame, its alpha times the billboard's opacity and its colour
+/// also times the fog's light and the tint (as one grey: the night tints are close to grey).
+fn soft_rect(frame: &mut Frame16, r: &Rect, img: &crate::blend::SoftImage, b: &BillboardInstance) {
+    let opacity = (b.tint[3].clamp(0.0, 1.0) * 32.0 + 0.5) as u32;
+    if opacity == 0 {
+        return;
+    }
+    let m = shade();
+    let grey = (((m >> 16) & 0xff) + ((m >> 8) & 0xff) + (m & 0xff)) as f32 / (3.0 * 255.0);
+    let light = f32::from(crate::fog::light()) / 65535.0;
+    let colour = (opacity as f32 * light * grey + 0.5) as u32;
+    let (iw, ih) = (img.w as i32, img.h as i32);
+    let (u_start, du) = if r.flip {
+        ((iw << 16) - 1 - r.u0, -r.du)
+    } else {
+        (r.u0, r.du)
+    };
+    // Keep every step inside the image row (the placement can reach a texel past its edge).
+    let mut n = r.px1 - r.px0;
+    let inside = |k: i32| {
+        let t = (u_start as i64 + du as i64 * k as i64) >> 16;
+        (0..iw as i64).contains(&t)
+    };
+    if !inside(0) {
+        return;
+    }
+    while n > 0 && !inside(n - 1) {
+        n -= 1;
+    }
+    let fw = frame.width as usize;
+    let pixels = frame.pixels_mut();
+    let mut v = r.v0;
+    for py in r.py0..r.py1 {
+        let row = (v >> 16).clamp(0, ih - 1);
+        let row = if r.mirror { ih - 1 - row } else { row } as usize;
+        let at = py as usize * fw + r.px0 as usize;
+        crate::blend::blend_row(
+            &mut pixels[at..at + n as usize],
+            img,
+            row * img.w as usize,
+            (u_start, du),
+            (opacity, colour),
+        );
+        v = v.wrapping_add(r.dv);
+    }
 }
 
 /// The tint multiply of the sprite being drawn (one thread draws).
@@ -1458,7 +1530,7 @@ pub fn draw_interface_rects(frame: &mut Frame16, billboards: &[BillboardInstance
 
 /// An RGB565 pixel with its green moved to the top half (`0b00000ggggggg00000rrrrr000000bbbbb`
 /// spread as `0x07E0_F81F`), so one multiply blends all three channels.
-pub(crate) fn spread565(c: u16) -> u32 {
+pub fn spread565(c: u16) -> u32 {
     (u32::from(c) | u32::from(c) << 16) & 0x07E0_F81F
 }
 
@@ -1498,7 +1570,7 @@ mod tests {
             sorted: 0..1,
             ..Default::default()
         };
-        let stats = draw_sprites(&mut frame, &vp, &[b], &order, sprites, None, None);
+        let stats = draw_sprites(&mut frame, &vp, &[b], &order, (sprites, None), None, None);
         assert_eq!(stats.drawn, 1);
         frame
     }

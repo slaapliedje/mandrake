@@ -12,6 +12,7 @@
 
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
+pub mod blend;
 pub mod fast;
 pub mod fog;
 pub mod maggie;
