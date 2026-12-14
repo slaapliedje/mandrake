@@ -1328,9 +1328,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
 
     trace("frame buffers allocated; opening the screen");
     let mut screen = Screen::open(&bufs[2])?;
-    if play.is_some() {
-        screen.show_pointer();
-    }
+    // Replays too: the pointer at a screen edge scrolls the camera there as well.
+    screen.show_pointer();
     let mut last_view = cam.clone();
     trace("screen open");
     let mut sound = o.sound.then(|| {
