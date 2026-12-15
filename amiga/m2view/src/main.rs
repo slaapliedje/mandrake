@@ -47,6 +47,7 @@
 //!              (fence rails), as the client's (default on)
 //!   --weather  the map's rain or snow, as the client's particles (default on)
 //!   --glow     the glow that fires and burning projectiles cast on the ground (default on)
+//!   --shadows  the units' shadows on the ground (default on)
 //!   --rain-draw  how the drops are drawn: `cpu` (default), short blended lines straight into the
 //!              frame, found without the client's view region; `maggie`, the client's sprite
 //!              quads through Maggie, as before
@@ -174,6 +175,7 @@ struct Opts {
     /// `--weather`: the map's rain or snow.
     weather: bool,
     glow: bool,
+    shadows: bool,
     /// `--rain-draw maggie`: the drops as the client's quads, through Maggie (default: CPU lines).
     rain_maggie: bool,
     /// `--fog off`: no fog even where the map has some.
@@ -218,6 +220,7 @@ fn parse_args() -> Result<Opts, String> {
         scenery: true,
         weather: true,
         glow: true,
+        shadows: true,
         rain_maggie: false,
         fog_off: false,
         cover_check: false,
@@ -294,6 +297,13 @@ fn parse_args() -> Result<Opts, String> {
                     "cpu" => false,
                     "maggie" => true,
                     _ => return Err("--rain-draw cpu|maggie".into()),
+                }
+            }
+            "--shadows" => {
+                o.shadows = match val("--shadows")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--shadows on|off".into()),
                 }
             }
             "--glow" => {
@@ -1351,7 +1361,18 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         let c = game.mesh.landscape_shading.light_color;
         m2soft::glow::GlowLight::new(c.map(|v| (v >> 8) as u8), GLOW_SHARE, GLOW_FULL)
     };
+    // Shadows: a shade level less moves sunlit ground dark_weight/256 of the way to the dark
+    // colour over the transition level's span (`LandscapeShadingTable::build`).
+    let shadow_light = {
+        let sh = &game.mesh.landscape_shading;
+        let m = sh.transition_level(256).max(1) as f32;
+        m2soft::glow::GlowLight::darken(
+            sh.dark_color.map(|v| (v >> 8) as u8),
+            f32::from(sh.dark_weight.max(0)) / 256.0 / m,
+        )
+    };
     let mut glow_mask = None::<m2soft::glow::GlowMask>;
+    let mut shadow_mask = None::<m2soft::glow::GlowMask>;
     let (mut glow_count, mut glow_laid, mut glow_pixels) = (0u64, 0u64, 0u64);
     let mut glow_cycles = [0u64; 3];
     // Cycles spent on glows found off screen, and on those laid.
@@ -1791,10 +1812,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             None,
             0,
             &mut billboards,
-            // The objects' overlays, for their glows; the monsters' shadows are not drawn.
-            o.glow.then_some(ShadowList {
+            // The objects' overlays (glows) and the monsters' shadows.
+            (o.glow || o.shadows).then_some(ShadowList {
                 list: &mut ground_overlays,
-                monsters: false,
+                monsters: o.shadows,
             }),
         );
         if let Some(p) = &play {
@@ -1926,17 +1947,20 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         finish_sprites_into(&mut billboards, cam, &mut pass_scratch, &mut order);
         lap(&mut t, &mut frame_parts[2]);
         ftrace("sprite list sorted");
-        // The fires' glows on the ground, over the landscape and under everything else.
-        let glows = ground_overlays
-            .iter()
-            .map(ObjectShadow::overlay)
-            .filter(|g| g.mode == mandrake_view::landscape::OverlayMode::Lighten);
-        let mut any_glow = false;
+        // The fires' glows and the units' shadows on the ground, over the landscape and under
+        // everything else.
+        let (mut any_glow, mut any_shadow) = (false, false);
         let cc = m2soft::cycle_count();
-        for g in glows {
-            let mask = glow_mask
-                .get_or_insert_with(|| m2soft::glow::GlowMask::new(frame.width, frame.height));
-            if !any_glow {
+        for g in ground_overlays.iter().map(ObjectShadow::overlay) {
+            use mandrake_view::landscape::OverlayMode;
+            let (mask, any) = match g.mode {
+                OverlayMode::Lighten if o.glow => (&mut glow_mask, &mut any_glow),
+                OverlayMode::Darken if o.shadows => (&mut shadow_mask, &mut any_shadow),
+                _ => continue,
+            };
+            let mask =
+                mask.get_or_insert_with(|| m2soft::glow::GlowMask::new(frame.width, frame.height));
+            if !*any {
                 mask.begin(&vp);
             }
             let glow = m2soft::glow::Glow {
@@ -1961,16 +1985,21 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 glow_each[0] += spent;
             }
             glow_count += 1;
-            any_glow = true;
+            *any = true;
         }
         glow_cycles[0] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
-        if any_glow && let Some(mask) = &mut glow_mask {
-            // Maggie's last landscape span lands before the CPU adds to the frame.
+        if any_glow || any_shadow {
+            // Maggie's last landscape span lands before the CPU changes the frame.
             let cc = m2soft::cycle_count();
             mag.finish();
             glow_cycles[1] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
             let cc = m2soft::cycle_count();
-            mask.apply(frame, &glow_light);
+            if any_shadow && let Some(mask) = &mut shadow_mask {
+                mask.apply(frame, &shadow_light);
+            }
+            if any_glow && let Some(mask) = &mut glow_mask {
+                mask.apply(frame, &glow_light);
+            }
             glow_cycles[2] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
         }
         if let Some(m) = &mut model_scene {
@@ -2187,7 +2216,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         blended_count as f64 / f64::from(frames.max(1))
     );
     println!(
-        "glows: {:.1} a frame, {:.1} of them on screen, {:.0} mask pixels a frame; ms a frame: \
+        "glows and shadows: {:.1} a frame, {:.1} of them on screen, {:.0} mask pixels a frame; ms a frame: \
          {:.2} laying them, {:.2} waiting for Maggie, {:.2} colouring",
         glow_count as f64 / f64::from(frames.max(1)),
         glow_laid as f64 / f64::from(frames.max(1)),

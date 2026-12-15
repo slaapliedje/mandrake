@@ -57,4 +57,44 @@ fn main() {
     let sum: u64 = frame.pixels().iter().map(|&p| u64::from(p)).sum();
     let lit = frame.pixels().iter().filter(|&&p| p != 0).count();
     println!("{laid} glows laid, {touched} mask pixels, {lit} lit, checksum {sum}");
+
+    // Shadows: unit-sized images (18 x 16, levels from a hash) mixed toward a dark colour over
+    // a patterned frame, through the darkening pass.
+    let shadow: Vec<u8> = (0..18u32 * 16)
+        .map(|i| {
+            let h = i.wrapping_mul(2_654_435_761) >> 24;
+            if h < 96 { 0 } else { h as u8 }
+        })
+        .collect();
+    let mut mask = GlowMask::new(640, 420);
+    mask.begin(&vp);
+    let (mut laid, mut touched) = (0, 0);
+    for gy in (-2048..2048).step_by(350) {
+        for gx in (-2048..2048).step_by(350) {
+            let g = Glow {
+                x: gx,
+                y: gy,
+                width: 18,
+                height: 16,
+                pixels: &shadow,
+                intensity: 0xe000,
+            };
+            if let Some(n) = mask.add(&vp, &g, &ground) {
+                laid += 1;
+                touched += n;
+            }
+        }
+    }
+    let mut frame = Frame16::new(640, 420);
+    for (i, p) in frame.pixels_mut().iter_mut().enumerate() {
+        *p = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as u16;
+    }
+    mask.apply(&mut frame, &GlowLight::darken([20, 10, 40], 1.0 / 40.0));
+    let sum: u64 = frame
+        .pixels()
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| u64::from(p) * (i as u64 % 7 + 1))
+        .sum();
+    println!("{laid} shadows laid, {touched} mask pixels, checksum {sum}");
 }

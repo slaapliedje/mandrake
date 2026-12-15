@@ -1530,11 +1530,13 @@ pub fn draw_interface_rects(frame: &mut Frame16, billboards: &[BillboardInstance
 
 /// An RGB565 pixel with its green moved to the top half (`0b00000ggggggg00000rrrrr000000bbbbb`
 /// spread as `0x07E0_F81F`), so one multiply blends all three channels.
+#[inline]
 pub fn spread565(c: u16) -> u32 {
     (u32::from(c) | u32::from(c) << 16) & 0x07E0_F81F
 }
 
 /// `src` (spread) over `dst` with alpha `a` in 32nds.
+#[inline]
 pub(crate) fn blend565(src: u32, dst: u16, a: u32) -> u16 {
     let d = spread565(dst);
     let mixed = ((src.wrapping_sub(d)).wrapping_mul(a) >> 5).wrapping_add(d) & 0x07E0_F81F;

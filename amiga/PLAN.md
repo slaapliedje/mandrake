@@ -1422,3 +1422,36 @@ The V4 draws the glows on the screen instead (`m2soft::glow`, `m2view --glow on|
 - `m2soft/src/bin/glowtest` lays 190 fixed glows and prints a checksum: PC, volamos and V4 must
   agree. It found a miscompile (`amiga/rust/bugs/f32-array-closure.md`): a closure over float arrays
   returning the projected corners gave wrong glows on the 68k (in volamos too).
+
+## Shadows on the ground (2026-12-14)
+
+The units' shadows are the same overlays as the glows, darkening: the original lowers the shade
+level under them, and below sunlit ground each level moves the texel dark_weight/256 of the way
+to the map's dark colour over the transition level's span. The V4 lays them into a second mask
+and mixes the frame toward the dark colour by that much (`GlowLight::darken`, `m2view --shadows
+on|off`, default on). On 23b1 they sit where the client's do (up and left of each unit).
+
+Making them affordable (23b1, 60 s, about 8 shadows on screen):
+- first version: 16.7 fps without, 13.3-13.7 with (laying 5.3 ms, colouring 3.6-4.7 ms);
+- `blend565`/`spread565` were not inlined into the colouring loop (another code-generation
+  unit): marked `#[inline]`, colouring 4.7 -> 2.5 ms;
+- shadows (8-20 overlay pixels) were laid in triangles: `FLAT_MAX` 16 -> 24, so they are laid flat
+  (the large fire glows, 26-28, still follow the ground);
+- each row's span inside the image computed (`inside`) instead of tested per pixel; with 64-bit
+  division (a library call on the 68k) this was slower than before, with 32-bit no change;
+- the row of bilinear samples (`m2soft_glow_row`) and the darkening (`m2soft_glow_darken`) in
+  assembly, bit-exact with the Rust; a sample whose four texels are zero (most of a shadow's box)
+  costs a few instructions. Laying 5.3 -> 4.1 ms, colouring 2.5 -> 1.9 ms.
+- Now 14.9-15.0 fps with shadows against 16.8 without: about 3.5 ms for 8 shadows. Of a shadow's
+  cost, about 30 us is fixed (the bordered copy of its image, the four corners), the rest is its
+  area: the colouring reads and writes every pixel it darkens.
+- The row tracking is a bitmask of 32 blocks a mask row, so shadows at both ends of a row do not
+  make the colouring visit the middle.
+- `glowtest` has a second checksum for shadows (unit-sized images over a patterned frame): PC,
+  volamos and V4 agree. The V4 counts 430442 touched mask pixels against 430912 elsewhere with
+  the same picture: its FPU rounds a few sample positions differently, at near-empty edges.
+- In big battles this grows with the number of units on screen. The original's own way (lowering
+  the landscape's shade under each shadow) would make them free to draw: it would mean
+  re-encoding the DXT1 landscape blocks under each shadow every frame, and restoring them.
+- A stuck run under pcsamp: `System:C/Reboot` over rsh did nothing; a program calling exec's
+  `ColdReboot()` did.
