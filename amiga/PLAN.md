@@ -1533,7 +1533,14 @@ the original). New, done the V4's way:
 - V4, 10la (the landing, 20 reflections on screen): sprites 83.1 -> 88.7 ms a frame.
 - **Found: 10la runs at 4.3 fps on the V4** with or without water: sim 124 ms a frame, sprites
   83 ms (about 370 billboards). See "The landing (10la)" below.
-- Not yet: the water's wobble (`MediaWobble`), reflections of models, soft images and quads.
+- **The surface's wobble** (2026-12-19, `m2view/src/wobble.rs`): the submerged water points
+  (`is_media_vertex`, as the PC's `media_vertices`) move by `MediaWobble::offset` every local
+  tick; the texture stays on them, so the water swims. The landscape's tile boxes are widened by
+  the wobble's reach once. Cost on the V4: the direct form 17 ms a frame for 10la's 8,923 points;
+  with the sine index split into a per-point and a per-tick term and the offsets in tables, 6 ms
+  (unit test: identical to `offset`); moving only the points of tiles in view (each once a tick),
+  1.8 ms (cr01, 2,142 points: 0.65 ms). Off with `--water off`.
+- Not yet: reflections of models, soft images and quads.
 
 ## 128-bit AMMX (core 12900)
 

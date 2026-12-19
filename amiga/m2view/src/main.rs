@@ -47,7 +47,8 @@
 //!              (fence rails), as the client's (default on)
 //!   --weather  the map's rain or snow, as the client's particles (default on)
 //!   --glow     the glow that fires and burning projectiles cast on the ground (default on)
-//!   --water    reflections in the water (default on; units wading are always cut at the surface)
+//!   --water    reflections in the water and its surface's wobble (default on; units wading
+//!              are always cut at the surface)
 //!   --shadows  the units' shadows on the ground (default on)
 //!   --edge-scroll  the pointer at a screen edge moves the camera (default on; `off` for timing
 //!              runs, where a pointer left in a corner would scroll the camera off the film)
@@ -72,6 +73,7 @@ mod pointer;
 mod save;
 mod smoketest;
 mod sound;
+mod wobble;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -1158,7 +1160,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     println!("scenery shadows: {}", shadows.len());
     let land = Landscape::from_tags(&game.mesh_data, &game.mesh, &tex, &overlays)?;
     let (cols, rows) = (game.mesh.cell_width.into(), game.mesh.cell_height.into());
-    let fast = match o.lod {
+    let mut fast = match o.lod {
         Some(depth) => {
             let texture_cells = m2soft::maggie::cells_per_tile(&land, cols);
             let mut f = FastLandscape::with_lod(&land, cols, rows, texture_cells);
@@ -1457,12 +1459,21 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let mut sprite_count = 0u64;
     let mut blended_count = 0u64;
     let mut reflection_count = 0u64;
-    // The map's water, for the reflections (`--water`): where its plane is over land.
+    // The map's water (`--water`), for the reflections (where its plane is over land) and the
+    // surface's wobble.
     let water_media = if o.water {
         sprites.set.scenery_objects.media.clone()
     } else {
         None
     };
+    // And its surface's wobble.
+    let mut wobble = water_media
+        .as_deref()
+        .and_then(|m| wobble::Wobble::new(&game.mesh, m, &mut fast));
+    if let Some(w) = &wobble {
+        println!("water wobble: {} points", w.len());
+    }
+    let mut wobble_time = Duration::ZERO;
     let mut billboard_count = 0u64;
     let mut ended = false;
     let cull = o.cull;
@@ -1780,6 +1791,15 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         let td = Instant::now();
         let frame = &mut bufs[back];
         let vp = cam.view_proj_matrix(aspect);
+        if let Some(w) = wobble.as_mut() {
+            let t = Instant::now();
+            w.apply(
+                &mut fast,
+                &vp,
+                mandrake_sprites::media::local_time(game.sim.current_tick),
+            );
+            wobble_time += t.elapsed();
+        }
         let cc = m2soft::cycle_count();
         let covered = fast.covers_view(&vp, cam.eye_position());
         if o.cover_check {
@@ -2323,6 +2343,12 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         land_tris as f64 / f64::from(frames.max(1))
     );
     println!("clear skipped in {covered_frames} frames of {frames}");
+    if wobble.is_some() {
+        println!(
+            "water wobble: {:.2} ms a frame",
+            wobble_time.as_secs_f64() * 1000.0 / f64::from(frames.max(1))
+        );
+    }
     if o.cover_check {
         println!("covered frames with undrawn pixels: {covered_but_undrawn}");
         println!(

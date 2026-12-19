@@ -776,6 +776,57 @@ impl FastLandscape {
         Self::build(land, cell_cols, cell_rows, TILE, None)
     }
 
+    /// The grid points' positions (row-major, `cols + 1` a row; x and z in cells, y in
+    /// cells of height), for moving the water's points (its wobble). Tiles keep the boxes
+    /// they were built with: widen them first with [`Self::widen_boxes`].
+    pub fn points_mut(&mut self) -> &mut [[f32; 3]] {
+        &mut self.pos
+    }
+
+    /// How many tiles the landscape is cut into.
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// The grid points tile `tile`'s triangles use, each once.
+    pub fn tile_points(&self, tile: usize) -> &[u32] {
+        let r = &self.tiles[tile].verts;
+        &self.tile_verts[r.start as usize..r.end as usize]
+    }
+
+    /// Calls `f` with each tile the view may show (the culling `draw_landscape_fast` does).
+    pub fn visible_tiles(&self, view_proj: &Mat4, mut f: impl FnMut(usize)) {
+        let cull = Cull::new(frustum(view_proj));
+        for (r, min, max) in &self.groups {
+            if cull.outside(*min, *max) {
+                continue;
+            }
+            let start = r.start as usize;
+            for (k, tile) in self.tiles[start..r.end as usize].iter().enumerate() {
+                if !cull.outside(tile.min, tile.max) {
+                    f(start + k);
+                }
+            }
+        }
+    }
+
+    /// Widens every tile's and group's box by `by` on each axis, both ways: room for points
+    /// moved later with [`Self::points_mut`].
+    pub fn widen_boxes(&mut self, by: [f32; 3]) {
+        let widen = |min: &mut [f32; 3], max: &mut [f32; 3]| {
+            for k in 0..3 {
+                min[k] -= by[k];
+                max[k] += by[k];
+            }
+        };
+        for t in &mut self.tiles {
+            widen(&mut t.min, &mut t.max);
+        }
+        for (_, min, max) in &mut self.groups {
+            widen(min, max);
+        }
+    }
+
     /// As `new`, with a fan for each complete tile: the far landscape's option (`lod_depth`).
     /// `texture_cells` is the Maggie texture tiles' size in cells: a fan must lie inside one.
     /// The tiles are the largest even divisor of it up to 10 cells (even: the map's mesh is made
