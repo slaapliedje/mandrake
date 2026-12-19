@@ -1392,6 +1392,11 @@ of the models (the same depth test as the Maggie sprites, split into runs for th
 2026-12-19).
 - 23b1 at 60-75 s: a trail of soft puffs (as the client draws it), ~23-31 blended a frame.
 - V4 cr01, 60 s: 18.8 fps (no soft sprites on screen; no change).
+- The blend loop (2026-12-19): each sprite's alpha times opacity from a 33-entry table, the
+  texel index a word after a swap, and that index computed a pixel ahead (an index made by the
+  ALU and used at once costs a 3-cycle bubble; the table lookup alone added one and gained
+  nothing). Smoke test 22.85 -> 20.4-20.6 ms (271 -> 244 ns a pixel), output still the PC's
+  exactly. Aligning the loop to 16 bytes changed nothing. Two pixels a pass is what is left.
 
 ## Glows on the ground (2026-12-14)
 

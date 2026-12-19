@@ -733,6 +733,7 @@ fn soft_rect(
         n -= 1;
     }
     let z = depth.as_ref().map_or(0, |d| (d.depth_of(r.w) >> 16) as u16);
+    let mix = crate::blend::Mix::new(opacity, colour);
     let fw = frame.width as usize;
     let pixels = frame.pixels_mut();
     let mut v = r.v0;
@@ -746,7 +747,7 @@ fn soft_rect(
             .as_deref_mut()
             .filter(|d| d.rows.contains(&(py as u32)))
         {
-            None => crate::blend::blend_row(line, img, src_row, (u_start, du), (opacity, colour)),
+            None => crate::blend::blend_row(line, img, src_row, (u_start, du), &mix),
             Some(d) => {
                 // The runs in front of the models (a model's depth is at most `z` there).
                 let zr = &d.row(py as u32)[r.px0 as usize..r.px0 as usize + n as usize];
@@ -761,13 +762,7 @@ fn soft_rect(
                         k += 1;
                     }
                     let u = u_start.wrapping_add(du.wrapping_mul(start as i32));
-                    crate::blend::blend_row(
-                        &mut line[start..k],
-                        img,
-                        src_row,
-                        (u, du),
-                        (opacity, colour),
-                    );
+                    crate::blend::blend_row(&mut line[start..k], img, src_row, (u, du), &mix);
                 }
             }
         }

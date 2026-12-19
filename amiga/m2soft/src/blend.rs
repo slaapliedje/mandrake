@@ -126,6 +126,7 @@ pub fn draw(
     let fwu = fw as usize;
     let pixels = frame.pixels_mut();
     let iw = img.w as usize;
+    let mix = Mix::new(opacity, opacity);
     for py in y0..y1 {
         let v = (((py - y) * step) >> 16).min(img.h as i32 - 1) as usize;
         let row = &mut pixels[py as usize * fwu..(py as usize + 1) * fwu];
@@ -137,7 +138,7 @@ pub fn draw(
                 img,
                 src,
                 (u, step),
-                (opacity, opacity),
+                &mix,
             ),
             Method::Cut => {
                 for d in &mut row[x0 as usize..x1 as usize] {
@@ -170,15 +171,32 @@ pub fn draw(
     ((x1 - x0) * (y1 - y0)) as u32
 }
 
+/// How one sprite is blended: its texels' alpha times its opacity (a table over the 33 alpha
+/// levels, made once a sprite), and its colour times `colour` (32nds).
+pub(crate) struct Mix {
+    alpha: [u8; 34],
+    colour: u32,
+}
+
+impl Mix {
+    /// `opacity` and `colour` in 32nds.
+    pub(crate) fn new(opacity: u32, colour: u32) -> Self {
+        let mut alpha = [0u8; 34];
+        for (k, a) in alpha.iter_mut().enumerate().take(33) {
+            *a = ((k as u32 * opacity) >> 5) as u8;
+        }
+        Self { alpha, colour }
+    }
+}
+
 /// Blends one row: `dst` gets texels of the image row starting at texel `row`, from `u` in steps
-/// of `step` (16.16; may be negative, for a mirrored sprite), alpha times `opacity` and colour
-/// times `colour` (both 32nds).
+/// of `step` (16.16; may be negative, for a mirrored sprite), as `mix` says.
 pub(crate) fn blend_row(
     dst: &mut [u16],
     img: &SoftImage,
     row: usize,
     (u, step): (i32, i32),
-    (opacity, colour): (u32, u32),
+    mix: &Mix,
 ) {
     if dst.is_empty() {
         return;
@@ -192,8 +210,8 @@ pub(crate) fn blend_row(
             alpha: img.alpha[row..].as_ptr(),
             u,
             step,
-            opacity,
-            colour,
+            table: mix.alpha.as_ptr(),
+            colour: mix.colour,
         };
         // SAFETY: dst has count pixels; the caller keeps u inside the image row.
         unsafe { m2soft_blend_row(&args) };
@@ -204,12 +222,13 @@ pub(crate) fn blend_row(
         for d in dst {
             let k = row + (u >> 16) as usize;
             u = u.wrapping_add(step);
-            let a = (u32::from(img.alpha[k]) * opacity) >> 5;
+            let a = u32::from(mix.alpha[usize::from(img.alpha[k])]);
             if a == 0 {
                 continue;
             }
             let dd = spread565(*d);
-            let m = ((img.premul[k].wrapping_mul(colour)).wrapping_add(dd.wrapping_mul(32 - a))
+            let m = ((img.premul[k].wrapping_mul(mix.colour))
+                .wrapping_add(dd.wrapping_mul(32 - a))
                 >> 5)
                 & 0x07E0_F81F;
             *d = (m | m >> 16) as u16;
@@ -224,9 +243,9 @@ struct BlendRow {
     count: u32,         // 4
     premul: *const u32, // 8: spread
     alpha: *const u8,   // 12: 32nds
-    u: i32,             // 16: 16.16 texels
+    u: i32,             // 16: 16.16 texels (the whole part under 32768)
     step: i32,          // 20
-    opacity: u32,       // 24: 32nds
+    table: *const u8,   // 24: `Mix::alpha`
     colour: u32,        // 28: 32nds
 }
 
@@ -235,8 +254,10 @@ unsafe extern "C" {
     fn m2soft_blend_row(args: *const BlendRow);
 }
 
-// The blend loop of `draw` in registers: d0 u, d1 step, d2 opacity, d3 pixels left, d7 the
-// spread mask, a1 the frame, a2 colours, a3 alphas.
+// The blend loop of `draw` in registers: d0 u, d1 step, d2 colour, d3 pixels left, d4 the
+// texel's index (u's whole part, a word after a swap, computed a pixel ahead: an index made by
+// the ALU and used at once costs a 3-cycle bubble), a1 the frame, a2 colours, a3 alphas, a4 the
+// alpha table. The colour is read even for a texel with no alpha (it is in the image).
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
@@ -244,45 +265,45 @@ core::arch::global_asm!(
     ".globl m2soft_blend_row",
     "m2soft_blend_row:",
     "    move.l 4(%sp),%a0",
-    "    movem.l %d2-%d7/%a2-%a3,-(%sp)",
+    "    movem.l %d2-%d7/%a2-%a4,-(%sp)",
     "    move.l (%a0),%a1",
     "    move.l 4(%a0),%d3",
     "    move.l 8(%a0),%a2",
     "    move.l 12(%a0),%a3",
     "    move.l 16(%a0),%d0",
     "    move.l 20(%a0),%d1",
-    "    move.l 24(%a0),%d2",
-    "    move.l #0x07E0F81F,%d7",
-    "1:  move.l %d0,%d4",
-    "    clr.w %d4",
+    "    move.l 24(%a0),%a4",
+    "    move.l 28(%a0),%d2",
+    "    move.l %d0,%d4",
     "    swap %d4",
     "    add.l %d1,%d0",
-    "    moveq #0,%d5",
-    "    move.b (%a3,%d4.l),%d5",
-    "    beq.s 4f",
-    "    mulu.w %d2,%d5",
-    "    lsr.l #5,%d5",
-    "    beq.s 4f",
-    "    move.l (%a2,%d4.l*4),%d6",
-    "    mulu.l 28(%a0),%d6",
-    "    moveq #32,%d4",
-    "    sub.l %d5,%d4",
-    "    move.w (%a1),%d5",
-    "    swap %d5",
-    "    move.w (%a1),%d5",
-    "    and.l %d7,%d5",
-    "    mulu.l %d4,%d5",
-    "    add.l %d6,%d5",
-    "    lsr.l #5,%d5",
-    "    and.l %d7,%d5",
-    "    move.l %d5,%d4",
+    "1:  moveq #0,%d5",
+    "    move.b 0(%a3,%d4.w),%d5",
+    "    move.l 0(%a2,%d4.w*4),%d6",
+    "    move.l %d0,%d4",
     "    swap %d4",
-    "    or.w %d4,%d5",
-    "    move.w %d5,(%a1)",
+    "    add.l %d1,%d0",
+    "    move.b 0(%a4,%d5.w),%d5",
+    "    beq.s 4f",
+    "    mulu.l %d2,%d6",
+    "    move.w (%a1),%d7",
+    "    swap %d7",
+    "    move.w (%a1),%d7",
+    "    and.l #0x07E0F81F,%d7",
+    "    sub.l #32,%d5",
+    "    neg.l %d5",
+    "    mulu.l %d5,%d7",
+    "    add.l %d6,%d7",
+    "    lsr.l #5,%d7",
+    "    and.l #0x07E0F81F,%d7",
+    "    move.l %d7,%d5",
+    "    swap %d5",
+    "    or.w %d5,%d7",
+    "    move.w %d7,(%a1)",
     "4:  addq.l #2,%a1",
     "    subq.l #1,%d3",
     "    bne.s 1b",
-    "    movem.l (%sp)+,%d2-%d7/%a2-%a3",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a4",
     "    rts",
 );
 
