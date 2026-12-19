@@ -47,6 +47,7 @@
 //!              (fence rails), as the client's (default on)
 //!   --weather  the map's rain or snow, as the client's particles (default on)
 //!   --glow     the glow that fires and burning projectiles cast on the ground (default on)
+//!   --water    reflections in the water (default on; units wading are always cut at the surface)
 //!   --shadows  the units' shadows on the ground (default on)
 //!   --edge-scroll  the pointer at a screen edge moves the camera (default on; `off` for timing
 //!              runs, where a pointer left in a corner would scroll the camera off the film)
@@ -178,6 +179,7 @@ struct Opts {
     /// `--weather`: the map's rain or snow.
     weather: bool,
     glow: bool,
+    water: bool,
     shadows: bool,
     edge_scroll: bool,
     /// `--rain-draw maggie`: the drops as the client's quads, through Maggie (default: CPU lines).
@@ -224,6 +226,7 @@ fn parse_args() -> Result<Opts, String> {
         scenery: true,
         weather: true,
         glow: true,
+        water: true,
         shadows: true,
         edge_scroll: true,
         rain_maggie: false,
@@ -316,6 +319,13 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--edge-scroll on|off".into()),
+                }
+            }
+            "--water" => {
+                o.water = match val("--water")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--water on|off".into()),
                 }
             }
             "--glow" => {
@@ -1446,6 +1456,13 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     };
     let mut sprite_count = 0u64;
     let mut blended_count = 0u64;
+    let mut reflection_count = 0u64;
+    // The map's water, for the reflections (`--water`): where its plane is over land.
+    let water_media = if o.water {
+        sprites.set.scenery_objects.media.clone()
+    } else {
+        None
+    };
     let mut billboard_count = 0u64;
     let mut ended = false;
     let cull = o.cull;
@@ -2056,6 +2073,16 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             }
         }
         lap(&mut t, &mut frame_parts[4]);
+        let is_water = |x: f32, z: f32| {
+            water_media.as_ref().is_some_and(|m| {
+                m.submerged_surface(((half_w - x) * 512.0) as i32, ((z + half_d) * 512.0) as i32)
+                    .is_some()
+            })
+        };
+        let water = m2soft::sprites::Water {
+            is_water: &is_water,
+            time: mandrake_sprites::media::local_time(game.sim.current_tick),
+        };
         let stats = draw_sprites(
             frame,
             &vp,
@@ -2063,7 +2090,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             &order,
             (store.sprites(), Some(&soft)),
             team_store.as_ref().map(|t| t.sprites()),
-            model_scene.as_mut().and_then(|m| m.depth_band()),
+            (
+                model_scene.as_mut().and_then(|m| m.depth_band()),
+                water_media.is_some().then_some(&water),
+            ),
         );
         if let Some(p) = &mut fog_pass {
             // The landscape's, the models' and the sprites' last spans land first.
@@ -2091,6 +2121,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         m2soft::sprites::draw_interface_rects(frame, &billboards);
         sprite_count += u64::from(stats.drawn);
         blended_count += u64::from(stats.blended);
+        reflection_count += u64::from(stats.reflections);
         billboard_count += billboards.len() as u64;
         lap(&mut t, &mut frame_parts[3]);
         sprite_time += tsp.elapsed();
@@ -2255,8 +2286,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         game.sim.current_tick
     );
     println!(
-        "blended sprites (smoke, snow): {:.1} a frame",
-        blended_count as f64 / f64::from(frames.max(1))
+        "blended sprites (smoke, snow): {:.1} a frame; reflections {:.1} a frame",
+        blended_count as f64 / f64::from(frames.max(1)),
+        reflection_count as f64 / f64::from(frames.max(1))
     );
     println!(
         "glows and shadows: {:.1} a frame, {:.1} of them on screen, {:.0} mask pixels a frame; ms a frame: \

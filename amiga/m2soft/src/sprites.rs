@@ -7,8 +7,13 @@
 //!   68k a software stand-in decodes the pages, so the PC shows what the V4 will.
 //!
 //! The map's tint (night) is a colour multiply ([`crate::shade`]); soft images (smoke) are blended
-//! by the CPU ([`crate::blend`]). Not yet: other shading, translucency of hard images, media
-//! clipping, reflections, connectors and facing arrows (those billboards are counted as skipped).
+//! by the CPU ([`crate::blend`]). Not yet: other shading, translucency of hard images, connectors and
+//! facing arrows (those billboards are counted as skipped).
+//!
+//! Water, done the V4's way rather than the PC's: a unit wading is cut at the surface and its
+//! faint see-through copy below it is left out; reflections are drawn first, under every other
+//! sprite, every other screen row (half the spans, and the gaps read as water), each row shifted
+//! by a small ripple, and stopped where the water plane under them turns to dry land.
 
 use mandrake_view::billboard::{BillboardInstance, SpritePassOrder};
 use mandrake_view::camera::Mat4;
@@ -25,7 +30,9 @@ const FLAG_INTERFACE: u32 = 4;
 const FLAG_CENTRED_Y: u32 = 16;
 const FLAG_ARROW: u32 = 32;
 const FLAG_CONNECTOR: u32 = 256;
+const FLAG_MEDIA_CLIP: u32 = 1 << 11;
 const FLAG_REFLECTION: u32 = 4096;
+const FLAG_SUBMERGED: u32 = 1 << 14;
 const FLAG_VELOCITY_QUAD: u32 = 1 << 15;
 const FLAG_MIRROR_Y: u32 = 1 << 16;
 const FLAG_WORLD_QUAD: u32 = 1 << 19;
@@ -446,6 +453,8 @@ pub struct SpriteStats {
     pub culled: u32,
     /// Drawn blended by the CPU (soft images).
     pub blended: u32,
+    /// Reflections drawn in the water.
+    pub reflections: u32,
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -501,6 +510,70 @@ struct Rect {
     mirror: bool,
     /// Clip w of the sprite's position: its depth against the models.
     w: f32,
+    /// A reflection's ripple phase: only even rows are drawn, each shifted by the ripple.
+    ripple: Option<i32>,
+}
+
+/// A reflection row's sideways shift, in pixels, by (row / 2 + phase) & 7.
+const RIPPLE: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
+
+impl Rect {
+    /// For row `py`: `None` to leave it out, otherwise its shift in pixels.
+    fn row_shift(&self, py: i32, fw: i32) -> Option<i32> {
+        let Some(phase) = self.ripple else {
+            return Some(0);
+        };
+        if py & 1 != 0 {
+            return None;
+        }
+        let dx = RIPPLE[((py >> 1) + phase) as usize & 7];
+        Some(if self.px0 + dx < 0 || self.px1 + dx > fw {
+            0
+        } else {
+            dx
+        })
+    }
+
+    /// Start at row `py` (moving the texture row with it).
+    fn start_at(&mut self, py: i32) {
+        if py > self.py0 {
+            self.v0 = self.v0.wrapping_add(self.dv.wrapping_mul(py - self.py0));
+            self.py0 = py;
+        }
+    }
+}
+
+/// The water under the reflections: whether the water plane at a point (render x, z) is water
+/// (the land there is under the surface), and the time that moves the ripple.
+pub struct Water<'a> {
+    pub is_water: &'a dyn Fn(f32, f32) -> bool,
+    pub time: i32,
+}
+
+/// Where screen point (sx, sy) looks at the plane y = `plane`: its (x, z), through the inverse
+/// view-projection.
+fn plane_point(
+    inv: &Mat4,
+    (sx, sy): (f32, f32),
+    (w, h): (f32, f32),
+    plane: f32,
+) -> Option<(f32, f32)> {
+    let (nx, ny) = (sx / w * 2.0 - 1.0, 1.0 - sy / h * 2.0);
+    let a = inv.transform_point3([nx, ny, 0.0]);
+    let b = inv.transform_point3([nx, ny, 1.0]);
+    let d = b[1] - a[1];
+    if d.abs() < 1e-6 {
+        return None;
+    }
+    let t = (plane - a[1]) / d;
+    (t > 0.0).then(|| (a[0] + (b[0] - a[0]) * t, a[2] + (b[2] - a[2]) * t))
+}
+
+/// The screen row where the surface at the sprite's place (height `surface`) is: rows from it
+/// down are under the water.
+fn surface_row(vp: &Mat4, b: &BillboardInstance, surface: f32, size: (u32, u32)) -> Option<i32> {
+    let p = [b.position[0], surface, b.position[2]];
+    screen_point(vp, p, size).map(|s| (s[1] - 0.5).ceil() as i32)
 }
 
 enum Placed {
@@ -581,6 +654,7 @@ fn place(
         flip,
         mirror,
         w: clip(vp, b.position)[3],
+        ripple: None,
     })
 }
 
@@ -594,7 +668,7 @@ pub fn draw_sprites(
     order: &SpritePassOrder,
     (sprites, soft): (Sprites<'_>, Option<&crate::blend::SoftSprites>),
     team: Option<Sprites<'_>>,
-    mut depth: Option<DepthBand<'_>>,
+    (mut depth, water): (Option<DepthBand<'_>>, Option<&Water<'_>>),
 ) -> SpriteStats {
     let c = &vp.cols;
     let right = normalize([c[0][0], c[1][0], c[2][0]]);
@@ -603,12 +677,96 @@ pub fn draw_sprites(
     let axes = QuadAxes::new(vp, right, up, fwd);
     let mut stats = SpriteStats::default();
     let mut maggie_used = None;
+    let fsize = (frame.width, frame.height);
+    let source = |b: &BillboardInstance| {
+        if b.flags & TEAM_CACHE_FLAG != 0 {
+            team
+        } else {
+            Some(sprites)
+        }
+    };
+    // The reflections, under everything else (the original draws them before the sprites).
+    if let Some(wt) = water {
+        let inv = vp.inverse();
+        for i in order.reflections.clone() {
+            let Some(b) = billboards.get(i as usize) else {
+                continue;
+            };
+            if b.flags & FLAG_REFLECTION == 0 || b.flags & (QUAD_FLAGS | FLAG_SUBMERGED) != 0 {
+                continue;
+            }
+            let layer = b.layer();
+            let Some((src, size)) = source(b).and_then(|s| Some((s, s.size(layer)?))) else {
+                stats.skipped += 1;
+                continue;
+            };
+            if b.flags & TEAM_CACHE_FLAG == 0 && soft.is_some_and(|s| s.get(layer).is_some()) {
+                stats.skipped += 1;
+                continue;
+            }
+            // Hanging down from the mirrored point, upside down.
+            let mut m = *b;
+            m.flags ^= FLAG_MIRROR_Y;
+            m.position[1] = b.media[1];
+            let mut r = match place(fsize, vp, (right, up), &m, size) {
+                Placed::Culled => {
+                    stats.culled += 1;
+                    continue;
+                }
+                Placed::Offscreen => {
+                    stats.drawn += 1;
+                    continue;
+                }
+                Placed::On(r) => r,
+            };
+            // Only under the surface, and only as far as the plane under the rows is water.
+            if let Some(row) = surface_row(vp, b, b.media[0], fsize) {
+                r.start_at(row);
+            }
+            if let Some(inv) = &inv {
+                let cx = (r.px0 + r.px1) as f32 * 0.5;
+                let (w, h) = (fsize.0 as f32, fsize.1 as f32);
+                let mut py = r.py0;
+                while py < r.py1 {
+                    let dry = plane_point(inv, (cx, py as f32 + 0.5), (w, h), b.media[0])
+                        .is_none_or(|(x, z)| !(wt.is_water)(x, z));
+                    if dry {
+                        r.py1 = py;
+                        break;
+                    }
+                    py += 2;
+                }
+            }
+            stats.drawn += 1;
+            if r.py0 >= r.py1 {
+                continue;
+            }
+            r.ripple = Some(wt.time >> 1);
+            stats.reflections += 1;
+            set_shade(crate::shade::of_billboard(b));
+            let p = m.position;
+            crate::fog::set_w(c[0][3] * p[0] + c[1][3] * p[1] + c[2][3] * p[2] + c[3][3]);
+            match src {
+                Sprites::Cpu(s) => {
+                    let img = &s.images[s.frames[layer as usize] as usize];
+                    cpu_rect(frame, &r, img, depth.as_mut());
+                }
+                Sprites::Maggie(p) => {
+                    let n = p.frames[layer as usize] as usize;
+                    maggie_rect(frame, &r, p, p.places[n], depth.as_mut());
+                    maggie_used = Some(p);
+                }
+            }
+        }
+    }
     let ranges = [order.sorted.clone(), order.overlay.clone()];
     for i in ranges.into_iter().flatten() {
         let Some(b) = billboards.get(i as usize) else {
             continue;
         };
-        if b.flags & NOT_DRAWN != 0 {
+        if b.flags & NOT_DRAWN != 0
+            || b.flags & (FLAG_MEDIA_CLIP | FLAG_SUBMERGED) == FLAG_MEDIA_CLIP | FLAG_SUBMERGED
+        {
             stats.skipped += 1;
             continue;
         }
@@ -616,16 +774,9 @@ pub fn draw_sprites(
         // The fog at the sprite's place (its depth: clip w).
         let p = b.position;
         crate::fog::set_w(c[0][3] * p[0] + c[1][3] * p[1] + c[2][3] * p[2] + c[3][3]);
-        let src = if b.flags & TEAM_CACHE_FLAG != 0 {
-            match team {
-                Some(t) => t,
-                None => {
-                    stats.skipped += 1;
-                    continue;
-                }
-            }
-        } else {
-            sprites
+        let Some(src) = source(b) else {
+            stats.skipped += 1;
+            continue;
         };
         let layer = b.layer();
         let Some(size) = src.size(layer) else {
@@ -665,7 +816,7 @@ pub fn draw_sprites(
             }
             continue;
         }
-        let r = match place((frame.width, frame.height), vp, (right, up), b, size) {
+        let mut r = match place(fsize, vp, (right, up), b, size) {
             Placed::Culled => {
                 stats.culled += 1;
                 continue;
@@ -677,6 +828,15 @@ pub fn draw_sprites(
             Placed::On(r) => r,
         };
         stats.drawn += 1;
+        // Wading: the rows under the surface are hidden.
+        if b.flags & FLAG_MEDIA_CLIP != 0
+            && let Some(row) = surface_row(vp, b, b.media[0], fsize)
+        {
+            r.py1 = r.py1.min(row);
+            if r.py0 >= r.py1 {
+                continue;
+            }
+        }
         match src {
             Sprites::Cpu(s) => {
                 let img = &s.images[s.frames[layer as usize] as usize];
@@ -1420,17 +1580,21 @@ fn cpu_rect(frame: &mut Frame16, r: &Rect, img: &Image, mut depth: Option<&mut D
     let pixels = frame.pixels_mut();
     let mut v = r.v0;
     for py in r.py0..r.py1 {
+        let Some(dx) = r.row_shift(py, fw as i32) else {
+            v = v.wrapping_add(r.dv);
+            continue;
+        };
         let row = (v >> 16).clamp(0, ih - 1);
         let row = if r.mirror { ih - 1 - row } else { row } as usize;
         let src = &img.px[row * img.w as usize..(row + 1) * img.w as usize];
         let dst = &mut pixels[py as usize * fw..(py as usize + 1) * fw];
+        let (x0, x1) = ((r.px0 + dx) as usize, (r.px1 + dx) as usize);
         let zrow = depth
             .as_deref_mut()
             .filter(|d| d.rows.contains(&(py as u32)))
             .map(|d| d.row(py as u32));
         let mut u = r.u0;
-        for (x, d) in (r.px0 as usize..r.px1 as usize).zip(&mut dst[r.px0 as usize..r.px1 as usize])
-        {
+        for (x, d) in (x0..x1).zip(&mut dst[x0..x1]) {
             let col = (u >> 16).clamp(0, iw - 1);
             let col = if r.flip { iw - 1 - col } else { col } as usize;
             let t = src[col];
@@ -1478,15 +1642,20 @@ fn maggie_rect(
     let pixels = frame.pixels_mut();
     let mut v = r.v0;
     for py in r.py0..r.py1 {
+        let Some(dx) = r.row_shift(py, fw as i32) else {
+            v = v.wrapping_add(r.dv);
+            continue;
+        };
+        let x0 = (r.px0 + dx) as usize;
         let row = (v >> 16).clamp(0, ih - 1);
         let row = if r.mirror { ih - 1 - row } else { row };
         let tv = (i32::from(pl.y) + row) << 16 | 0x8000;
-        let dest = &mut pixels[py as usize * fw + r.px0 as usize..][..len as usize];
+        let dest = &mut pixels[py as usize * fw + x0..][..len as usize];
         // Rows where the models left depth test against it (without writing it).
         let zrow = depth
             .as_deref_mut()
             .filter(|d| d.rows.contains(&(py as u32)))
-            .map(|d| &mut d.row(py as u32)[r.px0 as usize..][..len as usize]);
+            .map(|d| &mut d.row(py as u32)[x0..][..len as usize]);
         #[cfg(target_arch = "m68k")]
         {
             use crate::maggie::regs::*;
@@ -1599,7 +1768,15 @@ mod tests {
             sorted: 0..1,
             ..Default::default()
         };
-        let stats = draw_sprites(&mut frame, &vp, &[b], &order, (sprites, None), None, None);
+        let stats = draw_sprites(
+            &mut frame,
+            &vp,
+            &[b],
+            &order,
+            (sprites, None),
+            None,
+            (None, None),
+        );
         assert_eq!(stats.drawn, 1);
         frame
     }
@@ -1624,6 +1801,7 @@ mod tests {
             flip: false,
             mirror: false,
             w: 10.0,
+            ripple: None,
         };
         let b = BillboardInstance {
             tint: [1.0; 4],
@@ -1647,6 +1825,100 @@ mod tests {
                 assert_eq!(p[y * 8 + x] == 0, hidden, "pixel {x},{y}");
             }
         }
+    }
+
+    /// The 2x2 test image as `b` over a 64x64 frame, through the water's passes.
+    fn draw_in_water(b: BillboardInstance, order: SpritePassOrder, water: &Water<'_>) -> Frame16 {
+        let rgba = test_image();
+        let store = SpriteStore::new([(2, 2, rgba.as_slice())], vec![0]);
+        let mut cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
+        cam.distance = 10.0;
+        cam.pitch = 0.0;
+        let vp = cam.view_proj_matrix(1.0);
+        let mut frame = Frame16::new(64, 64);
+        frame.clear();
+        let sprites = (Sprites::Cpu(&store), None);
+        draw_sprites(
+            &mut frame,
+            &vp,
+            &[b],
+            &order,
+            sprites,
+            None,
+            (None, Some(water)),
+        );
+        frame
+    }
+
+    fn rows_with(frame: &Frame16, c: u16) -> Vec<usize> {
+        let p = frame.pixels();
+        let mut rows: Vec<usize> = (0..64).filter(|y| p[y * 64..][..64].contains(&c)).collect();
+        rows.dedup();
+        rows
+    }
+
+    #[test]
+    fn a_wading_sprite_is_cut_at_the_surface() {
+        let cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
+        let mut b = BillboardInstance::new(cam.target, [4.0, 4.0], [0.0; 2], [1.0; 2]);
+        b.anchor = [0.5, 0.5];
+        // The surface through the sprite's middle: its bottom row (blue, green) is under it.
+        b.flags |= FLAG_MEDIA_CLIP;
+        b.media[0] = cam.target[1];
+        let order = SpritePassOrder {
+            sorted: 0..1,
+            ..Default::default()
+        };
+        let water = Water {
+            is_water: &|_, _| true,
+            time: 0,
+        };
+        let frame = draw_in_water(b, order, &water);
+        assert!(!rows_with(&frame, rgb565(255, 0, 0)).is_empty());
+        assert!(rows_with(&frame, rgb565(0, 0, 255)).is_empty());
+        assert!(rows_with(&frame, rgb565(0, 255, 0)).is_empty());
+    }
+
+    #[test]
+    fn a_reflection_hangs_upside_down_under_the_surface_on_every_other_row() {
+        let cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
+        // Feet on a surface a little under the eye, the image standing on it.
+        let surface = cam.target[1] - 1.0;
+        let mut b = BillboardInstance::new(
+            [cam.target[0], surface, cam.target[2]],
+            [4.0, 4.0],
+            [0.0; 2],
+            [1.0; 2],
+        );
+        b.anchor = [0.5, 1.0];
+        b.flags |= FLAG_REFLECTION;
+        b.media = [surface, surface, 0.0, 0.0];
+        let order = SpritePassOrder {
+            reflections: 0..1,
+            ..Default::default()
+        };
+        let water = Water {
+            is_water: &|_, _| true,
+            time: 0,
+        };
+        let frame = draw_in_water(b, order.clone(), &water);
+        let (red, blue) = (
+            rows_with(&frame, rgb565(255, 0, 0)),
+            rows_with(&frame, rgb565(0, 0, 255)),
+        );
+        assert!(!red.is_empty() && !blue.is_empty());
+        // Upside down: the feet's row (blue) nearest the surface, the head's (red) below it.
+        assert!(blue[0] < red[0]);
+        // Under the horizon (row 32: the eye looks level) and only on even rows.
+        assert!(blue[0] >= 32);
+        assert!(red.iter().chain(&blue).all(|y| y % 2 == 0));
+        // Over dry land nothing is drawn.
+        let dry = Water {
+            is_water: &|_, _| false,
+            time: 0,
+        };
+        let frame = draw_in_water(b, order, &dry);
+        assert!(frame.pixels().iter().all(|&p| p == 0));
     }
 
     #[test]

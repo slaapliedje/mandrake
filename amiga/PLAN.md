@@ -1516,3 +1516,29 @@ the bordered copy ~14 us, projection ~21 us.
   Closing a screen puts the Workbench pointer colours (its colour map 17-19) back in entries 1-3.
 - Ran on the V4 (menus 15 s, cr01 10 s): no fault, clean exit. Not yet seen on the display (the
   capture card is on another machine).
+
+## Water (2026-12-19)
+
+The water surface was already there (the landscape's under-water vertices at the surface, as
+the original). New, done the V4's way:
+- A unit wading is cut at the surface (`BILLBOARD_FLAG_MEDIA_CLIP`); its faint see-through copy
+  under the surface (12% opacity on the PC) is left out.
+- Reflections (the sprite order's `reflections` range, which m2view never drew) are drawn first,
+  under every other sprite, as the original's category 4: hanging upside down from the mirrored
+  point, darkened by the map's reflection tint (cr01-style maps: a quarter brightness, opaque, as
+  the PC), **every other screen row** (half the Maggie spans; the gaps read as water), each row
+  shifted by a small ripple. A reflection stops where the water plane under its rows (the screen
+  point's ray met with the surface, `MapMedia::submerged_surface`) is dry land, which in the
+  original the dry landscape drawn after it hides. `--water off` leaves reflections out.
+- V4, 10la (the landing, 20 reflections on screen): sprites 83.1 -> 88.7 ms a frame.
+- **Found: 10la runs at 4.3 fps on the V4** with or without water: sim 124 ms a frame, sprites
+  83 ms (about 370 billboards). Next to look at.
+- Not yet: the water's wobble (`MediaWobble`), reflections of models, soft images and quads.
+
+## 128-bit AMMX (core 12900)
+
+Of AMMX on core 12900, only SPLAT*, PAND/POR/PEOR/PANDN, MULA, PACKPIX, C2P, BSEL and LSR.Q are
+128-bit (knowledge base `core/cpu-68080/decoder/ammx.md`); LOAD, STORE, PADD*, PMUL88 are
+"coming". Our pixel passes need 128-bit loads and stores to gain, so this waits. When they come,
+in order of cost: the fog add (`m2soft_fog_add`, 64-bit AMMX now, 3.3 ms in cr01), the shadow and
+glow colouring (2.3 ms), the smoke blend (244 ns/px, table-driven now).
