@@ -579,7 +579,9 @@ impl MapMedia {
         sprite: BillboardInstance,
         draws: &ObjectMediaDraws,
         scale: u16,
-        tint: [u8; 8],
+        // Called only for the draws that are shaded: building it costs about 1,000 cycles on
+        // the 68k, and most objects need none.
+        tint: impl Fn() -> [u8; 8],
     ) -> MediaInstances {
         let (own, copy) = match draws.draw {
             MediaDraw::Dry => (Some(sprite), None),
@@ -594,7 +596,7 @@ impl MapMedia {
                 Some(
                     sprite
                         .with_media_clip(world_to_render(surface))
-                        .with_shade(tint),
+                        .with_shade(tint()),
                 ),
                 None,
             ),
@@ -607,7 +609,7 @@ impl MapMedia {
                 (Some(own), None)
             }
             MediaDraw::Whole => {
-                let mut own = sprite.with_shade(tint);
+                let mut own = sprite.with_shade(tint());
                 own.tint[3] *= media::surface_opacity(SUBMERGED_WHOLE_TRANSPARENCY);
                 (Some(own), None)
             }
@@ -615,7 +617,7 @@ impl MapMedia {
         };
         let reflection = draws.reflection.map(|(surface, clip, ripple)| {
             let ripple = Self::ripple_render(ripple, scale);
-            let mut reflection = sprite.reflection(world_to_render(surface), ripple, clip, tint);
+            let mut reflection = sprite.reflection(world_to_render(surface), ripple, clip, tint());
             reflection.tint[3] = self.reflection_opacity(sprite.tint[3], draws.draw);
             reflection
         });

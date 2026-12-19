@@ -1570,7 +1570,15 @@ cheaper; none can be skipped.
   (`object_draw` about 7,000 cycles an object, spread: sprite choice 2.3%, the water tint shader
   built per object 1.2%, media instances 0.9%). The sim at 18.6 ms a tick still needs 56% of the
   CPU to keep up with 30 ticks a second.
-- Tried, no gain: searching the flight loop's window upwards instead of down.
+- **The reflection tint was built for every object in the media path** (`MapMedia::instances`
+  took it as a value; it is used only for shaded draws and reflections): now a closure, called
+  when needed. 10la sprite list 57.9 -> 49.6 ms a frame, 6.7 -> 7.3 fps (two runs alike); the
+  profile had shown only 1.2%.
+- The flight loop looks up a record's definition once (it was up to five lookups in two hash
+  maps). Films identical; the game step within noise (18.6 ms a tick).
+- Collision-list rebuilds in 10la: about 1.5 a tick (at most 6), ~0.35 ms each: left alone.
+- Tried, no gain: searching the flight loop's window upwards instead of down; keeping the last
+  own-tint in a `thread_local!` (25.3 ms against 24.2 for the sprite list: TLS may be dear here).
 - memcpy callers in 10la (`AMIGA_RT_PROFILE_MEMCPY`): 112-140-byte sprite records moved one at a
   time; `MarkerCreation::capture` copies 248 KB each time (133 times in 25 s).
 

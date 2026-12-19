@@ -437,7 +437,7 @@ pub fn object_draw<S: ObjectSprites + ?Sized>(
     let inst = own_tint(inst);
     Some(match draws() {
         Some((m, d)) => {
-            let i = m.instances(inst, &d, scale, tint(m));
+            let i = m.instances(inst, &d, scale, || tint(m));
             ObjectDraw {
                 copy: i.copy,
                 own: i.own,

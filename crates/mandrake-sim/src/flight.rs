@@ -1145,36 +1145,31 @@ impl Simulation {
                 continue;
             }
             let def_tag = p_ref.definition;
-            let has_def = self.combat.definitions.flights.contains_key(&def_tag)
-                || self.engine.catalog.flights.contains_key(&def_tag);
-            if !has_def {
+            // One lookup a record (two hash maps): each costs a few hundred cycles on the 68k,
+            // and the definitions do not change inside this loop.
+            let def_arc = self
+                .combat
+                .definitions
+                .flights
+                .get(&def_tag)
+                .or_else(|| self.engine.catalog.flights.get(&def_tag))
+                .cloned();
+            let Some(def_arc) = def_arc else {
                 let p = self.combat.flight.flights.remove(at);
                 if let Some(s) = p.shape.as_ref() {
                     self.engine.free_objects.insert(s.index);
                 }
                 shift += 1;
                 continue;
-            }
+            };
             let can_fast_path = !was_solid && {
-                let def = self
-                    .combat
-                    .definitions
-                    .flights
-                    .get(&def_tag)
-                    .or_else(|| self.engine.catalog.flights.get(&def_tag))
-                    .unwrap();
+                let def = &*def_arc;
                 let reads = p_ref.update_reads_objects(def);
                 if reads && std::mem::take(&mut list.pending) {
                     self.refresh_collision_objects_with(&mut list, any_solid);
                 }
                 let p_ref = &self.combat.flight.flights[at];
-                let def = self
-                    .combat
-                    .definitions
-                    .flights
-                    .get(&def_tag)
-                    .or_else(|| self.engine.catalog.flights.get(&def_tag))
-                    .unwrap();
+                let def = &*def_arc;
                 if p_ref.countdown != 0 {
                     true
                 } else {
@@ -1208,13 +1203,7 @@ impl Simulation {
                 let cell = (p_ref.object.x >> 9, p_ref.object.y >> 9);
                 let before = [p_ref.object.x, p_ref.object.y, p_ref.object.z];
                 let velocity_before = [p_ref.object.vx, p_ref.object.vy, p_ref.object.vz];
-                let def = self
-                    .combat
-                    .definitions
-                    .flights
-                    .get(&def_tag)
-                    .or_else(|| self.engine.catalog.flights.get(&def_tag))
-                    .unwrap();
+                let def = &*def_arc;
                 let headers: &[SequenceHeader] = p_ref
                     .shape
                     .as_ref()
@@ -1384,14 +1373,7 @@ impl Simulation {
             let dormant_before = self.combat.flight.dormant.len();
             let next_id_before = self.combat.next_projectile_id;
             let mut p = self.combat.flight.flights.remove(at);
-            let def = self
-                .combat
-                .definitions
-                .flights
-                .get(&p.definition)
-                .or_else(|| self.engine.catalog.flights.get(&p.definition))
-                .cloned()
-                .unwrap();
+            let def = def_arc;
             let headers = p
                 .shape
                 .as_ref()

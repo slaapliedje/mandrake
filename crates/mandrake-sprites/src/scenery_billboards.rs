@@ -274,7 +274,7 @@ pub fn generate_scenery_billboards_with_options(
                 scenery::with_slot0_tint(inst, core, map_media.global_tint),
                 &draws,
                 object.scale,
-                map_media.reflection_tint(core),
+                || map_media.reflection_tint(core),
             );
             if fire_flag != 0
                 && let Some(o) = own.as_mut()
