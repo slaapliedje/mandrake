@@ -48,6 +48,8 @@
 //!   --weather  the map's rain or snow, as the client's particles (default on)
 //!   --glow     the glow that fires and burning projectiles cast on the ground (default on)
 //!   --shadows  the units' shadows on the ground (default on)
+//!   --edge-scroll  the pointer at a screen edge moves the camera (default on; `off` for timing
+//!              runs, where a pointer left in a corner would scroll the camera off the film)
 //!   --rain-draw  how the drops are drawn: `cpu` (default), short blended lines straight into the
 //!              frame, found without the client's view region; `maggie`, the client's sprite
 //!              quads through Maggie, as before
@@ -176,6 +178,7 @@ struct Opts {
     weather: bool,
     glow: bool,
     shadows: bool,
+    edge_scroll: bool,
     /// `--rain-draw maggie`: the drops as the client's quads, through Maggie (default: CPU lines).
     rain_maggie: bool,
     /// `--fog off`: no fog even where the map has some.
@@ -221,6 +224,7 @@ fn parse_args() -> Result<Opts, String> {
         weather: true,
         glow: true,
         shadows: true,
+        edge_scroll: true,
         rain_maggie: false,
         fog_off: false,
         cover_check: false,
@@ -304,6 +308,13 @@ fn parse_args() -> Result<Opts, String> {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--shadows on|off".into()),
+                }
+            }
+            "--edge-scroll" => {
+                o.edge_scroll = match val("--edge-scroll")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--edge-scroll on|off".into()),
                 }
             }
             "--glow" => {
@@ -1676,9 +1687,15 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             let axes = if o.camera_demo {
                 input::demo_axes(cam_played.as_secs_f32())
             } else {
-                inp.axes(w as f32, h as f32)
+                inp.axes(w as f32, h as f32, o.edge_scroll)
             };
-            user_camera |= input::moving(&axes);
+            if !user_camera && input::moving(&axes) {
+                user_camera = true;
+                println!(
+                    "camera moved by the player at {:.1} s",
+                    cam_played.as_secs_f32()
+                );
+            }
             if user_camera {
                 prev_cam = cam.current_state();
                 mandrake_hud::camera_control::step_user_observer(

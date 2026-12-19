@@ -1455,3 +1455,17 @@ Making them affordable (23b1, 60 s, about 8 shadows on screen):
   re-encoding the DXT1 landscape blocks under each shadow every frame, and restoring them.
 - A stuck run under pcsamp: `System:C/Reboot` over rsh did nothing; a program calling exec's
   `ColdReboot()` did.
+
+## Core 12900-beta (2026-12-19)
+
+- Timing runs now pass `--edge-scroll off`: a pointer left in a screen corner (from another
+  program, or the last session) scrolled the camera off the film, and cr01 read 12.6 fps with no
+  units in view. m2view prints "camera moved by the player at T s" when input moves the camera.
+- Same speed as 12846 for us: cr01 18.7 fps without shadows (18.8 before), 16.0 with; 23b1 15.5
+  with shadows (15.0). `glowtest` gives the same checksums.
+- Maggie still does not blend: `magprobe deep1`, all 118 mode combinations give the COPY pixel,
+  16- and 32-bit.
+- `magprobe deep5`: spans without z unchanged (~30 ns/px); spans with z ~225 ns/px against ~49
+  on 12846 (128 px: 28.9 us against 6.3). m2view's sprite and model times did not move, so the
+  case the probe draws (a cleared z-buffer, depth passing) may not be ours; worth a closer probe
+  before telling the Apollo engineers.

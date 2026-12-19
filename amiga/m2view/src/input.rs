@@ -161,11 +161,11 @@ impl Input {
     }
 
     /// The camera's axes this tick: the bound keys, and the pointer at a screen edge (not while
-    /// the left button is down, as in the client).
-    pub fn axes(&self, width: f32, height: f32) -> ObserverAxes {
+    /// the left button is down, as in the client; not at all without `edge_scroll`).
+    pub fn axes(&self, width: f32, height: f32, edge_scroll: bool) -> ObserverAxes {
         let keys = mandrake_hud::observer_input::keyboard_axes(&self.controls, &self.keys);
         let edge = match self.pointer {
-            Some((x, y)) if self.buttons & 1 == 0 => {
+            Some((x, y)) if edge_scroll && self.buttons & 1 == 0 => {
                 mandrake_hud::observer_input::edge_scroll_axes(
                     x,
                     y,
@@ -266,21 +266,25 @@ mod tests {
     #[test]
     fn held_keys_and_the_edge_move_the_camera() {
         let mut i = Input::new();
-        assert!(!moving(&i.axes(640.0, 480.0)));
+        assert!(!moving(&i.axes(640.0, 480.0, true)));
         i.handle(Event {
             kind: MOVED,
             code: 0,
             x: 320,
             y: 0,
         });
-        assert!(moving(&i.axes(640.0, 480.0)), "pointer at the top edge");
+        assert!(
+            moving(&i.axes(640.0, 480.0, true)),
+            "pointer at the top edge"
+        );
+        assert!(!moving(&i.axes(640.0, 480.0, false)), "edge scrolling off");
         i.handle(Event {
             kind: MOVED,
             code: 0,
             x: 320,
             y: 240,
         });
-        assert!(!moving(&i.axes(640.0, 480.0)));
+        assert!(!moving(&i.axes(640.0, 480.0, true)));
         // A raw code for a key bound to Move Forward.
         let key = i.controls.bindings(ControlAction::MoveForward)[0].key;
         let code = (0u8..0x78).find(|&c| amiga_key(c) == Some(key)).unwrap();
@@ -290,13 +294,13 @@ mod tests {
             x: 0,
             y: 0,
         });
-        assert!(moving(&i.axes(640.0, 480.0)), "{} held", key.name());
+        assert!(moving(&i.axes(640.0, 480.0, true)), "{} held", key.name());
         i.handle(Event {
             kind: KEY_UP,
             code,
             x: 0,
             y: 0,
         });
-        assert!(!moving(&i.axes(640.0, 480.0)));
+        assert!(!moving(&i.axes(640.0, 480.0, true)));
     }
 }
