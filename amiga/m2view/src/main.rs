@@ -67,6 +67,7 @@ mod menu;
 mod models;
 mod overlay;
 mod play;
+mod pointer;
 mod save;
 mod smoketest;
 mod sound;
@@ -450,6 +451,29 @@ mod screen {
         fn v4_screen_event(e: *mut crate::input::Event) -> i32;
         fn v4_screen_close();
         fn v4_screen_pointer(visible: i32);
+        fn v4_screen_set_pointer(
+            image: *const u32,
+            palette: *const u32,
+            colours: i32,
+            mask: *const u16,
+            hot_x: i32,
+            hot_y: i32,
+        );
+    }
+
+    /// The pointer every screen shows from now on (the system's until this is called).
+    pub fn set_pointer(p: &crate::pointer::PointerImage) {
+        // SAFETY: v4screen.c copies all of it.
+        unsafe {
+            v4_screen_set_pointer(
+                p.image.as_ptr(),
+                p.palette.as_ptr(),
+                p.palette.len() as i32,
+                p.mask.as_ptr(),
+                p.hot.0,
+                p.hot.1,
+            )
+        }
     }
 
     pub struct Screen;
@@ -478,7 +502,7 @@ mod screen {
             unsafe { v4_screen_poll() }
         }
 
-        /// Shows the system's pointer (hidden by default).
+        /// Shows the pointer (hidden by default): the game's arrow once `set_pointer` has run.
         pub fn show_pointer(&mut self) {
             // SAFETY: as in `open`.
             unsafe { v4_screen_pointer(1) }
@@ -503,6 +527,8 @@ mod screen {
 #[cfg(not(target_arch = "m68k"))]
 mod screen {
     use m2soft::fast::Frame16;
+
+    pub fn set_pointer(_p: &crate::pointer::PointerImage) {}
 
     pub struct Screen;
 
@@ -2418,6 +2444,10 @@ fn main() -> ExitCode {
         };
     }
     match parse_args().and_then(|o| {
+        // The game's arrow for every screen; the system's pointer if the tags lack it.
+        if let Some(p) = pointer::load(Path::new(&o.data)) {
+            screen::set_pointer(&p);
+        }
         if let Some(name) = &o.cutscene {
             if o.menu_headless {
                 return cutscene::hash(Path::new(&o.data), name);

@@ -104,12 +104,79 @@ int v4_screen_open(int w, int h, unsigned long mode, UWORD *first)
     return 0;
 }
 
-/* Show the system's pointer (visible) or hide it. */
+/* The game's pointer, once v4_screen_set_pointer has run: SAGA's 32x32 sprite (at $DFD000, two
+ * bytes a pixel: colour index, then $FF opaque or $00 half see-through; written as longs, as word
+ * or byte writes miss pixels) and its palette ($DFF3A8 index, then the colour at $DFF3AA). The
+ * system is given a one-colour outline with the hot spot, so it places the sprite; the colour
+ * image is written over what it uploads. */
+static ULONG ptr_image[512];
+static ULONG ptr_palette[255];
+static UWORD ptr_mask[16];
+static int ptr_set, ptr_colours, ptr_hot_x, ptr_hot_y;
+static UWORD *ptr_shape; /* the outline in chip RAM while a screen shows it */
+
+void v4_screen_set_pointer(const ULONG *image, const ULONG *palette, int colours, const UWORD *mask,
+                           int hot_x, int hot_y)
+{
+    int i;
+    for (i = 0; i < 512; i++)
+        ptr_image[i] = image[i];
+    ptr_colours = colours > 255 ? 255 : colours;
+    for (i = 0; i < ptr_colours; i++)
+        ptr_palette[i] = palette[i];
+    for (i = 0; i < 16; i++)
+        ptr_mask[i] = mask[i];
+    ptr_hot_x = hot_x;
+    ptr_hot_y = hot_y;
+    ptr_set = 1;
+}
+
+static void saga_pointer_write(void)
+{
+    volatile ULONG *d = (volatile ULONG *)0xDFD000;
+    int i;
+    for (i = 0; i < 512; i++)
+        d[i] = ptr_image[i];
+    for (i = 0; i < ptr_colours; i++) {
+        *(volatile UWORD *)0xDFF3A8 = (UWORD)(i + 1);
+        *(volatile ULONG *)0xDFF3AA = ptr_palette[i];
+    }
+}
+
+/* Pointer palette entries 1-3 back to the Workbench's pointer colours (its colour map 17-19). */
+static void saga_pointer_restore(void)
+{
+    struct Screen *s = LockPubScreen(NULL);
+    ULONG t[9];
+    int i;
+    if (!s)
+        return;
+    GetRGB32(s->ViewPort.ColorMap, 17, 3, t);
+    for (i = 0; i < 3; i++) {
+        *(volatile UWORD *)0xDFF3A8 = (UWORD)(i + 1);
+        *(volatile ULONG *)0xDFF3AA =
+            ((t[i * 3] >> 24) << 16) | ((t[i * 3 + 1] >> 24) << 8) | (t[i * 3 + 2] >> 24);
+    }
+    UnlockPubScreen(NULL, s);
+}
+
+/* Show the pointer (visible) or hide it. */
 void v4_screen_pointer(int visible)
 {
+    int i;
     if (!win)
         return;
-    if (visible)
+    if (visible && ptr_set && !ptr_shape) {
+        ptr_shape = (UWORD *)AllocVec((2 + 16 * 2 + 2) * sizeof(UWORD), MEMF_CHIP | MEMF_CLEAR);
+        if (ptr_shape)
+            for (i = 0; i < 16; i++)
+                ptr_shape[2 + 2 * i] = ptr_mask[i];
+    }
+    if (visible && ptr_shape) {
+        SetPointer(win, ptr_shape, 16, 16, -ptr_hot_x, -ptr_hot_y);
+        WaitTOF();
+        saga_pointer_write();
+    } else if (visible)
         ClearPointer(win);
     else if (blank)
         SetPointer(win, blank, 1, 16, 0, 0);
@@ -178,6 +245,11 @@ void v4_screen_close(void)
     if (scr) {
         CloseScreen(scr);
         scr = NULL;
+    }
+    if (ptr_shape) {
+        saga_pointer_restore();
+        FreeVec(ptr_shape);
+        ptr_shape = NULL;
     }
     if (blank) {
         FreeVec(blank);

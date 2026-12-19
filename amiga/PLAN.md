@@ -1499,3 +1499,15 @@ the bordered copy ~14 us, projection ~21 us.
   blocks) would scale with texels instead, but costs more than this when zoomed out.
 - `glowtest time` prints the laying and darkening costs (the cycle counter is 68080-only, so
   the emulator runs it without the argument).
+
+## The game's pointer (2026-12-19)
+
+- m2view shows Myth's own arrow (sequence 3 of the interface collection `stin`, 11x16, hot spot
+  1,1; the sequence The Fallen Lords' shell uses) instead of the system's pointer, on every screen
+  that shows a pointer. `pointer.rs` turns it into SAGA's 32x32 sprite (two bytes a pixel: colour
+  index, $FF opaque or $00 half see-through) and a palette; `v4screen.c` gives Intuition a 16x16
+  one-colour outline with the hot spot (it then places the sprite) and writes the colour image to
+  `$DFD000` (as longs) and the palette to `$DFF3A8`/`$DFF3AA` over what Intuition uploaded.
+  Closing a screen puts the Workbench pointer colours (its colour map 17-19) back in entries 1-3.
+- Ran on the V4 (menus 15 s, cr01 10 s): no fault, clean exit. Not yet seen on the display (the
+  capture card is on another machine).
