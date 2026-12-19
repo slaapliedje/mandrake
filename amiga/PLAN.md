@@ -1540,7 +1540,16 @@ the original). New, done the V4's way:
   with the sine index split into a per-point and a per-tick term and the offsets in tables, 6 ms
   (unit test: identical to `offset`); moving only the points of tiles in view (each once a tick),
   1.8 ms (cr01, 2,142 points: 0.65 ms). Off with `--water off`.
-- Not yet: reflections of models, soft images and quads.
+- **Reflections of models** (2026-12-19): a model whose bounds cover a reflective water cell
+  (the client's `claim_model_cells`) is drawn upside down about the highest such water under it
+  (`ModelScene::draw_reflections`), times the water's reflection tint, depth tested among the
+  reflections only. The PC draws them with no depth test and no mask, so they also cover dry land
+  (10la's pier wall showed on the ground beside it); on the V4 the landscape is drawn in two parts
+  instead (`fast::draw_landscape_split`): the triangles whose corners are all under water, then
+  the reflections, then the dry land over them. A triangle with one corner on the bank counts as
+  dry: with "any corner", 22da's house reflected onto the grass. Cost: 10la 29 triangles a frame,
+  6.7 fps against 7.0 (within noise); 22da 52 triangles.
+- Not yet: reflections of soft images and quads (smoke).
 
 ## 128-bit AMMX (core 12900)
 

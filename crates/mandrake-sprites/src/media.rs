@@ -519,6 +519,16 @@ impl MapMedia {
         ripple as f32 * f32::from(scale) / 256.0 / 512.0
     }
 
+    /// The water's height at (x, y) when its cell reflects (and the map has reflections) and
+    /// holds water.
+    pub fn reflective_surface(&self, x: i32, y: i32) -> Option<i16> {
+        let cell = self.cell(x, y)?;
+        (!self.no_reflections
+            && cell.flags & CELL_FLAG_REFLECTIVE != 0
+            && cell.flags & CELL_FLAG_MEDIA != 0)
+            .then_some(cell.media_height)
+    }
+
     pub fn submerged_surface(&self, x: i32, y: i32) -> Option<i16> {
         let cell = self.cell(x, y)?;
         (cell.flags & CELL_FLAG_MEDIA != 0 && self.coverage.point_is_media(x, y))

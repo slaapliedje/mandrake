@@ -180,6 +180,9 @@ pub struct FastLandscape {
     /// Tiles whose centre lies deeper than this (clip w, in cells) draw their fan instead of
     /// their triangles (`with_lod`). Infinite: always the full triangles.
     pub lod_depth: f32,
+    /// Per triangle (of `tris`): under the water (every corner a submerged point;
+    /// [`Self::set_water`]). Empty: no water.
+    water: Vec<bool>,
 }
 
 const PAD: i32 = 2;
@@ -783,6 +786,17 @@ impl FastLandscape {
         &mut self.pos
     }
 
+    /// Marks the triangles whose corners are all submerged (`submerged`: per grid point): those
+    /// [`draw_landscape_split`] draws before its callback.
+    pub fn set_water(&mut self, submerged: &[bool]) {
+        let sub = |v: u32| submerged.get(v as usize).copied().unwrap_or(false);
+        self.water = self
+            .tris
+            .iter()
+            .map(|t| sub(t[0]) && sub(t[1]) && sub(t[2]))
+            .collect();
+    }
+
     /// How many tiles the landscape is cut into.
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
@@ -1103,6 +1117,7 @@ impl FastLandscape {
             pos: land.points.iter().map(|p| p.position).collect(),
             tile_verts,
             lod_depth: f32::INFINITY,
+            water: Vec::new(),
             uv: land.points.iter().map(|p| p.uv).collect(),
             tiles,
             tris,
@@ -1267,6 +1282,24 @@ pub fn draw_landscape_fast(
     frame: &mut Frame16,
     mag: Option<&crate::maggie::MaggieSpans>,
 ) -> Stats {
+    draw_landscape_split(land, fast, view_proj, scratch, frame, mag, None)
+}
+
+/// What [`draw_landscape_split`] calls between the water's triangles and the dry land's.
+pub type Between<'a> = &'a mut dyn FnMut(&mut Frame16);
+
+/// As [`draw_landscape_fast`], but with `between` the triangles under the water (`set_water`)
+/// are drawn first, each part in painter's order, and `between` is called before the dry land:
+/// what it draws (the reflections) shows only where the water is.
+pub fn draw_landscape_split(
+    land: &Landscape,
+    fast: &FastLandscape,
+    view_proj: &Mat4,
+    scratch: &mut Scratch,
+    frame: &mut Frame16,
+    mag: Option<&crate::maggie::MaggieSpans>,
+    mut between: Option<Between<'_>>,
+) -> Stats {
     if let Some(m) = mag {
         m.begin();
     }
@@ -1397,6 +1430,21 @@ pub fn draw_landscape_fast(
             }
         }
     }
+    // After the fog's raster, which wants every triangle farthest first.
+    // The water's triangles first (stable: each part stays farthest first).
+    let split = if between.is_some() && fast.water.len() == fast.tris.len() {
+        let todo = &mut scratch.todo_tri;
+        let water = &fast.water;
+        let (mut wet, mut dry): (Vec<u32>, Vec<u32>) =
+            todo.iter().partition(|&&t| water[t as usize]);
+        let n = wet.len();
+        todo.clear();
+        todo.append(&mut wet);
+        todo.append(&mut dry);
+        n
+    } else {
+        scratch.todo_tri.len()
+    };
     let c2 = crate::cycle_count();
     let skip = SKIP_STAGE.load(core::sync::atomic::Ordering::Relaxed);
     let todo = core::mem::take(&mut scratch.todo_tri);
@@ -1436,15 +1484,31 @@ pub fn draw_landscape_fast(
         }
     });
     let mut next = 0;
-    while next < todo.len() {
+    let mut end = split;
+    loop {
+        if next == end {
+            // The water is drawn: the callback's turn (once), then the dry land.
+            if let Some(f) = between.take() {
+                f(frame);
+                if let Some(m) = mag {
+                    m.begin();
+                }
+            }
+            if end == todo.len() {
+                break;
+            }
+            end = todo.len();
+            continue;
+        }
         #[cfg(target_arch = "m68k")]
         if let Some(r) = &mut run {
             r.i = next as u32;
+            r.n = end as u32;
             // SAFETY: the indices are checked above; the frame rows come from tri_setup.
             unsafe { m2soft_draw_run(r) };
             next = r.i as usize;
-            if next == todo.len() {
-                break;
+            if next == end {
+                continue;
             }
         }
         let ti = todo[next] as usize;

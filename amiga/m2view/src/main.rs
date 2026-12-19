@@ -80,7 +80,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use m2soft::Landscape;
-use m2soft::fast::{FastLandscape, Frame16, Scratch, draw_landscape_fast};
+use m2soft::fast::{FastLandscape, Frame16, Scratch, draw_landscape_split};
 use m2soft::maggie::{MaggieLandscape, MaggieSpans};
 use m2soft::sprites::{SpritePages, SpriteStore, Sprites, draw_sprites};
 use mandrake_sprites::corpse::EngineDeathGroups;
@@ -1459,6 +1459,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let mut sprite_count = 0u64;
     let mut blended_count = 0u64;
     let mut reflection_count = 0u64;
+    let mut model_reflection_tris = 0u64;
     // The map's water (`--water`), for the reflections (where its plane is over land) and the
     // surface's wobble.
     let water_media = if o.water {
@@ -1472,6 +1473,61 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         .and_then(|m| wobble::Wobble::new(&game.mesh, m, &mut fast));
     if let Some(w) = &wobble {
         println!("water wobble: {} points", w.len());
+    }
+    // The models over reflective water, and the water's height under each (the client's
+    // claim_model_cells: any reflective cell under the model's bounds), with the reflections'
+    // tint.
+    let mirrored: Vec<(usize, f32)> = match (&model_scene, water_media.as_deref()) {
+        (Some(scene), Some(m)) => (0..scene.instance_count())
+            .filter_map(|i| {
+                let (c, r) = scene.instance_bounds(i)?;
+                let cell =
+                    |x: f32, z: f32| (((half_w - x) * 512.0) as i32, ((z + half_d) * 512.0) as i32);
+                let (x0, y0) = cell(c[0] + r, c[2] - r);
+                let (x1, y1) = cell(c[0] - r, c[2] + r);
+                // The highest water under it (a ship's own cells can hold the water's floor).
+                let mut h: Option<i16> = None;
+                for y in (y0 >> 9)..=(y1 >> 9) {
+                    for x in (x0 >> 9)..=(x1 >> 9) {
+                        if let Some(s) = m.reflective_surface(x << 9, y << 9) {
+                            h = Some(h.map_or(s, |h| h.max(s)));
+                        }
+                    }
+                }
+                h.map(|h| (i, f32::from(h) / 512.0))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mirror_shade = water_media.as_deref().map_or(m2soft::shade::WHITE, |m| {
+        m2soft::shade::of_tint(m.reflection_tint(mandrake_sprites::media::CoreRef {
+            global: true,
+            ..Default::default()
+        }))
+    });
+    if !mirrored.is_empty() {
+        println!(
+            "model reflections: {} models, tint {mirror_shade:06x}",
+            mirrored.len()
+        );
+        // The reflections go between the landscape's water and its dry land.
+        if let Some(m) = water_media.as_deref() {
+            let mesh_flags = m.surface.mesh_flags;
+            let vw = usize::from(game.mesh.cell_width) + 1;
+            let mut submerged = vec![false; vw * (usize::from(game.mesh.cell_height) + 1)];
+            for row in 0..usize::from(game.mesh.cell_height) {
+                for col in 0..usize::from(game.mesh.cell_width) {
+                    if let Some(cell) = game.mesh.cell_at(col, row) {
+                        submerged[row * vw + col] = mandrake_view::media::is_media_vertex(
+                            cell.flags,
+                            cell.model_index,
+                            mesh_flags,
+                        );
+                    }
+                }
+            }
+            fast.set_water(&submerged);
+        }
     }
     let mut wobble_time = Duration::ZERO;
     let mut billboard_count = 0u64;
@@ -1812,7 +1868,24 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         if let (Some(f), Some(p)) = (&fog, &mut fog_pass) {
             p.begin(f, frame);
         }
-        let ls = draw_landscape_fast(&land, &fast, &vp, &mut scratch, frame, Some(&mag));
+        // The models' reflections, drawn between the landscape's water and its dry land.
+        let mut reflect = |frame: &mut Frame16| {
+            if let Some(m) = model_scene.as_mut() {
+                let ms =
+                    m.draw_reflections(frame, &vp, cam.eye_position(), &mirrored, mirror_shade);
+                model_tris += u64::from(ms.triangles);
+                model_reflection_tris += u64::from(ms.triangles);
+            }
+        };
+        let ls = draw_landscape_split(
+            &land,
+            &fast,
+            &vp,
+            &mut scratch,
+            frame,
+            Some(&mag),
+            (!mirrored.is_empty()).then_some(&mut reflect as m2soft::fast::Between<'_>),
+        );
         if o.cover_check {
             // Maggie's last span tail first, or its last pixels read as undrawn.
             mag.finish();
@@ -2306,9 +2379,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         game.sim.current_tick
     );
     println!(
-        "blended sprites (smoke, snow): {:.1} a frame; reflections {:.1} a frame",
+        "blended sprites (smoke, snow): {:.1} a frame; reflections {:.1} a frame, model \
+         reflection triangles {:.1}",
         blended_count as f64 / f64::from(frames.max(1)),
-        reflection_count as f64 / f64::from(frames.max(1))
+        reflection_count as f64 / f64::from(frames.max(1)),
+        model_reflection_tris as f64 / f64::from(frames.max(1))
     );
     println!(
         "glows and shadows: {:.1} a frame, {:.1} of them on screen, {:.0} mask pixels a frame; ms a frame: \

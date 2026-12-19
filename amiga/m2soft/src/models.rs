@@ -272,8 +272,45 @@ impl ModelScene {
         })
     }
 
+    /// Instance `i`'s bounding sphere in the world (centre, radius), as placed.
+    pub fn instance_bounds(&self, i: usize) -> Option<([f32; 3], f32)> {
+        self.instances.get(i).map(|inst| (inst.centre, inst.radius))
+    }
+
     /// Draw the models over `frame` (its view window); `eye` is the camera's world position.
     pub fn draw(&mut self, frame: &mut Frame16, vp: &Mat4, eye: [f32; 3]) -> ModelStats {
+        let items: Vec<(usize, Option<f32>)> =
+            (0..self.instances.len()).map(|i| (i, None)).collect();
+        let shade = self.shade;
+        self.draw_items(frame, vp, eye, &items, shade)
+    }
+
+    /// Draw the reflections of instances in the water, before the models: each of `mirrored`
+    /// (an instance and the height of the water's plane under it) upside down about the plane,
+    /// times `shade` (the map's tint and the water's reflection tint). They are depth tested
+    /// among themselves; `draw` then clears that depth. Drawn between the landscape's water and
+    /// its dry land (`fast::draw_landscape_split`), they show only in the water.
+    pub fn draw_reflections(
+        &mut self,
+        frame: &mut Frame16,
+        vp: &Mat4,
+        eye: [f32; 3],
+        mirrored: &[(usize, f32)],
+        shade: u32,
+    ) -> ModelStats {
+        let items: Vec<(usize, Option<f32>)> =
+            mirrored.iter().map(|&(i, h)| (i, Some(h))).collect();
+        self.draw_items(frame, vp, eye, &items, shade)
+    }
+
+    fn draw_items(
+        &mut self,
+        frame: &mut Frame16,
+        vp: &Mat4,
+        eye: [f32; 3],
+        items: &[(usize, Option<f32>)],
+        shade: u32,
+    ) -> ModelStats {
         let mut stats = ModelStats::default();
         self.band = (0, 0);
         let (fw, fh) = (frame.width, frame.height);
@@ -281,14 +318,23 @@ impl ModelScene {
             return stats;
         }
         let pl = planes(vp);
-        let visible: Vec<usize> = (0..self.instances.len())
-            .filter(|&i| {
-                let inst = &self.instances[i];
+        // A mirrored instance's centre is mirrored about its plane.
+        let centre = |inst: &Instance, mirror: Option<f32>| match mirror {
+            Some(h) => [inst.centre[0], 2.0 * h - inst.centre[1], inst.centre[2]],
+            None => inst.centre,
+        };
+        let visible: Vec<(usize, Option<f32>)> = items
+            .iter()
+            .copied()
+            .filter(|&(i, mirror)| {
+                let Some(inst) = self.instances.get(i) else {
+                    return false;
+                };
+                let c = centre(inst, mirror);
                 inst.shown
-                    && pl.iter().all(|q| {
-                        q[0] * inst.centre[0] + q[1] * inst.centre[1] + q[2] * inst.centre[2] + q[3]
-                            >= -inst.radius
-                    })
+                    && pl
+                        .iter()
+                        .all(|q| q[0] * c[0] + q[1] * c[1] + q[2] * c[2] + q[3] >= -inst.radius)
             })
             .collect();
         if visible.is_empty() {
@@ -297,12 +343,10 @@ impl ModelScene {
         // The depth scale: from the nearest visible model to infinity.
         let fwd = pl[4];
         let mut w_near = f32::INFINITY;
-        for &i in &visible {
+        for &(i, mirror) in &visible {
             let inst = &self.instances[i];
-            let d = fwd[0] * inst.centre[0]
-                + fwd[1] * inst.centre[1]
-                + fwd[2] * inst.centre[2]
-                + fwd[3];
+            let c = centre(inst, mirror);
+            let d = fwd[0] * c[0] + fwd[1] * c[1] + fwd[2] * c[2] + fwd[3];
             w_near = w_near.min(d - inst.radius);
         }
         self.w_near = w_near.max(MIN_W);
@@ -315,10 +359,26 @@ impl ModelScene {
         self.screen.clear();
         let (sw, sh) = (fw as f32 * 0.5, fh as f32 * 0.5);
         let (mut y0, mut y1) = (fh as f32, 0.0f32);
-        for &i in &visible {
+        for &(i, mirror) in &visible {
             let inst = &self.instances[i];
             let mesh = &self.meshes[inst.mesh as usize];
-            let mvp = mul(&vp.cols, &inst.m);
+            // Mirrored: the world turned over about y = h; the surfaces that face the eye are
+            // those of the model that face the mirrored eye (the client's reflection_triangles).
+            let (mvp, eye) = match mirror {
+                None => (mul(&vp.cols, &inst.m), eye),
+                Some(h) => {
+                    let flip = [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, -1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 2.0 * h, 0.0, 1.0],
+                    ];
+                    (
+                        mul(&vp.cols, &mul(&flip, &inst.m)),
+                        [eye[0], 2.0 * h - eye[1], eye[2]],
+                    )
+                }
+            };
             let d = [
                 eye[0] - inst.m[3][0],
                 eye[1] - inst.m[3][1],
@@ -391,7 +451,7 @@ impl ModelScene {
             depth,
             &mut self.dirty,
             &self.pages,
-            (self.w_near, self.shade),
+            (self.w_near, shade),
         );
         for (n, &[i, ti]) in front.iter().enumerate() {
             let (i, ti) = (i as usize, ti as usize);
