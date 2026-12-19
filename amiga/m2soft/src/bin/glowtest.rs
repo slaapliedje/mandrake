@@ -69,6 +69,11 @@ fn main() {
     let mut mask = GlowMask::new(640, 420);
     mask.begin(&vp);
     let (mut laid, mut touched) = (0, 0);
+    // `glowtest time`: the cost of laying them, from the 68080's cycle counter (an instruction
+    // the emulator's 68040 does not have; it reads 0 off the 68k).
+    let timed = std::env::args().nth(1).as_deref() == Some("time");
+    let clock = || if timed { m2soft::cycle_count() } else { 0 };
+    let t0 = clock();
     for gy in (-2048..2048).step_by(350) {
         for gx in (-2048..2048).step_by(350) {
             let g = Glow {
@@ -85,11 +90,14 @@ fn main() {
             }
         }
     }
+    let t1 = clock();
     let mut frame = Frame16::new(640, 420);
     for (i, p) in frame.pixels_mut().iter_mut().enumerate() {
         *p = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as u16;
     }
+    let t2 = clock();
     mask.apply(&mut frame, &GlowLight::darken([20, 10, 40], 1.0 / 40.0));
+    let t3 = clock();
     let sum: u64 = frame
         .pixels()
         .iter()
@@ -97,4 +105,13 @@ fn main() {
         .map(|(i, &p)| u64::from(p) * (i as u64 % 7 + 1))
         .sum();
     println!("{laid} shadows laid, {touched} mask pixels, checksum {sum}");
+    let us = |c: u32| f64::from(c) / 99.2;
+    if !timed {
+        return;
+    }
+    println!(
+        "laying {:.1} us a shadow, darkening {:.1} us in all",
+        us(t1.wrapping_sub(t0)) / f64::from(laid.max(1)),
+        us(t3.wrapping_sub(t2))
+    );
 }

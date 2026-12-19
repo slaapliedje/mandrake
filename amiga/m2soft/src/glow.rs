@@ -7,6 +7,7 @@
 
 use crate::fast::Frame16;
 use crate::sprites::screen_point;
+use mandrake_sprites::fasthash::FastMap;
 use mandrake_view::camera::Mat4;
 
 /// World units per overlay pixel (the landscape's: 8 a cell).
@@ -48,9 +49,37 @@ pub struct GlowMask {
     block: u32,
     /// The view's four sides as planes in the renderer's frame (normalised, inside positive).
     sides: [[f32; 4]; 4],
-    /// The glow being added, bordered (kept to reuse its allocation).
-    pad: Vec<u8>,
+    /// The glows' bordered images by source (see `Padded`): a unit's shadow is the same image
+    /// from frame to frame, so it is built once.
+    padded: FastMap<(usize, u32, u16, u16), Padded>,
 }
+
+/// An overlay's shade levels with a border of zeros all round, so that the bilinear sampling
+/// needs no checks; and a checksum of the bytes it was made from.
+struct Padded {
+    sum: u32,
+    pad: Vec<u8>,
+    /// A flat one's image at twice its size, each byte the bilinear sample at its middle: read
+    /// nearest, it stands in for the bilinear sample at a fraction of the cost (within a
+    /// quarter of a texel's step).
+    up: Vec<u8>,
+}
+
+/// A checksum of an image's bytes, a word at a time (cheap beside comparing them).
+fn checksum(b: &[u8]) -> u32 {
+    let (words, rest) = b.as_chunks::<4>();
+    let mut h = b.len() as u32;
+    for w in words {
+        h = (h.rotate_left(5) ^ u32::from_le_bytes(*w)).wrapping_mul(0x2722_0a95);
+    }
+    for &x in rest {
+        h = (h.rotate_left(5) ^ u32::from(x)).wrapping_mul(0x2722_0a95);
+    }
+    h
+}
+
+/// Bordered images kept at most; past it the cache starts again.
+const PADDED_MAX: usize = 1024;
 
 impl GlowMask {
     /// A mask for frames of `width` x `height` pixels.
@@ -63,7 +92,7 @@ impl GlowMask {
             rows: vec![0; height as usize],
             block: width.div_ceil(32).max(1),
             sides: [[0.0; 4]; 4],
-            pad: Vec::new(),
+            padded: FastMap::default(),
         }
     }
 
@@ -135,26 +164,60 @@ impl GlowMask {
         {
             return None;
         }
-        // The overlay's shade levels (its bytes times its intensity) with a border of zeros, so
-        // that the bilinear sampling needs no checks.
-        let mut pad = std::mem::take(&mut self.pad);
         let stride = w as usize + 2;
-        pad.clear();
-        pad.resize(stride * (h as usize + 2), 0);
-        let intensity = u32::from(glow.intensity);
-        for (row, src_row) in pad[stride + 1..]
-            .chunks_mut(stride)
-            .zip(glow.pixels.chunks_exact(w as usize))
-        {
-            for (d, &b) in row.iter_mut().zip(src_row) {
-                *d = ((u32::from(b) * intensity) >> 16) as u8;
+        let source = &glow.pixels[..(w * h) as usize];
+        // Kept by image alone: a fading glow's intensity changes from frame to frame, so it is
+        // applied as the image is sampled.
+        let key = (
+            source.as_ptr() as usize,
+            source.len() as u32,
+            glow.width,
+            glow.height,
+        );
+        let mut padded = std::mem::take(&mut self.padded);
+        // The kept image is this one if their bytes' checksum agrees: the sprite cache clears
+        // itself now and then, and an address can come back with another image.
+        let sum = checksum(source);
+        if padded.get(&key).is_none_or(|p| p.sum != sum) {
+            if padded.len() >= PADDED_MAX {
+                padded.clear();
             }
+            let mut pad = vec![0u8; stride * (h as usize + 2)];
+            for (row, src_row) in pad[stride + 1..]
+                .chunks_mut(stride)
+                .zip(source.chunks_exact(w as usize))
+            {
+                row[..w as usize].copy_from_slice(src_row);
+            }
+            let up = if w <= FLAT_MAX && h <= FLAT_MAX {
+                let src = Src {
+                    pixels: &pad,
+                    stride,
+                    w,
+                    h,
+                    intensity: 0x1_0000,
+                };
+                let mut up = Vec::with_capacity((4 * w * h) as usize);
+                for y in 0..2 * h {
+                    for x in 0..2 * w {
+                        up.push(src.sample((2 * x + 1) << 14, (2 * y + 1) << 14));
+                    }
+                }
+                up
+            } else {
+                Vec::new()
+            };
+            padded.insert(key, Padded { sum, pad, up });
         }
+        let entry = &padded[&key];
+        let pad = &entry.pad;
+        let intensity = u32::from(glow.intensity);
         let src = Src {
-            pixels: &pad,
+            pixels: pad,
             stride,
             w,
             h,
+            intensity,
         };
         // A small glow or shadow (the burning projectiles' are half a cell) is laid flat at its middle's
         // height: three corners on screen give its image's steps, and its screen rectangle is
@@ -182,8 +245,14 @@ impl GlowMask {
             }
             if all {
                 let [o, pu, pv, pd] = corners;
-                let touched = self.stamp(&src, o, pu, pv, pd);
-                self.pad = pad;
+                let up = Up {
+                    pixels: &entry.up,
+                    w,
+                    h,
+                    intensity,
+                };
+                let touched = self.stamp(&up, o, pu, pv, pd);
+                self.padded = padded;
                 return Some(touched);
             }
         }
@@ -212,7 +281,7 @@ impl GlowMask {
                 touched += self.triangle(&src, [a, d, c]);
             }
         }
-        self.pad = pad;
+        self.padded = padded;
         Some(touched)
     }
 
@@ -279,7 +348,7 @@ impl GlowMask {
     /// and `pd` on screen: its screen rectangle, each pixel mapped back into the image.
     fn stamp(
         &mut self,
-        src: &Src<'_>,
+        src: &Up<'_>,
         o: [f32; 2],
         pu: [f32; 2],
         pv: [f32; 2],
@@ -405,7 +474,7 @@ impl GlowMask {
             let at = (py * fw) as usize;
             let row = &mut self.levels[at + x0 as usize..at + x1 as usize];
             for d in row {
-                let s = src.sample(u, v);
+                let s = src.scaled(src.sample(u, v));
                 if s != 0 {
                     *d = d.saturating_add(s);
                     touched += 1;
@@ -419,10 +488,10 @@ impl GlowMask {
     }
 }
 
-/// Adds the image's bilinear samples along a row (`uv` and its `step` in 16.16 image pixels,
-/// every sample inside the image) to `row`, saturating; the count of samples above zero.
+/// Adds the image's samples along a row (`uv` and its `step` in 16.16 image pixels, every
+/// sample inside the image) to `row`, saturating; the count of samples above zero.
 #[cfg(not(target_arch = "m68k"))]
-fn row_add(row: &mut [u8], src: &Src<'_>, (mut u, mut v): (i32, i32), (su, sv): (i32, i32)) -> u32 {
+fn row_add(row: &mut [u8], src: &Up<'_>, (mut u, mut v): (i32, i32), (su, sv): (i32, i32)) -> u32 {
     let mut touched = 0;
     for d in row {
         let s = src.sample(u, v);
@@ -437,27 +506,28 @@ fn row_add(row: &mut [u8], src: &Src<'_>, (mut u, mut v): (i32, i32), (su, sv): 
 }
 
 #[cfg(target_arch = "m68k")]
-fn row_add(row: &mut [u8], src: &Src<'_>, (u, v): (i32, i32), (su, sv): (i32, i32)) -> u32 {
-    // SAFETY: every sample is inside the image, so its four texels are inside the bordered
-    // copy (see `Src::sample`); `row` is written for its length only.
+fn row_add(row: &mut [u8], src: &Up<'_>, (u, v): (i32, i32), (su, sv): (i32, i32)) -> u32 {
+    // SAFETY: every sample is inside the image, so `Up::sample`'s index is inside it; `row` is
+    // written for its length only.
     unsafe {
         m2soft_glow_row(
             row.as_mut_ptr(),
             row.len() as u32,
-            u + 0x8000,
-            v + 0x8000,
+            u,
+            v,
             su,
             sv,
             src.pixels.as_ptr(),
-            src.stride as u32,
+            2 * src.w as u32,
+            src.intensity,
         )
     }
 }
 
 #[cfg(target_arch = "m68k")]
 unsafe extern "C" {
-    /// `row_add`, with `u` and `v` given 0x8000 more (so that the top-left texel of the
-    /// bordered image is at their whole part).
+    /// `row_add`; `stride` is the doubled image's row (twice the image's width), `intensity`
+    /// at most 0xffff.
     fn m2soft_glow_row(
         row: *mut u8,
         n: u32,
@@ -467,11 +537,12 @@ unsafe extern "C" {
         sv: i32,
         src: *const u8,
         stride: u32,
+        intensity: u32,
     ) -> u32;
 }
 
-// The bilinear sample as `Src::sample` computes it (top = p00 * 256 + (p01 - p00) * fx, the
-// same down the column, >> 16), skipped when its four texels are zero: most of a shadow's box.
+// `Up::sample` (the byte at (v >> 15, u >> 15) of the doubled image, times the intensity), added
+// saturating.
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
@@ -487,63 +558,33 @@ core::arch::global_asm!(
     "    move.l 64(%sp),%a5",
     "    move.l 68(%sp),%a1",
     "    move.l 72(%sp),%d6",
+    "    moveq #15,%d3",
     "    sub.l %a3,%a3",
     "    tst.l %d7",
-    "    beq.w 9f",
-    "1:  move.l %d4,%d0",
-    "    clr.w %d0",
-    "    swap %d0",
-    "    move.l %d5,%d1",
-    "    clr.w %d1",
-    "    swap %d1",
+    "    beq.s 9f",
+    "1:  move.l %d5,%d1",
+    "    asr.l %d3,%d1",
     "    mulu.w %d6,%d1",
+    "    move.l %d4,%d0",
+    "    asr.l %d3,%d0",
     "    add.l %d0,%d1",
-    "    lea 0(%a1,%d1.l),%a2",
-    "    move.b (%a2),%d0",
-    "    or.b 1(%a2),%d0",
-    "    or.b 0(%a2,%d6.l),%d0",
-    "    or.b 1(%a2,%d6.l),%d0",
-    "    beq.s 8f",
-    "    move.l %d4,%d2",
-    "    lsr.l #8,%d2",
-    "    and.l #0xff,%d2",
     "    moveq #0,%d0",
-    "    move.b (%a2),%d0",
-    "    moveq #0,%d1",
-    "    move.b 1(%a2),%d1",
-    "    sub.l %d0,%d1",
-    "    muls.l %d2,%d1",
-    "    lsl.l #8,%d0",
-    "    add.l %d1,%d0",
-    "    moveq #0,%d1",
-    "    move.b 0(%a2,%d6.l),%d1",
-    "    moveq #0,%d3",
-    "    move.b 1(%a2,%d6.l),%d3",
-    "    sub.l %d1,%d3",
-    "    muls.l %d2,%d3",
-    "    lsl.l #8,%d1",
-    "    add.l %d3,%d1",
-    "    sub.l %d0,%d1",
-    "    move.l %d5,%d2",
-    "    lsr.l #8,%d2",
-    "    and.l #0xff,%d2",
-    "    muls.l %d2,%d1",
-    "    lsl.l #8,%d0",
-    "    add.l %d1,%d0",
+    "    move.b 0(%a1,%d1.l),%d0",
+    "    mulu.w 78(%sp),%d0",
     "    swap %d0",
+    "    move.b (%a0),%d2",
+    "    add.b %d0,%d2",
+    "    scs %d1",
+    "    or.b %d1,%d2",
+    "    move.b %d2,(%a0)+",
     "    tst.b %d0",
-    "    beq.s 8f",
-    "    move.b (%a0),%d1",
-    "    add.b %d0,%d1",
-    "    bcc.s 7f",
-    "    st %d1",
-    "7:  move.b %d1,(%a0)",
-    "    addq.l #1,%a3",
-    "8:  addq.l #1,%a0",
+    "    sne %d1",
+    "    extb.l %d1",
+    "    sub.l %d1,%a3",
     "    add.l %a4,%d4",
     "    add.l %a5,%d5",
     "    subq.l #1,%d7",
-    "    bne.w 1b",
+    "    bne.s 1b",
     "9:  move.l %a3,%d0",
     "    movem.l (%sp)+,%d2-%d7/%a2-%a5",
     "    rts",
@@ -749,9 +790,36 @@ struct Src<'a> {
     stride: usize,
     w: i32,
     h: i32,
+    /// The glow's intensity (0x10000 = the image as it is), for `scaled`.
+    intensity: u32,
+}
+
+/// A flat glow's doubled image (`Padded::up`): `2w` x `2h` bytes.
+struct Up<'a> {
+    pixels: &'a [u8],
+    w: i32,
+    h: i32,
+    /// The glow's intensity (0x10000 = the image as it is).
+    intensity: u32,
+}
+
+impl Up<'_> {
+    /// The image at `(u, v)` (16.16 image pixels, inside it): the doubled image's nearest byte.
+    #[inline]
+    #[cfg_attr(target_arch = "m68k", allow(dead_code))]
+    fn sample(&self, u: i32, v: i32) -> u8 {
+        let (x, y) = ((u >> 15) as usize, (v >> 15) as usize);
+        ((u32::from(self.pixels[y * 2 * self.w as usize + x]) * self.intensity) >> 16) as u8
+    }
 }
 
 impl Src<'_> {
+    /// A sample's level at the glow's intensity.
+    #[inline]
+    fn scaled(&self, level: u8) -> u8 {
+        ((u32::from(level) * self.intensity) >> 16) as u8
+    }
+
     /// The overlay's shade levels at `(u, v)` (16.16 overlay pixels, centres at .5), bilinear.
     #[inline]
     fn sample(&self, u: i32, v: i32) -> u8 {
@@ -821,6 +889,80 @@ mod tests {
         let lit = frame.pixels().iter().filter(|&&p| p != 0).count();
         assert!(lit > 0 && lit < 64 * 64, "{lit}");
         assert!(mask.levels.iter().all(|&l| l == 0));
+    }
+
+    #[test]
+    fn bordered_images_are_kept_and_rebuilt_when_their_bytes_change() {
+        let vp = Mat4 {
+            cols: [
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                [0.0, 0.0, 0.5, 1.0],
+            ],
+        };
+        let ground = |x: i32, y: i32| [-(x as f32) / 512.0, 0.0, y as f32 / 512.0];
+        let mut mask = GlowMask::new(64, 64);
+        mask.begin(&vp);
+        let mut pixels = vec![100u8; 64];
+        let mut lay = |pixels: &[u8]| {
+            let glow = Glow {
+                x: -256,
+                y: -256,
+                width: 8,
+                height: 8,
+                pixels,
+                intensity: 0xffff,
+            };
+            mask.add(&vp, &glow, &ground).unwrap();
+            let sum = mask.sums().0;
+            mask.levels.fill(0);
+            (sum, mask.padded.len())
+        };
+        let (first, n) = lay(&pixels);
+        assert_eq!((lay(&pixels), n), ((first, 1), 1));
+        // The same address with other bytes: built again, not the kept copy.
+        pixels.fill(200);
+        let (second, n) = lay(&pixels);
+        assert!(second > first && n == 1, "{first} {second} {n}");
+    }
+
+    #[test]
+    fn the_doubled_image_read_nearest_is_close_to_bilinear() {
+        // A soft round shadow, 13 texels across (steps of up to 30 levels a texel).
+        let (w, h) = (13i32, 13i32);
+        let mut pad = vec![0u8; 15 * 15];
+        for y in 0..13 {
+            for x in 0..13 {
+                let (dx, dy) = (x as f32 - 6.0, y as f32 - 6.0);
+                pad[(y + 1) * 15 + x + 1] =
+                    (200.0 * (1.0 - (dx * dx + dy * dy).sqrt() / 7.0)).max(0.0) as u8;
+            }
+        }
+        let src = Src {
+            pixels: &pad,
+            stride: 15,
+            w,
+            h,
+            intensity: 0x1_0000,
+        };
+        let up: Vec<u8> = (0..2 * h)
+            .flat_map(|y| (0..2 * w).map(move |x| (x, y)))
+            .map(|(x, y)| src.sample((2 * x + 1) << 14, (2 * y + 1) << 14))
+            .collect();
+        let up = Up {
+            pixels: &up,
+            w,
+            h,
+            intensity: 0x1_0000,
+        };
+        let mut worst = 0;
+        for v in (0..h << 16).step_by(3001) {
+            for u in (0..w << 16).step_by(2999) {
+                worst = worst.max(up.sample(u, v).abs_diff(src.sample(u, v)));
+            }
+        }
+        assert!(worst <= 16, "{worst}");
     }
 
     #[test]

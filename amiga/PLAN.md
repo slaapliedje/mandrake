@@ -1469,3 +1469,26 @@ Making them affordable (23b1, 60 s, about 8 shadows on screen):
   on 12846 (128 px: 28.9 us against 6.3). m2view's sprite and model times did not move, so the
   case the probe draws (a cleared z-buffer, depth passing) may not be ours; worth a closer probe
   before telling the Apollo engineers.
+
+## Cheaper shadows (2026-12-19, core 12900)
+
+Laying a unit's shadow cost ~200-280 us, mostly fixed per shadow, which grows with the number of
+units on screen. Measured with cycle counters around each step (cr01, 14 shadows, ~300 samples
+each): sampling loop ~140 us (about 45 cycles a bilinear sample), row bounds (`inside`) ~43 us,
+the bordered copy ~14 us, projection ~21 us.
+- Each glow's bordered image is kept between frames (`GlowMask::padded`, by address and size,
+  checked with a checksum of its bytes: the sprite cache clears itself now and then and an
+  address can come back with another image). Intensity is applied while sampling, so fading
+  glows (burning projectiles) do not rebuild it every frame.
+- Flat glows (shadows) are sampled from a 2x bilinear copy of the image, read nearest: one byte
+  a sample instead of four texels and three multiplies, within a quarter texel's step of the
+  bilinear value. The loop is branchless (zero and non-zero samples alternate).
+- Tried and dropped: sampling magnified shadows once per 2x2 mask block (cr01's shadows are only
+  ~1.4 mask pixels a texel, so it rarely applied); estimating the row bounds in floats with an
+  exact fix-up (slower on the 68k than the four integer divides, 325 against 200 us a shadow).
+- Result: laying cr01 4.0 -> 3.1 ms (16.0 -> 16.2 fps), 23b1 4.1 -> 3.9 ms (15.5 -> 15.7);
+  `glowtest time` 1867 -> 1015 us for its large shadows. Still ~130-220 us a shadow: the
+  original's way (lowering the landscape's shade under each shadow, here re-encoding DXT1
+  blocks) would scale with texels instead, but costs more than this when zoomed out.
+- `glowtest time` prints the laying and darkening costs (the cycle counter is 68080-only, so
+  the emulator runs it without the argument).
