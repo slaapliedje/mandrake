@@ -700,10 +700,9 @@ pub fn draw_sprites(
                 stats.skipped += 1;
                 continue;
             };
-            if b.flags & TEAM_CACHE_FLAG == 0 && soft.is_some_and(|s| s.get(layer).is_some()) {
-                stats.skipped += 1;
-                continue;
-            }
+            let soft_img = soft
+                .filter(|_| b.flags & TEAM_CACHE_FLAG == 0)
+                .and_then(|s| s.get(layer));
             // Hanging down from the mirrored point, upside down.
             let mut m = *b;
             m.flags ^= FLAG_MIRROR_Y;
@@ -746,6 +745,17 @@ pub fn draw_sprites(
             set_shade(crate::shade::of_billboard(b));
             let p = m.position;
             crate::fog::set_w(c[0][3] * p[0] + c[1][3] * p[1] + c[2][3] * p[2] + c[3][3]);
+            if let Some(img) = soft_img {
+                // Smoke over the water: blended by the CPU like the smoke itself.
+                for s in [Some(sprites), team].into_iter().flatten() {
+                    if let Sprites::Maggie(p) = s {
+                        p.finish();
+                    }
+                }
+                soft_rect(frame, &r, img, b, depth.as_mut());
+                stats.blended += 1;
+                continue;
+            }
             match src {
                 Sprites::Cpu(s) => {
                     let img = &s.images[s.frames[layer as usize] as usize];
@@ -898,9 +908,13 @@ fn soft_rect(
     let pixels = frame.pixels_mut();
     let mut v = r.v0;
     for py in r.py0..r.py1 {
+        let Some(dx) = r.row_shift(py, fw as i32) else {
+            v = v.wrapping_add(r.dv);
+            continue;
+        };
         let row = (v >> 16).clamp(0, ih - 1);
         let row = if r.mirror { ih - 1 - row } else { row } as usize;
-        let at = py as usize * fw + r.px0 as usize;
+        let at = py as usize * fw + (r.px0 + dx) as usize;
         let line = &mut pixels[at..at + n as usize];
         let src_row = row * img.w as usize;
         match depth
@@ -910,7 +924,8 @@ fn soft_rect(
             None => crate::blend::blend_row(line, img, src_row, (u_start, du), &mix),
             Some(d) => {
                 // The runs in front of the models (a model's depth is at most `z` there).
-                let zr = &d.row(py as u32)[r.px0 as usize..r.px0 as usize + n as usize];
+                let x0 = (r.px0 + dx) as usize;
+                let zr = &d.row(py as u32)[x0..x0 + n as usize];
                 let mut k = 0;
                 while k < zr.len() {
                     if z > zr[k] {
@@ -1919,6 +1934,60 @@ mod tests {
         };
         let frame = draw_in_water(b, order, &dry);
         assert!(frame.pixels().iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn a_smoke_reflection_is_blended_under_the_surface_on_every_other_row() {
+        let cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
+        let surface = cam.target[1] - 1.0;
+        let mut b = BillboardInstance::new(
+            [cam.target[0], surface, cam.target[2]],
+            [4.0, 4.0],
+            [0.0; 2],
+            [1.0; 2],
+        );
+        b.anchor = [0.5, 1.0];
+        b.flags |= FLAG_REFLECTION;
+        b.media = [surface, surface, 0.0, 0.0];
+        let order = SpritePassOrder {
+            reflections: 0..1,
+            ..Default::default()
+        };
+        // Half-transparent white smoke, premultiplied.
+        let rgba = [128u8, 128, 128, 128].repeat(4);
+        let soft = crate::blend::SoftSprites::new([(2, 2, rgba.as_slice())], vec![0]);
+        let draw_over = |is_water: &dyn Fn(f32, f32) -> bool| {
+            let store = SpriteStore::new([(2, 2, rgba.as_slice())], vec![0]);
+            let mut cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
+            cam.distance = 10.0;
+            cam.pitch = 0.0;
+            let vp = cam.view_proj_matrix(1.0);
+            let mut frame = Frame16::new(64, 64);
+            frame.clear();
+            let water = Water { is_water, time: 0 };
+            let stats = draw_sprites(
+                &mut frame,
+                &vp,
+                &[b],
+                &order,
+                (Sprites::Cpu(&store), Some(&soft)),
+                None,
+                (None, Some(&water)),
+            );
+            (frame, stats)
+        };
+        let (frame, stats) = draw_over(&|_, _| true);
+        assert_eq!((stats.reflections, stats.blended), (1, 1));
+        let p = frame.pixels();
+        let rows: Vec<usize> = (0..64)
+            .filter(|y| p[y * 64..][..64].iter().any(|&c| c != 0))
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|&y| y >= 32 && y % 2 == 0), "{rows:?}");
+        // Blended, so dimmer than the full white.
+        assert!(p.iter().all(|&c| c != 0xffff));
+        let (frame, _) = draw_over(&|_, _| false);
+        assert!(frame.pixels().iter().all(|&c| c == 0));
     }
 
     #[test]
