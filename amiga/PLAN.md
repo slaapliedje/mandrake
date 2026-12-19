@@ -1532,7 +1532,7 @@ the original). New, done the V4's way:
   original the dry landscape drawn after it hides. `--water off` leaves reflections out.
 - V4, 10la (the landing, 20 reflections on screen): sprites 83.1 -> 88.7 ms a frame.
 - **Found: 10la runs at 4.3 fps on the V4** with or without water: sim 124 ms a frame, sprites
-  83 ms (about 370 billboards). Next to look at.
+  83 ms (about 370 billboards). See "The landing (10la)" below.
 - Not yet: the water's wobble (`MediaWobble`), reflections of models, soft images and quads.
 
 ## 128-bit AMMX (core 12900)
@@ -1542,3 +1542,35 @@ Of AMMX on core 12900, only SPLAT*, PAND/POR/PEOR/PANDN, MULA, PACKPIX, C2P, BSE
 "coming". Our pixel passes need 128-bit loads and stores to gain, so this waits. When they come,
 in order of cost: the fog add (`m2soft_fog_add`, 64-bit AMMX now, 3.3 ms in cr01), the shadow and
 glow colouring (2.3 ms), the smoke blend (244 ns/px, table-driven now).
+
+## The landing (10la) and a call-stack profiler (2026-12-19)
+
+10la keeps 190-420 projectiles in flight for its first 20 seconds (`wasm` splashes, about 240,
+and `inst`, 30-170), then almost none. They are sim objects (random draws), so each must get
+cheaper; none can be skipped.
+
+- **pcstack** (`amiga/tools/probes/pcstack.c`): pcsamp that also follows the a6 frame chain
+  (only upwards, within USP .. USP + 4 MB) and stores 31 return addresses a sample ("PCS2", 2 kHz
+  default). `pcsamp.py --inclusive N` and `--under REGEX` (repeatable: one level of the call tree
+  each) read it. A flat profile spread the flight loop over hundreds of 64-byte pieces; with
+  stacks it showed where the time is.
+- **Frame pointers are faster on the 68080.** `-fno-omit-frame-pointer` (cg_gcc ignores
+  `-Cforce-frame-pointers`; `-Cllvm-args=` reaches GCC) is now in `env.sh`. A/B, two runs each,
+  no profiler: 10la 5.9 -> 6.8 fps (game step 21.0 -> 18.6 ms a tick, sprite list 67 -> 57.5 ms),
+  cr01 15.9 -> 16.3 fps (step 3.88 -> 3.65 ms). Both films replay on the V4 to the PC's end state.
+  Not yet understood why; perhaps sp-relative addressing after pushes stalls.
+- **Objects far off screen make no sprites** (`drawn_world_kept_into`'s `keep` now filters objects
+  as well as units; only m2view passes one). PC frames with the cull on and off are the same.
+- The sprite crate's remaining default-hashed maps (local sequences, corpses, shadow caches,
+  unit media) use `FastMap`: SipHash was 3% of 10la.
+- Baseline (old build, same 40 s, no profiler) 5.3 fps -> 6.8 fps with all of the above.
+- Where 10la's time is now (inclusive, pcstack): game step 35% (projectile flight 17%: the loop's
+  own code 5.3% with several hash lookups per record, `FlightProjectile::update` 5.4%, collision
+  refresh 2.2%, remove/insert of each record 1.5%; monster movement handlers 7%), sprite list 19%
+  (`object_draw` about 7,000 cycles an object, spread: sprite choice 2.3%, the water tint shader
+  built per object 1.2%, media instances 0.9%). The sim at 18.6 ms a tick still needs 56% of the
+  CPU to keep up with 30 ticks a second.
+- Tried, no gain: searching the flight loop's window upwards instead of down.
+- memcpy callers in 10la (`AMIGA_RT_PROFILE_MEMCPY`): 112-140-byte sprite records moved one at a
+  time; `MarkerCreation::capture` copies 248 KB each time (133 times in 25 s).
+

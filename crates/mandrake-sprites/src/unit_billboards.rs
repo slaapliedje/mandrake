@@ -19,7 +19,6 @@ use mandrake_tag::{MarkerEntry, MeshTag};
 use mandrake_view::projectile::{EngineViewRows, bob_offset, fade_ratio};
 use mandrake_view::view_region::ViewRegion;
 use mandrake_view::{billboard::BillboardInstance, camera::Camera, selection};
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MonsterShadowKey {
@@ -60,9 +59,9 @@ struct ShadowCacheContext {
 pub struct UnitShadowCache {
     context: Option<ShadowCacheContext>,
     prev_monsters: Vec<(MonsterShadowKey, Option<ObjectShadow>)>,
-    monster_map: HashMap<MonsterShadowKey, Option<ObjectShadow>>,
+    monster_map: crate::fasthash::FastMap<MonsterShadowKey, Option<ObjectShadow>>,
     prev_objects: Vec<(ProjectileShadowKey, Option<ObjectShadow>)>,
-    object_map: HashMap<ProjectileShadowKey, Option<ObjectShadow>>,
+    object_map: crate::fasthash::FastMap<ProjectileShadowKey, Option<ObjectShadow>>,
 }
 
 impl UnitShadowCache {

@@ -149,7 +149,7 @@ struct Opts {
     camera_demo: bool,
     play_demo: bool,
     log: Option<String>,
-    /// Skip off-screen units before making their drawn objects.
+    /// Skip off-screen units and objects before making their sprites.
     cull: bool,
     /// Draw the interface.
     hud: bool,
@@ -1839,9 +1839,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         let ahead = (start.elapsed().saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
         animator.set_fraction(frame_fraction(if ended { 1.0 } else { ahead }));
         let mut t = Instant::now();
-        // Units whose feet project well outside the screen are not drawn: their drawn objects
-        // are not made (a margin of half the screen each way, for sprites standing up from
-        // their feet and for wide ones).
+        // Units and objects (projectiles, effects) that project well outside the screen are not
+        // drawn: their sprites are not made (a margin of half the screen each way, for sprites
+        // standing up from their feet and for wide ones).
         let on_screen = |p: [f32; 3]| {
             let m = &vp.cols;
             let c = |r: usize| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r];

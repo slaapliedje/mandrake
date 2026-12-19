@@ -12,6 +12,12 @@ only SEC seconds from there.
 --hot N lists, for the N heaviest functions, their heaviest B-byte address buckets (default 32)
 with the disassembly of each, which separates inlined code inside a big function.
 Samples outside the program's segments are counted as "outside" (ROM, libraries, interrupts).
+
+pcstack's files ("PCS2") also hold each sample's call stack (amiga/tools/probes/pcstack.c; build
+the program with frame pointers). Then:
+--inclusive N lists the N functions with the most samples in or under them.
+--under REGEX splits the samples under the outermost function matching REGEX by the function it
+called (or "(self)"); repeat --under for a deeper level of the same tree.
 """
 import argparse, bisect, struct, subprocess, sys
 
@@ -31,17 +37,23 @@ ap.add_argument('--hot', type=int, default=3)
 ap.add_argument('--bucket', type=int, default=32)
 ap.add_argument('--rust-o', help='rust.o kept by the linker (AMIGA_LINK_KEEP=1): its local symbols name functions the final link dropped')
 ap.add_argument('--crate', action='store_true', help='also total the samples by crate')
+ap.add_argument('--inclusive', type=int, default=0, help='PCS2: list the N heaviest functions counting everything they call')
+ap.add_argument('--under', action='append', default=[], help='PCS2: split the samples under the outermost function matching this by its callees')
 ap.add_argument('--dump', help='write each kept sample as "OFFSET<tab>FUNCTION" (OFFSET in hunk 0, -1 outside the program) for further analysis')
 o = ap.parse_args()
 
 data = open(o.samples, 'rb').read()
 magic, rate, n, nsegs = struct.unpack('>4I', data[:16])
-if magic != 0x50435331: sys.exit('not a pcsamp file')
-segs = [struct.unpack('>2I', data[16 + 8 * i: 24 + 8 * i]) for i in range(nsegs)]
-pcs = struct.unpack('>%dI' % n, data[16 + 8 * nsegs: 16 + 8 * nsegs + 4 * n])
+if magic not in (0x50435331, 0x50435332): sys.exit('not a pcsamp file')
+hdr, depth = (16, 0) if magic == 0x50435331 else (20, struct.unpack('>I', data[16:20])[0])
+segs = [struct.unpack('>2I', data[hdr + 8 * i: hdr + 8 + 8 * i]) for i in range(nsegs)]
+rec = 1 + depth
+allw = struct.unpack('>%dI' % (n * rec), data[hdr + 8 * nsegs: hdr + 8 * nsegs + 4 * n * rec])
 first = int(o.skip * rate)
 if o.last: first = max(first, n - int(o.last * rate))
-pcs = pcs[first:first + int(o.span * rate)] if o.span else pcs[first:]
+end = first + int(o.span * rate) if o.span else n
+pcs = allw[first * rec: end * rec: rec]
+stacks = [allw[k * rec + 1: k * rec + rec] for k in range(first, min(end, n))] if depth else []
 print('%d samples at %d Hz (%.1f s), using %d (%.1f s) from %.1f s' % (n, rate, n / rate, len(pcs), len(pcs) / rate, first / rate))
 
 # code symbols, hunk 0 relative (the map and nm agree: .text starts at 0)
@@ -77,6 +89,40 @@ def fname(pc):
     if not 0 <= off < size0: return None
     i = bisect.bisect_right(addrs, off) - 1
     return syms[i][1] if i >= 0 else '?'
+
+def frames(k):
+    """Innermost first: the sampled function, then each caller (return address - 2 names the call)."""
+    out = [fname(pcs[k]) or '(outside)']
+    for r in stacks[k]:
+        if not r: break
+        out.append(fname(r - 2) or '(outside)')
+    return out
+
+if depth and (o.inclusive or o.under):
+    total_ = len(pcs) or 1
+    if o.inclusive:
+        inc = {}
+        for k in range(len(pcs)):
+            for nm_ in set(frames(k)):
+                inc[nm_] = inc.get(nm_, 0) + 1
+        print('\ninclusive (in or under):')
+        for nm_, c in sorted(inc.items(), key=lambda kv: -kv[1])[:o.inclusive]:
+            print('%6.2f%%  %7d  %s' % (100.0 * c / total_, c, nm_[:150]))
+    for pat_ in o.under:
+        rx = re.compile(pat_)
+        by, tot_ = {}, 0
+        for k in range(len(pcs)):
+            f = frames(k)
+            hits = [i for i, nm_ in enumerate(f) if rx.search(nm_)]
+            if not hits: continue
+            i = hits[-1]
+            child = f[i - 1] if i > 0 else '(self)'
+            by[child] = by.get(child, 0) + 1
+            tot_ += 1
+        print('\nunder /%s/: %d samples (%.1f%% of the run)' % (pat_, tot_, 100.0 * tot_ / total_))
+        for nm_, c in sorted(by.items(), key=lambda kv: -kv[1])[:25]:
+            print('%6.2f%%  %7d  %s' % (100.0 * c / total_, c, nm_[:150]))
+    sys.exit(0)
 
 if o.near:
     pat = re.compile(o.near)

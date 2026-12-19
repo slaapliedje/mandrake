@@ -340,6 +340,11 @@ impl DrawnWorldCache {
             }
         }
         objects.extend_from_slice(fade_copies);
+        // Objects (projectiles, effects) far off screen make no sprites either: 10la keeps 200-400
+        // splashes in flight, and building each one's sprite dominated the V4's frame.
+        if let Some(keep) = keep {
+            objects.retain(|o| keep(o.position));
+        }
 
         let units = &mut out.units;
         units.clear();
@@ -419,9 +424,9 @@ pub fn drawn_world(
     drawn_world_kept(sim, animator, sprite_mgr, None)
 }
 
-/// As [`drawn_world`], but with only the units whose position `keep` accepts, and their
-/// monsters (a client that culls off-screen units before drawing them: their views and drawn
-/// objects are then not made at all).
+/// As [`drawn_world`], but with only the units and objects whose position `keep` accepts, and
+/// the units' monsters (a client that culls off-screen units before drawing them: their views and
+/// drawn objects are then not made at all).
 pub fn drawn_world_kept(
     sim: &Simulation,
     animator: &unit_anim::UnitAnimator,

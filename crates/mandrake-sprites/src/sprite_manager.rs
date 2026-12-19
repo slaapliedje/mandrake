@@ -26,7 +26,7 @@ use mandrake_tag::{
 };
 use mandrake_view::billboard::SpriteAtlas;
 use mandrake_view::{billboard::BillboardInstance, selection};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
@@ -73,7 +73,7 @@ pub struct SpriteSet {
     pub interface_colors: Option<InterfaceColorTable>,
     pub scenery_cores: FastMap<FourCC, media::CoreRef>,
     pub unit_cores: FastMap<FourCC, media::CoreRef>,
-    pub unit_media: std::cell::RefCell<HashMap<u32, media::MonsterMediaFlags>>,
+    pub unit_media: std::cell::RefCell<crate::fasthash::FastMap<u32, media::MonsterMediaFlags>>,
     pub placed_monster_flags: BTreeMap<u32, (i16, u32)>,
     permuted_atlas: FastMap<(FourCC, usize, usize), usize>,
     permuted_cores: HashSet<FourCC>,

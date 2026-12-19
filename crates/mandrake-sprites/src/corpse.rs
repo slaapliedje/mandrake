@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mandrake_common::FourCC;
 use mandrake_sim::flight::Stain;
@@ -18,8 +18,8 @@ const MAX_DEPTH: usize = 4;
 
 #[derive(Default)]
 pub struct CorpseSprites {
-    pub sequences: HashMap<(FourCC, u8), SequenceVisual>,
-    pub instance_flags: HashMap<(FourCC, u8), Vec<u32>>,
+    pub sequences: crate::fasthash::FastMap<(FourCC, u8), SequenceVisual>,
+    pub instance_flags: crate::fasthash::FastMap<(FourCC, u8), Vec<u32>>,
     pub velocity_aligned_sequences: HashSet<(FourCC, u8)>,
     pub stains: BTreeMap<(FourCC, i16), StainSequence>,
 }
