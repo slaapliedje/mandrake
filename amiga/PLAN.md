@@ -1476,6 +1476,11 @@ Making them affordable (23b1, 60 s, about 8 shadows on screen):
   on 12846 (128 px: 28.9 us against 6.3). m2view's sprite and model times did not move, so the
   case the probe draws (a cleared z-buffer, depth passing) may not be ours; worth a closer probe
   before telling the Apollo engineers.
+- Closer probe (`magprobe zcost`): ~200 ns/px for every z span, passing or failing, with or
+  without the write, scattered or consecutive rows. cr01 and 23b1 draw no model spans (the
+  buildings are out of view), which is why their times did not move. Willow Creek's models: 10.8
+  ms a frame on 12-12 (12846) -> 12.4 ms (12900), same 3,257 spans. In
+  `docs/maggie-requests.md` for the Apollo engineers.
 
 ## Cheaper shadows (2026-12-19, core 12900)
 
