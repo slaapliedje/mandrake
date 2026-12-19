@@ -647,7 +647,7 @@ pub fn draw_sprites(
                         // the frame.
                         p.finish();
                     }
-                    soft_rect(frame, &r, img, b);
+                    soft_rect(frame, &r, img, b, depth.as_mut());
                     stats.drawn += 1;
                     stats.blended += 1;
                 }
@@ -698,7 +698,14 @@ pub fn draw_sprites(
 
 /// A soft image blended into the frame, its alpha times the billboard's opacity and its colour
 /// also times the fog's light and the tint (as one grey: the night tints are close to grey).
-fn soft_rect(frame: &mut Frame16, r: &Rect, img: &crate::blend::SoftImage, b: &BillboardInstance) {
+/// In the rows the models cover, only where it is in front of them.
+fn soft_rect(
+    frame: &mut Frame16,
+    r: &Rect,
+    img: &crate::blend::SoftImage,
+    b: &BillboardInstance,
+    mut depth: Option<&mut DepthBand<'_>>,
+) {
     let opacity = (b.tint[3].clamp(0.0, 1.0) * 32.0 + 0.5) as u32;
     if opacity == 0 {
         return;
@@ -725,6 +732,7 @@ fn soft_rect(frame: &mut Frame16, r: &Rect, img: &crate::blend::SoftImage, b: &B
     while n > 0 && !inside(n - 1) {
         n -= 1;
     }
+    let z = depth.as_ref().map_or(0, |d| (d.depth_of(r.w) >> 16) as u16);
     let fw = frame.width as usize;
     let pixels = frame.pixels_mut();
     let mut v = r.v0;
@@ -732,13 +740,37 @@ fn soft_rect(frame: &mut Frame16, r: &Rect, img: &crate::blend::SoftImage, b: &B
         let row = (v >> 16).clamp(0, ih - 1);
         let row = if r.mirror { ih - 1 - row } else { row } as usize;
         let at = py as usize * fw + r.px0 as usize;
-        crate::blend::blend_row(
-            &mut pixels[at..at + n as usize],
-            img,
-            row * img.w as usize,
-            (u_start, du),
-            (opacity, colour),
-        );
+        let line = &mut pixels[at..at + n as usize];
+        let src_row = row * img.w as usize;
+        match depth
+            .as_deref_mut()
+            .filter(|d| d.rows.contains(&(py as u32)))
+        {
+            None => crate::blend::blend_row(line, img, src_row, (u_start, du), (opacity, colour)),
+            Some(d) => {
+                // The runs in front of the models (a model's depth is at most `z` there).
+                let zr = &d.row(py as u32)[r.px0 as usize..r.px0 as usize + n as usize];
+                let mut k = 0;
+                while k < zr.len() {
+                    if z > zr[k] {
+                        k += 1;
+                        continue;
+                    }
+                    let start = k;
+                    while k < zr.len() && z <= zr[k] {
+                        k += 1;
+                    }
+                    let u = u_start.wrapping_add(du.wrapping_mul(start as i32));
+                    crate::blend::blend_row(
+                        &mut line[start..k],
+                        img,
+                        src_row,
+                        (u, du),
+                        (opacity, colour),
+                    );
+                }
+            }
+        }
         v = v.wrapping_add(r.dv);
     }
 }
@@ -1575,6 +1607,51 @@ mod tests {
         let stats = draw_sprites(&mut frame, &vp, &[b], &order, (sprites, None), None, None);
         assert_eq!(stats.drawn, 1);
         frame
+    }
+
+    #[test]
+    fn soft_sprites_are_hidden_where_a_model_is_nearer() {
+        // A half see-through white image 8 x 4 over a black frame 8 x 4; the models cover rows
+        // 1..3, nearer than the sprite in columns 0..4.
+        let rgba: Vec<u8> = (0..32).flat_map(|_| [128, 128, 128, 128]).collect();
+        let img = crate::blend::SoftImage::from_premul_rgba(8, 4, &rgba);
+        let mut frame = Frame16::new(8, 4);
+        frame.clear();
+        let r = Rect {
+            px0: 0,
+            px1: 8,
+            py0: 0,
+            py1: 4,
+            u0: 0x8000,
+            du: 0x10000,
+            v0: 0x8000,
+            dv: 0x10000,
+            flip: false,
+            mirror: false,
+            w: 10.0,
+        };
+        let b = BillboardInstance {
+            tint: [1.0; 4],
+            ..Default::default()
+        };
+        let (w_near, rows) = (1.0, 1..3);
+        let sprite_z = (crate::models::DepthBand::for_test(0..0, w_near, 8, &mut []).depth_of(r.w)
+            >> 16) as u16;
+        // The band's rows are indexed from the frame's top.
+        let mut depth = vec![u16::MAX; 8 * 4];
+        for row in depth.chunks_mut(8).take(3).skip(1) {
+            row[..4].fill(sprite_z - 1);
+        }
+        let mut band = crate::models::DepthBand::for_test(rows, w_near, 8, &mut depth);
+        set_shade(crate::shade::WHITE);
+        soft_rect(&mut frame, &r, &img, &b, Some(&mut band));
+        let p = frame.pixels();
+        for y in 0..4 {
+            for x in 0..8 {
+                let hidden = (1..3).contains(&y) && x < 4;
+                assert_eq!(p[y * 8 + x] == 0, hidden, "pixel {x},{y}");
+            }
+        }
     }
 
     #[test]

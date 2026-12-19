@@ -546,7 +546,23 @@ pub struct DepthBand<'a> {
     depth: &'a mut [u16],
 }
 
-impl DepthBand<'_> {
+impl<'a> DepthBand<'a> {
+    /// Tests: a band over `depth` (rows of `width`) from `rows.start`.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        rows: core::ops::Range<u32>,
+        w_near: f32,
+        width: u32,
+        depth: &'a mut [u16],
+    ) -> Self {
+        Self {
+            rows,
+            w_near,
+            width,
+            depth,
+        }
+    }
+
     /// The depth value (16.16) of something at clip `w`.
     pub fn depth_of(&self, w: f32) -> u32 {
         depth_value(self.w_near, w)

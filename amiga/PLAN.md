@@ -1387,7 +1387,9 @@ full-opacity path if smoke turns out heavy.
 In the game: images with at least half their visible texels partly see-through (`SoftSprites`;
 cr01 141, 23b1 362 images, 0.9 and 4.6 MB) are drawn blended by the CPU after Maggie's last span
 lands, their alpha times the billboard's opacity and their colour times the fog's light and the
-tint (as one grey). Not yet: their depth against the models.
+tint (as one grey). In the rows the models cover they are blended only where they are in front
+of the models (the same depth test as the Maggie sprites, split into runs for the CPU blend;
+2026-12-19).
 - 23b1 at 60-75 s: a trail of soft puffs (as the client draws it), ~23-31 blended a frame.
 - V4 cr01, 60 s: 18.8 fps (no soft sprites on screen; no change).
 
