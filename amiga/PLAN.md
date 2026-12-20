@@ -997,6 +997,29 @@ Since 2026-12-19:
   panicked in `FastLandscape`'s check that every triangle's vertices exist. The same level
   played with `--play village` ran. Perhaps related to the intermittent start-up hang.
 
+## Maggie's span tails across levels and programs (2026-12-20)
+
+Likely cause of the intermittent start-up hang and of the landscape panic above (neither seen
+since; the hang was too rare to prove it gone). Maggie keeps the last 8 bytes of a colour or depth
+span until a later span starts, then writes them where that span was going. m2view's "leaked"
+sinks for those tails came from newlib's malloc, which frees everything at exit, so the next Maggie
+program's first span wrote a stale tail into memory that might hold its own code or data. And the
+depth stream's tail was never flushed at all: freeing a level's depth buffer left it pointing
+into freed memory, for the next level's first model span to deliver.
+
+- The sink is now a 256-byte exec block that is never freed (`__amiga_rt_maggie_sink`, 256 bytes a
+  run), in slots: the landscape, the sprites, and the flush each have their own.
+- `m2soft::maggie::flush_tails` delivers both tails into the sink (a depth-writing span, then a
+  colour span). m2view's `MaggieTails` guard runs it before a level's buffers are freed, and the
+  sink's first use registers it with `atexit` for every program that draws with Maggie.
+- **One sink shared by the landscape and the sprites hung the V4 in the first frame's sprites,
+  every run** (three runs, two after a cold reboot; the same with the atexit part left out).
+  Separate slots run whatever their alignment. Why is not known; a probe could find out.
+- Checked: 20 varied start-ups (cr01 and 23b1 films, 22da and village played) after a cold reboot,
+  all exited; the old build had run 30 identical start-ups too, so this shows nothing broken
+  rather than the hang fixed.
+- The step log (`--log`) now starts at the top of `main` and records the sink's address.
+
 ## Scenery (2026-12-10)
 
 `m2view` draws the map's scenery as the PC client does: trees, stumps, posts and debris as sprites,

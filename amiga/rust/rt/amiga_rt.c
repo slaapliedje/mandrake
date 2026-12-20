@@ -77,6 +77,29 @@ int main(int argc, char **argv)
 
 int __amiga_rt_errno(void) { return errno; }
 
+/* ---- Maggie's tail sink ---- */
+
+/* Maggie keeps the last 8 bytes of a colour or depth span until a later span starts, and then
+ * writes them where that span was going. A program's last spans must therefore end in memory that
+ * outlives it: the next program's first span (this one again, or any other Maggie user) delivers
+ * them. Memory from malloc is freed at exit, so the sink is an exec block that is never freed: 256
+ * bytes per run. */
+void *__amiga_rt_maggie_sink(void (*flush)(void))
+{
+    static void *sink;
+    if (!sink) {
+        sink = AllocMem(256, MEMF_ANY | MEMF_CLEAR);
+        /* A program that ends without flushing (a test tool) still leaves no tail pointing into
+         * its memory for the next Maggie user. */
+        if (sink && flush)
+            atexit(flush);
+    }
+    return sink;
+}
+
+/* exec's TypeOfMem for a block: its MEMF_ attributes (0 if exec does not manage it). */
+unsigned long __amiga_rt_mem_type(void *p) { return TypeOfMem(p); }
+
 /* ---- memory ---- */
 
 #ifdef RT_ALLOCVEC

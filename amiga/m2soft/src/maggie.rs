@@ -183,7 +183,7 @@ impl MaggieLandscape {
             cells_per_tile,
             vertex_cols: cell_cols + 1,
             texels_per_cell,
-            sink: Box::leak(Box::new([0u32; 8])).as_mut_ptr(),
+            sink: sink(SinkSlot::Landscape),
             by_triangle: Vec::new(),
             #[cfg(not(target_arch = "m68k"))]
             decoded,
@@ -332,6 +332,82 @@ fn decode_dxt1(tile: &[u8], size: i32) -> Vec<u16> {
 /// V4's Maggie by agreement). Elsewhere: the software stand-in, into `pixels`.
 pub struct MaggieSpans<'a> {
     pub land: &'a MaggieLandscape,
+}
+
+/// Where Maggie's span tails go: 64 bytes that are never freed, not even when the program ends
+/// (on the 68k an exec block; Maggie delivers a tail only when a later span starts, which may be
+/// the next program's first one).
+#[cfg_attr(not(target_arch = "m68k"), allow(unused_variables))]
+pub(crate) fn sink(slot: SinkSlot) -> *mut u32 {
+    #[cfg(target_arch = "m68k")]
+    {
+        unsafe extern "C" {
+            fn __amiga_rt_maggie_sink(flush: Option<extern "C" fn()>) -> *mut u32;
+        }
+        extern "C" fn at_exit() {
+            flush_tails();
+        }
+        // SAFETY: returns the same never-freed block every time (or null if exec had no memory);
+        // the first call also has `flush_tails` run at exit.
+        let s = unsafe { __amiga_rt_maggie_sink(Some(at_exit)) };
+        if !s.is_null() {
+            // SAFETY: inside the 256-byte block: 64 bytes a slot.
+            return unsafe { s.add(16 * slot as usize + 1) };
+        }
+    }
+    Box::leak(Box::new([0u32; 16])).as_mut_ptr()
+}
+
+/// For the step log: the landscape's sink address and exec's memory attributes for it.
+pub fn sink_info() -> (usize, u32) {
+    let s = sink(SinkSlot::Landscape);
+    #[cfg(target_arch = "m68k")]
+    {
+        unsafe extern "C" {
+            fn __amiga_rt_mem_type(p: *mut u32) -> u32;
+        }
+        // SAFETY: exec's TypeOfMem only looks the address up.
+        return (s as usize, unsafe { __amiga_rt_mem_type(s) });
+    }
+    #[allow(unreachable_code)]
+    (s as usize, 0)
+}
+
+/// Which part of the sink a user's tails go to: each its own. One sink shared by the landscape and
+/// the sprites hung the V4 in the first frame's sprites, every run (2026-12-20); separate slots
+/// run, whatever their alignment. Why sharing hangs Maggie is not known.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+pub(crate) enum SinkSlot {
+    Landscape = 0,
+    Sprites = 1,
+    Flush = 2,
+}
+
+/// Delivers both of Maggie's pending tails (colour and depth) into the sink, so that no later
+/// span writes into a frame or depth buffer that has since been freed. Call before freeing any
+/// buffer Maggie drew into, and before the program ends.
+pub fn flush_tails() {
+    #[cfg(target_arch = "m68k")]
+    {
+        use regs::*;
+        let s = sink(SinkSlot::Flush);
+        // SAFETY: the slot's 60 bytes: colour in the first 32, depth in the next 28.
+        let z = unsafe { s.add(8) };
+        // Depth written (16-bit out, z test and write): the depth stream's tail moves to the sink.
+        w16(MODE, 0x0006);
+        w32(DEPTH_DEST, z as u32);
+        w32(DEPTH_START, 0);
+        w32(DEPTH_DELTA, 0);
+        w32(PIX_DEST, s as u32);
+        w16(START_LENGTH, 1);
+        w16(START_LENGTH, 1);
+        // Then colour alone, so the last pending tail is a colour one into the sink as well.
+        w16(MODE, 0x0004);
+        w32(PIX_DEST, s as u32);
+        w16(START_LENGTH, 1);
+        w16(START_LENGTH, 1);
+    }
 }
 
 #[cfg(target_arch = "m68k")]

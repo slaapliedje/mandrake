@@ -863,6 +863,15 @@ impl SpriteSource {
 /// appends a line and closes the file, as AROS keeps a file's writes until it is closed.
 static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Delivers Maggie's pending span tails into its sink when dropped (`m2soft::maggie::flush_tails`).
+struct MaggieTails;
+
+impl Drop for MaggieTails {
+    fn drop(&mut self) {
+        m2soft::maggie::flush_tails();
+    }
+}
+
 pub(crate) fn trace(step: &str) {
     if let Some(path) = TRACE.get() {
         use std::io::Write;
@@ -963,13 +972,6 @@ enum Outcome {
 /// `menus`: the level was started from the menus, whose session gets Esc (the pause menu) and
 /// draws its dialogs over the game.
 fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> {
-    // After the menus the log is already open: keep their steps.
-    if let Some(path) = &o.log
-        && TRACE.get().is_none()
-    {
-        let _ = std::fs::remove_file(path);
-        let _ = TRACE.set(path.clone());
-    }
     trace("start");
     // A game the player plays (a map, or a saved game restored), not a film.
     let live = o.play.is_some() || o.restore.is_some();
@@ -1536,6 +1538,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     // Replays too: the pointer at a screen edge scrolls the camera there as well.
     screen.show_pointer();
     let mut last_view = cam.clone();
+    // Dropped before every buffer Maggie draws into (all declared above): their pending span
+    // tails go to the never-freed sink, not into freed memory.
+    let _maggie_tails = MaggieTails;
     trace("screen open");
     let mut sound = o.sound.then(|| {
         let seed = std::time::SystemTime::now()
@@ -3025,9 +3030,20 @@ fn main() -> ExitCode {
         };
     }
     match parse_args().and_then(|o| {
+        // The step log from the first step: a hang before the game loads shows in it too.
+        if let Some(path) = &o.log {
+            let _ = std::fs::remove_file(path);
+            let _ = TRACE.set(path.clone());
+        }
+        trace("arguments read");
         // The game's arrow for every screen; the system's pointer if the tags lack it.
         if let Some(p) = pointer::load(Path::new(&o.data)) {
             screen::set_pointer(&p);
+        }
+        trace("pointer loaded");
+        {
+            let (a, t) = m2soft::maggie::sink_info();
+            trace(&format!("Maggie sink at {a:08x}, memory type {t:x}"));
         }
         if let Some(name) = &o.cutscene {
             if o.menu_headless {
@@ -3037,10 +3053,6 @@ fn main() -> ExitCode {
         }
         if !o.menu {
             return run(o, None).map(drop);
-        }
-        if let Some(path) = &o.log {
-            let _ = std::fs::remove_file(path);
-            let _ = TRACE.set(path.clone());
         }
         let data = Path::new(&o.data).to_path_buf();
         let progress = progress_path(&o);

@@ -373,7 +373,7 @@ impl SpritePages {
             pages,
             places,
             frames: frame_images,
-            sink: Box::leak(Box::new([0u32; 8])).as_mut_ptr(),
+            sink: crate::maggie::sink(crate::maggie::SinkSlot::Sprites),
             #[cfg(not(target_arch = "m68k"))]
             decoded,
             from_cache,
