@@ -692,3 +692,723 @@ fn tuni_same_compares_subject_and_enemy_monster_sets() {
     );
     assert_eq!(r.unwrap(), 3);
 }
+
+fn def_with_strength(tag: &[u8; 4], strength: i16) -> crate::engine_rng::MonsterDefinition {
+    let mut bytes = vec![0u8; 0x224];
+    bytes[0x1f2..0x1f4].copy_from_slice(&strength.to_be_bytes());
+    crate::engine_rng::MonsterDefinition::from_bytes(FourCC::new(*tag), &bytes).unwrap()
+}
+
+#[test]
+fn tuni_pow_computes_mean_power_over_most_subjects_and_handles_zero() {
+    let mut m0 = monster(0, 10, (0, 0));
+    m0.definition = 0;
+    let mut m1 = monster(1, 11, (1000, 0));
+    m1.definition = 1;
+    let mut w = world(vec![m0, m1]);
+    w.monster_definitions = vec![def_with_strength(b"wam1", 2), def_with_strength(b"wam2", 4)];
+
+    let mut actions = MapActions {
+        actions: vec![action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b">pow", TYPE_FIXED, &[0x0002_ffff]),
+                parameter(b"<pow", TYPE_FIXED, &[0x0003_0001]),
+            ],
+        )],
+        ..MapActions::default()
+    };
+    let mut rng = BungieRng::new(13);
+    let before = rng.state;
+    let mut sites = SiteCounts::default();
+    let r = actions.trigger(
+        0,
+        &mut MapActionContext {
+            world: &mut w,
+            rng: &mut EngineRng {
+                rng: &mut rng,
+                sites: &mut sites,
+            },
+            time: 0,
+        },
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(rng.state, before);
+    assert_eq!(actions.test_units_state(0).unwrap().most_subjects, 2);
+
+    let (r, unchanged) = run_action(
+        action(
+            2,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b">pow", TYPE_FIXED, &[0x0003_0000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            3,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"<pow", TYPE_FIXED, &[0x0003_0000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    w.monsters[1].identifier = 0;
+    actions.actions[0].parameters = vec![
+        parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+        parameter(b">pow", TYPE_FIXED, &[0x0000_ffff]),
+        parameter(b"<pow", TYPE_FIXED, &[0x0001_0001]),
+    ];
+    let r = actions.trigger(
+        0,
+        &mut MapActionContext {
+            world: &mut w,
+            rng: &mut EngineRng {
+                rng: &mut rng,
+                sites: &mut sites,
+            },
+            time: 32,
+        },
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(actions.test_units_state(0).unwrap().most_subjects, 2);
+
+    actions.actions[0].parameters = vec![
+        parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+        parameter(b">pow", TYPE_FIXED, &[0x0001_0000]),
+    ];
+    let r = actions.trigger(
+        0,
+        &mut MapActionContext {
+            world: &mut w,
+            rng: &mut EngineRng {
+                rng: &mut rng,
+                sites: &mut sites,
+            },
+            time: 64,
+        },
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, unchanged) = run_action(
+        action(
+            4,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[999]),
+                parameter(b"<pow", TYPE_FIXED, &[1]),
+                parameter(b">pow", TYPE_FIXED, &[-1]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            5,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[999]),
+                parameter(b"<pow", TYPE_FIXED, &[0]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            6,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[999]),
+                parameter(b">pow", TYPE_FIXED, &[0]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            7,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"radi", TYPE_POINT, &[5000, 5000]),
+                parameter(b"crad", TYPE_DISTANCE, &[100]),
+                parameter(b"<pow", TYPE_FIXED, &[1]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+}
+
+#[test]
+fn tuni_por_computes_team_power_ratio_with_inclusive_bounds_and_zero_team1() {
+    let mut t0 = monster(0, 10, (0, 0));
+    t0.team = 0;
+    t0.definition = 0;
+    let mut t1 = monster(1, 11, (500, 0));
+    t1.team = 1;
+    t1.definition = 1;
+    let mut t2 = monster(2, 12, (0, 0));
+    t2.team = 2;
+    t2.definition = 2;
+    let mut neutral = monster(3, 13, (0, 0));
+    neutral.team = -1;
+    neutral.definition = 2;
+
+    let mut w = world(vec![t0, t1, t2, neutral]);
+    w.monster_definitions = vec![
+        def_with_strength(b"wam0", 3),
+        def_with_strength(b"wam1", 2),
+        def_with_strength(b"wam2", 100),
+    ];
+
+    let exact_ratio = 0x0001_8000;
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11, 12, 13]),
+                parameter(b"por<", TYPE_FIXED, &[exact_ratio]),
+                parameter(b"por>", TYPE_FIXED, &[exact_ratio]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            2,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"por<", TYPE_FIXED, &[exact_ratio - 1]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            3,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"por>", TYPE_FIXED, &[exact_ratio + 1]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            4,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"radi", TYPE_POINT, &[0, 0]),
+                parameter(b"crad", TYPE_DISTANCE, &[100]),
+                parameter(b"por>", TYPE_FIXED, &[i32::MAX]),
+                parameter(b"por<", TYPE_FIXED, &[i32::MAX]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+
+    let (r, _) = run_action(
+        action(
+            5,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"por<", TYPE_FIXED, &[i32::MAX - 1]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            6,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[999]),
+                parameter(b"por>", TYPE_FIXED, &[i32::MAX]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+
+    let (r, _) = run_action(
+        action(
+            7,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[999]),
+                parameter(b"por<", TYPE_FIXED, &[0x0001_0000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+}
+
+#[test]
+fn tuni_tfl_checks_tfl_game_option_bit() {
+    let mut w = world(vec![monster(0, 10, (0, 0))]);
+    w.game_options = game_options::ANTI_CLUMP;
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"_tfl", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+    assert!(unchanged);
+
+    w.game_options = game_options::TFL;
+    let (r, unchanged) = run_action(
+        action(
+            2,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"_tfl", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+}
+
+#[test]
+fn tuni_diff_handles_difficulty_integer_and_overlap_flag() {
+    let mut m0 = monster(0, 10, (0, 0));
+    m0.team = 0;
+    let mut m1 = monster(1, 11, (100, 0));
+    m1.team = 1;
+    let mut m2 = monster(2, 12, (200, 0));
+    m2.team = 1;
+    let mut w = world(vec![m0, m1, m2]);
+    w.difficulty = 2;
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"diff", TYPE_INTEGER, &[2]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            2,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"diff", TYPE_INTEGER, &[3]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            3,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"diff", TYPE_INTEGER, &[3]),
+                parameter(b"clos", TYPE_DISTANCE, &[256]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+
+    let (r, unchanged) = run_action(
+        action(
+            4,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"enem", TYPE_MONSTERS, &[11, 12]),
+                parameter(b"diff", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            5,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"enem", TYPE_MONSTERS, &[11, 12]),
+                parameter(b"diff", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            6,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[999]),
+                parameter(b"enem", TYPE_MONSTERS, &[999]),
+                parameter(b"diff", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            7,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"enem", TYPE_MONSTERS, &[11, 12]),
+                parameter(b"diff", TYPE_FLAG, &[]),
+                parameter(b"same", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+}
+
+#[test]
+fn tuni_user_tests_user_control_flag_and_overwrites_earlier_result() {
+    let mut controlled = monster(0, 10, (0, 0));
+    controlled.flags |= 0x0800_0000;
+    let ai_unit = monster(1, 11, (500, 0));
+    let mut w = world(vec![controlled, ai_unit]);
+    w.game_options = 0;
+    w.difficulty = 1;
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"user", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            2,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[11]),
+                parameter(b"user", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            3,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[999]),
+                parameter(b"user", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            4,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"_tfl", TYPE_FLAG, &[]),
+                parameter(b"user", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+
+    let (r, _) = run_action(
+        action(
+            5,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"user", TYPE_FLAG, &[]),
+                parameter(b"=dif", TYPE_INTEGER, &[3]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            6,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"radi", TYPE_POINT, &[500, 0]),
+                parameter(b"crad", TYPE_DISTANCE, &[100]),
+                parameter(b"user", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+}
+
+#[test]
+fn inert_tuni_acti_debg_and_ctrl_obje_are_accepted() {
+    let mut w = world(vec![monster(0, 10, (0, 0))]);
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"acti", TYPE_ACTIONS, &[2]),
+                parameter(b"debg", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, unchanged) = run_action(
+        action(
+            2,
+            b"ctrl",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"obje", TYPE_OBJECTS, &[1]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+}
+
+fn mover_with_waypoints(
+    pos: (i32, i32),
+    waypoints: Vec<(i32, i32)>,
+) -> crate::engine_move::EngineMover {
+    let def = crate::engine_move::MovementDefinition::from_tags(
+        FourCC::new(*b"wam1"),
+        &vec![0u8; 0x224],
+        &[mandrake_tag::SequenceHeader::default()],
+        game_options::GAMEPLAY_1_8_5,
+    )
+    .unwrap();
+    let mut mv = crate::engine_move::EngineMover::new(def, pos.0, pos.1, 0);
+    mv.waypoints = waypoints;
+    mv
+}
+
+#[test]
+fn tuni_fwan_checks_final_waypoint_distance_pending_orders_and_empty_subjects() {
+    let mut w = world(vec![monster(0, 10, (0, 0)), monster(1, 11, (0, 0))]);
+    w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+    w.movers = vec![
+        Some(Box::new(mover_with_waypoints(
+            (0, 0),
+            vec![(5000, 5000), (1000, 1000)],
+        ))),
+        Some(Box::new(mover_with_waypoints(
+            (0, 0),
+            vec![(1000 + 0x600, 1000)],
+        ))),
+    ];
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"fwan", TYPE_POINT, &[1000, 1000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    w.movers[1].as_mut().unwrap().waypoints = vec![(1000 + 0x601, 1000)];
+    let (r, unchanged) = run_action(
+        action(
+            2,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"fwan", TYPE_POINT, &[1000, 1000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+    assert!(unchanged);
+
+    w.movers[1].as_mut().unwrap().waypoints.clear();
+    let (r, _) = run_action(
+        action(
+            3,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[11]),
+                parameter(b"fwan", TYPE_POINT, &[1000, 1000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    w.pending_orders.push(MovementOrder {
+        monster: 1,
+        waypoints: vec![(0, 0), (1, 1), (2, 2), (1000, 1000), (99_999, 99_999)],
+        flags: 0,
+        facing: 0,
+        action: -1,
+    });
+    w.pending_orders.push(MovementOrder {
+        monster: 1,
+        waypoints: vec![(0, 0)],
+        flags: 0,
+        facing: 0,
+        action: -1,
+    });
+    let (r, unchanged) = run_action(
+        action(
+            4,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[11]),
+                parameter(b"fwan", TYPE_POINT, &[1000, 1000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            5,
+            b"tuni",
+            vec![parameter(b"fwan", TYPE_POINT, &[1000, 1000])],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_7_1;
+    let (r, unchanged) = run_action(
+        action(
+            6,
+            b"tuni",
+            vec![parameter(b"fwan", TYPE_POINT, &[1000, 1000])],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+}
+
+#[test]
+fn unknown_parameters_are_silently_ignored_by_tuni_and_ctrl() {
+    let mut w = world(vec![monster(0, 10, (0, 0))]);
+    w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"zzzz", TYPE_INTEGER, &[42]),
+                parameter(b"foo!", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, unchanged) = run_action(
+        action(
+            2,
+            b"ctrl",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"zzzz", TYPE_INTEGER, &[99]),
+                parameter(b"bar?", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+}

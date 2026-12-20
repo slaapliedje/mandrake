@@ -14,7 +14,7 @@ use mandrake_tag::m3::plugins::M3_PATCH_ARCHIVE;
 use mandrake_tag::plugin_catalog::{Myth2PluginKind, TFL_STOCK_GOR_FILES, classify_myth2_archive};
 use mandrake_tag::tag_files::{REQUIRED_PATCHES, TYPE_PATCH, TYPE_PLUGIN};
 use mandrake_tag::tfl::Game;
-use mandrake_tag::tfl::gor::read_gor_directory;
+use mandrake_tag::tfl::gor::{read_gor_directory, read_gor_header};
 
 use crate::folders::game_short_label;
 use crate::zip_extract::{
@@ -29,6 +29,7 @@ pub struct GameInstallDirs<'a> {
     pub myth2: Option<&'a Path>,
     pub tfl: Option<&'a Path>,
     pub myth3: Option<&'a Path>,
+    pub mandrake_config: Option<&'a Path>,
 }
 
 impl<'a> GameInstallDirs<'a> {
@@ -47,6 +48,7 @@ pub enum ModInstallKind {
     TflEnhancement(Myth2PluginKind),
     TflGorArchive,
     Myth3Plugin,
+    Myth2M3MapPack,
     ProtectedPatch,
 }
 
@@ -54,8 +56,9 @@ impl ModInstallKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Myth2(kind) | Self::TflEnhancement(kind) => kind.label(),
-            Self::TflGorArchive => "TFL .gor Archive",
+            Self::TflGorArchive => "TFL Plugin",
             Self::Myth3Plugin => "Myth III Plugin (.tag)",
+            Self::Myth2M3MapPack => "M3-in-M2 Map Pack (.tag)",
             Self::ProtectedPatch => "Protected Patch",
         }
     }
@@ -101,6 +104,7 @@ impl StagingGuard {
             let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
             let nonce = staging_nonce(pid, seq);
             let dir = base.join(format!("mandrake-mod-stage-{pid}-{seq}-{nonce:016x}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = DirBuilder::new();
             #[cfg(unix)]
             {
@@ -199,7 +203,7 @@ impl InstallPreviewModal {
                     Ok(Some(item)) => items.push(item),
                     Ok(None) => {
                         errors.push(format!(
-                            "`{file_name}` is not a recognized Myth II monolith, TFL .gor, Myth III .tag, or .zip archive."
+                            "`{file_name}` is not a recognized Myth II monolith, TFL plugin, Myth III .tag, or .zip archive."
                         ));
                     }
                     Err(err) => errors.push(err),
@@ -371,59 +375,36 @@ fn inspect_single_file(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("gor"));
     if is_gor_ext
-        && let Ok(Some((gor_header, tags))) = read_gor_directory(&mut file)
-        && gor_header.holds_its_data(&tags)
-    {
-        if is_tfl_stock_gor(file_name) {
-            return Ok(Some(StagedInstallItem {
-                file_name: file_name.to_owned(),
-                display_name: if gor_header.name.is_empty() {
-                    file_name.to_owned()
-                } else {
-                    gor_header.name
-                },
-                source_label,
-                staged_path: file_path.to_path_buf(),
-                file_size,
-                target_game: Game::Tfl,
-                kind: ModInstallKind::ProtectedPatch,
-                target_path: dirs.tfl.map(|d| d.join("tags").join(file_name)),
-                status: InstallItemStatus::Blocked(format!(
-                    "Refused: `{file_name}` is a protected stock TFL archive."
-                )),
-                selected: false,
-            }));
-        }
-
-        let target_dir = dirs.tfl.map(|d| d.join("tags"));
-        let (target_path, status) =
-            resolve_target_status(Game::Tfl, target_dir.as_deref(), file_name, seen_targets);
-        let selected = status.is_installable();
-        return Ok(Some(StagedInstallItem {
-            file_name: file_name.to_owned(),
-            display_name: if gor_header.name.is_empty() {
-                file_name.to_owned()
-            } else {
-                gor_header.name
-            },
-            source_label,
-            staged_path: file_path.to_path_buf(),
+        && let Some(item) = inspect_tfl_gor_file(
+            &mut file,
+            file_path,
+            file_name,
+            &source_label,
             file_size,
-            target_game: Game::Tfl,
-            kind: ModInstallKind::TflGorArchive,
-            target_path,
-            status,
-            selected,
-        }));
+            dirs,
+            seen_targets,
+        )
+    {
+        return Ok(Some(item));
     }
 
     let _ = file.seek(SeekFrom::Start(0));
-    let Ok(archive) = TagArchive::from_reader(Box::new(file)) else {
-        return Ok(None);
+    let monolith_archive = TagArchive::from_reader(Box::new(file))
+        .ok()
+        .filter(|archive| archive.format() == ArchiveFormat::Myth2Monolith);
+    let Some(archive) = monolith_archive else {
+        let mut gor_file =
+            File::open(file_path).map_err(|e| format!("Cannot read `{file_name}`: {e}"))?;
+        return Ok(inspect_tfl_gor_file(
+            &mut gor_file,
+            file_path,
+            file_name,
+            &source_label,
+            file_size,
+            dirs,
+            seen_targets,
+        ));
     };
-    if archive.format() != ArchiveFormat::Myth2Monolith {
-        return Ok(None);
-    }
 
     let header = archive.header();
     let header_name = header.name_as_str().trim().to_owned();
@@ -478,8 +459,71 @@ fn inspect_single_file(
     let is_tag_ext = Path::new(file_name)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("tag"));
+    let has_valid_sig =
+        header.signature == SBMonoHeader::SIG_DNG2 || header.signature == SBMonoHeader::SIG_MTH2;
+
+    if is_tag_ext
+        && has_valid_sig
+        && (header.r#type == 0 || header.r#type == TYPE_PLUGIN)
+        && normalized_file_name.eq_ignore_ascii_case(mandrake_m3_in_m2::COMPACT_BASE_ARCHIVE_NAME)
+    {
+        let target_dir = dirs
+            .mandrake_config
+            .map(|d| d.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR));
+        let (target_path, status) = resolve_target_status_with_missing_msg(
+            Game::Myth2,
+            target_dir.as_deref(),
+            file_name,
+            seen_targets,
+            "Mandrake user folder is unavailable.",
+        );
+        let selected = status.is_installable();
+        return Ok(Some(StagedInstallItem {
+            file_name: file_name.to_owned(),
+            display_name,
+            source_label,
+            staged_path: file_path.to_path_buf(),
+            file_size,
+            target_game: Game::Myth2,
+            kind: ModInstallKind::Myth2M3MapPack,
+            target_path,
+            status,
+            selected,
+        }));
+    }
 
     if is_tag_ext && header.r#type == TYPE_PLUGIN {
+        let m3m2_manifest = mandrake_m3_in_m2::M3M2Manifest::from_archive(&archive)
+            .ok()
+            .flatten();
+        let route_to_m3_maps = m3m2_manifest
+            .as_ref()
+            .is_some_and(|m| m.native_m2_units || !m.requires_m3_base);
+        if route_to_m3_maps {
+            let target_dir = dirs
+                .mandrake_config
+                .map(|d| d.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR));
+            let (target_path, status) = resolve_target_status_with_missing_msg(
+                Game::Myth2,
+                target_dir.as_deref(),
+                file_name,
+                seen_targets,
+                "Mandrake user folder is unavailable.",
+            );
+            let selected = status.is_installable();
+            return Ok(Some(StagedInstallItem {
+                file_name: file_name.to_owned(),
+                display_name,
+                source_label,
+                staged_path: file_path.to_path_buf(),
+                file_size,
+                target_game: Game::Myth2,
+                kind: ModInstallKind::Myth2M3MapPack,
+                target_path,
+                status,
+                selected,
+            }));
+        }
         let target_dir = dirs.myth3.map(|d| d.join("plugins"));
         let (target_path, status) =
             resolve_target_status(Game::Myth3, target_dir.as_deref(), file_name, seen_targets);
@@ -527,11 +571,127 @@ fn inspect_single_file(
     }))
 }
 
+fn resolve_ci_child_dir(parent: &Path, name: &str) -> PathBuf {
+    // Scan read_dir instead of checking parent.join(name) directly so
+    // case-insensitive filesystems preserve the existing on-disk casing.
+    let Ok(entries) = fs::read_dir(parent) else {
+        return parent.join(name);
+    };
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name();
+        let Some(entry_str) = entry_name.to_str() else {
+            continue;
+        };
+        if !entry_str.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if entry_str == name {
+            return path;
+        }
+        matches.push(path);
+    }
+    matches.sort();
+    matches
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| parent.join(name))
+}
+
+fn resolve_tfl_plugins_dir(tfl_dir: &Path) -> PathBuf {
+    let tags_dir = resolve_ci_child_dir(tfl_dir, "tags");
+    resolve_ci_child_dir(&tags_dir, "plugins")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_tfl_gor_file(
+    file: &mut File,
+    file_path: &Path,
+    file_name: &str,
+    source_label: &str,
+    file_size: u64,
+    dirs: GameInstallDirs<'_>,
+    seen_targets: &mut HashSet<(Game, String)>,
+) -> Option<StagedInstallItem> {
+    let Ok(Some((gor_header, file_len))) = read_gor_header(file) else {
+        return None;
+    };
+    let display_name = if gor_header.name.is_empty() {
+        file_name.to_owned()
+    } else {
+        gor_header.name.clone()
+    };
+
+    if is_tfl_stock_gor(file_name) {
+        return Some(StagedInstallItem {
+            file_name: file_name.to_owned(),
+            display_name,
+            source_label: source_label.to_owned(),
+            staged_path: file_path.to_path_buf(),
+            file_size,
+            target_game: Game::Tfl,
+            kind: ModInstallKind::ProtectedPatch,
+            target_path: dirs
+                .tfl
+                .map(|d| resolve_ci_child_dir(d, "tags").join(file_name)),
+            status: InstallItemStatus::Blocked(format!(
+                "Refused: `{file_name}` is a protected stock TFL archive."
+            )),
+            selected: false,
+        });
+    }
+
+    if !gor_header.is_valid_external_plugin(file_len) {
+        return None;
+    }
+    let Ok(Some((gor_header, tags))) = read_gor_directory(file) else {
+        return None;
+    };
+    if !gor_header.holds_its_data(&tags) {
+        return None;
+    }
+
+    let target_dir = dirs.tfl.map(resolve_tfl_plugins_dir);
+    let (target_path, status) =
+        resolve_target_status(Game::Tfl, target_dir.as_deref(), file_name, seen_targets);
+    let selected = status.is_installable();
+    Some(StagedInstallItem {
+        file_name: file_name.to_owned(),
+        display_name,
+        source_label: source_label.to_owned(),
+        staged_path: file_path.to_path_buf(),
+        file_size,
+        target_game: Game::Tfl,
+        kind: ModInstallKind::TflGorArchive,
+        target_path,
+        status,
+        selected,
+    })
+}
+
 fn resolve_target_status(
     game: Game,
     target_dir: Option<&Path>,
     file_name: &str,
     seen_targets: &mut HashSet<(Game, String)>,
+) -> (Option<PathBuf>, InstallItemStatus) {
+    let missing_msg = format!(
+        "Configure your {} data folder in Games & Folders first.",
+        game_short_label(game)
+    );
+    resolve_target_status_with_missing_msg(game, target_dir, file_name, seen_targets, &missing_msg)
+}
+
+fn resolve_target_status_with_missing_msg(
+    game: Game,
+    target_dir: Option<&Path>,
+    file_name: &str,
+    seen_targets: &mut HashSet<(Game, String)>,
+    missing_dir_msg: &str,
 ) -> (Option<PathBuf>, InstallItemStatus) {
     if is_unsafe_target_file_name(file_name) {
         return (
@@ -543,13 +703,7 @@ fn resolve_target_status(
     }
 
     let Some(dir) = target_dir else {
-        return (
-            None,
-            InstallItemStatus::Blocked(format!(
-                "Configure your {} data folder in Games & Folders first.",
-                game_short_label(game)
-            )),
-        );
+        return (None, InstallItemStatus::Blocked(missing_dir_msg.to_owned()));
     };
 
     let key = (game, normalize_windows_name(file_name).to_ascii_lowercase());
@@ -946,6 +1100,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: None,
             myth3: Some(&m3_dir),
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[p15, disguised, ff], Game::Myth2, dirs);
         assert_eq!(modal.items.len(), 3);
@@ -1000,6 +1155,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: Some(&tfl_dir),
             myth3: Some(&m3_dir),
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[zip_path], Game::Myth2, dirs);
         assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
@@ -1030,7 +1186,7 @@ mod tests {
         assert_eq!(by_name("CUSTOM.GOR").kind, ModInstallKind::TflGorArchive);
         assert_eq!(
             by_name("CUSTOM.GOR").target_path,
-            Some(tfl_dir.join("tags").join("CUSTOM.GOR"))
+            Some(tfl_dir.join("tags").join("plugins").join("CUSTOM.GOR"))
         );
 
         let outcome = modal.execute_install();
@@ -1048,7 +1204,10 @@ mod tests {
             fs::read(m3_dir.join("plugins/wolf_mod.tag")).unwrap(),
             m3_plugin
         );
-        assert_eq!(fs::read(tfl_dir.join("tags/CUSTOM.GOR")).unwrap(), tfl_gor);
+        assert_eq!(
+            fs::read(tfl_dir.join("tags/plugins/CUSTOM.GOR")).unwrap(),
+            tfl_gor
+        );
     }
 
     #[test]
@@ -1070,6 +1229,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: Some(&tfl_dir),
             myth3: None,
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[pack_path], Game::Tfl, dirs);
         assert_eq!(modal.items.len(), 1);
@@ -1100,6 +1260,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: None,
             myth3: None,
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[incoming], Game::Myth2, dirs);
         assert_eq!(modal.items.len(), 1);
@@ -1180,11 +1341,399 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: None,
             myth3: None,
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[zip_path], Game::Myth2, dirs);
         assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
         assert_eq!(modal.items.len(), 1);
         assert_eq!(modal.items[0].file_name, "RealMod");
         assert_eq!(modal.skipped_files.len(), 2);
+    }
+
+    #[test]
+    fn m3_tag_with_m3m2_manifest_routes_to_mandrake_m3_maps_while_plain_m3_routes_to_myth3() {
+        use mandrake_common::FourCC;
+        use mandrake_m3_in_m2::{M3M2_MANIFEST_TAG_GROUP, M3M2_MANIFEST_TAG_ID, M3M2Manifest};
+        use mandrake_tag::m3::M3TextTag;
+        use mandrake_tag::{MonolithTag, SBTagHeader, encode_c_string, write_monolith};
+
+        let tmp = TempDir::new("m3m2-routing");
+        let mandrake_dir = tmp.0.join("mandrake");
+        let m2_dir = tmp.0.join("myth2");
+        let m3_dir = tmp.0.join("myth3");
+        fs::create_dir_all(&mandrake_dir).unwrap();
+        fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+        fs::create_dir_all(m3_dir.join("plugins")).unwrap();
+
+        let write_tag_file = |path: &Path, name: &str, manifest: Option<M3M2Manifest>| {
+            let mut tags = Vec::new();
+            if let Some(m) = manifest {
+                let mut raw = M3TextTag { text: m.to_toml() }.to_bytes();
+                if raw.is_empty() {
+                    raw.push(0);
+                }
+                tags.push(MonolithTag {
+                    header: SBTagHeader {
+                        identifier: 0,
+                        flags: 0,
+                        tag_type_idx: 0,
+                        name: encode_c_string("m3m2"),
+                        tag_type: M3M2_MANIFEST_TAG_GROUP,
+                        tag_id: M3M2_MANIFEST_TAG_ID,
+                        tag_data_offset: 0,
+                        tag_data_size: raw.len() as i32,
+                        user_data: 0,
+                        version: 1,
+                        destination: 0,
+                        owner_index: 0,
+                        signature: SBTagHeader::SIGNATURE,
+                    },
+                    data: raw,
+                });
+            }
+            let header = SBMonoHeader {
+                r#type: TYPE_PLUGIN,
+                version: 0,
+                name: encode_c_string(name),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 0,
+                checksum: [1, 2, 3, 4],
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_DNG2,
+            };
+            let _ = FourCC(*b"mesh");
+            fs::write(path, write_monolith(&header, &[], &tags).unwrap()).unwrap();
+        };
+
+        let self_contained = tmp.0.join("self_contained.tag");
+        write_tag_file(
+            &self_contained,
+            "Self Contained",
+            Some(M3M2Manifest {
+                native_m2_units: false,
+                requires_m3_base: false,
+                redistributable: true,
+                ..M3M2Manifest::default()
+            }),
+        );
+
+        let native_units = tmp.0.join("m2_targeted.tag");
+        write_tag_file(
+            &native_units,
+            "M2 Targeted",
+            Some(M3M2Manifest {
+                native_m2_units: true,
+                requires_m3_base: true,
+                redistributable: true,
+                ..M3M2Manifest::default()
+            }),
+        );
+
+        let plain_m3 = tmp.0.join("plain_wolf.tag");
+        write_tag_file(&plain_m3, "Plain Wolf", None);
+
+        let dirs = GameInstallDirs {
+            myth2: Some(&m2_dir),
+            tfl: None,
+            myth3: Some(&m3_dir),
+            mandrake_config: Some(&mandrake_dir),
+        };
+        let modal = InstallPreviewModal::inspect_sources(
+            &[self_contained, native_units, plain_m3],
+            Game::Myth2,
+            dirs,
+        );
+        assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
+        assert_eq!(modal.items.len(), 3);
+
+        assert_eq!(modal.items[0].target_game, Game::Myth2);
+        assert_eq!(modal.items[0].kind, ModInstallKind::Myth2M3MapPack);
+        assert_eq!(
+            modal.items[0].target_path,
+            Some(mandrake_dir.join("m3_maps").join("self_contained.tag"))
+        );
+
+        assert_eq!(modal.items[1].target_game, Game::Myth2);
+        assert_eq!(modal.items[1].kind, ModInstallKind::Myth2M3MapPack);
+        assert_eq!(
+            modal.items[1].target_path,
+            Some(mandrake_dir.join("m3_maps").join("m2_targeted.tag"))
+        );
+
+        assert_eq!(modal.items[2].target_game, Game::Myth3);
+        assert_eq!(modal.items[2].kind, ModInstallKind::Myth3Plugin);
+        assert_eq!(
+            modal.items[2].target_path,
+            Some(m3_dir.join("plugins").join("plain_wolf.tag"))
+        );
+
+        let outcome = modal.execute_install();
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert!(
+            mandrake_dir
+                .join("m3_maps")
+                .join("self_contained.tag")
+                .is_file()
+        );
+        assert!(
+            mandrake_dir
+                .join("m3_maps")
+                .join("m2_targeted.tag")
+                .is_file()
+        );
+        assert!(m3_dir.join("plugins").join("plain_wolf.tag").is_file());
+        assert!(!m2_dir.join("m3_maps").exists());
+        assert!(!m2_dir.join("plugins").join("self_contained.tag").exists());
+        assert!(!m2_dir.join("plugins").join("m2_targeted.tag").exists());
+    }
+
+    #[test]
+    fn myth3_mp_base_type_zero_routes_to_mandrake_m3_maps() {
+        use mandrake_m3_in_m2::{COMPACT_BASE_ARCHIVE_NAME, M3_MAPS_SUBDIR};
+        use mandrake_tag::{encode_c_string, write_monolith};
+
+        let tmp = TempDir::new("compact-base-routing");
+        let mandrake_dir = tmp.0.join("mandrake");
+        let m2_dir = tmp.0.join("myth2");
+        let m3_dir = tmp.0.join("myth3");
+        fs::create_dir_all(&mandrake_dir).unwrap();
+        fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+        fs::create_dir_all(m3_dir.join("plugins")).unwrap();
+
+        let src_path = tmp.0.join(COMPACT_BASE_ARCHIVE_NAME);
+        let header = SBMonoHeader {
+            r#type: 0,
+            version: 1,
+            name: encode_c_string("Myth III Stock MP Maps"),
+            description: encode_c_string("local Myth III MP base"),
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [9, 8, 7, 6],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let archive_bytes = write_monolith(&header, &[], &[]).unwrap();
+        fs::write(&src_path, &archive_bytes).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: Some(&m2_dir),
+            tfl: None,
+            myth3: Some(&m3_dir),
+            mandrake_config: Some(&mandrake_dir),
+        };
+        let modal = InstallPreviewModal::inspect_sources(&[src_path], Game::Myth2, dirs);
+        assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
+        assert_eq!(modal.items.len(), 1);
+        assert_eq!(modal.items[0].target_game, Game::Myth2);
+        assert_eq!(modal.items[0].kind, ModInstallKind::Myth2M3MapPack);
+        assert_eq!(modal.items[0].status, InstallItemStatus::Ready);
+        let expected_dst = mandrake_dir
+            .join(M3_MAPS_SUBDIR)
+            .join(COMPACT_BASE_ARCHIVE_NAME);
+        assert_eq!(modal.items[0].target_path, Some(expected_dst.clone()));
+
+        let outcome = modal.execute_install();
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(outcome.installed.len(), 1);
+        assert_eq!(fs::read(&expected_dst).unwrap(), archive_bytes);
+        assert!(
+            !m2_dir
+                .join("plugins")
+                .join(COMPACT_BASE_ARCHIVE_NAME)
+                .exists()
+        );
+        assert!(
+            !m3_dir
+                .join("plugins")
+                .join(COMPACT_BASE_ARCHIVE_NAME)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn tfl_plugins_install_to_tags_plugins_preserving_casing_and_accepting_extensionless() {
+        let tmp = TempDir::new("tfl-plugins-dir");
+        let tfl_dir = tmp.0.join("tfl");
+        let existing_plugins = tfl_dir.join("Tags").join("Plugins");
+        fs::create_dir_all(&existing_plugins).unwrap();
+
+        let existing = existing_plugins.join("Green Berets");
+        fs::write(&existing, b"old-plugin").unwrap();
+
+        let src_dir = tmp.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let extless_bytes = build_gor_bytes("Green Berets");
+        let extless_src = src_dir.join("green berets");
+        fs::write(&extless_src, &extless_bytes).unwrap();
+
+        let gor_bytes = build_gor_bytes("Chimera");
+        let gor_src = src_dir.join("Chimera.gor");
+        fs::write(&gor_src, &gor_bytes).unwrap();
+
+        let stock_src = src_dir.join("TAGS.GOR");
+        fs::write(&stock_src, build_gor_bytes("public.gor")).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: None,
+            tfl: Some(&tfl_dir),
+            myth3: None,
+            mandrake_config: None,
+        };
+        let modal = InstallPreviewModal::inspect_sources(
+            &[extless_src, gor_src, stock_src],
+            Game::Tfl,
+            dirs,
+        );
+        assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
+        assert_eq!(modal.items.len(), 3);
+
+        let extless_item = modal
+            .items
+            .iter()
+            .find(|i| i.file_name == "green berets")
+            .unwrap();
+        assert_eq!(extless_item.target_game, Game::Tfl);
+        assert_eq!(extless_item.kind, ModInstallKind::TflGorArchive);
+        assert_eq!(extless_item.status, InstallItemStatus::OverwriteExisting);
+        assert_eq!(extless_item.target_path, Some(existing.clone()));
+
+        let gor_item = modal
+            .items
+            .iter()
+            .find(|i| i.file_name == "Chimera.gor")
+            .unwrap();
+        assert_eq!(gor_item.target_game, Game::Tfl);
+        assert_eq!(gor_item.kind, ModInstallKind::TflGorArchive);
+        assert_eq!(gor_item.status, InstallItemStatus::Ready);
+        assert_eq!(
+            gor_item.target_path,
+            Some(existing_plugins.join("Chimera.gor"))
+        );
+
+        let stock_item = modal
+            .items
+            .iter()
+            .find(|i| i.file_name == "TAGS.GOR")
+            .unwrap();
+        assert_eq!(stock_item.kind, ModInstallKind::ProtectedPatch);
+        assert!(matches!(stock_item.status, InstallItemStatus::Blocked(_)));
+        assert!(!stock_item.selected);
+        assert_eq!(
+            stock_item.target_path,
+            Some(tfl_dir.join("Tags").join("TAGS.GOR"))
+        );
+
+        let outcome = modal.execute_install();
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(outcome.installed.len(), 2);
+        assert_eq!(fs::read(&existing).unwrap(), extless_bytes);
+        assert_eq!(
+            fs::read(existing_plugins.join("Chimera.gor")).unwrap(),
+            gor_bytes
+        );
+        let tfl_children: Vec<String> = fs::read_dir(&tfl_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(tfl_children, vec!["Tags"]);
+        assert!(!tfl_dir.join("Tags").join("TAGS.GOR").exists());
+    }
+
+    #[test]
+    fn tfl_gor_staging_blocks_empty_stock_archive_and_rejects_invalid_external_plugins() {
+        let tmp = TempDir::new("tfl-invalid-gor");
+        let tfl_dir = tmp.0.join("tfl");
+        fs::create_dir_all(tfl_dir.join("tags")).unwrap();
+        let src_dir = tmp.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let build_empty_gor = |name: &str| {
+            let mut out = vec![0u8; GorHeader::DATA_START as usize];
+            out[0..2].copy_from_slice(&1u16.to_be_bytes());
+            out[2..4].copy_from_slice(&1u16.to_be_bytes());
+            let bytes = name.as_bytes();
+            let copy_len = bytes.len().min(31);
+            out[4..4 + copy_len].copy_from_slice(&bytes[..copy_len]);
+            out[0x28..0x2c].copy_from_slice(&GorHeader::DATA_START.to_be_bytes());
+            out[0x2c..0x2e].copy_from_slice(&0u16.to_be_bytes());
+            out[0x2e..0x30].copy_from_slice(&64u16.to_be_bytes());
+            out
+        };
+
+        let private_stock = src_dir.join("PRIVATE.GOR");
+        fs::write(&private_stock, build_empty_gor("private.gor")).unwrap();
+
+        let empty_non_stock = src_dir.join("empty_mod.gor");
+        fs::write(&empty_non_stock, build_empty_gor("empty_mod")).unwrap();
+
+        let mut bad_type_bytes = build_gor_bytes("bad_type");
+        bad_type_bytes[0..2].copy_from_slice(&2u16.to_be_bytes());
+        let bad_type = src_dir.join("bad_type.gor");
+        fs::write(&bad_type, bad_type_bytes).unwrap();
+
+        let mut trailing_bytes = build_gor_bytes("trailing");
+        trailing_bytes.push(0x99);
+        let trailing = src_dir.join("trailing.gor");
+        fs::write(&trailing, trailing_bytes).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: None,
+            tfl: Some(&tfl_dir),
+            myth3: None,
+            mandrake_config: None,
+        };
+        let modal = InstallPreviewModal::inspect_sources(
+            &[private_stock, empty_non_stock, bad_type, trailing],
+            Game::Tfl,
+            dirs,
+        );
+        assert_eq!(modal.items.len(), 1);
+        assert_eq!(modal.items[0].file_name, "PRIVATE.GOR");
+        assert_eq!(modal.items[0].kind, ModInstallKind::ProtectedPatch);
+        assert!(matches!(
+            modal.items[0].status,
+            InstallItemStatus::Blocked(_)
+        ));
+        assert!(!modal.items[0].selected);
+        assert_eq!(modal.errors.len(), 3);
+    }
+
+    #[test]
+    fn resolve_ci_child_dir_preserves_on_disk_casing_and_prefers_exact_match() {
+        let tmp = TempDir::new("resolve-ci-child");
+
+        let missing_parent = tmp.0.join("missing");
+        assert_eq!(
+            resolve_ci_child_dir(&missing_parent, "tags"),
+            missing_parent.join("tags")
+        );
+
+        let empty_parent = tmp.0.join("empty");
+        fs::create_dir_all(&empty_parent).unwrap();
+        assert_eq!(
+            resolve_ci_child_dir(&empty_parent, "tags"),
+            empty_parent.join("tags")
+        );
+
+        let mixed_parent = tmp.0.join("mixed");
+        let mixed_child = mixed_parent.join("Tags");
+        fs::create_dir_all(&mixed_child).unwrap();
+        assert_eq!(resolve_ci_child_dir(&mixed_parent, "tags"), mixed_child);
+
+        let both_parent = tmp.0.join("both");
+        let upper = both_parent.join("Tags");
+        let lower = both_parent.join("tags");
+        fs::create_dir_all(&upper).unwrap();
+        if fs::create_dir(&lower).is_ok() {
+            assert_eq!(resolve_ci_child_dir(&both_parent, "tags"), lower);
+        }
     }
 }

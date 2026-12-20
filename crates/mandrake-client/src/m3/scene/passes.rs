@@ -9,7 +9,7 @@ use mandrake_m3_render::{
     M3ShadowMapUniforms,
 };
 use mandrake_m3_sim::M3SimSnapshot;
-use mandrake_render::{PointLight, SceneUniforms};
+use mandrake_render::{GtaoPass, PointLight, SceneUniforms};
 use mandrake_tag::m3::TxstTag;
 use mandrake_view::camera::Camera;
 
@@ -264,9 +264,9 @@ impl M3GpuScene {
         self.last_lpgr_tick = sim_tick;
 
         for ev in pending_visual_lpgrs {
-            let owner_color = ev
-                .unit_tag
-                .and_then(|ut| self.unit_team_colors(&map.archive, ut).0);
+            let owner_color = self
+                .resolve_unit_team_colors(&map.archive, ev.unit_tag, ev.team_colors)
+                .0;
             let chain =
                 std::sync::Arc::clone(self.lpgr_cache.entry(ev.lpgr_tag).or_insert_with(|| {
                     std::sync::Arc::new(walk_lpgr_chain(&map.archive, ev.lpgr_tag))
@@ -291,9 +291,9 @@ impl M3GpuScene {
                 }
                 self.last_lpgr_spawn_id = ev.id;
                 let world_pos = m3_fixed_to_world(&map.mesh.mesh, ev.x, ev.y, ev.z);
-                let owner_color = ev
-                    .unit_tag
-                    .and_then(|ut| self.unit_team_colors(&map.archive, ut).0);
+                let owner_color = self
+                    .resolve_unit_team_colors(&map.archive, ev.unit_tag, ev.team_colors)
+                    .0;
                 let chain =
                     std::sync::Arc::clone(self.lpgr_cache.entry(ev.lpgr_tag).or_insert_with(
                         || std::sync::Arc::new(walk_lpgr_chain(&map.archive, ev.lpgr_tag)),
@@ -361,9 +361,8 @@ impl M3GpuScene {
                 let dx = render_world_pos[0] - cam_target[0];
                 let dz = render_world_pos[2] - cam_target[2];
                 if dx * dx + dz * dz <= cull_radius_sq {
-                    let (pcol, _) = p
-                        .unit_tag
-                        .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
+                    let (pcol, _) =
+                        self.resolve_unit_team_colors(&map.archive, p.unit_tag, p.team_colors);
                     let contrail_owner = if p.skelmodel_id != 0 {
                         DynamicEffectOwner::SkelModel(p.skelmodel_id)
                     } else {
@@ -981,6 +980,7 @@ impl M3GpuScene {
                         pose_ref: PoseBufferRef::Cached(pose_key),
                         alpha_tested: c.alpha_tested,
                         uniforms: c.uniforms,
+                        shadow_anchor: None,
                     });
                 }
             } else {
@@ -1037,6 +1037,7 @@ impl M3GpuScene {
                             pose_ref: PoseBufferRef::Cached(pose_key),
                             alpha_tested: part.gpu.alpha_tested,
                             uniforms: M3ModelUniforms::from_matrix(model_matrix),
+                            shadow_anchor: None,
                         });
                     }
                 }
@@ -1525,6 +1526,7 @@ impl M3GpuScene {
             sim_tick,
             ragdolls,
             None,
+            None,
         )
     }
 
@@ -1554,6 +1556,7 @@ impl M3GpuScene {
             &crate::replay_hud::ReplayStatsSnapshot,
             &crate::replay_hud::KillFeedLog,
         )>,
+        dev_console: Option<(&crate::dev_console::DevConsole, bool)>,
     ) -> usize {
         self.render_frame_id = self.render_frame_id.wrapping_add(1);
         let frame_id = self.render_frame_id;
@@ -1843,9 +1846,10 @@ impl M3GpuScene {
             &mut dynamic_uniforms,
             &mut dynamic_specs,
         );
-        pack_instanced_batches(
+        pack_shadow_instanced_batches(
             &mut shadow_dynamic,
-            true,
+            &map.light,
+            &self.scratch_active_lights,
             &mut dynamic_uniforms,
             &mut shadow_dynamic_specs,
         );
@@ -1956,6 +1960,22 @@ impl M3GpuScene {
             ),
             None => (color, interface, depth),
         };
+        GtaoPass::prepare_slot(
+            &mut self.gtao,
+            device,
+            queue,
+            scene_depth,
+            (scene_w, scene_h),
+            self.scene_format,
+            camera,
+            self.ao_config,
+        );
+        let gtao_active = self.gtao.as_ref().is_some_and(GtaoPass::is_active);
+        let main_pass_translucent = if gtao_active {
+            &[][..]
+        } else {
+            &translucent_batches
+        };
         self.encode_main_pass(
             device,
             queue,
@@ -1969,10 +1989,44 @@ impl M3GpuScene {
             &static_occluder_batches,
             &dynamic_batches,
             &shadow_dynamic_batches,
-            &translucent_batches,
+            main_pass_translucent,
             &point_shadow_batches,
             &point_shadow_slot_ranges,
         );
+        if gtao_active && let Some(gtao) = self.gtao.as_ref() {
+            gtao.encode(encoder, scene_color);
+            if translucent_batches.iter().any(|b| !b.instances.is_empty()) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Myth III Translucent Models Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_color,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: scene_depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.m3_model_renderer.draw_instanced_translucent(
+                    &mut pass,
+                    &self.terrain_renderer.uniform_bind_group,
+                    self.dynamic_instance_buffer.buffer(),
+                    &translucent_batches,
+                );
+            }
+        }
         self.encode_billboard_pass(device, encoder, scene_interface, scene_depth);
         if let Some(ef) = self.enhanced_fire.as_mut() {
             let vp = camera.view_proj_matrix(aspect);
@@ -2034,7 +2088,25 @@ impl M3GpuScene {
         self.scratch_translucent_batch_specs = translucent_specs;
 
         self.hud.render_with_replay_hud(
-            device, queue, encoder, interface, ui, ui_filter, camera, hud_state, replay_hud,
+            device,
+            queue,
+            encoder,
+            interface,
+            ui,
+            ui_filter,
+            camera,
+            hud_state,
+            replay_hud,
+            dev_console.map(|(console, cursor)| {
+                (
+                    console,
+                    cursor,
+                    crate::dev_console::ConsoleStatus::new(
+                        "Myth III",
+                        map.mesh.mesh.mesh_id.as_str(),
+                    ),
+                )
+            }),
         );
 
         draw_count

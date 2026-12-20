@@ -1,3 +1,4 @@
+mod dev_console_host;
 mod effects;
 mod enhanced_fire;
 mod game_scene;
@@ -5,6 +6,7 @@ mod headless;
 mod hud_sync;
 mod input;
 pub(crate) mod map;
+pub mod metaserver;
 pub mod net;
 mod picking;
 mod ragdoll;
@@ -78,6 +80,7 @@ mod test_support {
             max_vitality: 100,
             mana_fraction: None,
             unit_tag: FourCC::new(unit_tag),
+            team_colors: None,
             mons_tag: FourCC::new(unit_tag),
             skmd_tag: None,
             skmd_part: 0,

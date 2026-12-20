@@ -82,7 +82,44 @@ pub(crate) fn open_audio_device(args: &Args) -> Option<audio_out::AudioOutput> {
         eprintln!("[audio] --mute: no audio device opened");
         return None;
     }
-    audio_out::AudioOutput::open(crate::settings::sound_volume(args.master_volume))
+    let out = audio_out::AudioOutput::open(crate::settings::sound_volume(args.master_volume));
+    if let Some(out) = out.as_ref() {
+        out.link().audio.set_hrtf(args.hrtf_enabled());
+    }
+    out
+}
+
+pub(crate) fn load_map_sound_for(
+    mesh_tag: &mandrake_tag::MeshTag,
+    m3_map: Option<&crate::m3_in_m2_adapter::LoadedM3InM2>,
+    ambient_tag: Option<FourCC>,
+    archives: &[&TagArchive],
+    observer_distance: f32,
+    seed: u32,
+) -> map_sound::MapSound {
+    let (sound_mesh, effective_ambient, ambient_archives): (
+        &mandrake_tag::MeshTag,
+        Option<FourCC>,
+        Vec<&TagArchive>,
+    ) = if let Some(m3) = m3_map {
+        let mut all = Vec::with_capacity(archives.len() + 1);
+        all.push(&m3.map.m3_archive);
+        all.extend_from_slice(archives);
+        (
+            &m3.map.m3_mesh.mesh,
+            m3.map.m3_mesh.ambient_sound_tag.or(ambient_tag),
+            all,
+        )
+    } else {
+        (mesh_tag, ambient_tag, archives.to_vec())
+    };
+    map_sound::MapSound::load(
+        sound_mesh,
+        effective_ambient,
+        &ambient_archives,
+        observer_distance,
+        seed,
+    )
 }
 
 pub(crate) fn load_map_sound(app: &mut ClientApp, args: &Args, ambient_tag: Option<FourCC>) {
@@ -96,8 +133,9 @@ pub(crate) fn load_map_sound(app: &mut ClientApp, args: &Args, ambient_tag: Opti
         let seed = crate::clock::SystemTime::now()
             .duration_since(crate::clock::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let mut map_sound = map_sound::MapSound::load(
+        let mut map_sound = load_map_sound_for(
             &app.mesh_tag,
+            app.m3_map.as_ref(),
             ambient_tag,
             &archives,
             app.camera.distance,
@@ -123,13 +161,15 @@ pub(crate) fn load_map_sound(app: &mut ClientApp, args: &Args, ambient_tag: Opti
             Some(preset) => format!("preset {preset} ({reverb_mode:?})"),
             None => format!("off ({reverb_mode:?})"),
         };
+        let hrtf_on = app.audio.as_ref().is_some_and(|a| a.audio.hrtf());
         eprintln!(
-            "[audio] sound preference flags {flags}, 3D sound {}, reverb {reverb_label}",
+            "[audio] sound preference flags {flags}, 3D sound {}, hrtf {}, reverb {reverb_label}",
             if map_sound.manager.sound_3d {
                 "on"
             } else {
                 "off"
-            }
+            },
+            if hrtf_on { "on" } else { "off" }
         );
         app.map_sound = Some(map_sound);
         app.load_unit_voices();
@@ -195,7 +235,7 @@ pub(crate) fn play_debug_sound(app: &ClientApp, args: &Args) {
     }
 }
 
-fn sound_archives<'a>(
+pub(crate) fn sound_archives<'a>(
     archive: &'a TagArchive,
     large: Option<&'a TagArchive>,
     extra: &'a [TagArchive],
@@ -398,7 +438,7 @@ impl ClientApp {
                 local.start_for_event(event);
             }
         }
-        if self.fire_enhanced {
+        if self.fire_enhanced || self.lighting.tracks_blast_pulses() {
             self.fire_state.observe_tick(
                 &self.sim,
                 &events,

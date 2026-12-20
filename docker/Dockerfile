@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.99.1-slim-trixie AS build
-ARG WASM_BINDGEN=0.2.129
+FROM rust:1.100.1-slim-trixie AS build
+ARG WASM_BINDGEN=0.2.130
 RUN apt-get update \
  && apt-get install -y --no-install-recommends binaryen brotli \
  && rm -rf /var/lib/apt/lists/* \
@@ -43,7 +43,7 @@ LABEL org.opencontainers.image.title="myth2-server" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.revision="$REVISION"
 RUN groupadd -g 1000 myth2 && useradd -u 1000 -g 1000 -M -d /nonexistent -s /usr/sbin/nologin myth2 \
- && mkdir -p /data/myth2 /data/plugins /data/tfl /config /films /logs /etc/myth2 /usr/share/doc/myth2-server \
+ && mkdir -p /data/myth2 /data/plugins /data/tfl /data/m3_maps /config /films /logs /etc/myth2 /usr/share/doc/myth2-server \
  && chown 1000:1000 /films /logs
 COPY --from=build /out/mandrake-server /out/mandrake-ws-proxy /usr/local/bin/
 COPY --from=build /out/THIRD-PARTY-LICENSES /usr/share/doc/myth2-server/
@@ -53,5 +53,5 @@ COPY docker/server.toml docker/tfl-server.toml docker/proxy.toml docker/proxy-si
 COPY docker/entrypoint.sh /usr/local/bin/myth2-entrypoint
 ENV NO_COLOR=1
 USER 1000:1000
-EXPOSE 3453/tcp 3454/tcp 8080/tcp
+EXPOSE 3453/tcp 3454/tcp 3460-3467/tcp 8080/tcp
 ENTRYPOINT ["/usr/local/bin/myth2-entrypoint"]

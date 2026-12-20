@@ -32,11 +32,33 @@ impl FindPlayerScreen {
         res: &mut Resources,
         stack: &mut DialogStack,
     ) -> Option<Self> {
+        Self::open_with_flags(data, dialog_flags::MODAL, res, stack)
+    }
+
+    pub fn open_centered(
+        data: &FindPlayerModal,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self> {
+        Self::open_with_flags(
+            data,
+            dialog_flags::MODAL | dialog_flags::CENTERED,
+            res,
+            stack,
+        )
+    }
+
+    fn open_with_flags(
+        data: &FindPlayerModal,
+        flags: u16,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self> {
         let def = res.dialog(FIPL)?;
         let default_instructions = def
             .item(INSTRUCTIONS as u32)
             .map_or_else(Vec::new, |i| i.name.clone());
-        let mut dialog = Dialog::new(&def, FIPL, dialog_flags::MODAL, res);
+        let mut dialog = Dialog::new(&def, FIPL, flags, res);
         dialog.set_background(res.art(INFP), 0);
         dialog.set_default_item(FIND_PLAYER);
         dialog.set_cancel_item(CANCEL);

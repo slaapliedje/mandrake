@@ -1,0 +1,179 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if main has not changed since the last nightly"
+        type: boolean
+        default: true
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check Nightly Status
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      sha: ${{ steps.check.outputs.sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      build_date: ${{ steps.check.outputs.build_date }}
+      readme_version: ${{ steps.check.outputs.readme_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Determine whether to build nightly
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_BUILD: ${{ inputs.force }}
+        run: |
+          MAIN_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="${MAIN_SHA:0:8}"
+          BUILD_DATE="$(date -u +%Y-%m-%d)"
+          README_VERSION="nightly (${BUILD_DATE}, ${SHORT_SHA})"
+
+          TAGS_OUT="$(git ls-remote --tags origin refs/tags/nightly 'refs/tags/nightly^{}')"
+          NIGHTLY_SHA="$(printf '%s\n' "${TAGS_OUT}" | awk '$2 == "refs/tags/nightly^{}" { print $1; exit }')"
+          if [[ -z "${NIGHTLY_SHA}" ]]; then
+            NIGHTLY_SHA="$(printf '%s\n' "${TAGS_OUT}" | awk '$2 == "refs/tags/nightly" { print $1; exit }')"
+          fi
+
+          if gh release view nightly >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          else
+            RELEASE_EXISTS="false"
+          fi
+
+          echo "main HEAD:       ${MAIN_SHA}"
+          echo "nightly tag SHA: ${NIGHTLY_SHA:-<none>}"
+          echo "nightly release: ${RELEASE_EXISTS}"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${FORCE_BUILD}" == "true" ]]; then
+            SHOULD_BUILD="true"
+            echo "Decision: building (manual dispatch with force=true)"
+          elif [[ "${RELEASE_EXISTS}" != "true" ]]; then
+            SHOULD_BUILD="true"
+            echo "Decision: building (nightly release does not exist yet)"
+          elif [[ "${MAIN_SHA}" != "${NIGHTLY_SHA}" ]]; then
+            SHOULD_BUILD="true"
+            echo "Decision: building (main advanced since last nightly)"
+          else
+            SHOULD_BUILD="false"
+            echo "Decision: skipping (main is unchanged since last nightly at ${SHORT_SHA})"
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "sha=${MAIN_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "build_date=${BUILD_DATE}"
+            echo "readme_version=${README_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    uses: ./.github/workflows/build-release.yml
+    with:
+      version_label: nightly
+      readme_version: ${{ needs.check.outputs.readme_version }}
+      ref: ${{ needs.check.outputs.sha }}
+      verify_cargo_version: false
+
+  publish:
+    name: Publish Nightly Prerelease
+    needs: [check, build]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate nightly release notes
+        shell: bash
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          LAST_STABLE="$(git describe --tags --abbrev=0 --match 'v*' "${SHA}" 2>/dev/null || true)"
+
+          {
+            echo "> [!WARNING]"
+            echo "> This is an automated **nightly prerelease** built from \`main\` at commit [\`${SHORT_SHA}\`](https://github.com/${REPO}/commit/${SHA}) (${BUILD_TIME})."
+            echo "> It is intended for testing upcoming changes and is **not** offered by \`mandrake-launcher\`'s stable auto-updater."
+            echo "> For the latest stable release, see [Latest Release](https://github.com/${REPO}/releases/latest)."
+            echo ""
+            echo "### Build Info"
+            echo "- **Branch:** \`main\`"
+            echo "- **Commit:** [\`${SHA}\`](https://github.com/${REPO}/commit/${SHA})"
+            echo "- **Built:** ${BUILD_TIME}"
+            echo ""
+            if [[ -n "${LAST_STABLE}" ]]; then
+              TOTAL_COMMITS="$(git rev-list --first-parent --count "${LAST_STABLE}..${SHA}")"
+              echo "### Changes Since ${LAST_STABLE}"
+              echo ""
+              if [[ "${TOTAL_COMMITS}" -eq 0 ]]; then
+                echo "No commits since \`${LAST_STABLE}\`."
+              else
+                git log --first-parent -n 50 "--pretty=format:- %s (\`%h\`)" "${LAST_STABLE}..${SHA}"
+                echo ""
+                if [[ "${TOTAL_COMMITS}" -gt 50 ]]; then
+                  REMAINING="$((TOTAL_COMMITS - 50))"
+                  echo ""
+                  echo "_...and ${REMAINING} more commits. See the [full comparison](https://github.com/${REPO}/compare/${LAST_STABLE}...${SHA})._"
+                fi
+              fi
+            else
+              echo "### Recent Changes"
+              echo ""
+              git log --first-parent -n 50 "--pretty=format:- %s (\`%h\`)" "${SHA}"
+              echo ""
+            fi
+          } > release-notes.md
+
+          cat release-notes.md
+
+      - name: Update nightly tag
+        shell: bash
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          git tag -f nightly "${SHA}"
+          git push --force origin refs/tags/nightly
+
+      - name: Publish Nightly GitHub Prerelease
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          name: Nightly (${{ needs.check.outputs.build_date }}, ${{ needs.check.outputs.short_sha }})
+          prerelease: true
+          draft: false
+          make_latest: "false"
+          body_path: release-notes.md
+          files: |
+            release-assets/mandrake-*
+            release-assets/SHA256SUMS.txt

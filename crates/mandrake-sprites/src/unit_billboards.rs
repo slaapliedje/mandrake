@@ -10,6 +10,7 @@ use crate::overlays::{
     object_overlay, object_selection_overlays, unit_overlay, unit_selection_overlays,
 };
 use crate::region::point_in_region;
+use crate::region_view::SunCasterSink;
 use crate::shadowgen;
 use crate::shadows::{ObjectShadow, placed_shadow};
 use crate::sprite_manager::SpriteManager;
@@ -263,8 +264,11 @@ pub fn generate_unit_billboards_into(
     iface: &interface_state::InterfaceView,
     region: Option<&ViewRegion>,
     fire_enhanced: bool,
+    proj_defs: Option<&std::collections::HashMap<i32, mandrake_common::FourCC>>,
+    proj_config: Option<&dyn crate::fire_kind::ProjectileGlow>,
     mut shadow_cache: Option<&mut UnitShadowCache>,
     media_revision: u64,
+    mut sun_shadow_casters: Option<SunCasterSink<'_>>,
     instances: &mut Vec<BillboardInstance>,
     shadows: Option<ShadowList<'_>>,
 ) {
@@ -336,6 +340,18 @@ pub fn generate_unit_billboards_into(
                         m.definition_199,
                     );
                     tracked.insert(m.id, now);
+                }
+            }
+            if let Some(sink) = sun_shadow_casters.as_mut()
+                && sink.contains_xz(o.position)
+                && let Some(draw) = object_draw(o, &object_frame, &view_rows)
+                && let Some(mut own) = draw.own
+            {
+                if m.outer_ring && !draw.whole {
+                    own.tint[3] *= OUTER_RING_OPACITY;
+                }
+                if mandrake_view::billboard::is_sun_shadow_caster_billboard(&own) {
+                    sink.out.push(own);
                 }
             }
             continue;
@@ -448,6 +464,30 @@ pub fn generate_unit_billboards_into(
                 .sequence_has_velocity_aligned(object.collection, object.sequence)
                 || drawn_at_point(object, &object_frame))
         {
+            if let Some(sink) = sun_shadow_casters.as_mut()
+                && object.flags & media::OBJECT_FLAG_MEDIA_SURFACE == 0
+                && !seen.is_some_and(|v| !v.full)
+                && sink.contains_xz(object.position)
+            {
+                let start = sink.out.len();
+                crate::object_sprites::push_object_instances_with_rows(
+                    object,
+                    &object_frame,
+                    &view_rows,
+                    sink.out,
+                );
+                let mut write = start;
+                for read in start..sink.out.len() {
+                    let b = sink.out[read];
+                    if mandrake_view::billboard::is_sun_shadow_caster_billboard(&b) {
+                        if write != read {
+                            sink.out[write] = b;
+                        }
+                        write += 1;
+                    }
+                }
+                sink.out.truncate(write);
+            }
             continue;
         }
         let start = instances.len();
@@ -458,12 +498,19 @@ pub fn generate_unit_billboards_into(
             instances,
         );
         if fire_enhanced {
-            let fire_flag = crate::fire_kind::classify_drawn_object(
+            let proj_def = if object.kind == ObjectKind::Projectile {
+                proj_defs.and_then(|m| m.get(&object.object).copied())
+            } else {
+                None
+            };
+            let fire_flag = crate::fire_kind::classify_drawn_object_with_glow(
                 object.collection,
                 object.sequence,
                 object.scale,
                 object.monster.is_some(),
                 is_lighten,
+                proj_def,
+                proj_config,
             )
             .billboard_flag();
             if fire_flag != 0 {

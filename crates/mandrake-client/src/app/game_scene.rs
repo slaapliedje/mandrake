@@ -3,7 +3,7 @@ use crate::audio_out::AudioLink;
 use crate::window_surface::SurfaceFormats;
 use std::sync::Arc;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
@@ -16,6 +16,7 @@ pub(crate) struct SceneFrame<'a> {
     pub size: (u32, u32),
     pub formats: SurfaceFormats,
     pub ui: crate::ui_scale::UiScale,
+    pub flush_streaming: bool,
 }
 
 pub(crate) trait GameScene {
@@ -24,6 +25,10 @@ pub(crate) trait GameScene {
     fn finish(&mut self);
 
     fn hides_system_cursor(&self) -> bool {
+        false
+    }
+
+    fn dev_console_open(&self) -> bool {
         false
     }
 
@@ -40,6 +45,8 @@ pub(crate) trait GameScene {
     }
 
     fn on_event(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop, event: WindowEvent);
+
+    fn on_device_event(&mut self, _host: &mut ShellHost, _event: DeviceEvent) {}
 
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop);
 
@@ -76,6 +83,14 @@ pub(crate) trait FrameScene: GameScene {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn current_camera(&self) -> Option<[f32; 6]> {
+        None
+    }
+
+    fn take_fps_cap_override(&mut self) -> Option<super::fps_cap::FpsCap> {
+        None
+    }
+
+    fn take_ui_zoom_override(&mut self) -> Option<u16> {
         None
     }
 }

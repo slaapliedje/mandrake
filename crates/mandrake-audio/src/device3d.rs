@@ -69,16 +69,38 @@ fn split(x: f32, last: usize) -> (usize, f32) {
     (i, (x - i as f32).clamp(0.0, 1.0))
 }
 
+/// Relative `(azimuth, elevation)` in radians from `listener` to `position`.
+///
+/// Positive `azimuth` is counterclockwise (to the listener's left); `elevation` is in
+/// `[-FRAC_PI_2, FRAC_PI_2]` above or below the horizon. Returns `(0.0, 0.0)` when the source is
+/// at the listener or any coordinate is non-finite.
+pub fn relative_angles(listener: &Listener3d, position: [f32; 3]) -> (f32, f32) {
+    if !listener.facing.is_finite()
+        || !listener.position.iter().all(|v| v.is_finite())
+        || !position.iter().all(|v| v.is_finite())
+    {
+        return (0.0, 0.0);
+    }
+    let d = sub(position, listener.position);
+    let horizontal = d[0].hypot(d[1]);
+    if !horizontal.is_finite() || (horizontal == 0.0 && d[2] == 0.0) {
+        return (0.0, 0.0);
+    }
+    let raw_az = d[1].atan2(d[0]) - listener.facing;
+    let azimuth =
+        (raw_az + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    let elevation = d[2].atan2(horizontal);
+    if azimuth.is_finite() && elevation.is_finite() {
+        (azimuth, elevation)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// [`pan_angles`] for a source at `position` heard by `listener`. A source at the listener is
 /// straight ahead.
 pub fn pan(listener: &Listener3d, position: [f32; 3]) -> (f32, f32) {
-    let d = sub(position, listener.position);
-    let horizontal = d[0].hypot(d[1]);
-    if horizontal == 0.0 && d[2] == 0.0 {
-        return pan_angles(0.0, 0.0);
-    }
-    let azimuth = d[1].atan2(d[0]) - listener.facing;
-    let elevation = d[2].atan2(horizontal);
+    let (azimuth, elevation) = relative_angles(listener, position);
     pan_angles(azimuth, elevation)
 }
 

@@ -807,6 +807,7 @@ mod tests {
             archive,
             film: None,
             film_bytes: None,
+            active_plugin: None,
         };
 
         let cases = [

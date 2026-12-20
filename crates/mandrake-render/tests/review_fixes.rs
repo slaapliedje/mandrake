@@ -355,9 +355,14 @@ fn model_reflection_zero_and_negative_water_height_lit_without_nan() {
 
 #[test]
 fn water_submerged_srgb_fallback_matches_non_srgb_target() {
-    let Some((device, queue)) = gpu("b3 test", wgpu::Features::empty()) else {
+    let Some((device, queue, info)) = support::gpu_with_info("b3 test", wgpu::Features::empty())
+    else {
         return;
     };
+    // WARP's shader JIT overflows its own thread stack compiling the water shader.
+    if support::windows_arm64_warp(&info) {
+        return;
+    }
     let size = (64u32, 64u32);
     let mut mesh = synthetic_mesh(8, 8, |_, _| -1024);
     for cell in &mut mesh.cells {
@@ -870,4 +875,309 @@ fn sharded_gpu_atlas_grows_without_reallocating_prior_shards_and_renders() {
     let right_px = pixel_at(&pixels, size.0, (size.0 * 3) / 4, size.1 / 2);
     assert_pixel_near(left_px, [220, 20, 20, 255], 4, "shard 0 sprite");
     assert_pixel_near(right_px, [20, 40, 230, 255], 4, "shard 1 sprite");
+}
+
+#[test]
+fn streaming_atlas_replace_and_staged_detail_array_upload_correctly() {
+    let Some((device, queue)) = support::gpu("streaming atlas GPU test", wgpu::Features::empty())
+    else {
+        return;
+    };
+    let size = (64, 64);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: None,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboards = BillboardRenderer::new(&device, &queue, &config);
+
+    let red = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 30, 30, 255]));
+    let mut atlas = mandrake_render::billboard::create_atlas_from_images_with_offsets(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &[red],
+        &[(2, 2)],
+    );
+    let initial_shards = atlas.shard_count();
+
+    let hd_green = image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 230, 50, 255]));
+    let cell = mandrake_render::billboard::build_atlas_cell_rgba(&hd_green, 64);
+    let uploaded = atlas.replace_frames_from_cell(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &cell,
+        &[(0, (4, 4))],
+    );
+    assert_eq!(uploaded, cell.cell_rgba.len());
+    assert!(atlas.shard_count() > initial_shards);
+    let upgraded_frame = atlas.frame(0).unwrap();
+    assert_eq!(upgraded_frame.width, 8);
+    assert_eq!(upgraded_frame.height, 8);
+    assert_eq!(upgraded_frame.offset_x, 4);
+    assert_eq!(upgraded_frame.offset_y, 4);
+
+    let cam = Camera::new([0.0, 0.0, 0.0], 6.0, 0.0, 0.0);
+    let uniforms = SceneUniforms::from_camera(&cam, 1.0).with_viewport(size.0, size.1);
+    terrain.update_uniforms(&queue, &uniforms);
+
+    let inst =
+        BillboardInstance::from_atlas_frame(upgraded_frame, [0.0, 0.0, 0.0], [2.0, 2.0], false);
+    let inst_buf = billboards.upload_instances(&device, &queue, &[inst]);
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Streaming Upgrade Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        billboards.render_range(
+            &mut pass,
+            Some(&terrain.uniform_bind_group),
+            Some(atlas.shard_bind_group(inst.atlas_shard())),
+            &inst_buf,
+            0..1,
+        );
+    }
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let pixels = target.read(&device, &queue);
+    let center_px = pixel_at(&pixels, size.0, size.0 / 2, size.1 / 2);
+    assert_pixel_near(
+        center_px,
+        [30, 230, 50, 255],
+        4,
+        "upgraded streaming sprite",
+    );
+
+    let detail_layout = mandrake_render::detail::DetailTextures::bind_group_layout(&device);
+    let detail_tex = mandrake_render::detail::DetailTextures::allocate_empty(
+        &device,
+        &detail_layout,
+        4,
+        4,
+        2,
+        3,
+    );
+    let mips = vec![
+        (4u32, 4u32, vec![128u8; 4 * 4 * 4]),
+        (2u32, 2u32, vec![128u8; 2 * 2 * 4]),
+        (1u32, 1u32, vec![128u8; 4]),
+    ];
+    let bytes = detail_tex.upload_layer(&queue, 1, &mips);
+    assert_eq!(bytes, (4 * 4 + 2 * 2 + 1) * 4);
+}
+
+#[test]
+fn merged_sprite_occluder_pass_supports_srgb_and_linear_formats() {
+    let Some((device, queue)) = support::gpu(
+        "merged sprite occluder format test",
+        wgpu::Features::empty(),
+    ) else {
+        return;
+    };
+    let size = (64u32, 64u32);
+    let cases = [
+        (
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Bgra8Unorm,
+        ),
+        (
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ),
+        (
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ),
+        (
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        ),
+    ];
+
+    for (scene_format, interface_format) in cases {
+        let config = RenderPipelineConfig {
+            width: size.0,
+            height: size.1,
+            target_format: scene_format,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let mut terrain = TerrainRenderer::new(&device, &queue, &config);
+        terrain.enable_tfl_buckets(&device);
+        let shared_terrain = terrain.sharing_pipelines(&device, &queue, &config);
+        let models = mandrake_render::ModelRenderer::with_reflection_format(
+            &device,
+            &queue,
+            &config,
+            interface_format,
+        );
+        let shared_models = models.sharing_pipelines(&device, &queue);
+        let mut billboards =
+            BillboardRenderer::with_interface_format(&device, &queue, &config, interface_format);
+
+        assert!(shared_terrain.supports_occluder_format(scene_format));
+        assert!(shared_terrain.supports_occluder_format(interface_format));
+        assert!(!shared_terrain.supports_occluder_format(wgpu::TextureFormat::Rgba16Float));
+        assert!(shared_models.supports_depth_only_format(scene_format));
+        assert!(shared_models.supports_depth_only_format(interface_format));
+        assert!(!shared_models.supports_depth_only_format(wgpu::TextureFormat::Rgba16Float));
+
+        let floor_verts = [
+            mandrake_render::TerrainVertex::new([-6.0, 0.0, -6.0], [0.0, 0.0], 0),
+            mandrake_render::TerrainVertex::new([-6.0, 0.0, 6.0], [0.0, 1.0], 0),
+            mandrake_render::TerrainVertex::new([6.0, 0.0, 6.0], [1.0, 1.0], 0),
+            mandrake_render::TerrainVertex::new([6.0, 0.0, -6.0], [1.0, 0.0], 0),
+        ];
+        let terrain_mesh = mandrake_render::TerrainMesh::from_raw(
+            &device,
+            "Occluder Test Floor",
+            &floor_verts,
+            &[0, 1, 2, 0, 2, 3],
+        );
+
+        let wall_verts = vec![
+            mandrake_view::model::ModelVertex::new([-2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+            mandrake_view::model::ModelVertex::new([2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+            mandrake_view::model::ModelVertex::new([2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+            mandrake_view::model::ModelVertex::new([-2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+        ];
+        let wall_mesh = mandrake_render::ModelMesh::from_raw(
+            &device,
+            "Occluder Test Wall",
+            &wall_verts,
+            &[0, 1, 2, 0, 2, 3],
+        );
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (_wall_ub, wall_bg) =
+            shared_models.create_model_bind_group(&device, &identity, &[1.0, 1.0, 1.0, 1.0]);
+        let model_draws = [(&wall_bg, &wall_mesh)];
+
+        let sprite_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 220, 40, 255]));
+        let atlas = mandrake_render::billboard::create_atlas_from_images_with_offsets(
+            &device,
+            &queue,
+            &billboards.texture_bind_group_layout,
+            &[sprite_img],
+            &[(2, 2)],
+        );
+        let frame = atlas.frame(0).unwrap();
+        let occluded =
+            BillboardInstance::from_atlas_frame(frame, [0.0, 0.0, -1.0], [1.5, 1.5], false);
+        let visible =
+            BillboardInstance::from_atlas_frame(frame, [0.0, 0.0, 1.0], [1.5, 1.5], false);
+        let inst_buf = billboards.upload_instances(&device, &queue, &[occluded, visible]);
+
+        let cam = Camera::new([0.0, 0.0, 0.0], 5.0, 0.0, 0.0);
+        let uniforms = SceneUniforms::from_camera(&cam, 1.0).with_viewport(size.0, size.1);
+        shared_terrain.update_uniforms(&queue, &uniforms);
+
+        let view_formats = [interface_format];
+        let view_formats_slice: &[wgpu::TextureFormat] = if interface_format != scene_format {
+            &view_formats
+        } else {
+            &[]
+        };
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Merged Sprite Test Color"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: scene_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: view_formats_slice,
+        });
+        let interface_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(interface_format),
+            ..Default::default()
+        });
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Merged Sprite Test Depth"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Merged Sprite Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &interface_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            shared_models.render_depth_only_batch_for_format(
+                Some(&device),
+                &mut pass,
+                &shared_terrain.uniform_bind_group,
+                &model_draws,
+                interface_format,
+            );
+            shared_terrain.render_terrain_occluders_for_format(
+                &mut pass,
+                &terrain_mesh,
+                interface_format,
+            );
+            billboards.render_range(
+                &mut pass,
+                Some(&shared_terrain.uniform_bind_group),
+                Some(atlas.shard_bind_group(0)),
+                &inst_buf,
+                0..2,
+            );
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
 }

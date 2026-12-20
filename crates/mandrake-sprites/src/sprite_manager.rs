@@ -137,7 +137,7 @@ impl SpriteSet {
                     .unwrap_or(base),
             ));
         }
-        if !self.team_cache.rows.contains(&(unit, player)) {
+        if self.team_cache.rows.is_empty() || !self.team_cache.rows.contains(&(unit, player)) {
             return None;
         }
         Some(match self.team_cache.index.get(&(unit, player, base)) {
@@ -168,6 +168,17 @@ impl SpriteSet {
             .filter(|r| !self.team_rows.contains(r) && cache.sources.contains_key(&r.0))
             .collect();
         cache.rows = drawn;
+        self.team_cache_rebuild()
+    }
+
+    /// The team-colour rows already chosen, decoded again (after their sources changed, as when
+    /// an HD collection arrives). None when there are none.
+    pub fn team_cache_rebuild(&mut self) -> Option<SpriteAtlasBuilder> {
+        if self.team_cache.rows.is_empty() {
+            return None;
+        }
+        let team = &self.scenery_objects.team_colours;
+        let cache = &mut self.team_cache;
         let mut cache_atlas = SpriteAtlasBuilder::default();
         cache.index = decode_team_rows(
             team,

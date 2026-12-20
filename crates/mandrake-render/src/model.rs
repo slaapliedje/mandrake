@@ -5,7 +5,9 @@ use crate::camera::Mat4;
 use crate::pipeline::RenderPipelineConfig;
 use crate::vertex::VertexLayout;
 use bytemuck::{Pod, Zeroable};
-use mandrake_tag::{GeometryTag, ModelPermutation, collection::CollectionTag};
+use mandrake_tag::{
+    BoundDetailCollection, GeometryTag, ModelPermutation, collection::CollectionTag,
+};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::util::DeviceExt;
@@ -23,6 +25,7 @@ struct CachedModelEntry {
 }
 
 struct CachedModelBundle {
+    color_format: wgpu::TextureFormat,
     scene_bg: wgpu::BindGroup,
     entries: Vec<CachedModelEntry>,
     bundle: wgpu::RenderBundle,
@@ -44,7 +47,13 @@ fn coalesced_opaque_submesh_runs<'a>(
     let mut run_start = 0u32;
     let mut run_end = 0u32;
     for sub in &mesh.submeshes {
-        if sub.index_count == 0 || sub.translucent || sub.category2 {
+        if sub.index_count == 0
+            || sub.translucent
+            || sub.category2
+            || (sub.bitmap_index.is_none()
+                && sub.texture_bind_group.is_none()
+                && mesh.texture_bind_group.is_none())
+        {
             continue;
         }
         let sub_tex_bg = sub.texture_bind_group.as_ref().unwrap_or(fallback_tex_bg);
@@ -155,6 +164,14 @@ pub struct AnimatedSubmeshFrames {
     pub frames: Vec<(usize, Option<wgpu::BindGroup>)>,
 }
 
+struct OwnedBuffer(wgpu::Buffer);
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 pub struct ModelMesh {
     pub id: u64,
     pub vertex_buffer: wgpu::Buffer,
@@ -169,6 +186,9 @@ pub struct ModelMesh {
     pub depth_keys: Option<wgpu::Buffer>,
     pub animated_submeshes: Option<std::sync::Arc<Vec<AnimatedSubmeshFrames>>>,
     pub local_bounds: ([f32; 3], f32),
+    _vertex_guard: std::sync::Arc<OwnedBuffer>,
+    _index_guard: std::sync::Arc<OwnedBuffer>,
+    _depth_keys_guard: Option<std::sync::Arc<OwnedBuffer>>,
 }
 
 fn compute_local_bounds(vertices: &[ModelVertex]) -> ([f32; 3], f32) {
@@ -247,6 +267,10 @@ impl ModelMesh {
 
         let translucent_triangles = TranslucentTriangle::collect(vertices, indices, &submeshes);
         let local_bounds = compute_local_bounds(vertices);
+        #[allow(clippy::arc_with_non_send_sync)]
+        let _vertex_guard = std::sync::Arc::new(OwnedBuffer(vertex_buffer.clone()));
+        #[allow(clippy::arc_with_non_send_sync)]
+        let _index_guard = std::sync::Arc::new(OwnedBuffer(index_buffer.clone()));
 
         Self {
             id: next_model_mesh_id(),
@@ -262,6 +286,9 @@ impl ModelMesh {
             depth_keys: None,
             animated_submeshes: None,
             local_bounds,
+            _vertex_guard,
+            _index_guard,
+            _depth_keys_guard: None,
         }
     }
 
@@ -293,13 +320,17 @@ impl ModelMesh {
     }
 
     pub fn with_depth_keys(mut self, device: &wgpu::Device) -> Self {
-        self.depth_keys = Some(device.create_buffer(&wgpu::BufferDescriptor {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Model Depth Keys"),
             size: (self.cpu_vertices.len().max(1) * core::mem::size_of::<f32>())
                 as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        }));
+        });
+        #[allow(clippy::arc_with_non_send_sync)]
+        let guard = std::sync::Arc::new(OwnedBuffer(buf.clone()));
+        self._depth_keys_guard = Some(guard);
+        self.depth_keys = Some(buf);
         self
     }
 
@@ -476,6 +507,31 @@ impl ModelMesh {
         permutation: Option<&ModelPermutation>,
         uploaded: &mut std::collections::HashMap<usize, wgpu::BindGroup>,
     ) -> Self {
+        Self::from_geometry_with_collection_cached_detail(
+            device,
+            queue,
+            renderer,
+            label,
+            geom,
+            collection,
+            None,
+            permutation,
+            uploaded,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_geometry_with_collection_cached_detail(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &ModelRenderer,
+        label: &str,
+        geom: &GeometryTag,
+        collection: &CollectionTag,
+        detail: Option<&BoundDetailCollection>,
+        permutation: Option<&ModelPermutation>,
+        uploaded: &mut std::collections::HashMap<usize, wgpu::BindGroup>,
+    ) -> Self {
         let animated = geom.has_animated_materials(collection, permutation);
         let grouping = if animated {
             ModelSubmeshes::ByMaterial
@@ -499,8 +555,7 @@ impl ModelMesh {
             if let Some(bg) = uploaded.get(&b_idx) {
                 return Some(bg.clone());
             }
-            let frame = collection.frame(b_idx)?;
-            let rgba_img = frame_to_rgba_image(frame, collection.palette());
+            let rgba_img = decode_model_bitmap(collection, detail, b_idx)?;
             let bg_label = format!("{} Material Bitmap #{}", label, b_idx);
             let bg = renderer.create_texture_bind_group(device, queue, &rgba_img, Some(&bg_label));
             uploaded.insert(b_idx, bg.clone());
@@ -560,6 +615,9 @@ impl ModelMesh {
             depth_keys: self.depth_keys.clone(),
             animated_submeshes: self.animated_submeshes.clone(),
             local_bounds: self.local_bounds,
+            _vertex_guard: self._vertex_guard.clone(),
+            _index_guard: self._index_guard.clone(),
+            _depth_keys_guard: self._depth_keys_guard.clone(),
         }
     }
 
@@ -609,6 +667,22 @@ impl ModelMesh {
         render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         render_pass.draw_indexed(0..self.num_indices, 0, 0..1);
     }
+}
+
+pub fn decode_model_bitmap(
+    collection: &CollectionTag,
+    detail: Option<&BoundDetailCollection>,
+    b_idx: usize,
+) -> Option<image::RgbaImage> {
+    if let Some(bound) = detail
+        && let Some(db) = bound.decode_for_bitmap(b_idx, &collection.hue_changes, None)
+        && let Some(img) =
+            image::RgbaImage::from_raw(u32::from(db.width), u32::from(db.height), db.rgba)
+    {
+        return Some(img);
+    }
+    let frame = collection.frame(b_idx)?;
+    Some(frame_to_rgba_image(frame, collection.palette()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -991,9 +1065,13 @@ impl TrianglePassState {
 
 struct ModelPipelines {
     pipeline: wgpu::RenderPipeline,
+    tfl_opaque_pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
     keyed_pipeline: wgpu::RenderPipeline,
     depth_only_pipeline: wgpu::RenderPipeline,
+    keyed_depth_only_pipeline: wgpu::RenderPipeline,
+    interface_depth_only_pipeline: Option<wgpu::RenderPipeline>,
+    interface_keyed_depth_only_pipeline: Option<wgpu::RenderPipeline>,
     category2_pipeline: wgpu::RenderPipeline,
     reflection_pipeline: wgpu::RenderPipeline,
     soft_reflection_pipeline: wgpu::RenderPipeline,
@@ -1009,9 +1087,13 @@ struct ModelPipelines {
 
 pub struct ModelRenderer {
     pub pipeline: wgpu::RenderPipeline,
+    pub tfl_opaque_pipeline: wgpu::RenderPipeline,
     pub translucent_pipeline: wgpu::RenderPipeline,
     pub keyed_pipeline: wgpu::RenderPipeline,
     pub depth_only_pipeline: wgpu::RenderPipeline,
+    pub keyed_depth_only_pipeline: wgpu::RenderPipeline,
+    interface_depth_only_pipeline: Option<wgpu::RenderPipeline>,
+    interface_keyed_depth_only_pipeline: Option<wgpu::RenderPipeline>,
     pub category2_pipeline: wgpu::RenderPipeline,
     pub reflection_pipeline: wgpu::RenderPipeline,
     pub soft_reflection_pipeline: wgpu::RenderPipeline,
@@ -1027,6 +1109,18 @@ pub struct ModelRenderer {
     pub default_model_buffer: wgpu::Buffer,
     opaque_bundle: Mutex<Option<CachedModelBundle>>,
     depth_only_bundle: Mutex<Option<CachedModelBundle>>,
+    owned_textures: Mutex<Vec<wgpu::Texture>>,
+}
+
+impl Drop for ModelRenderer {
+    fn drop(&mut self) {
+        self.default_model_buffer.destroy();
+        if let Ok(mut textures) = self.owned_textures.lock() {
+            for tex in textures.drain(..) {
+                tex.destroy();
+            }
+        }
+    }
 }
 
 impl ModelRenderer {
@@ -1203,6 +1297,16 @@ impl ModelRenderer {
             (wgpu::BlendState::REPLACE, wgpu::ColorWrites::ALL),
             true,
         );
+        let tfl_opaque_pipeline = Self::create_pipeline_with(
+            device,
+            config,
+            &pipeline_layout,
+            &shader,
+            "Model TFL Opaque Render Pipeline",
+            (wgpu::BlendState::ALPHA_BLENDING, wgpu::ColorWrites::ALL),
+            (true, wgpu::CompareFunction::LessEqual),
+            ("vs_main", "fs_main"),
+        );
         let translucent_pipeline = Self::create_pipeline_with(
             device,
             &RenderPipelineConfig {
@@ -1252,6 +1356,46 @@ impl ModelRenderer {
             (wgpu::BlendState::REPLACE, wgpu::ColorWrites::empty()),
             true,
         );
+        let keyed_depth_only_pipeline = Self::create_pipeline_with(
+            device,
+            config,
+            &pipeline_layout,
+            &shader,
+            "Model Keyed Depth-Only Pipeline",
+            (wgpu::BlendState::REPLACE, wgpu::ColorWrites::empty()),
+            (true, wgpu::CompareFunction::LessEqual),
+            ("vs_keyed", "fs_main"),
+        );
+        let (interface_depth_only_pipeline, interface_keyed_depth_only_pipeline) =
+            if reflection_format != config.target_format {
+                let interface_config = RenderPipelineConfig {
+                    target_format: reflection_format,
+                    ..*config
+                };
+                (
+                    Some(Self::create_pipeline(
+                        device,
+                        &interface_config,
+                        &pipeline_layout,
+                        &shader,
+                        "Model Interface Depth-Only Pipeline",
+                        (wgpu::BlendState::REPLACE, wgpu::ColorWrites::empty()),
+                        true,
+                    )),
+                    Some(Self::create_pipeline_with(
+                        device,
+                        &interface_config,
+                        &pipeline_layout,
+                        &shader,
+                        "Model Interface Keyed Depth-Only Pipeline",
+                        (wgpu::BlendState::REPLACE, wgpu::ColorWrites::empty()),
+                        (true, wgpu::CompareFunction::LessEqual),
+                        ("vs_keyed", "fs_main"),
+                    )),
+                )
+            } else {
+                (None, None)
+            };
         let category2_pipeline = Self::create_pipeline(
             device,
             config,
@@ -1384,9 +1528,13 @@ impl ModelRenderer {
             device,
             ModelPipelines {
                 pipeline,
+                tfl_opaque_pipeline,
                 translucent_pipeline,
                 keyed_pipeline,
                 depth_only_pipeline,
+                keyed_depth_only_pipeline,
+                interface_depth_only_pipeline,
+                interface_keyed_depth_only_pipeline,
                 category2_pipeline,
                 reflection_pipeline,
                 soft_reflection_pipeline,
@@ -1407,9 +1555,15 @@ impl ModelRenderer {
             device,
             ModelPipelines {
                 pipeline: self.pipeline.clone(),
+                tfl_opaque_pipeline: self.tfl_opaque_pipeline.clone(),
                 translucent_pipeline: self.translucent_pipeline.clone(),
                 keyed_pipeline: self.keyed_pipeline.clone(),
                 depth_only_pipeline: self.depth_only_pipeline.clone(),
+                keyed_depth_only_pipeline: self.keyed_depth_only_pipeline.clone(),
+                interface_depth_only_pipeline: self.interface_depth_only_pipeline.clone(),
+                interface_keyed_depth_only_pipeline: self
+                    .interface_keyed_depth_only_pipeline
+                    .clone(),
                 category2_pipeline: self.category2_pipeline.clone(),
                 reflection_pipeline: self.reflection_pipeline.clone(),
                 soft_reflection_pipeline: self.soft_reflection_pipeline.clone(),
@@ -1428,9 +1582,13 @@ impl ModelRenderer {
     fn with_pipelines(device: &wgpu::Device, pipelines: ModelPipelines) -> Self {
         let ModelPipelines {
             pipeline,
+            tfl_opaque_pipeline,
             translucent_pipeline,
             keyed_pipeline,
             depth_only_pipeline,
+            keyed_depth_only_pipeline,
+            interface_depth_only_pipeline,
+            interface_keyed_depth_only_pipeline,
             category2_pipeline,
             reflection_pipeline,
             soft_reflection_pipeline,
@@ -1462,9 +1620,13 @@ impl ModelRenderer {
 
         Self {
             pipeline,
+            tfl_opaque_pipeline,
             translucent_pipeline,
             keyed_pipeline,
             depth_only_pipeline,
+            keyed_depth_only_pipeline,
+            interface_depth_only_pipeline,
+            interface_keyed_depth_only_pipeline,
             category2_pipeline,
             reflection_pipeline,
             soft_reflection_pipeline,
@@ -1480,6 +1642,7 @@ impl ModelRenderer {
             default_model_buffer,
             opaque_bundle: Mutex::new(None),
             depth_only_bundle: Mutex::new(None),
+            owned_textures: Mutex::new(Vec::new()),
         }
     }
 
@@ -1550,6 +1713,9 @@ impl ModelRenderer {
         }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        if let Ok(mut textures) = self.owned_textures.lock() {
+            textures.push(texture);
+        }
 
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Model Surface Texture Bind Group"),
@@ -1696,14 +1862,38 @@ impl ModelRenderer {
         triangles: core::ops::Range<u32>,
         state: &mut TrianglePassState,
     ) {
-        self.render_batch_triangles(
-            &self.translucent_pipeline,
+        self.render_sprite_triangles_filtered(
             render_pass,
             scene_bind_group,
             batch,
             instances,
             triangles,
             state,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sprite_triangles_filtered<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        batch: &'a TranslucentBatch,
+        instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        triangles: core::ops::Range<u32>,
+        state: &mut TrianglePassState,
+        only_translucent: bool,
+    ) {
+        self.render_batch_triangles_filtered(
+            &self.translucent_pipeline,
+            Some(&self.keyed_pipeline),
+            render_pass,
+            scene_bind_group,
+            batch,
+            instances,
+            triangles,
+            state,
+            |sub| !only_translucent || sub.translucent,
         );
     }
 
@@ -1724,6 +1914,148 @@ impl ModelRenderer {
             0..count,
             &mut TrianglePassState::default(),
         );
+    }
+
+    pub fn render_category2_depth<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        batch: &'a TranslucentBatch,
+        instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+    ) {
+        let count = batch.keys.len() as u32;
+        self.render_batch_triangles_filtered(
+            &self.depth_only_pipeline,
+            None,
+            render_pass,
+            scene_bind_group,
+            batch,
+            instances,
+            0..count,
+            &mut TrianglePassState::default(),
+            |_| true,
+        );
+    }
+
+    fn batch_has_opaque_runs(
+        batch: &TranslucentBatch,
+        instances: &[(&wgpu::BindGroup, &ModelMesh)],
+    ) -> bool {
+        batch.runs.iter().any(|run| {
+            !run.indices.is_empty()
+                && instances
+                    .get(run.instance)
+                    .and_then(|(_, mesh)| mesh.submeshes.get(run.submesh))
+                    .is_some_and(|sub| !sub.translucent && !sub.category2)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_tfl_opaque_triangles<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        batch: &'a TranslucentBatch,
+        instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        opaque_fallback: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+    ) {
+        if Self::batch_has_opaque_runs(batch, instances) {
+            let count = batch.keys.len() as u32;
+            self.render_batch_triangles_filtered(
+                &self.tfl_opaque_pipeline,
+                None,
+                render_pass,
+                scene_bind_group,
+                batch,
+                instances,
+                0..count,
+                &mut TrianglePassState::default(),
+                |sub| !sub.translucent && !sub.category2,
+            );
+        } else {
+            self.render_opaque_batch(device, render_pass, scene_bind_group, opaque_fallback);
+        }
+    }
+
+    pub fn supports_depth_only_format(&self, format: wgpu::TextureFormat) -> bool {
+        format == self.target_format
+            || (format == self.reflection_format && self.interface_depth_only_pipeline.is_some())
+    }
+
+    fn depth_only_pipelines_for_format(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Option<(&wgpu::RenderPipeline, &wgpu::RenderPipeline)> {
+        if format == self.target_format {
+            Some((&self.depth_only_pipeline, &self.keyed_depth_only_pipeline))
+        } else if format == self.reflection_format {
+            Some((
+                self.interface_depth_only_pipeline.as_ref()?,
+                self.interface_keyed_depth_only_pipeline.as_ref()?,
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_tfl_opaque_keyed_depth<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        batch: &'a TranslucentBatch,
+        instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        opaque_fallback: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+    ) {
+        self.render_tfl_opaque_keyed_depth_for_format(
+            device,
+            render_pass,
+            scene_bind_group,
+            batch,
+            instances,
+            opaque_fallback,
+            self.target_format,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_tfl_opaque_keyed_depth_for_format<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        batch: &'a TranslucentBatch,
+        instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        opaque_fallback: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        target_format: wgpu::TextureFormat,
+    ) {
+        if Self::batch_has_opaque_runs(batch, instances) {
+            let (depth_only, keyed_depth_only) = self
+                .depth_only_pipelines_for_format(target_format)
+                .unwrap_or((&self.depth_only_pipeline, &self.keyed_depth_only_pipeline));
+            let count = batch.keys.len() as u32;
+            self.render_batch_triangles_filtered(
+                depth_only,
+                Some(keyed_depth_only),
+                render_pass,
+                scene_bind_group,
+                batch,
+                instances,
+                0..count,
+                &mut TrianglePassState::default(),
+                |sub| !sub.translucent && !sub.category2,
+            );
+        } else {
+            self.render_depth_only_batch_for_format(
+                device,
+                render_pass,
+                scene_bind_group,
+                opaque_fallback,
+                target_format,
+            );
+        }
     }
 
     pub fn render_reflection_triangles<'a>(
@@ -1825,24 +2157,39 @@ impl ModelRenderer {
         triangles: core::ops::Range<u32>,
         state: &mut TrianglePassState,
     ) {
+        let keyed =
+            core::ptr::eq(pipeline, &self.translucent_pipeline).then_some(&self.keyed_pipeline);
+        self.render_batch_triangles_filtered(
+            pipeline,
+            keyed,
+            render_pass,
+            scene_bind_group,
+            batch,
+            instances,
+            triangles,
+            state,
+            |_| true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_batch_triangles_filtered<'a>(
+        &'a self,
+        pipeline: &'a wgpu::RenderPipeline,
+        keyed_override: Option<&'a wgpu::RenderPipeline>,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        batch: &'a TranslucentBatch,
+        instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        triangles: core::ops::Range<u32>,
+        state: &mut TrianglePassState,
+        mut filter: impl FnMut(&ModelSubMesh) -> bool,
+    ) {
         let (lo, hi) = (triangles.start * 3, triangles.end * 3);
         if batch.runs.is_empty() || lo >= hi {
             return;
         }
-        let keyed =
-            core::ptr::eq(pipeline, &self.translucent_pipeline).then_some(&self.keyed_pipeline);
         let mut bound_pipeline: Option<&wgpu::RenderPipeline> = None;
-        if !state.scene_bound {
-            render_pass.set_bind_group(0, scene_bind_group, &[]);
-            state.scene_bound = true;
-        }
-        if !state.index_bound {
-            let Some(ib) = batch.index_buffer.buffer() else {
-                return;
-            };
-            render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            state.index_bound = true;
-        }
         let mut bound_vertices: Option<&wgpu::Buffer> = None;
         let mut bound_texture: Option<&wgpu::BindGroup> = None;
         let first = batch.runs.partition_point(|run| run.indices.end <= lo);
@@ -1860,7 +2207,21 @@ impl ModelRenderer {
             let Some(sub) = mesh.submeshes.get(run.submesh) else {
                 continue;
             };
-            let (want, keys) = match (keyed, &mesh.depth_keys) {
+            if !filter(sub) {
+                continue;
+            }
+            if !state.scene_bound {
+                render_pass.set_bind_group(0, scene_bind_group, &[]);
+                state.scene_bound = true;
+            }
+            if !state.index_bound {
+                let Some(ib) = batch.index_buffer.buffer() else {
+                    return;
+                };
+                render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                state.index_bound = true;
+            }
+            let (want, keys) = match (keyed_override, &mesh.depth_keys) {
                 (Some(keyed), Some(keys)) => (keyed, Some(keys)),
                 _ => (pipeline, None),
             };
@@ -1938,6 +2299,7 @@ impl ModelRenderer {
         self.render_batch_with(
             device,
             &self.pipeline,
+            self.target_format,
             &self.opaque_bundle,
             "Opaque Models Bundle",
             render_pass,
@@ -1953,9 +2315,31 @@ impl ModelRenderer {
         scene_bind_group: &wgpu::BindGroup,
         models: &[(&wgpu::BindGroup, &ModelMesh)],
     ) {
+        self.render_depth_only_batch_for_format(
+            device,
+            render_pass,
+            scene_bind_group,
+            models,
+            self.target_format,
+        );
+    }
+
+    pub fn render_depth_only_batch_for_format(
+        &self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scene_bind_group: &wgpu::BindGroup,
+        models: &[(&wgpu::BindGroup, &ModelMesh)],
+        target_format: wgpu::TextureFormat,
+    ) {
+        let (pipeline, color_format) = match self.depth_only_pipelines_for_format(target_format) {
+            Some((pipeline, _)) => (pipeline, target_format),
+            None => (&self.depth_only_pipeline, self.target_format),
+        };
         self.render_batch_with(
             device,
-            &self.depth_only_pipeline,
+            pipeline,
+            color_format,
             &self.depth_only_bundle,
             "Depth-Only Models Bundle",
             render_pass,
@@ -1969,6 +2353,7 @@ impl ModelRenderer {
         &self,
         device: Option<&wgpu::Device>,
         pipeline: &wgpu::RenderPipeline,
+        color_format: wgpu::TextureFormat,
         cache_slot: &Mutex<Option<CachedModelBundle>>,
         label: &str,
         render_pass: &mut wgpu::RenderPass<'_>,
@@ -1981,7 +2366,10 @@ impl ModelRenderer {
         if let Some(device) = device {
             let mut guard = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
             let matches = guard.as_ref().is_some_and(|cached| {
-                if cached.scene_bg != *scene_bind_group || cached.entries.len() != models.len() {
+                if cached.color_format != color_format
+                    || cached.scene_bg != *scene_bind_group
+                    || cached.entries.len() != models.len()
+                {
                     return false;
                 }
                 cached
@@ -2011,7 +2399,7 @@ impl ModelRenderer {
                 let mut bundle_encoder =
                     device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                         label: Some(label),
-                        color_formats: &[Some(self.target_format)],
+                        color_formats: &[Some(color_format)],
                         depth_stencil: self.depth_format.map(|format| {
                             wgpu::RenderBundleDepthStencil {
                                 format,
@@ -2065,6 +2453,7 @@ impl ModelRenderer {
                 let bundle =
                     bundle_encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) });
                 *guard = Some(CachedModelBundle {
+                    color_format,
                     scene_bg: scene_bind_group.clone(),
                     entries,
                     bundle,
@@ -2544,5 +2933,161 @@ mod tests {
 
         assert_eq!(verts[1].position, [0.0, 0.0, 1.0]);
         assert_eq!(verts[0].normal, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn coalesced_opaque_submesh_runs_skips_untextured_collision_submeshes() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let renderer = ModelRenderer::new(
+            &device,
+            &queue,
+            &RenderPipelineConfig {
+                width: 32,
+                height: 32,
+                target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            },
+        );
+        let verts = vec![
+            ModelVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+            ModelVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0]),
+            ModelVertex::new([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        let indices = vec![0, 1, 2, 0, 1, 2];
+        let mesh = ModelMesh::from_submeshes(
+            &device,
+            "Test Untextured Skip",
+            &verts,
+            &indices,
+            vec![
+                ModelSubMesh {
+                    index_offset: 0,
+                    index_count: 3,
+                    bitmap_index: None,
+                    texture_bind_group: None,
+                    two_sided: false,
+                    translucent: false,
+                    category2: false,
+                    material: None,
+                },
+                ModelSubMesh {
+                    index_offset: 3,
+                    index_count: 3,
+                    bitmap_index: Some(0),
+                    texture_bind_group: None,
+                    two_sided: false,
+                    translucent: false,
+                    category2: false,
+                    material: Some(0),
+                },
+            ],
+        );
+        let mut ranges = Vec::new();
+        coalesced_opaque_submesh_runs(&mesh, &renderer.default_texture_bind_group, |_, r| {
+            ranges.push(r);
+        });
+        assert_eq!(ranges, vec![3..6]);
+    }
+
+    fn synthetic_collection_256(bitmaps: &[(i16, i16, &[u8])]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x140];
+        let bcount = bitmaps.len() as i32;
+        let refs_size = (bitmaps.len() * 0x80) as i32;
+        buf[0x60..0x64].copy_from_slice(&bcount.to_be_bytes());
+        buf[0x64..0x68].copy_from_slice(&0i32.to_be_bytes());
+        buf[0x68..0x6c].copy_from_slice(&refs_size.to_be_bytes());
+
+        let mut data_block = Vec::new();
+        let base_data_off = bitmaps.len() * 0x80;
+        for &(w, h, pixels) in bitmaps {
+            let boff = (base_data_off + data_block.len()) as i32;
+            let bsize = (0x34 + pixels.len()) as i32;
+            let orig_dims = ((w as u32) << 16) | (h as u32);
+
+            let mut bref = vec![0u8; 0x80];
+            bref[0x40..0x44].copy_from_slice(&boff.to_be_bytes());
+            bref[0x44..0x48].copy_from_slice(&bsize.to_be_bytes());
+            bref[0x4c..0x50].copy_from_slice(&orig_dims.to_be_bytes());
+            buf.extend_from_slice(&bref);
+
+            let mut bm = vec![0u8; 0x34];
+            bm[0x00..0x02].copy_from_slice(&w.to_be_bytes());
+            bm[0x02..0x04].copy_from_slice(&h.to_be_bytes());
+            bm[0x06..0x08].copy_from_slice(&0x0020u16.to_be_bytes());
+            data_block.extend_from_slice(&bm);
+            data_block.extend_from_slice(pixels);
+        }
+        buf.extend_from_slice(&data_block);
+        buf
+    }
+
+    fn synthetic_d256(orig_crc: u32, orig_dims: u32, w: i16, h: i16, rgb: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x40];
+        buf[0x08..0x0c].copy_from_slice(&1i32.to_be_bytes());
+        buf[0x0c..0x10].copy_from_slice(&0i32.to_be_bytes());
+        buf[0x10..0x14].copy_from_slice(&0x80i32.to_be_bytes());
+
+        let bmp_off = 0x80u32;
+        let bmp_size = (0x34 + rgb.len()) as u32;
+        let mut bref = vec![0u8; 0x80];
+        bref[0x40..0x44].copy_from_slice(&bmp_off.to_be_bytes());
+        bref[0x44..0x48].copy_from_slice(&bmp_size.to_be_bytes());
+        bref[0x54..0x58].copy_from_slice(&orig_crc.to_be_bytes());
+        bref[0x64..0x68].copy_from_slice(&orig_dims.to_be_bytes());
+        buf.extend_from_slice(&bref);
+
+        let mut bm = vec![0u8; 0x34];
+        bm[0x00..0x02].copy_from_slice(&w.to_be_bytes());
+        bm[0x02..0x04].copy_from_slice(&h.to_be_bytes());
+        bm[0x06..0x08].copy_from_slice(&0x4020u16.to_be_bytes());
+        bm[0x10..0x12].copy_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(&bm);
+        buf.extend_from_slice(rgb);
+        buf
+    }
+
+    #[test]
+    fn decode_model_bitmap_prefers_d256_and_falls_back_to_collection() {
+        let coll_bytes = synthetic_collection_256(&[(1, 1, &[1]), (1, 1, &[2])]);
+        let coll = CollectionTag::from_bytes(&coll_bytes).unwrap();
+        let ids = mandrake_tag::detail_collection::collection_bitmap_identities(&coll_bytes);
+        let (orig_crc, orig_dims) = ids[0];
+
+        let hd_rgb = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let d256_bytes = synthetic_d256(orig_crc, orig_dims, 2, 2, &hd_rgb);
+        let detail = mandrake_tag::DetailCollection::from_bytes(&d256_bytes).unwrap();
+        let bound = BoundDetailCollection::bind_many(&[detail], &coll, &coll_bytes).unwrap();
+
+        let base = decode_model_bitmap(&coll, None, 0).unwrap();
+        assert_eq!(base.dimensions(), (1, 1));
+
+        let hd = decode_model_bitmap(&coll, Some(&bound), 0).unwrap();
+        assert_eq!(hd.dimensions(), (2, 2));
+        assert_eq!(hd.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(hd.get_pixel(1, 1).0, [100, 110, 120, 255]);
+
+        let fallback = decode_model_bitmap(&coll, Some(&bound), 1).unwrap();
+        assert_eq!(fallback.dimensions(), (1, 1));
     }
 }

@@ -161,6 +161,12 @@ impl<A: MenuAudio> MenuSound<A> {
         }
     }
 
+    /// Upstream reads menu sounds on a worker thread from here on; this port has no threads on
+    /// the 68k and reads them when asked, so it stays as it is.
+    pub fn into_async(self) -> Self {
+        self
+    }
+
     pub fn set_plugins(&mut self, plugins: &[String]) {
         if self.plugins != plugins {
             self.plugins = plugins.to_vec();

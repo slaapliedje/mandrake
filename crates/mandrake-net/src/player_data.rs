@@ -4,6 +4,9 @@ pub const PLAYER_DATA_SIZE: usize = 0x7c;
 pub const APPEARANCE_SIZE: usize = 0x54;
 pub const GAMEPLAY_VERSION: u16 = mandrake_common::game_options::VERSION_ID_1_8_5;
 pub const TFL_PLAYER_VERSION: u16 = 0x47e;
+pub const TFL_BUILD_NUMBER: u16 = 264;
+pub const M3_PLAYER_VERSION: u16 = 0x8c8;
+pub const M3_BUILD_NUMBER: u16 = 4;
 pub const BUILD_NUMBER: u16 = 0x1d7;
 pub const NONE: i32 = -1;
 

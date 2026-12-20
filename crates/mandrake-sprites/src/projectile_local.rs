@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::fast_hash::FxHashMap;
+
 use mandrake_common::FourCC;
 use mandrake_math::engine::{arctangent, trig_tables};
 use mandrake_sim::combat::SequenceSound;
@@ -2622,8 +2624,8 @@ struct LocalSequenceEntry {
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalSprites {
-    sequences: crate::fasthash::FastMap<(FourCC, u8), LocalSequenceEntry>,
-    overlays: crate::fasthash::FastMap<(FourCC, u8), Vec<Option<ShadowSprite>>>,
+    sequences: FxHashMap<(FourCC, u8), LocalSequenceEntry>,
+    overlays: FxHashMap<(FourCC, u8), Vec<Option<ShadowSprite>>>,
 }
 
 impl LocalSprites {
@@ -2693,6 +2695,23 @@ impl LocalSprites {
     pub fn bitmap(&self, key: &(FourCC, u8), at: usize) -> Option<(LocalBitmap, CoreRef)> {
         let entry = self.sequences.get(key)?;
         Some(((*entry.bitmaps.get(at)?)?, entry.core))
+    }
+
+    pub fn refresh_atlas_entries(
+        &mut self,
+        upgraded: &std::collections::BTreeMap<usize, [f32; 2]>,
+        anchor: impl Fn(usize) -> [f32; 2],
+    ) {
+        for entry in self.sequences.values_mut() {
+            for bitmap in entry.bitmaps.iter_mut().flatten() {
+                if let Some(&[rx, ry]) = upgraded.get(&bitmap.atlas_index) {
+                    bitmap.world_size[0] *= rx;
+                    bitmap.world_size[1] *= ry;
+                    bitmap.rect =
+                        InstanceRect::from_sprite(bitmap.world_size, anchor(bitmap.atlas_index));
+                }
+            }
+        }
     }
 
     pub fn overlay(&self, key: &(FourCC, u8), frame: usize) -> Option<&ShadowSprite> {

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
+use mandrake_common::FourCC;
 use mandrake_common::game_options::HOST_OBSERVER;
-use mandrake_common::{FourCC, NativeVfs};
+use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::Host;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
@@ -26,6 +28,7 @@ pub struct Policy {
     pub password: Vec<u8>,
     pub max_players: i16,
     pub kind: PolicyKind,
+    pub m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,10 +94,10 @@ impl Owner {
         policy: &Policy,
         from: u8,
         ours: Ours,
-    ) {
+    ) -> bool {
         if !self.is(from) {
             warn!("lobby: player {from} isn't the owner: {ours:?} ignored");
-            return;
+            return false;
         }
         match ours {
             Ours::Description(raw) => match GameDescription::read(&raw)
@@ -114,7 +117,17 @@ impl Owner {
                         Ok(d)
                     }
                     PolicyKind::Myth2 => {
-                        check_description(game_dir, &d)?;
+                        let name = check_description_with_name_and_m3(
+                            game_dir,
+                            &d,
+                            policy.m3_in_m2_catalog.as_deref(),
+                        )?;
+                        if !name.is_empty() {
+                            d.map_name = name;
+                        }
+                        if d.foundation_checksum == 0 {
+                            d.foundation_checksum = host.lobby().description().foundation_checksum;
+                        }
                         d.parameters.options |= HOST_OBSERVER;
                         Ok(d)
                     }
@@ -142,32 +155,40 @@ impl Owner {
                     info!(
                         "lobby: the owner's description: \"{}\", map {:?}, type {}, time limit {}, \
                          at most {} players",
-                        String::from_utf8_lossy(&d.game_name),
+                        mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(
+                            &d.game_name
+                        )),
                         String::from_utf8_lossy(&d.parameters.mesh),
                         d.parameters.game_type,
                         d.parameters.time_limit,
                         d.parameters.max_players
                     );
                     host.set_options(d);
+                    true
                 }
                 Err(e) => {
                     warn!("lobby: the owner's description refused: {e}");
                     host.send_description_to(from);
+                    false
                 }
             },
-            Ours::Boot { id } => match u8::try_from(id) {
-                Ok(id) if id != 0 && id != from && host.topology().player(id).is_some() => {
-                    info!("lobby: the owner boots player {id}");
-                    host.boot(id);
+            Ours::Boot { id } => {
+                match u8::try_from(id) {
+                    Ok(id) if id != 0 && id != from && host.topology().player(id).is_some() => {
+                        info!("lobby: the owner boots player {id}");
+                        host.boot(id);
+                    }
+                    _ => warn!("lobby: the owner can't boot player {id}"),
                 }
-                _ => warn!("lobby: the owner can't boot player {id}"),
-            },
+                false
+            }
             Ours::Lock { locked } => {
                 info!(
                     "lobby: the owner {} the game",
                     if locked { "closes" } else { "opens" }
                 );
                 host.set_accepting(!locked);
+                true
             }
             Ours::Password(p) => {
                 let p = if p.is_empty() {
@@ -185,9 +206,17 @@ impl Owner {
                 );
                 self.password = Some(p.clone());
                 host.set_password(p);
+                true
             }
-            other => warn!("lobby: the owner's {other:?} ignored"),
+            other => {
+                warn!("lobby: the owner's {other:?} ignored");
+                false
+            }
         }
+    }
+
+    pub(crate) fn has_password(&self, policy: &Policy) -> bool {
+        !self.password(policy).is_empty()
     }
 
     fn password<'a>(&'a self, policy: &'a Policy) -> &'a [u8] {
@@ -195,14 +224,34 @@ impl Owner {
     }
 }
 
-pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), String> {
+pub(crate) fn check_description_with_name(
+    game_dir: &Path,
+    d: &GameDescription,
+) -> Result<Vec<u8>, String> {
+    check_description_with_name_and_m3(game_dir, d, None)
+}
+
+pub(crate) fn check_description_with_name_and_m3(
+    game_dir: &Path,
+    d: &GameDescription,
+    m3_catalog: Option<&M3MapsetCatalog>,
+) -> Result<Vec<u8>, String> {
     mandrake_net::lobby::check(d).map_err(|e| format!("{e:?}"))?;
+    let m3_match = mandrake_session::m3_in_m2::check_m3_net_plugins(
+        &d.plugins.0,
+        m3_catalog.is_some(),
+        m3_catalog,
+    )
+    .map_err(|refusal| refusal.join_notice_str())?;
     let mut plugins = d.plugins.clone();
     plugins.remove_gameplay_versions();
+    plugins
+        .0
+        .retain(|p| !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p));
     let names: Vec<String> = plugins
         .0
         .iter()
-        .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+        .map(|p| mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name)))
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let files = engine_tag_files(game_dir, &refs);
@@ -212,11 +261,14 @@ pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), Str
             files.missing_plugins
         ));
     }
-    let vfs = NativeVfs::new(".");
     let archives: Vec<Option<TagArchive>> = files
         .paths
         .iter()
-        .map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
+        .map(|p| {
+            std::fs::File::open(p)
+                .ok()
+                .and_then(|f| TagArchive::from_reader(Box::new(f)).ok())
+        })
         .collect();
     let plugin_archives = &archives[archives.len() - plugins.0.len()..];
     let other: Vec<String> = plugins
@@ -237,15 +289,64 @@ pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), Str
         ));
     }
     let mesh = FourCC::new(d.parameters.mesh);
-    let found = archives
-        .iter()
-        .flatten()
-        .any(|a| a.find_tag_by_id(FourCC::new(*b"mesh"), mesh).is_some());
-    if found {
-        Ok(())
+    if let mandrake_session::m3_in_m2::M3PluginMatch::Matched(mapset) = m3_match {
+        let map_entry =
+            mapset.maps.iter().find(|m| m.id == mesh).ok_or_else(|| {
+                format!("the Myth III map {mesh} isn't in {}", mapset.display_name)
+            })?;
+        let encoded = mandrake_rec::mac_roman::encode(&map_entry.name);
+        return Ok(until_nul_capped(&encoded, 63));
+    }
+    let mut found_entry_name: Option<Vec<u8>> = None;
+    let mut found_tag_name: Option<Vec<u8>> = None;
+    for archive in archives.iter().rev().flatten() {
+        if found_entry_name.is_none()
+            && let Some(entry) = archive.entry_tags().iter().find(|e| e.tag_id == mesh)
+        {
+            let name = entry_display_name(entry);
+            if !name.is_empty() {
+                found_entry_name = Some(name);
+            }
+        }
+        if found_tag_name.is_none()
+            && let Some(tag) = archive.find_tag_by_id(FourCC::new(*b"mesh"), mesh)
+        {
+            found_tag_name = Some(until_nul_capped(tag.name.as_bytes(), 63));
+        }
+    }
+    if found_tag_name.is_some() {
+        Ok(found_entry_name.or(found_tag_name).unwrap_or_default())
     } else {
         Err(format!("the map {mesh} isn't on the server"))
     }
+}
+
+pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), String> {
+    check_description_with_name(game_dir, d).map(|_| ())
+}
+
+pub fn check_description_with_m3(
+    game_dir: &Path,
+    d: &GameDescription,
+    m3_catalog: Option<&M3MapsetCatalog>,
+) -> Result<(), String> {
+    check_description_with_name_and_m3(game_dir, d, m3_catalog).map(|_| ())
+}
+
+fn entry_display_name(entry: &mandrake_tag::SBEntryTag) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&entry.display_name);
+    buf.extend_from_slice(&entry.description);
+    until_nul_capped(&buf, 63)
+}
+
+fn until_nul_capped(bytes: &[u8], max_len: usize) -> Vec<u8> {
+    let end = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(bytes.len())
+        .min(max_len);
+    bytes[..end].to_vec()
 }
 
 #[cfg(test)]
@@ -323,6 +424,7 @@ mod tests {
             password: b"config".to_vec(),
             max_players: 4,
             kind: PolicyKind::Myth2,
+            m3_in_m2_catalog: None,
         }
     }
 
@@ -435,5 +537,98 @@ mod tests {
             1,
             "nothing sent: Alpha keeps its own"
         );
+    }
+
+    #[test]
+    fn check_description_decodes_mac_roman_plugin_names() {
+        use mandrake_net::game_description::{GameParameters, PARAMETERS_SIZE, Plugin, PluginList};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "mandrake-owner-macroman-{}-{stamp}",
+            std::process::id()
+        ));
+        let downloads = base.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        struct DownloadsReset(Option<std::path::PathBuf>);
+        impl Drop for DownloadsReset {
+            fn drop(&mut self) {
+                mandrake_tag::tag_files::set_downloads_dir(self.0.take());
+            }
+        }
+        let _reset = DownloadsReset(mandrake_tag::tag_files::downloads_dir());
+        mandrake_tag::tag_files::set_downloads_dir(Some(downloads.clone()));
+
+        let plugin_name = "Café Arena";
+        let mac_roman_name = mandrake_rec::mac_roman::encode(plugin_name);
+        assert_ne!(
+            mac_roman_name.as_slice(),
+            plugin_name.as_bytes(),
+            "test fixture must exercise non-ASCII MacRoman bytes"
+        );
+        let checksum: u32 = 0x55aa_1234;
+        let mut archive = vec![0u8; 128 + 64];
+        archive[0x00..0x02].copy_from_slice(&1i16.to_be_bytes());
+        archive[0x66..0x68].copy_from_slice(&1u16.to_be_bytes());
+        archive[0x68..0x6c].copy_from_slice(&checksum.to_be_bytes());
+        archive[0x70..0x74].copy_from_slice(&192u32.to_be_bytes());
+        archive[0x7c..0x80].copy_from_slice(b"mth2");
+        let entry = &mut archive[128..192];
+        entry[0x04..0x0e].copy_from_slice(b"Cafe Mesh\0");
+        entry[0x24..0x28].copy_from_slice(b"mesh");
+        entry[0x28..0x2c].copy_from_slice(b"cafe");
+        entry[0x2c..0x30].copy_from_slice(&192i32.to_be_bytes());
+        entry[0x3c..0x40].copy_from_slice(b"mth2");
+        let utf8_path = downloads.join(plugin_name);
+        std::fs::write(&utf8_path, &archive).unwrap();
+
+        let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
+        params.mesh = *b"cafe";
+        params.max_players = 4;
+        params.version = u32::from(mandrake_net::player_data::GAMEPLAY_VERSION);
+        params.plugin_count = 1;
+        let desc = GameDescription {
+            parameters: params,
+            plugins: PluginList(vec![Plugin {
+                checksum,
+                name: mac_roman_name,
+                url: Vec::new(),
+            }]),
+            foundation_checksum: 0,
+            field_230: 0,
+            flags: 0,
+            player_count: 1,
+            game_name: b"Match".to_vec(),
+            map_name: b"Cafe Mesh".to_vec(),
+        };
+
+        let map_name = check_description_with_name(&base, &desc).unwrap();
+        assert_eq!(map_name, b"Cafe Mesh");
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            std::fs::remove_file(&utf8_path).unwrap();
+            let raw_path = downloads.join(OsString::from_vec(desc.plugins.0[0].name.clone()));
+            match std::fs::write(&raw_path, &archive) {
+                Ok(()) => {
+                    let raw_map_name = check_description_with_name(&base, &desc).unwrap();
+                    assert_eq!(raw_map_name, b"Cafe Mesh");
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::InvalidInput
+                        || matches!(err.raw_os_error(), Some(22 | 84 | 92)) => {}
+                Err(err) => panic!("failed writing raw MacRoman plugin filename: {err}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -35,6 +35,7 @@ impl TflOfflineAudio {
         sound_rules: TflSoundRules,
     ) -> anyhow::Result<Self> {
         let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        audio.set_hrtf(args.hrtf_enabled());
         let link = AudioLink {
             audio: audio.clone(),
             stats: Arc::new(CallbackStats::default()),
@@ -107,14 +108,15 @@ pub(super) fn run_tfl_headless(
     game_dir: &Path,
     map: &TflMap,
     out: &Path,
+    plugin_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let mut replay = TflReplay::new(game_dir, map);
+    let mut replay = TflReplay::new_as_with_plugin(game_dir, map, 0, plugin_path);
     if let Some(r) = replay.as_mut() {
         r.run(args.ticks);
         println!("TFL film frame at {}", r.status());
     }
     let camera = start_camera(map, args);
-    let mut hud = mandrake_tag::tag_files::open_tfl_tags(game_dir)
+    let mut hud = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path)
         .ok()
         .map(|archive| TflHud::new(archive, TflHudSetup::of_map(map)));
     if let Some(h) = hud.as_mut() {
@@ -269,11 +271,12 @@ pub(super) fn capture_tfl_video(
     game_dir: &Path,
     args: &Args,
     spec: &crate::video_capture::CaptureSpec,
+    plugin_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     let view = ViewSettings::of(args);
     crate::sprite_interp::install(view.sprite_interpolation);
 
-    let mut replay = TflReplay::new(game_dir, map);
+    let mut replay = TflReplay::new_as_with_plugin(game_dir, map, 0, plugin_path);
     let camera = crate::screenshot::frame_camera(&start_camera(map, args));
     let mut offline_audio = match spec.audio_output.as_deref() {
         Some(audio_path) => Some(TflOfflineAudio::new(

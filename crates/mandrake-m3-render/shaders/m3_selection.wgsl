@@ -42,10 +42,10 @@ fn display_srgb_out(rgb_srgb: vec3<f32>, alpha: f32) -> vec4<f32> {
 
 @fragment
 fn fs_ring(in: SelectionVertexOutput) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_sest, s_clamp, in.uv, i32(in.layer));
     if (in.uv.x <= 0.0 || in.uv.x >= 1.0 || in.uv.y <= 0.0 || in.uv.y >= 1.0) {
         discard;
     }
-    let tex = textureSample(t_sest, s_clamp, in.uv, i32(in.layer));
     let a = tex.a * in.color.a;
     if (a <= (1.0 / 256.0)) {
         discard;

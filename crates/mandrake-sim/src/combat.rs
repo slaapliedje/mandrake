@@ -891,7 +891,7 @@ impl Simulation {
             self.units.remove(&victim);
         }
         self.combat.events.extend(damage_events);
-        area_group.map(Some).or(impact)
+        area_group.or(impact)
     }
 }
 

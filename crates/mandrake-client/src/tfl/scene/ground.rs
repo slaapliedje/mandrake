@@ -53,6 +53,7 @@ pub(super) struct TflGround {
     pub(super) texture: mandrake_render::LandscapeTexture,
     pub(super) static_shadows: Vec<ObjectShadow>,
     pub(super) dynamic_shadows: Vec<ObjectShadow>,
+    pub(super) baked_shadow_scale_256: u16,
     pub(super) static_grid: crate::myth2_rig::StaticShadowGridCache,
     pub(super) overlay_diff_scratch: mandrake_view::landscape::OverlayDiffScratch,
     pub(super) upload: crate::myth2_rig::LandscapeUpload,
@@ -110,74 +111,145 @@ impl TflGround {
         scene_size: (u32, u32),
         pending_static: Option<Vec<ObjectShadow>>,
         pending_dynamic: Option<Vec<ObjectShadow>>,
+        next_baked_shadow_scale: u16,
     ) {
-        if self.pending_dirty.is_empty()
+        let prev_scale = self.baked_shadow_scale_256;
+        let scale_changed = prev_scale != next_baked_shadow_scale;
+        if !scale_changed
+            && self.pending_dirty.is_empty()
             && pending_static.is_none()
             && pending_dynamic.is_none()
             && !self.deferred_tiles.has_deferred()
         {
             return;
         }
+        self.baked_shadow_scale_256 = next_baked_shadow_scale;
         let texels = &mut self.stains.texels;
         let (w, h) = (texels.width, texels.height);
         let mut dirty = std::mem::take(&mut self.dirty_scratch);
         dirty.clear();
         dirty.append(&mut self.pending_dirty);
 
-        if let Some(new_static) = pending_static
-            && !crate::myth2_rig::shadows_equal(&self.static_shadows, &new_static)
-        {
-            let old_s: Vec<ShadeOverlay<'_>> = self
-                .static_shadows
-                .iter()
-                .map(ObjectShadow::overlay)
-                .collect();
-            let new_s: Vec<ShadeOverlay<'_>> =
-                new_static.iter().map(ObjectShadow::overlay).collect();
-            mandrake_view::landscape::changed_overlay_rects_into(
-                &old_s,
-                &new_s,
-                w,
-                h,
-                &mut self.overlay_diff_scratch,
-                &mut dirty,
-            );
-            drop((old_s, new_s));
-            self.static_shadows = new_static;
-            self.static_grid.valid = false;
+        match pending_static {
+            Some(new_static) => {
+                if scale_changed
+                    || !crate::myth2_rig::shadows_equal_scaled(
+                        &self.static_shadows,
+                        prev_scale,
+                        &new_static,
+                        next_baked_shadow_scale,
+                    )
+                {
+                    let old_s: Vec<ShadeOverlay<'_>> = self
+                        .static_shadows
+                        .iter()
+                        .map(|s| s.overlay_scaled(prev_scale))
+                        .collect();
+                    let new_s: Vec<ShadeOverlay<'_>> = new_static
+                        .iter()
+                        .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                        .collect();
+                    mandrake_view::landscape::changed_overlay_rects_into(
+                        &old_s,
+                        &new_s,
+                        w,
+                        h,
+                        &mut self.overlay_diff_scratch,
+                        &mut dirty,
+                    );
+                    drop((old_s, new_s));
+                    self.static_shadows = new_static;
+                    self.static_grid.valid = false;
+                }
+            }
+            None if scale_changed => {
+                let old_s: Vec<ShadeOverlay<'_>> = self
+                    .static_shadows
+                    .iter()
+                    .map(|s| s.overlay_scaled(prev_scale))
+                    .collect();
+                let new_s: Vec<ShadeOverlay<'_>> = self
+                    .static_shadows
+                    .iter()
+                    .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                    .collect();
+                mandrake_view::landscape::changed_overlay_rects_into(
+                    &old_s,
+                    &new_s,
+                    w,
+                    h,
+                    &mut self.overlay_diff_scratch,
+                    &mut dirty,
+                );
+                self.static_grid.valid = false;
+            }
+            None => {}
         }
 
-        if let Some(new_dynamic) = pending_dynamic
-            && !crate::myth2_rig::shadows_equal(&self.dynamic_shadows, &new_dynamic)
-        {
-            let old_d: Vec<ShadeOverlay<'_>> = self
-                .dynamic_shadows
-                .iter()
-                .map(ObjectShadow::overlay)
-                .collect();
-            let new_d: Vec<ShadeOverlay<'_>> =
-                new_dynamic.iter().map(ObjectShadow::overlay).collect();
-            mandrake_view::landscape::changed_overlay_rects_into(
-                &old_d,
-                &new_d,
-                w,
-                h,
-                &mut self.overlay_diff_scratch,
-                &mut dirty,
-            );
-            drop((old_d, new_d));
-            self.dynamic_shadows = new_dynamic;
+        match pending_dynamic {
+            Some(new_dynamic) => {
+                if scale_changed
+                    || !crate::myth2_rig::shadows_equal_scaled(
+                        &self.dynamic_shadows,
+                        prev_scale,
+                        &new_dynamic,
+                        next_baked_shadow_scale,
+                    )
+                {
+                    let old_d: Vec<ShadeOverlay<'_>> = self
+                        .dynamic_shadows
+                        .iter()
+                        .map(|s| s.overlay_scaled(prev_scale))
+                        .collect();
+                    let new_d: Vec<ShadeOverlay<'_>> = new_dynamic
+                        .iter()
+                        .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                        .collect();
+                    mandrake_view::landscape::changed_overlay_rects_into(
+                        &old_d,
+                        &new_d,
+                        w,
+                        h,
+                        &mut self.overlay_diff_scratch,
+                        &mut dirty,
+                    );
+                    drop((old_d, new_d));
+                    self.dynamic_shadows = new_dynamic;
+                }
+            }
+            None if scale_changed => {
+                let old_d: Vec<ShadeOverlay<'_>> = self
+                    .dynamic_shadows
+                    .iter()
+                    .map(|s| s.overlay_scaled(prev_scale))
+                    .collect();
+                let new_d: Vec<ShadeOverlay<'_>> = self
+                    .dynamic_shadows
+                    .iter()
+                    .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                    .collect();
+                mandrake_view::landscape::changed_overlay_rects_into(
+                    &old_d,
+                    &new_d,
+                    w,
+                    h,
+                    &mut self.overlay_diff_scratch,
+                    &mut dirty,
+                );
+            }
+            None => {}
         }
 
         self.deferred_tiles
             .filter_dirty(&mut dirty, camera, scene_size);
 
         if !dirty.is_empty() {
-            self.static_grid.ensure(&self.static_shadows, w, h, false);
+            self.static_grid
+                .ensure(&self.static_shadows, w, h, next_baked_shadow_scale, false);
             let dynamic_overlays: Vec<ShadeOverlay<'_>> = self
                 .dynamic_shadows
                 .iter()
-                .map(ObjectShadow::overlay)
+                .map(|s| s.overlay_scaled(next_baked_shadow_scale))
                 .collect();
             self.upload.clear();
             let upload = &mut self.upload;
@@ -185,7 +257,7 @@ impl TflGround {
             texels.rebuild_regions_with_static(
                 &mut dirty,
                 &self.static_grid.grid,
-                |i| static_shadows[i].overlay(),
+                |i| static_shadows[i].overlay_scaled(next_baked_shadow_scale),
                 &dynamic_overlays,
                 |rect, write_rgba| {
                     upload.add_with(rect, |dst, padded| write_rgba(dst, padded));

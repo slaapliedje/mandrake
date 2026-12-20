@@ -530,6 +530,7 @@ impl TerrainMesh {
         let (Some(cells), Some(slots)) = (self.ripple_cells.take(), self.slots.as_ref()) else {
             return Vec::new();
         };
+        let mut invalidate_schedule = false;
         for &g in grids {
             let item = slots.media_of[g as usize];
             if item != NONE {
@@ -538,12 +539,15 @@ impl TerrainMesh {
                 v.media_height = cells.cell(g % vw, g / vw).media_height;
                 let v = *v;
                 self.vertices[g as usize].position = self.media_position(&v, &cells, g, sine);
-                self.media_schedule = None;
+                invalidate_schedule = true;
             } else {
                 self.vertices[g as usize].position = self.grid_render_position(&cells, g);
             }
         }
         self.ripple_cells = Some(cells);
+        if invalidate_schedule {
+            self.invalidate_media_schedule();
+        }
         grids.to_vec()
     }
 
@@ -626,7 +630,7 @@ impl TerrainMesh {
         self.media_vertex_runs
             .extend(write_runs(&writes.media_entries, MEDIA_WRITE_GAP));
         writes.indices = lay_out_segments(&mut slots, segments);
-        self.media_schedule = None;
+        self.invalidate_media_schedule();
         self.ripple_cells = Some(cells);
         self.slots = Some(slots);
         ok
@@ -1124,6 +1128,8 @@ impl TerrainMesh {
         self.num_occluder_vertices = 3 * (slots.spare_occ + slots.occ_chunks_used * CHUNK);
         if indices_changed {
             self.rebuild_shadow_chunks(device, queue);
+        } else if !writes.vertices.is_empty() {
+            self.expand_shadow_chunks_for_vertices(&writes.vertices);
         }
         stats
     }

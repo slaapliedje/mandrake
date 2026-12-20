@@ -549,17 +549,46 @@ impl BallisticApp {
             ModalDialog::UnsavedChanges { pending } => {
                 let pending_clone = pending.clone();
                 let mut choice: Option<u8> = None;
+                let is_m2_tab_close = matches!(pending_clone, PendingAction::M2CloseTagTab(_));
+                let is_m2_action = is_m2_tab_close
+                    || matches!(
+                        pending_clone,
+                        PendingAction::M2NewPlugin | PendingAction::M2OpenPlugin
+                    )
+                    || (matches!(pending_clone, PendingAction::Quit)
+                        && self.editor_game == crate::theme::EditorGame::Myth2);
+
                 egui::Window::new("Unsaved Changes")
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        ui.label(format!(
-                            "Plugin '{}' has unsaved changes. Save before continuing?",
-                            self.project.name
-                        ));
+                        if let PendingAction::M2CloseTagTab(key) = &pending_clone {
+                            let group_txt =
+                                crate::m2_studio::tag_editor::decode_fourcc_mac_roman(key.group);
+                            let id_txt =
+                                crate::m2_studio::tag_editor::decode_fourcc_mac_roman(key.id);
+                            ui.label(format!(
+                                "Tag '{group_txt}:{id_txt}' has unapplied edits. Apply to active Myth II plugin before closing?"
+                            ));
+                        } else if is_m2_action {
+                            ui.label(format!(
+                                "Myth II Studio ('{}') has unsaved changes. Save before continuing?",
+                                self.m2_studio.plugin_project.name
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "Plugin '{}' has unsaved changes. Save before continuing?",
+                                self.project.name
+                            ));
+                        }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Save").clicked() {
+                            let primary_lbl = if is_m2_tab_close {
+                                "Apply & Close"
+                            } else {
+                                "Save"
+                            };
+                            if ui.button(primary_lbl).clicked() {
                                 choice = Some(1);
                             }
                             if ui.button("Discard Changes").clicked() {
@@ -573,7 +602,30 @@ impl BallisticApp {
                 match choice {
                     Some(1) => {
                         keep_open = false;
-                        self.trigger_save(ctx, Some(pending_clone));
+                        if let PendingAction::M2CloseTagTab(key) = pending_clone {
+                            if self.try_apply_m2_tag_editor_to_project(key) {
+                                self.close_m2_tag_tab_immediately(key);
+                            }
+                        } else if is_m2_action {
+                            if self.flush_dirty_m2_tag_editors() {
+                                if self.m2_studio.plugin_project.dirty {
+                                    self.trigger_save_m2_plugin_with_after(
+                                        ctx,
+                                        false,
+                                        Some(pending_clone),
+                                    );
+                                } else if self.m2_studio.preset.dirty {
+                                    self.trigger_save_m2_preset_with_after(
+                                        ctx,
+                                        Some(pending_clone),
+                                    );
+                                } else {
+                                    self.execute_pending_action(pending_clone, ctx);
+                                }
+                            }
+                        } else {
+                            self.trigger_save(ctx, Some(pending_clone));
+                        }
                     }
                     Some(2) => {
                         keep_open = false;

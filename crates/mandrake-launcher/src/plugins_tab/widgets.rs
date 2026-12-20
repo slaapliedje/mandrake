@@ -1,6 +1,7 @@
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
 use mandrake_conf::plugins::AddonChoice;
 
+use crate::presets_sync::{LocalPresetInfo, PresetSource};
 use crate::theme::LauncherPalette;
 
 pub(super) fn split_list_and_inspector(
@@ -60,6 +61,7 @@ pub(super) fn split_list_and_inspector(
 
 pub(super) fn render_selectable_row_frame(
     ui: &mut egui::Ui,
+    id_salt: impl egui::AsIdSalt,
     is_selected: bool,
     palette: &LauncherPalette,
     content: impl FnOnce(&mut egui::Ui),
@@ -74,16 +76,24 @@ pub(super) fn render_selectable_row_frame(
     } else {
         palette.card_border
     };
-    egui::Frame::new()
-        .fill(row_bg)
-        .stroke(Stroke::new(1.0, row_border))
-        .inner_margin(Margin::symmetric(8, 5))
-        .corner_radius(CornerRadius::same(5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(content);
-        })
-        .response
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(id_salt)
+            .sense(egui::Sense::click()),
+        |ui| {
+            egui::Frame::new()
+                .fill(row_bg)
+                .stroke(Stroke::new(1.0, row_border))
+                .inner_margin(Margin::symmetric(8, 5))
+                .corner_radius(CornerRadius::same(5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.style_mut().interaction.selectable_labels = false;
+                    ui.horizontal(content);
+                });
+        },
+    )
+    .response
 }
 
 pub(super) fn render_reorder_controls(
@@ -175,6 +185,93 @@ pub(super) fn pill_badge(
             ui.label(RichText::new(text).size(11.0).strong().color(fg));
         })
         .response
+}
+
+fn preset_source_colors(
+    source: PresetSource,
+    palette: &LauncherPalette,
+) -> (egui::Color32, egui::Color32, egui::Color32) {
+    match source {
+        PresetSource::Local => (
+            palette.selected_badge_bg,
+            palette.selected_badge_border,
+            palette.selected_badge_text,
+        ),
+        PresetSource::Bundled => (palette.card_bg, palette.card_border, palette.accent_text),
+        PresetSource::Synced => (
+            palette.info_banner_bg,
+            palette.info_banner_border,
+            palette.info_banner_text,
+        ),
+    }
+}
+
+pub(super) fn render_preset_badge(
+    ui: &mut egui::Ui,
+    info: &LocalPresetInfo,
+    palette: &LauncherPalette,
+) {
+    let (bg, border, fg) = preset_source_colors(info.source, palette);
+    let mut tooltip = format!("{} preset", info.source.label());
+    if let Some(fname) = info.path.file_name().and_then(|n| n.to_str()) {
+        tooltip.push_str(&format!(" ({fname})"));
+    }
+    if let Some(author) = &info.author {
+        tooltip.push_str(&format!("\nAuthor: {author}"));
+    }
+    if let Some(notes) = &info.notes {
+        tooltip.push_str(&format!("\n{notes}"));
+    }
+    pill_badge(ui, info.source.badge_label(), bg, border, fg).on_hover_text(tooltip);
+}
+
+pub(super) fn render_preset_inspector_section(
+    ui: &mut egui::Ui,
+    info: Option<&LocalPresetInfo>,
+    palette: &LauncherPalette,
+) {
+    let Some(preset) = info else {
+        return;
+    };
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Visual Preset")
+            .small()
+            .strong()
+            .color(palette.heading_text),
+    );
+    ui.add_space(3.0);
+    egui::Frame::group(ui.style())
+        .fill(palette.canvas_bg)
+        .stroke(Stroke::new(1.0, palette.card_border))
+        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let (bg, border, fg) = preset_source_colors(preset.source, palette);
+                pill_badge(ui, preset.source.label(), bg, border, fg);
+                if let Some(fname) = preset.path.file_name().and_then(|n| n.to_str()) {
+                    ui.label(
+                        RichText::new(fname)
+                            .small()
+                            .monospace()
+                            .color(palette.muted_text),
+                    );
+                }
+            });
+            if let Some(author) = &preset.author {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Author:").small().color(palette.muted_text));
+                    ui.label(RichText::new(author).small().color(palette.body_text));
+                });
+            }
+            if let Some(notes) = &preset.notes {
+                ui.add_space(4.0);
+                ui.label(RichText::new(notes).small().color(palette.secondary_text));
+            }
+        });
 }
 
 pub(super) fn render_addon_row_pill(

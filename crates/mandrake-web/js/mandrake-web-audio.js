@@ -11,8 +11,58 @@
 // Usage (scripts/web/client.js):
 //   const audio = await M2WebAudio.attach(game, { workletUrl: "./mandrake-audio-worklet.js" });
 
-const BLOCK_FRAMES = 128;
-const TARGET_AHEAD_FRAMES = 2048; // ~46 ms at 44.1 kHz of audio queued in the worklet
+const CHUNK_FRAMES = 512;
+const TARGET_AHEAD_FRAMES = 2560; // ~53 ms at 48 kHz of audio queued in the worklet
+const PUMP_INTERVAL_MS = 20;
+const MAX_FREE_BLOCKS = 16;
+const UNLOCK_EVENTS = ["touchstart", "touchend", "pointerdown", "pointerup", "click", "keydown"];
+
+// iOS Safari mutes WebAudio under the hardware silent switch unless audioSession is "playback".
+export function preferPlaybackAudioSession() {
+  try {
+    const session = globalThis.navigator?.audioSession;
+    if (!session) return null;
+    if (session.type !== "playback") session.type = "playback";
+    return session.type ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function unlockAudioContext(context) {
+  if (!context || context.state === "closed") return null;
+  preferPlaybackAudioSession();
+  let resumePromise = null;
+  if (context.state !== "running" && typeof context.resume === "function") {
+    try {
+      const result = context.resume();
+      if (result && typeof result.then === "function") {
+        resumePromise = result.catch((e) => {
+          console.warn("AudioContext resume failed:", e);
+        });
+      }
+    } catch (e) {
+      console.warn("AudioContext resume failed:", e);
+    }
+  }
+  try {
+    if (typeof context.createBuffer === "function" && typeof context.createBufferSource === "function") {
+      const buffer = context.createBuffer(1, 1, context.sampleRate || 44100);
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      source.onended = () => {
+        try {
+          source.disconnect();
+        } catch {
+        }
+      };
+      source.start(0);
+    }
+  } catch {
+  }
+  return resumePromise;
+}
 
 export class M2WebAudio {
   constructor(client, context, mode) {
@@ -22,15 +72,20 @@ export class M2WebAudio {
     this.node = null;
     this.timer = null;
     this.queuedFrames = 0;
+    this.freeBlocks = [];
     this.removeUnlock = null;
     this.unlocked = context.state === "running";
   }
 
-  /** Create the context, route the mixer into it and install the user-gesture unlock. */
+  /** Create or reuse the context, route the mixer into it and install the unlock/recovery hooks. */
   static async attach(client, options = {}) {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) throw new Error("WebAudio is not supported in this browser");
-    const context = new Ctx({ latencyHint: "interactive" });
+    preferPlaybackAudioSession();
+    let context = options.context && options.context.state !== "closed" ? options.context : null;
+    if (!context) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) throw new Error("WebAudio is not supported in this browser");
+      context = new Ctx({ latencyHint: "interactive" });
+    }
     client.set_audio_sample_rate(context.sampleRate);
 
     let audio;
@@ -57,23 +112,34 @@ export class M2WebAudio {
       numberOfOutputs: 1,
       outputChannelCount: [2],
     });
+    const chunkBytes = CHUNK_FRAMES * 2 * Float32Array.BYTES_PER_ELEMENT;
     node.port.onmessage = (ev) => {
-      // The worklet reports how many frames it has consumed.
-      this.queuedFrames = Math.max(0, this.queuedFrames - ev.data.consumed);
+      const data = ev.data;
+      if (data instanceof Float32Array) {
+        this.queuedFrames = Math.max(0, this.queuedFrames - (data.length >>> 1));
+        if (data.byteLength === chunkBytes && this.freeBlocks.length < MAX_FREE_BLOCKS) {
+          this.freeBlocks.push(data);
+        }
+      } else if (data && typeof data.consumed === "number") {
+        this.queuedFrames = Math.max(0, this.queuedFrames - data.consumed);
+      }
     };
     node.connect(this.context.destination);
     this.node = node;
-    // Top the worklet's ring up from the main thread (where the WASM mixer lives).
-    this.timer = setInterval(() => this.pump(), 10);
+    this.timer = setInterval(() => this.pump(), PUMP_INTERVAL_MS);
   }
 
   pump() {
-    if (this.context.state !== "running") return;
+    if (!this.node || this.context.state !== "running") return;
+    const samples = CHUNK_FRAMES * 2;
     while (this.queuedFrames < TARGET_AHEAD_FRAMES) {
-      const block = new Float32Array(BLOCK_FRAMES * 2);
+      let block = this.freeBlocks.pop();
+      if (!block || block.byteLength === 0 || block.length !== samples) {
+        block = new Float32Array(samples);
+      }
       this.client.mix_audio(block);
       this.node.port.postMessage(block, [block.buffer]);
-      this.queuedFrames += BLOCK_FRAMES;
+      this.queuedFrames += CHUNK_FRAMES;
     }
   }
 
@@ -97,34 +163,131 @@ export class M2WebAudio {
     this.node = node;
   }
 
-  /** Resume the (autoplay-suspended) context on the first user gesture. */
+  /** Resume the context on user gestures and re-arm after iOS interruptions or backgrounding. */
   installUnlock(target) {
-    const events = ["pointerdown", "keydown", "touchend", "click"];
-    const remove = () => {
-      for (const ev of events) target.removeEventListener(ev, unlock, true);
-      this.removeUnlock = null;
+    if (this.removeUnlock) this.removeUnlock();
+    let armed = false;
+
+    const disarmGestures = () => {
+      if (!armed) return;
+      armed = false;
+      for (const ev of UNLOCK_EVENTS) target.removeEventListener(ev, unlock, true);
     };
-    const unlock = async () => {
-      try {
-        await this.context.resume();
-      } catch (e) {
-        console.warn("AudioContext resume failed:", e);
+
+    const armGestures = () => {
+      if (armed || this.context.state === "closed") return;
+      armed = true;
+      for (const ev of UNLOCK_EVENTS) target.addEventListener(ev, unlock, true);
+    };
+
+    const attemptResume = () => {
+      if (this.context.state === "closed") {
+        this.unlocked = false;
+        cleanup();
         return;
       }
       if (this.context.state === "running") {
         this.unlocked = true;
-        remove();
+        disarmGestures();
+        return;
+      }
+      const pending = unlockAudioContext(this.context);
+      if (this.context.state === "running") {
+        this.unlocked = true;
+        disarmGestures();
+      } else if (pending) {
+        pending.then(() => {
+          if (this.context.state === "running") {
+            this.unlocked = true;
+            disarmGestures();
+          }
+        });
       }
     };
-    this.removeUnlock = remove;
-    for (const ev of events) target.addEventListener(ev, unlock, true);
-    if (this.unlocked) unlock();
+
+    const unlock = () => {
+      attemptResume();
+    };
+
+    const onStateChange = () => {
+      if (this.context.state === "closed") {
+        this.unlocked = false;
+        cleanup();
+      } else if (this.context.state === "running") {
+        this.unlocked = true;
+        disarmGestures();
+      } else {
+        this.unlocked = false;
+        armGestures();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (globalThis.document?.visibilityState !== "visible") return;
+      if (this.context.state === "closed") {
+        this.unlocked = false;
+        cleanup();
+        return;
+      }
+      if (this.context.state !== "running") {
+        this.unlocked = false;
+        armGestures();
+        attemptResume();
+      }
+    };
+
+    const onPageShow = () => {
+      if (this.context.state === "closed") {
+        this.unlocked = false;
+        cleanup();
+        return;
+      }
+      if (this.context.state !== "running") {
+        this.unlocked = false;
+        armGestures();
+        attemptResume();
+      }
+    };
+
+    const doc = globalThis.document;
+    const cleanup = () => {
+      disarmGestures();
+      this.context.removeEventListener?.("statechange", onStateChange);
+      doc?.removeEventListener("visibilitychange", onVisibilityChange);
+      target.removeEventListener("pageshow", onPageShow);
+      if (this.removeUnlock === cleanup) this.removeUnlock = null;
+    };
+
+    this.removeUnlock = cleanup;
+    this.context.addEventListener?.("statechange", onStateChange);
+    doc?.addEventListener("visibilitychange", onVisibilityChange);
+    target.addEventListener("pageshow", onPageShow);
+
+    if (this.context.state === "closed") {
+      this.unlocked = false;
+      cleanup();
+    } else if (this.context.state === "running") {
+      this.unlocked = true;
+    } else {
+      this.unlocked = false;
+      armGestures();
+    }
   }
 
   close() {
     if (this.removeUnlock) this.removeUnlock();
-    if (this.timer) clearInterval(this.timer);
-    if (this.node) this.node.disconnect();
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.node) {
+      if (this.node.port) this.node.port.onmessage = null;
+      this.node.disconnect();
+      this.node = null;
+    }
+    this.freeBlocks.length = 0;
+    this.queuedFrames = 0;
+    if (this.context.state === "closed") return Promise.resolve();
     return this.context.close();
   }
 }

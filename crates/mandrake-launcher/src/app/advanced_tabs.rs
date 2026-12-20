@@ -7,7 +7,7 @@ impl LauncherApp {
 
         ui.label(
             RichText::new(
-                "Edit only this preset's [fog], [lighting], and [water] tables (including [fog.map.*], [fog.tfl.map.*], [lighting.map.*], [lighting.tfl.map.*], and [water.map.*]). Other tables are left untouched.",
+                "Edit only this preset's [fog], [lighting], and [water] tables (including [fog.map.*], [fog.tfl.map.*], [lighting.map.*], [lighting.tfl.map.*], [water.map.*], and [water.tfl.map.*]). Other tables are left untouched.",
             )
             .color(palette.secondary_text),
         );
@@ -31,6 +31,7 @@ impl LauncherApp {
                             self.modal = Some(ModalDialog::ClonePreset {
                                 name_input: self.store.suggest_clone_name(&self.state.preset),
                                 save_pending_edits: self.shipped_modified,
+                                play_after_save: false,
                             });
                         }
                     });
@@ -42,10 +43,10 @@ impl LauncherApp {
             .folders
             .effective_dir(self.per_map_game.game())
             .map(Path::to_path_buf);
-        let maps: Vec<MapEntry> = self
-            .map_catalog
-            .maps(self.per_map_game, game_dir.as_deref())
-            .to_vec();
+        let (maps_slice, maps_scanning) =
+            self.map_catalog
+                .ensure_maps(self.per_map_game, game_dir.as_deref(), Some(ui.ctx()));
+        let maps: Vec<MapEntry> = maps_slice.to_vec();
         let selected_map = self
             .per_map_selected_id
             .as_deref()
@@ -145,6 +146,9 @@ impl LauncherApp {
                         self.per_map_selected_id = Some(id);
                         self.per_map_add_notice = None;
                     }
+                    if maps_scanning {
+                        ui.spinner();
+                    }
 
                     ui.label(RichText::new("Type:").color(palette.secondary_text));
                     if enum_combo_width(
@@ -210,6 +214,22 @@ impl LauncherApp {
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
+            let ballistic_m2_check = self.can_launch_ballistic(Game::Myth2).map(|_| ());
+            let studio_resp = ui
+                .add_enabled(
+                    ballistic_m2_check.is_ok(),
+                    egui::Button::new("Open Ballistic Preset Studio"),
+                )
+                .on_hover_text(
+                    "Open Mandrake Ballistic in Myth II Studio mode for live 3D WYSIWYG editing of [lighting], [fog], and [water] *.preset.toml files",
+                );
+            if let Err(reason) = &ballistic_m2_check {
+                studio_resp.clone().on_disabled_hover_text(reason);
+            }
+            if studio_resp.clicked() {
+                self.launch_ballistic(Game::Myth2, None);
+            }
+
             if ui.button("View Shipped Defaults...").clicked() {
                 self.modal = Some(ModalDialog::ShippedPerMapDefaults);
             }
@@ -356,6 +376,280 @@ impl LauncherApp {
         ui.add_space(12.0);
         Self::section_frame(
             ui,
+            "Metaserver Host Override",
+            Some(
+                "Optional custom metaserver host[:port] stored in net_profile.toml and shared across presets.",
+            ),
+            |ui| {
+                let mut edited_game: Option<Game> = None;
+                let mut cleared_game: Option<Game> = None;
+                egui::Grid::new("metaserver_host_override_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .min_col_width(130.0)
+                    .show(ui, |ui| {
+                        for (game, label, hint, button_label, has_saved, input) in [
+                            (
+                                Game::Myth2,
+                                "Myth II:",
+                                "e.g. meta.bagrada.net (blank = active metaserver plugin, or meta.bagrada.net)",
+                                "Clear",
+                                self.metaserver_host_saved.myth2.is_some(),
+                                &mut self.metaserver_host_myth2_input,
+                            ),
+                            (
+                                Game::Tfl,
+                                "The Fallen Lords:",
+                                "e.g. meta.bagrada.net (default: meta.bagrada.net)",
+                                "Reset",
+                                self.metaserver_host_saved.tfl.is_some(),
+                                &mut self.metaserver_host_tfl_input,
+                            ),
+                            (
+                                Game::Myth3,
+                                "Myth III:",
+                                "e.g. meta.bagrada.net (default: meta.bagrada.net)",
+                                "Reset",
+                                self.metaserver_host_saved.m3.is_some(),
+                                &mut self.metaserver_host_m3_input,
+                            ),
+                        ] {
+                            ui.label(RichText::new(label).strong().color(palette.heading_text));
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let input_w = (ui.available_width() - 68.0).max(160.0);
+                                    let resp = ui.add_sized(
+                                        Vec2::new(input_w, 28.0),
+                                        egui::TextEdit::singleline(input)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text(hint),
+                                    );
+                                    if resp.changed() {
+                                        edited_game = Some(game);
+                                    }
+                                    let button_enabled = match game {
+                                        Game::Myth2 => !input.is_empty(),
+                                        Game::Tfl | Game::Myth3 => {
+                                            has_saved
+                                                || !input
+                                                    .trim()
+                                                    .eq_ignore_ascii_case(DEFAULT_METASERVER_HOST)
+                                        }
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            button_enabled,
+                                            egui::Button::new(button_label)
+                                                .min_size(Vec2::new(56.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        cleared_game = Some(game);
+                                    }
+                                });
+                                if let Err(err) = validate_metaserver_host_override(input) {
+                                    ui.label(
+                                        RichText::new(err).small().color(palette.status_error_text),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                if let Some(game) = cleared_game {
+                    self.clear_metaserver_host_override(game);
+                } else if let Some(game) = edited_game {
+                    self.on_metaserver_host_edited(game);
+                }
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
+            "Invite Deep Links (mandrake://)",
+            Some(
+                "Register per-user mandrake:// protocol links so desktop invite links open Mandrake directly (requires confirmation before connecting).",
+            ),
+            |ui| {
+                let status_color = match self.uri_registration.state {
+                    crate::uri_register::UriRegistrationState::Registered => palette.status_ok_text,
+                    crate::uri_register::UriRegistrationState::NotRegistered => {
+                        palette.secondary_text
+                    }
+                    crate::uri_register::UriRegistrationState::ManualSetupRequired => {
+                        palette.status_warn_text
+                    }
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Status:")
+                            .strong()
+                            .color(palette.heading_text),
+                    );
+                    ui.label(
+                        RichText::new(&self.uri_registration.summary)
+                            .strong()
+                            .color(status_color),
+                    );
+                });
+                if !self.uri_registration.detail.is_empty() {
+                    ui.label(
+                        RichText::new(&self.uri_registration.detail)
+                            .monospace()
+                            .small()
+                            .color(palette.secondary_text),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let can_open_join = self.running_rx.is_none() && !self.is_update_installing();
+                    if ui
+                        .add_enabled(can_open_join, egui::Button::new("Join Invite..."))
+                        .on_hover_text(
+                            "Paste a mandrake://, https://.../join/<room>, or host:port multiplayer invite to confirm and join",
+                        )
+                        .clicked()
+                    {
+                        self.open_join_invite_modal();
+                    }
+                    if ui.button("Register mandrake:// Invite Links").clicked() {
+                        match crate::uri_register::register_mandrake_uri_scheme(&self.mandrake_bin)
+                        {
+                            Ok(msg) => {
+                                self.error_notice = None;
+                                self.status_notice = Some(msg);
+                            }
+                            Err(err) => {
+                                self.error_notice = Some(err);
+                            }
+                        }
+                        self.uri_registration =
+                            crate::uri_register::inspect_mandrake_uri_scheme(&self.mandrake_bin);
+                    }
+                    if ui.button("Recheck Status").clicked() {
+                        self.uri_registration =
+                            crate::uri_register::inspect_mandrake_uri_scheme(&self.mandrake_bin);
+                    }
+                });
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
+            "Launcher Appearance",
+            Some(
+                "Stored in launcher.toml. Zoom with Ctrl++ / Ctrl+=, Ctrl+-, and Ctrl+0 to reset.",
+            ),
+            |ui| {
+                egui::Grid::new("launcher_appearance_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 10.0])
+                    .min_col_width(130.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Launcher Theme:")
+                                .strong()
+                                .color(palette.heading_text),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let mut picked_theme = None;
+                            for theme in LauncherTheme::ALL {
+                                let selected = self.active_theme == theme;
+                                if ui.selectable_label(selected, theme.label()).clicked()
+                                    && (!selected || self.state.theme != theme)
+                                {
+                                    picked_theme = Some(theme);
+                                }
+                            }
+                            if let Some(theme) = picked_theme {
+                                let ctx = ui.ctx().clone();
+                                self.select_theme(&ctx, theme);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new("Launcher Scale:")
+                                .strong()
+                                .color(palette.heading_text),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let ctx = ui.ctx().clone();
+                            if ui
+                                .add_enabled(
+                                    self.active_scale_pct > LAUNCHER_SCALE_MIN_PCT,
+                                    egui::Button::new("-").min_size(Vec2::new(26.0, 24.0)),
+                                )
+                                .on_hover_text("Decrease launcher UI scale (Ctrl+-)")
+                                .clicked()
+                            {
+                                self.step_scale(&ctx, -(LAUNCHER_SCALE_STEP_PCT as i16));
+                            }
+                            ui.label(
+                                RichText::new(format!("{}%", self.active_scale_pct))
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.heading_text),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.active_scale_pct < LAUNCHER_SCALE_MAX_PCT,
+                                    egui::Button::new("+").min_size(Vec2::new(26.0, 24.0)),
+                                )
+                                .on_hover_text("Increase launcher UI scale (Ctrl++ / Ctrl+=)")
+                                .clicked()
+                            {
+                                self.step_scale(&ctx, LAUNCHER_SCALE_STEP_PCT as i16);
+                            }
+                            ui.separator();
+                            for pct in LAUNCHER_SCALE_PRESETS_PCT {
+                                let selected = self.active_scale_pct == pct;
+                                if ui.selectable_label(selected, format!("{pct}%")).clicked()
+                                    && (!selected || self.state.ui_scale_pct != pct)
+                                {
+                                    self.select_scale(&ctx, pct);
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.active_scale_pct != LAUNCHER_SCALE_DEFAULT_PCT
+                                        || self.state.ui_scale_pct != LAUNCHER_SCALE_DEFAULT_PCT,
+                                    egui::Button::new("Reset"),
+                                )
+                                .on_hover_text("Reset launcher UI scale to 100% (Ctrl+0)")
+                                .clicked()
+                            {
+                                self.select_scale(&ctx, LAUNCHER_SCALE_DEFAULT_PCT);
+                            }
+                        });
+                        ui.end_row();
+                    });
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
+            "Updates",
+            Some("Check GitHub Releases silently in the background when the launcher opens."),
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.state.check_updates_on_startup,
+                        "Check for updates on startup",
+                    )
+                    .changed()
+                {
+                    self.save_launcher_state();
+                }
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
             "Files & Maintenance",
             Some("Inspect or edit TOML files directly in your OS file manager or text editor."),
             |ui| {
@@ -374,6 +668,16 @@ impl LauncherApp {
                 );
                 ui.label(
                     RichText::new(format!("Mandrake binary: {}", self.mandrake_bin.display()))
+                        .monospace()
+                        .small()
+                        .color(palette.secondary_text),
+                );
+                let ballistic_display = self.ballistic_bin.as_ref().map_or_else(
+                    || "(not found alongside launcher or on PATH)".to_owned(),
+                    |p| p.display().to_string(),
+                );
+                ui.label(
+                    RichText::new(format!("Ballistic binary: {ballistic_display}"))
                         .monospace()
                         .small()
                         .color(palette.secondary_text),
@@ -400,14 +704,19 @@ impl LauncherApp {
                         }
                     }
                     if ui.button("Refresh Presets").clicked() {
+                        self.refresh_ballistic_binary();
                         self.store.refresh();
                         self.folders = GlobalGameFolders::load(&self.config_dir);
                         self.map_catalog.clear();
                         self.plugins_tab.invalidate_caches();
+                        self.plugins_tab.reload_registry_settings(&self.config_dir);
                         self.interface_plugins_cache = (None, Vec::new());
                         for g in ALL_GAMES {
                             self.sync_folder_input(g);
                         }
+                        self.experimental_m3_maps = read_experimental_m3_maps(&self.config_dir);
+                        self.reload_metaserver_host_overrides();
+                        self.refresh_m3_in_m2_status();
                         if !self.store.exists(&self.state.preset) {
                             self.select_preset(PresetId::default());
                         } else if !self.shipped_modified {

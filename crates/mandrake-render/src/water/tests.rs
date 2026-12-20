@@ -1,6 +1,12 @@
 use super::*;
 use mandrake_view::water::synthetic_mesh;
 
+// Microsoft WARP's ARM64 JIT compiler thread overflows its fixed stack when compiling the full water shader.
+fn is_windows_arm64_warp(adapter: &wgpu::Adapter) -> bool {
+    cfg!(all(target_os = "windows", target_arch = "aarch64"))
+        && adapter.get_info().device_type == wgpu::DeviceType::Cpu
+}
+
 #[test]
 fn water_shader_parses_and_validates() {
     let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
@@ -11,6 +17,234 @@ fn water_shader_parses_and_validates() {
     )
     .validate(&module)
     .expect("water.wgsl validates");
+
+    let refl_module = naga::front::wgsl::parse_str(WaterShading::REFL_HALF_SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::REFL_HALF_SHADER_SRC)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&refl_module)
+    .expect("water_refl_half.wgsl validates");
+
+    let bed_src = include_str!("../../shaders/water_bed.wgsl");
+    let surface_src = include_str!("../../shaders/water_surface.wgsl");
+    let refl_half_src = include_str!("../../shaders/water_refl_half.wgsl");
+    assert!(
+        !bed_src.contains("normalize(cross("),
+        "water_bed.wgsl must use guarded terrain_surface_normal"
+    );
+    assert!(
+        !surface_src.contains("normalize(cross("),
+        "water_surface.wgsl must use guarded terrain_surface_normal"
+    );
+    assert!(
+        !surface_src.contains("grid_info("),
+        "water_surface.wgsl must not perform Rgba32Float grid_info loads"
+    );
+    assert!(
+        !refl_half_src.contains("grid_info("),
+        "water_refl_half.wgsl must sample Rgba16Float t_floor_fast instead of grid_info"
+    );
+    assert_eq!(
+        bed_src.matches("eval_terrain_lighting(").count(),
+        1,
+        "bed_color must evaluate terrain lighting once and reuse across shore blend"
+    );
+}
+
+#[test]
+fn water_shaders_translate_to_webgl2_glsl_es_300() {
+    use naga::back::glsl;
+    for (name, src) in [
+        ("water", WaterShading::SHADER_SRC),
+        ("water_refl_half", WaterShading::REFL_HALF_SHADER_SRC),
+        ("water_category4", WaterCategory4::SHADER_SRC),
+        ("water_fft", crate::water::fft::SHADER_SRC),
+        ("water_ssr", crate::water::ssr::SHADER_SRC),
+        ("water_ripples", crate::water::ripples::SHADER_SRC),
+    ] {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (module, info) = naga::back::pipeline_constants::process_overrides(
+            &module,
+            &info,
+            None,
+            &naga::back::PipelineConstants::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name} overrides: {e:?}"));
+        let options = glsl::Options {
+            version: glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            ..Default::default()
+        };
+        for ep in &module.entry_points {
+            let pipeline = glsl::PipelineOptions {
+                shader_stage: ep.stage,
+                entry_point: ep.name.clone(),
+                multiview: None,
+            };
+            let mut out = String::new();
+            glsl::Writer::new(
+                &mut out,
+                &module,
+                &info,
+                &options,
+                &pipeline,
+                naga::proc::BoundsCheckPolicies::default(),
+            )
+            .and_then(|mut w| w.write().map(|_| ()))
+            .unwrap_or_else(|e| panic!("{name} {}: {e:?}", ep.name));
+            assert!(out.starts_with("#version 300 es"), "{name} {}", ep.name);
+        }
+    }
+}
+
+#[test]
+fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
+    let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
+    let (_, ty) = module
+        .types
+        .iter()
+        .find(|(_, t)| t.name.as_deref() == Some("WaterUniforms"))
+        .expect("WaterUniforms in water.wgsl");
+    let naga::TypeInner::Struct { span, .. } = ty.inner else {
+        panic!("WaterUniforms must be a struct");
+    };
+    assert_eq!(span as usize, std::mem::size_of::<WaterUniforms>());
+    assert_eq!(std::mem::size_of::<WaterUniforms>() % 16, 0);
+
+    let mesh = synthetic_mesh(4, 4, |_, _| 0);
+    let wobble = MediaWobble::default();
+    let defaults = WaterSettings::default();
+    assert!((defaults.ripple_calm - 2.8).abs() < 1e-6);
+    assert!((defaults.ripple_max_wavelength - 16.0).abs() < 1e-6);
+    assert!(defaults.caustics);
+    assert!((defaults.caustics_strength - 0.5).abs() < 1e-6);
+    assert!((defaults.subsurface_scattering - 0.45).abs() < 1e-6);
+    assert!(defaults.ssr);
+    assert!((defaults.ssr_strength - 1.0).abs() < 1e-6);
+    assert!((defaults.choppiness - 1.15).abs() < 1e-6);
+    assert!((defaults.swell_height - 0.16).abs() < 1e-6);
+    assert!((defaults.swell_wavelength - 11.5).abs() < 1e-6);
+    assert!((defaults.swell_steepness - 0.45).abs() < 1e-6);
+    assert!(defaults.foam);
+    assert!((defaults.foam_strength - 1.0).abs() < 1e-6);
+    assert!(defaults.flow);
+    assert!((defaults.flow_speed - 0.35).abs() < 1e-6);
+
+    let u0 = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &defaults,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert!((u0.optics[0] - 0.5).abs() < 1e-6);
+    assert!((u0.optics[1] - 0.45).abs() < 1e-6);
+    assert_eq!(u0.optics[2], 0.0);
+    assert!((u0.optics[3] - defaults.specular).abs() < 1e-6);
+    assert!((u0.reflection[0] - 1.0).abs() < 1e-6);
+    assert!((u0.fft[2] - 1.15).abs() < 1e-6);
+    assert!((u0.flow_foam[0] - 0.35 / defaults.meters_per_cell).abs() < 1e-6);
+    assert!((u0.flow_foam[1] - 0.35).abs() < 1e-6);
+    assert!((u0.flow_foam[2] - 1.0).abs() < 1e-6);
+    assert!((u0.swell_wave[0] - 0.16).abs() < 1e-6);
+    assert!((u0.swell_wave[1] - 11.5).abs() < 1e-6);
+    assert!((u0.swell_wave[2] - 0.45).abs() < 1e-6);
+    assert!((u0.swell_wave[3] - 32.0_f32.to_radians()).abs() < 1e-6);
+
+    let ripples_off = WaterSettings {
+        wind_ripples: false,
+        swell_height: 0.4,
+        swell_wavelength: 0.5,
+        swell_steepness: 2.0,
+        ..defaults
+    };
+    let u_off = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &ripples_off,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_off.swell_wave[0], 0.0);
+    assert_eq!(u_off.swell_wave[1], 2.0);
+    assert_eq!(u_off.swell_wave[2], 1.0);
+
+    let sun_aligned = WaterSettings {
+        light_direction: Some([0.3, 0.8, -0.5]),
+        sun_aligned_light: true,
+        ..defaults
+    };
+    let u_sun = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &sun_aligned,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_sun.optics[2], 0.0);
+
+    let explicit = WaterSettings {
+        light_direction: Some([0.3, 0.8, -0.5]),
+        sun_aligned_light: false,
+        caustics: false,
+        subsurface_scattering: 0.9,
+        ..defaults
+    };
+    let u_exp = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &explicit,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_exp.optics[0], 0.0);
+    assert!((u_exp.optics[1] - 0.9).abs() < 1e-6);
+    assert_eq!(u_exp.optics[2], 1.0);
+}
+
+#[test]
+fn water_detail_entry_points_match_group2_bindings() {
+    let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .expect("water.wgsl validates");
+
+    let uses_group2 = |name: &str| -> bool {
+        let (ep_idx, _) = module
+            .entry_points
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.name == name)
+            .unwrap_or_else(|| panic!("missing entry point {name}"));
+        let ep_info = info.get_entry_point(ep_idx);
+        module.global_variables.iter().any(|(handle, var)| {
+            !ep_info[handle].is_empty() && var.binding.as_ref().is_some_and(|b| b.group == 2)
+        })
+    };
+
+    assert!(!uses_group2("vs_bed"));
+    assert!(!uses_group2("vs_bed_detail"));
+    assert!(!uses_group2("fs_bed_media"));
+    assert!(!uses_group2("fs_bed_dry"));
+    assert!(!uses_group2("fs_bed_under"));
+    assert!(uses_group2("fs_bed_media_detail"));
+    assert!(uses_group2("fs_bed_under_detail"));
 }
 
 #[test]
@@ -72,16 +306,33 @@ fn physical_bed_mirror(bed: [f32; 3], light: f32, tint: [f32; 3], depth: f32, mu
             1.055 * c.powf(1.0 / 2.4) - 0.055
         }
     };
-    let path = depth / mu.max(0.05);
+    let mu = mu.max(0.05);
+    let path = depth / mu;
+    let shared = s.light_fallback.expect("fallback");
+    let l_dir = light_from_angles(shared.0, shared.1);
+    let l_y = l_dir[1].max(0.22);
+    let s_sun = depth / l_y;
+    let eta = 1.0 / WATER_IOR;
+    let sin2_t = eta * eta * (1.0 - l_dir[1] * l_dir[1]).max(0.0);
+    let l_down_y = (1.0 - sin2_t).max(0.0).sqrt().max(0.35);
+    let cos_scatter = (l_down_y * mu).clamp(-1.0, 1.0);
+    let g_hg = 0.42f32;
+    let hg_denom = (1.0 + g_hg * g_hg - 2.0 * g_hg * cos_scatter).max(0.08);
+    let ph_hg = ((1.0 - g_hg * g_hg) / (hg_denom * hg_denom.sqrt())).min(1.65);
+    let sss_boost = 0.42 + 0.48 * s.subsurface_scattering.min(1.5);
     std::array::from_fn(|k| {
-        let a = (s.pure_absorption[k]
-            + s.dissolved_absorption[k]
-            + s.turbidity * s.turbidity_absorption)
-            * per;
+        let a_sel = (s.pure_absorption[k] + s.dissolved_absorption[k]) * per;
+        let a = a_sel + s.turbidity * s.turbidity_absorption * per;
         let b = (PURE_BACKSCATTER[k] + s.turbidity * s.backscatter_ratio * tint[k]) * per;
-        let kk = (a + b) * (1.0 + mu);
-        let t = (-kk * path).exp();
-        enc(lin(bed[k]) * t + light * b * 0.5 / kk * (1.0 - t))
+        let c_up = (a + b).max(1e-5);
+        let t_up = (-c_up * path).exp();
+        let t_down = (-a_sel * 0.40 * s_sun).exp();
+        let t_bed = t_up * t_down;
+        let k_amb = c_up * (1.0 + 0.65 * mu);
+        let in_amb = light * 0.58 * (b * 0.5 / k_amb) * (1.0 - (-k_amb * path).exp());
+        let k_sun = c_up + (a_sel * 0.42 + b) * (mu / l_down_y);
+        let in_sun = light * sss_boost * ph_hg * (b * 0.5 / k_sun) * (1.0 - (-k_sun * path).exp());
+        enc(lin(bed[k]) * t_bed + in_amb + in_sun)
     })
 }
 
@@ -301,15 +552,26 @@ fn water_vertex_shaders_only_use_group3_bindings_0_and_1() {
             if ep_info[handle].is_empty() {
                 continue;
             }
-            if let Some(binding) = &var.binding
-                && binding.group == 3
-            {
+            if let Some(binding) = &var.binding {
                 assert!(
-                    binding.binding <= 1,
-                    "vertex entry {} uses group 3 binding {}",
+                    binding.group == 0 || binding.group == 3,
+                    "vertex entry {} uses group {} binding {}",
                     ep.name,
+                    binding.group,
                     binding.binding
                 );
+                if binding.group == 3 {
+                    let allowed = if ep.name == "vs_surface" {
+                        matches!(binding.binding, 0 | 1 | 4 | 5 | 6 | 7 | 11 | 12)
+                    } else {
+                        binding.binding <= 1
+                    };
+                    assert!(
+                        allowed,
+                        "vertex entry {} uses disallowed group 3 binding {}",
+                        ep.name, binding.binding
+                    );
+                }
             }
         }
     }
@@ -571,6 +833,9 @@ fn update_floor_updates_smooth_floor_texture() {
     else {
         return;
     };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
     let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
@@ -677,7 +942,13 @@ fn sample_sub_band_lut_linear(lut: &[u16; SUB_BAND_LUT_LEN], r: f32) -> f32 {
 #[test]
 fn sub_band_variance_lut_matches_analytical_formula() {
     let lowest = crate::water::fft::band(crate::water::fft::CASCADES - 1).1 as f32;
-    let configs = [(0.03f32, 6.0f32), (0.015, 10.0), (0.05, 4.0), (0.5, 6.0)];
+    let configs = [
+        (0.03f32, 16.0f32),
+        (0.03, 6.0),
+        (0.015, 10.0),
+        (0.05, 4.0),
+        (0.5, 6.0),
+    ];
     let winds = [0.0f64, 0.1, 0.5, 1.0, 1.5, 3.0, 6.0, 12.0, 25.0];
     let mut max_texel_abs_err = 0.0f32;
     let mut max_texel_rel_err = 0.0f32;
@@ -780,6 +1051,9 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
     else {
         return;
     };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
     let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
@@ -908,7 +1182,11 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
         wgpu::TextureFormat::Rgba8Unorm,
         &billboards,
     );
+    water_off.set_wind(&queue, 0.0, None);
+    assert!((water_off.uniforms.swell_wave[3] - 32.0_f32.to_radians()).abs() < 1e-5);
     water_off.set_wind(&queue, 0.0, Some([10 * 65536, 0, 0]));
+    assert!((water_off.uniforms.swell_wave[3].abs() - std::f32::consts::PI).abs() < 1e-5);
+    let wind_dir_before = water_off.uniforms.swell_wave[3];
     let expected_scalar = sub_band_variance(
         water_off.uniforms.spectrum[0],
         water_off.uniforms.spectrum[2],
@@ -918,6 +1196,31 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
     assert_eq!(water_off.uniforms.fft[1], expected_scalar);
     assert!(expected_scalar > 0.0);
     assert!(read_lut(&water_off).iter().all(|&b| b == 0));
+
+    let live_next = WaterSettings {
+        caustics: false,
+        caustics_strength: 0.9,
+        subsurface_scattering: 0.8,
+        foam: true,
+        foam_strength: 1.35,
+        flow: false,
+        flow_speed: 0.65,
+        swell_height: 0.34,
+        swell_wavelength: 18.0,
+        swell_steepness: 0.62,
+        ..shelter_off
+    };
+    assert!(!water_off.requires_rebuild_for(&live_next, 1.0));
+    assert!(water_off.update_settings(&queue, &mesh, 1.0, &live_next));
+    assert_eq!(water_off.uniforms.optics[0], 0.0);
+    assert!((water_off.uniforms.optics[1] - 0.8).abs() < 1e-6);
+    assert_eq!(water_off.uniforms.flow_foam[0], 0.0);
+    assert_eq!(water_off.uniforms.flow_foam[1], 0.0);
+    assert!((water_off.uniforms.flow_foam[2] - 1.35).abs() < 1e-6);
+    assert!((water_off.uniforms.swell_wave[0] - 0.34).abs() < 1e-6);
+    assert!((water_off.uniforms.swell_wave[1] - 18.0).abs() < 1e-6);
+    assert!((water_off.uniforms.swell_wave[2] - 0.62).abs() < 1e-6);
+    assert_eq!(water_off.uniforms.swell_wave[3], wind_dir_before);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -995,6 +1298,9 @@ fn enhanced_water_init_fits_in_1mb_stack() {
             else {
                 return;
             };
+            if is_windows_arm64_warp(&adapter) {
+                return;
+            }
             let Ok((device, queue)) =
                 block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             else {
@@ -1033,6 +1339,1408 @@ fn enhanced_water_init_fits_in_1mb_stack() {
     handle
         .join()
         .expect("enhanced water init overflowed 1 MB stack");
+}
+
+fn f16_to_f32_test(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let val = (mant as f32) * 2.0f32.powi(-24);
+        return if sign != 0 { -val } else { val };
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+    }
+    let f_exp = ((exp - 15 + 127) as u32) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+#[test]
+fn subdivided_surface_mesh_preserves_area_and_shares_edge_vertices() {
+    let verts = vec![
+        TerrainVertex::new([2.0, 0.0, -2.0], [0.0, 0.0], 0),
+        TerrainVertex::new([1.0, 0.0, -2.0], [1.0, 0.0], 0),
+        TerrainVertex::new([1.0, 0.0, -1.0], [1.0, 1.0], 0),
+        TerrainVertex::new([2.0, 0.0, -1.0], [0.0, 1.0], 0),
+    ];
+    let info = vec![[-1.0, 0.0, 1.0, 1.0]; 4];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    let (sub_v, sub_i, k) = build_subdivided_surface_mesh(&verts, &indices, (2, 2), &info);
+    assert_eq!(k, 3);
+    assert_eq!(sub_i.len(), 2 * 9 * 3);
+    assert_eq!(sub_v.len(), 16);
+}
+
+#[test]
+fn subdivided_surface_mesh_excludes_dry_triangles_and_subdivides_wet() {
+    let (w, h) = (5u32, 2u32);
+    let mut verts = Vec::with_capacity((w * h) as usize);
+    let mut info = Vec::with_capacity((w * h) as usize);
+    for r in 0..h {
+        for c in 0..w {
+            verts.push(TerrainVertex::new(
+                [-(c as f32), 0.0, r as f32],
+                [c as f32 / (w - 1) as f32, r as f32 / (h - 1) as f32],
+                0,
+            ));
+            if c <= 1 {
+                info.push([-1.0, 0.0, 1.0, 1.0]);
+            } else if c == 2 {
+                info.push([1.0, 0.0, 1.0, 0.45]);
+            } else {
+                info.push([2.0, 2.0, 0.0, 0.0]);
+            }
+        }
+    }
+    let mut all_indices = Vec::new();
+    for cell_c in 0..(w - 1) {
+        let i00 = cell_c;
+        let i10 = cell_c + 1;
+        let i01 = w + cell_c;
+        let i11 = w + cell_c + 1;
+        all_indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+    }
+    assert_eq!(all_indices.len(), 4 * 2 * 3);
+
+    let (sub_v, sub_i, k) = build_subdivided_surface_mesh(&verts, &all_indices, (w, h), &info);
+    assert_eq!(k, 3);
+    assert_eq!(sub_i.len(), 4 * 9 * 3);
+    assert!(!sub_v.is_empty());
+    for v in &sub_v {
+        assert!(
+            v.uv[0] <= 0.5 + 1.0e-5,
+            "dry cells at c >= 2..4 must be excluded: uv={:?}",
+            v.uv
+        );
+    }
+
+    let dry_only = &all_indices[4 * 3..];
+    let (dry_v, dry_i, dry_k) = build_subdivided_surface_mesh(&verts, dry_only, (w, h), &info);
+    assert_eq!(dry_k, 1);
+    assert!(dry_v.is_empty() && dry_i.is_empty());
+
+    let wet_tri = [0u32, 1, w + 1];
+    let mut medium_wet = Vec::with_capacity(20_000 * 3);
+    for _ in 0..20_000 {
+        medium_wet.extend_from_slice(&wet_tri);
+    }
+    let (_, _, k_med) = build_subdivided_surface_mesh(&verts, &medium_wet, (w, h), &info);
+    assert_eq!(k_med, 2);
+}
+
+#[test]
+fn water_and_refl_half_shaders_respect_16_sampled_textures_per_stage() {
+    for (name, src, max_frag) in [
+        ("water", WaterShading::SHADER_SRC, 16usize),
+        (
+            "water_refl_half",
+            WaterShading::REFL_HALF_SHADER_SRC,
+            11usize,
+        ),
+    ] {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+
+        let total_declared_textures = module
+            .global_variables
+            .iter()
+            .filter(|(_, var)| matches!(module.types[var.ty].inner, naga::TypeInner::Image { .. }))
+            .count();
+        if name == "water_refl_half" {
+            assert!(
+                total_declared_textures <= 12,
+                "REFL_HALF_SHADER_SRC declared {total_declared_textures} total images"
+            );
+        }
+
+        for (ep_idx, ep) in module.entry_points.iter().enumerate() {
+            let ep_info = info.get_entry_point(ep_idx);
+            let used_textures = module
+                .global_variables
+                .iter()
+                .filter(|&(handle, var)| {
+                    !ep_info[handle].is_empty()
+                        && matches!(module.types[var.ty].inner, naga::TypeInner::Image { .. })
+                })
+                .count();
+            let limit = if ep.stage == naga::ShaderStage::Fragment {
+                max_frag
+            } else {
+                16
+            };
+            assert!(
+                used_textures <= limit,
+                "{name} entry point {} ({:?}) uses {used_textures} textures > {limit}",
+                ep.name,
+                ep.stage
+            );
+        }
+    }
+}
+
+#[test]
+fn floor_fast_sliding_window_max_matches_42_cell_chebyshev_reference() {
+    for (w, h) in [(9u32, 7u32), (85, 85), (108, 94)] {
+        let (wu, hu) = (w as usize, h as usize);
+        let floor: Vec<[f32; 4]> = (0..wu * hu)
+            .map(|i| {
+                let (c, r) = (i % wu, i / wu);
+                let in_lake = c >= 8 && c + 8 < wu && r >= 6 && r + 6 < hu;
+                if in_lake {
+                    [-1.5, 0.0, 1.0, 1.0]
+                } else {
+                    let hill = ((c as f32 * 0.23).sin() + (r as f32 * 0.31).cos()) * 1.75 + 0.5;
+                    [hill, hill, 0.0, 0.0]
+                }
+            })
+            .collect();
+        let fast = build_floor_fast(w, h, &floor);
+        assert_eq!(fast.len(), wu * hu);
+        for r in 0..hu {
+            for c in 0..wu {
+                let idx = r * wu + c;
+                let got_r = f16_to_f32_test(fast[idx][0]);
+                let got_g = f16_to_f32_test(fast[idx][1]);
+                let got_b = f16_to_f32_test(fast[idx][2]);
+                assert!((got_r - floor[idx][0]).abs() < 5.0e-3);
+                let want_g = if floor[idx][2] > 0.5 {
+                    floor[idx][1]
+                } else {
+                    FLOOR_FAST_NEG_INF
+                };
+                assert!((got_g - want_g).abs() < 1.0);
+
+                let r0 = r.saturating_sub(FLOOR_FAST_DRY_RADIUS);
+                let r1 = (r + FLOOR_FAST_DRY_RADIUS).min(hu - 1);
+                let c0 = c.saturating_sub(FLOOR_FAST_DRY_RADIUS);
+                let c1 = (c + FLOOR_FAST_DRY_RADIUS).min(wu - 1);
+                let mut ref_max = FLOOR_FAST_NEG_INF;
+                for rr in r0..=r1 {
+                    for cc in c0..=c1 {
+                        let inf = floor[rr * wu + cc];
+                        let dy = if inf[2] <= 0.5 || inf[0] > inf[1] + 0.01 {
+                            inf[0]
+                        } else {
+                            FLOOR_FAST_NEG_INF
+                        };
+                        ref_max = ref_max.max(dy);
+                    }
+                }
+                let want_b = f16_to_f32_test(crate::rife46::f32_to_f16(ref_max));
+                assert_eq!(
+                    got_b.to_bits(),
+                    want_b.to_bits(),
+                    "mismatch at ({c}, {r}) on {w}x{h}: got {got_b} vs {want_b}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_stockham_128_fft_and_ssr_pack_produce_valid_fields() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let settings = crate::water::fft::FftSettings {
+        min_wavelength: 0.03,
+        max_wavelength: 16.0,
+        choppiness: 1.15,
+    };
+    let mut fft = crate::water::fft::FftWaves::new(&device, settings);
+    fft.update(&queue, 1.25, 4.2, 0.85, 0.6);
+
+    let mut cpu_spec = crate::water::fft::Spectrum::new(settings);
+    cpu_spec.weigh(4.2, 0.85, 0.6);
+    let expected_mss = cpu_spec.mean_square_slope() as f32;
+
+    let side = crate::water::fft::N as u32;
+    let row_bytes = (side * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let read_layer = |layer: u32| -> Vec<[f32; 4]> {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FFT Readback"),
+            size: u64::from(row_bytes * side),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: fft.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(side),
+                },
+            },
+            wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().expect("mapped");
+        let mut out = Vec::with_capacity((side * side) as usize);
+        for y in 0..side as usize {
+            let row = &mapped[y * row_bytes as usize..y * row_bytes as usize + side as usize * 8];
+            for px in row.as_chunks::<8>().0 {
+                let c0 = f16_to_f32_test(u16::from_le_bytes([px[0], px[1]]));
+                let c1 = f16_to_f32_test(u16::from_le_bytes([px[2], px[3]]));
+                let c2 = f16_to_f32_test(u16::from_le_bytes([px[4], px[5]]));
+                let c3 = f16_to_f32_test(u16::from_le_bytes([px[6], px[7]]));
+                out.push([c0, c1, c2, c3]);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        out
+    };
+
+    let mut total_gpu_mss = 0.0f32;
+    let mut crest_j_sum = 0.0f64;
+    let mut crest_div_sum = 0.0f64;
+    let mut crest_n = 0usize;
+    let mut trough_j_sum = 0.0f64;
+    let mut trough_div_sum = 0.0f64;
+    let mut trough_n = 0usize;
+    for c in 0..crate::water::fft::CASCADES as u32 {
+        let waves = read_layer(c);
+        let choppy = read_layer(c + crate::water::fft::CASCADES as u32);
+        let mss_c: f32 = waves.iter().map(|v| v[2]).sum::<f32>() / (waves.len() as f32);
+        total_gpu_mss += mss_c;
+        let mean_j: f32 = choppy.iter().map(|v| v[2]).sum::<f32>() / (choppy.len() as f32);
+        let mean_div: f32 = choppy.iter().map(|v| v[3]).sum::<f32>() / (choppy.len() as f32);
+        let max_abs_div: f32 = choppy.iter().map(|v| v[3].abs()).fold(0.0f32, f32::max);
+        assert!(
+            (mean_j - 1.0).abs() < 0.05,
+            "cascade {c} mean Jacobian {mean_j} should be near 1.0"
+        );
+        assert!(
+            max_abs_div > 0.01 && mean_div.abs() < 0.25,
+            "cascade {c} slope divergence must be non-zero (max={max_abs_div}) and zero-mean (mean={mean_div})"
+        );
+        for (w, ch) in waves.iter().zip(&choppy) {
+            assert!(w[0].is_finite() && w[3].is_finite() && ch[2].is_finite() && ch[3].is_finite());
+            if c == 1 {
+                if w[3] > 0.015 {
+                    crest_j_sum += f64::from(ch[2]);
+                    crest_div_sum += f64::from(ch[3]);
+                    crest_n += 1;
+                } else if w[3] < -0.015 {
+                    trough_j_sum += f64::from(ch[2]);
+                    trough_div_sum += f64::from(ch[3]);
+                    trough_n += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        total_gpu_mss > expected_mss * 0.45 && total_gpu_mss < expected_mss * 1.65,
+        "GPU Stockham MSS {total_gpu_mss:.4} out of range for expected {expected_mss:.4}"
+    );
+    if crest_n > 10 && trough_n > 10 {
+        let crest_j = crest_j_sum / (crest_n as f64);
+        let trough_j = trough_j_sum / (trough_n as f64);
+        let crest_div = crest_div_sum / (crest_n as f64);
+        let trough_div = trough_div_sum / (trough_n as f64);
+        assert!(
+            crest_j < 1.0 && trough_j > 1.0 && crest_j < trough_j,
+            "crests must pinch (J={crest_j:.3}) while troughs broaden (J={trough_j:.3})"
+        );
+        assert!(
+            crest_div < 0.0 && trough_div > 0.0,
+            "crests must converge caustics (div={crest_div:.3}) while troughs diverge (div={trough_div:.3})"
+        );
+    }
+
+    let mut ssr = WaterSsr::new(&device, &queue);
+    let _ = ssr.ensure_target(&device, (4, 4), true);
+    let src_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SSR Test Color"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut rgba = [0u8; 4 * 4 * 4];
+    for y in 0..2 {
+        for x in 0..4 {
+            let o = (y * 4 + x) * 4;
+            rgba[o..o + 4].copy_from_slice(&[200, 150, 100, 255]);
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &src_color,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    let src_depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SSR Test Depth"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let depth_view = src_depth.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let _p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Clear Depth 0.45"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.45),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    ssr.capture(
+        Some(&device),
+        Some(&queue),
+        &mut enc,
+        Some(&src_color),
+        &depth_view,
+        true,
+    );
+    let half_tex = ssr.half_texture().expect("half tex");
+    let ssr_row = 256u32;
+    let ssr_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("SSR Readback"),
+        size: u64::from(ssr_row * 2),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: half_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &ssr_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ssr_row),
+                rows_per_image: Some(2),
+            },
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+    let slice = ssr_buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = slice.get_mapped_range().expect("mapped");
+    let dry_a = f16_to_f32_test(u16::from_le_bytes([mapped[6], mapped[7]]));
+    let dry_r = f16_to_f32_test(u16::from_le_bytes([mapped[0], mapped[1]]));
+    let wet_a = f16_to_f32_test(u16::from_le_bytes([
+        mapped[ssr_row as usize + 6],
+        mapped[ssr_row as usize + 7],
+    ]));
+    assert!(!ssr.used_direct_source());
+    assert!((dry_a - 0.55).abs() < 0.01, "dry inv_depth={dry_a}");
+    assert!(dry_r > 0.4, "dry linear r={dry_r}");
+    assert_eq!(wet_a, -1.0, "underwater pixels must be flagged -1.0");
+    drop(mapped);
+    ssr_buf.unmap();
+
+    let direct_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SSR Direct Texture"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &direct_color,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    let mut enc_direct = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    ssr.capture(
+        Some(&device),
+        Some(&queue),
+        &mut enc_direct,
+        Some(&direct_color),
+        &depth_view,
+        true,
+    );
+    assert!(
+        ssr.used_direct_source(),
+        "TEXTURE_BINDING color source must bind directly without color_copy"
+    );
+    assert!(ssr.refl_half_texture().is_some());
+    queue.submit(std::iter::once(enc_direct.finish()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn half_res_reflection_trace_and_deferred_fft_execute_without_attachment_hazards() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let (cw, ch) = (24u16, 24u16);
+    let mut mesh = synthetic_mesh(cw, ch, |c, r| {
+        if (4..20).contains(&c) && (4..20).contains(&r) {
+            -512
+        } else {
+            2048
+        }
+    });
+    for r in 4..20usize {
+        for c in 4..20usize {
+            let cell = &mut mesh.cells[r * usize::from(cw) + c];
+            cell.flags = 0x1900;
+            cell.media_height = 0;
+        }
+    }
+
+    let size = (64u32, 64u32);
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: size.0,
+        height: size.1,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let camera = crate::camera::Camera {
+        target: [0.0, 0.0, 0.0],
+        distance: 9.0,
+        pitch: 0.45,
+        ..Default::default()
+    };
+    let scene_u =
+        crate::uniforms::SceneUniforms::from_camera(&camera, 1.0).with_viewport(size.0, size.1);
+    terrain.update_uniforms(&queue, &scene_u);
+
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let terrain_mesh =
+        crate::mesh::TerrainMesh::from_mesh_tag(&device, &mesh, 1.0, Some(surface), None);
+    let settings = WaterSettings::default();
+    let mut water = WaterShading::new(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &settings,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+    );
+    water.update_terrain(&device, &queue, &mesh, &terrain_mesh);
+    water.ensure_reflection_layer(&device, size);
+    water.set_wind(&queue, 0.0, Some([6 * 65536, 0, 0]));
+    water.set_wind(&queue, 0.1, Some([6 * 65536, 0, 0]));
+
+    let scene_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Refl Test Scene Color"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: config.target_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let scene_color_view = scene_color.create_view(&Default::default());
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Refl Test Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let depth_view = depth.create_view(&Default::default());
+    let under_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Refl Test Under Color"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let under_view = under_tex.create_view(&Default::default());
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Refl Test Scene Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &scene_color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        water.render_bed(&mut pass, &terrain, &terrain_mesh, None);
+        water.render_dry(&mut pass, &terrain, &terrain_mesh, None);
+    }
+    water.capture_ssr_scene(
+        Some(&device),
+        Some(&queue),
+        &mut encoder,
+        Some(&scene_color),
+        &depth_view,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Refl Test Under Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &under_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        water.render_under(&mut pass, &terrain, &terrain_mesh, None);
+    }
+
+    queue.submit([encoder.finish()]);
+
+    let refl_tex = water.ssr.refl_half_texture().expect("refl half tex");
+    let row_bytes = 256u32;
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Refl Half Readback"),
+        size: u64::from(row_bytes * 32),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut read_encoder = device.create_command_encoder(&Default::default());
+    read_encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: refl_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(32),
+            },
+        },
+        wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([read_encoder.finish()]);
+
+    let slice = read_buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = slice.get_mapped_range().expect("mapped");
+    let mut max_alpha = 0.0f32;
+    for y in 0..32usize {
+        let row = &mapped[y * row_bytes as usize..y * row_bytes as usize + 32 * 8];
+        for px in row.as_chunks::<8>().0 {
+            let a = f16_to_f32_test(u16::from_le_bytes([px[6], px[7]]));
+            assert!(a.is_finite());
+            max_alpha = max_alpha.max(a);
+        }
+    }
+    drop(mapped);
+    read_buf.unmap();
+    let info = adapter.get_info();
+    let adapter_name = &info.name;
+    // Windows software rasterizers and Apple's paravirtual GPU run the pass cleanly but trace no hits.
+    let software_or_virtual = (cfg!(target_os = "windows")
+        && info.device_type == wgpu::DeviceType::Cpu)
+        || info.name.contains("Paravirtual");
+    assert!(
+        software_or_virtual || max_alpha > 0.05,
+        "half-res reflection trace must hit the raised shoreline bank on {adapter_name}: max_alpha={max_alpha}"
+    );
+}
+
+#[test]
+fn shelter_texels_preserves_coverage_and_flow_channels() {
+    let (w, h) = (12u32, 8u32);
+    let info: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let r = i / w;
+            if (2..=5).contains(&r) {
+                [-1.0, 0.0, 1.0, 1.0]
+            } else {
+                [1.0, 1.0, 0.0, 0.0]
+            }
+        })
+        .collect();
+    let mut mesh = synthetic_mesh(w as u16 - 1, h as u16 - 1, |_, r| {
+        if (2..=5).contains(&r) { -512 } else { 512 }
+    });
+    for r in 2..=5usize {
+        for c in 0..(w as usize - 1) {
+            mesh.cells[r * (w as usize - 1) + c].flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+        }
+    }
+    let cov = coverage(&info, (w as usize, h as usize), &mesh);
+    let flow = flow_field(&info, (w as usize, h as usize), &mesh);
+    let gba: Vec<[u8; 3]> = cov
+        .iter()
+        .zip(&flow)
+        .map(|(&g, &[b, a])| [g, b, a])
+        .collect();
+    let map = ShelterMap::new(&info, (w, h), 1.589);
+    let texels = shelter_texels(&map, &gba, (1, 0.4, 0.8));
+    for (i, px) in texels.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(px[1], gba[i][0]);
+        assert_eq!(px[2], gba[i][1]);
+        assert_eq!(px[3], gba[i][2]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ripple_field_rgba16_velocity_dipole_wake_and_churn_decay() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let (cw, ch) = (16u16, 16u16);
+    let mut mesh = synthetic_mesh(cw, ch, |c, r| {
+        if (2..=13).contains(&c) && (2..=13).contains(&r) {
+            -512
+        } else {
+            512
+        }
+    });
+    for r in 2..=13usize {
+        for c in 2..=13usize {
+            let cell = &mut mesh.cells[r * usize::from(cw) + c];
+            cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+            cell.media_height = 0;
+        }
+    }
+    let (w, h, info) = grid_info(&mesh, 0);
+    let floor_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Ripple Test Floor"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &floor_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&info),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 16),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let floor_view = floor_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let grid = [f32::from(cw) * 0.5, f32::from(ch) * 0.5, 1.0];
+    let mut field = crate::water::ripples::RippleField::new(
+        &device,
+        &queue,
+        &floor_view,
+        (w, h),
+        &info,
+        grid,
+        1.589,
+        1.0,
+        0.8,
+    )
+    .expect("ripple field");
+
+    let read_state = |field: &crate::water::ripples::RippleField| -> (u32, u32, Vec<[f32; 4]>) {
+        let tex = field.current_texture();
+        let (tw, th) = (tex.width(), tex.height());
+        let row_bytes = (tw * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Ripple Readback"),
+            size: u64::from(row_bytes * th),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(th),
+                },
+            },
+            wgpu::Extent3d {
+                width: tw,
+                height: th,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().expect("mapped");
+        let mut out = Vec::with_capacity((tw * th) as usize);
+        for y in 0..th as usize {
+            let row = &mapped[y * row_bytes as usize..y * row_bytes as usize + tw as usize * 8];
+            for px in row.as_chunks::<8>().0 {
+                out.push([
+                    f16_to_f32_test(u16::from_le_bytes([px[0], px[1]])),
+                    f16_to_f32_test(u16::from_le_bytes([px[2], px[3]])),
+                    f16_to_f32_test(u16::from_le_bytes([px[4], px[5]])),
+                    f16_to_f32_test(u16::from_le_bytes([px[6], px[7]])),
+                ]);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        (tw, th, out)
+    };
+
+    // Unit at map center (x=0, z=0 -> c=8, r=8) moving toward +x (bow at x>0 -> c<8, stern at x<0 -> c>8).
+    let dist = crate::water::ripples::Disturbance {
+        position: [0.0, 0.0, 0.0],
+        velocity: [0.25, 0.0],
+        amount: 0.20,
+        radius: 0.80,
+        churn: 0.90,
+    };
+    let dt = 1.0 / crate::water::ripples::STEP_HZ;
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    field.step(&queue, &mut enc, dt + 1.0e-4, &[dist]);
+    queue.submit(std::iter::once(enc.finish()));
+
+    let (tw, _th, step1) = read_state(&field);
+    let [c0, r0, tpc] = field.region();
+    let sample_at_cr = |state: &[[f32; 4]], c: f32, r: f32| -> [f32; 4] {
+        let px = ((c - c0) * tpc).floor() as usize;
+        let py = ((r - r0) * tpc).floor() as usize;
+        state[py * tw as usize + px]
+    };
+    let bow = sample_at_cr(&step1, 7.6, 8.0);
+    let stern = sample_at_cr(&step1, 8.4, 8.0);
+    let dry_corner = step1[0];
+    assert!(
+        bow[0] > 0.01 && stern[0] < -0.01,
+        "velocity dipole must raise bow crest ({bow:?}) and depress stern trough ({stern:?})"
+    );
+    assert!(
+        stern[2] > bow[2] && stern[2] > 0.1,
+        "churn (.b) must deposit strongly behind the moving unit: bow={bow:?}, stern={stern:?}"
+    );
+    assert_eq!(
+        dry_corner,
+        [0.0, 0.0, 0.0, 0.0],
+        "dry texels must stay zero"
+    );
+
+    let peak_churn_1 = step1.iter().map(|v| v[2]).fold(0.0f32, f32::max);
+    for _ in 0..8 {
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        field.step(&queue, &mut enc2, 4.0 * dt, &[]);
+        queue.submit(std::iter::once(enc2.finish()));
+    }
+    let (_, _, later) = read_state(&field);
+    let peak_churn_later = later.iter().map(|v| v[2]).fold(0.0f32, f32::max);
+    assert!(
+        peak_churn_later > 0.01 && peak_churn_later < peak_churn_1,
+        "churn must persist and decay smoothly over time: {peak_churn_1} -> {peak_churn_later}"
+    );
+}
+
+#[test]
+fn gerstner_swell_frequency_is_depth_invariant_and_crest_sss_has_no_plateau() {
+    let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
+    let (_, gerstner_fn) = module
+        .functions
+        .iter()
+        .find(|(_, f)| f.name.as_deref() == Some("add_gerstner_component"))
+        .expect("add_gerstner_component in water.wgsl");
+    assert_eq!(gerstner_fn.arguments.len(), 8);
+    assert!(
+        !gerstner_fn
+            .arguments
+            .iter()
+            .any(|a| a.name.as_deref().is_some_and(|n| n.contains("depth"))),
+        "add_gerstner_component must not accept local depth"
+    );
+    assert!(
+        !gerstner_fn.expressions.iter().any(|(_, expr)| matches!(
+            expr,
+            naga::Expression::Math {
+                fun: naga::MathFunction::Tanh,
+                ..
+            }
+        )),
+        "add_gerstner_component must use spatially constant deep-water omega without tanh(k * depth)"
+    );
+    assert!(
+        gerstner_fn.expressions.iter().any(|(_, expr)| matches!(
+            expr,
+            naga::Expression::Math {
+                fun: naga::MathFunction::Fract,
+                ..
+            }
+        )),
+        "add_gerstner_component must wrap temporal phase with fract"
+    );
+
+    let surface_src = include_str!("../../shaders/water_surface.wgsl");
+    assert!(
+        surface_src.contains("clamp(sample.wave_height, -0.06, 0.06) * per_cell * 4.5"),
+        "surf_phase must clamp wave_height phase modulation"
+    );
+    assert!(
+        surface_src.contains("min(abs(sample.wave_height), 0.08) * per_cell"),
+        "rock_collar wave_hit must clamp wave_height"
+    );
+    assert!(
+        surface_src.contains("let crest_top = 0.045 + 0.85 * max(water.swell_wave.x, 0.0);"),
+        "whitecap crest_top must scale with swell_wave.x"
+    );
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let u = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    };
+    let eval_swell_mirror = |pos_m: [f32; 2], depth_m: f32, t: f32| -> ([f32; 3], [f32; 2], f32) {
+        let tau = std::f32::consts::TAU;
+        let g = 9.81_f32;
+        let swell_h = 0.16_f32;
+        let l0 = 11.5_f32;
+        let steepness = 0.45_f32;
+        let theta = 32.0_f32.to_radians();
+        let depth_env = smoothstep(0.04, 0.55, depth_m);
+        let amp_m = swell_h * depth_env;
+        let mut dy_m = 0.0_f32;
+        let mut dxz_m = [0.0_f32; 2];
+        let mut slope_num = [0.0_f32; 2];
+        let mut jac_h = 1.0_f32;
+        for (wavelength_m, ang, weight) in [
+            (l0, theta, 0.55_f32),
+            (l0 * 0.63, theta + 0.34, 0.30),
+            (l0 * 0.41, theta - 0.42, 0.22),
+        ] {
+            let d = [ang.cos(), ang.sin()];
+            let k = tau / wavelength_m;
+            let omega = (g * k).sqrt();
+            let a = amp_m * weight;
+            let q_h = (steepness * a).min(0.26 / k);
+            let phase_t = (t * (omega / tau)).fract() * tau;
+            let phi = k * (d[0] * pos_m[0] + d[1] * pos_m[1]) - phase_t;
+            let (s, c) = phi.sin_cos();
+            dy_m += a * s;
+            dxz_m[0] += d[0] * (q_h * c);
+            dxz_m[1] += d[1] * (q_h * c);
+            slope_num[0] += d[0] * (k * a * c);
+            slope_num[1] += d[1] * (k * a * c);
+            jac_h -= k * q_h * s;
+        }
+        let denom = jac_h.max(0.35);
+        (
+            [dxz_m[0], dy_m, dxz_m[1]],
+            [slope_num[0] / denom, slope_num[1] / denom],
+            depth_env,
+        )
+    };
+
+    for t in [0.0_f32, 60.0, 120.0, 1800.0, 86_400.0] {
+        for pos_m in [[14.3_f32, -8.7], [42.1, 19.6], [-23.5, 31.2]] {
+            let (ref_disp, ref_slope, _) = eval_swell_mirror(pos_m, 0.65, t);
+            for depth_m in [0.95_f32, 1.80, 3.40, 6.00] {
+                let (disp, slope, _) = eval_swell_mirror(pos_m, depth_m, t);
+                assert_eq!(
+                    disp, ref_disp,
+                    "open-water swell displacement must not vary across bathymetry at t={t}"
+                );
+                assert_eq!(
+                    slope, ref_slope,
+                    "open-water swell slope must not vary across bathymetry at t={t}"
+                );
+            }
+            for shoal_depth_m in [0.18_f32, 0.36] {
+                let (disp, _, env) = eval_swell_mirror(pos_m, shoal_depth_m, t);
+                assert!(
+                    (disp[1] / env - ref_disp[1]).abs() < 1.0e-6,
+                    "shoaling envelope must scale amplitude without shifting phase at t={t}"
+                );
+            }
+        }
+    }
+
+    let crest_curve = |wave_height: f32, swell_x: f32| -> f32 {
+        let crest_ref = 0.055 + 1.35 * swell_x.max(0.0);
+        let h_norm = (wave_height / crest_ref).clamp(0.0, 1.35);
+        h_norm * h_norm * smoothstep(0.08, 1.05, h_norm)
+    };
+    let c045 = crest_curve(0.045, 0.16);
+    let c090 = crest_curve(0.090, 0.16);
+    let c160 = crest_curve(0.160, 0.16);
+    let c240 = crest_curve(0.240, 0.16);
+    assert!(c045 < 0.01, "4.5 cm must not saturate 16 cm swell: {c045}");
+    assert!(
+        c045 < c090 && c090 < c160 && c160 < c240,
+        "crest SSS curve must increase smoothly without a step plateau: {c045} {c090} {c160} {c240}"
+    );
+
+    let phase_curve = |v: [f32; 3], n: [f32; 3], light_dir: [f32; 3]| -> f32 {
+        let v_dot_neg_l = -(v[0] * light_dir[0] + v[1] * light_dir[1] + v[2] * light_dir[2]);
+        let n_dot_v = (n[0] * v[0] + n[1] * v[1] + n[2] * v[2]).clamp(0.0, 1.0);
+        let back_cos = (v_dot_neg_l + 0.18).clamp(0.0, 1.0);
+        let grazing = (1.0 - n_dot_v).powi(2);
+        let slope_thin = smoothstep(0.015, 0.18, 1.0 - n[1].clamp(0.0, 1.0));
+        (back_cos * back_cos) * (0.18 * grazing + 0.82 * slope_thin)
+    };
+    let sun_dir = normalized([0.6, 0.5, -0.6245]);
+    let v_with_sun = normalized([0.6, 0.4, -0.6928]);
+    let v_against_sun = normalized([-0.6, 0.35, 0.7194]);
+    let n_sloped = normalized([0.28, 0.92, -0.275]);
+    assert_eq!(
+        phase_curve(v_with_sun, n_sloped, sun_dir),
+        0.0,
+        "front-lit waves must have zero backlit SSS glow"
+    );
+    assert_eq!(
+        phase_curve([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]),
+        0.0,
+        "flat overhead water must have zero constant SSS floor"
+    );
+    assert!(
+        phase_curve(v_against_sun, n_sloped, sun_dir) > 0.15,
+        "genuinely backlit sloped wave crests must transmit subsurface light"
+    );
+}
+
+#[test]
+fn ripple_direction_slew_limits_reversals_and_swell_omits_gust_pumping() {
+    let water_src = include_str!("../../shaders/water.wgsl");
+    assert!(
+        !water_src.contains("wind_scale"),
+        "eval_gerstner_swell must not scale swell amplitude by transient gust speed"
+    );
+
+    let ang_diff = |a: f64, b: f64| -> f64 {
+        (a - b + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+    };
+
+    let mut state = None;
+    let d0 = step_ripple_direction(&mut state, 0.0, std::f64::consts::PI);
+    assert!((ang_diff(d0, std::f64::consts::PI)).abs() < 1.0e-12);
+
+    let d1 = step_ripple_direction(&mut state, 0.1, 0.0);
+    let step_180 = ang_diff(d1, d0).abs();
+    assert!(
+        step_180 <= 0.14 * 0.1 + 1.0e-12 && step_180 > 0.01,
+        "180 deg reversal over 0.1 s must be slew-limited to <= 0.014 rad, got {step_180}"
+    );
+
+    let mut prev_err = ang_diff(0.0, d1).abs();
+    let mut t = 0.1;
+    for _ in 0..600 {
+        t += 0.1;
+        let d = step_ripple_direction(&mut state, t, 0.0);
+        let err = ang_diff(0.0, d).abs();
+        assert!(
+            err <= prev_err + 1.0e-12,
+            "sustained wind relaxation must converge monotonically: {err} > {prev_err}"
+        );
+        prev_err = err;
+    }
+    assert!(
+        prev_err < 0.03,
+        "sustained wind must converge near target direction, remaining err={prev_err}"
+    );
+
+    let mut wrap_state = Some((1.0, 3.10));
+    let wrapped = step_ripple_direction(&mut wrap_state, 1.5, -3.10);
+    let wrap_delta = ang_diff(wrapped, 3.10);
+    assert!(
+        wrap_delta > 0.0 && wrap_delta <= 0.14 * 0.5 + 1.0e-12,
+        "must turn across +/-PI branch cut along shortest positive arc, got delta={wrap_delta}"
+    );
+
+    let snapped_same_t = step_ripple_direction(&mut state, t, 1.25);
+    assert!((ang_diff(snapped_same_t, 1.25)).abs() < 1.0e-12);
+
+    let snapped_jump = step_ripple_direction(&mut state, t + 5.1, -1.75);
+    assert!((ang_diff(snapped_jump, -1.75)).abs() < 1.0e-12);
+
+    let snapped_seek = step_ripple_direction(&mut state, t + 2.0, 0.5);
+    assert!((ang_diff(snapped_seek, 0.5)).abs() < 1.0e-12);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn set_wind_locks_swell_direction_and_slew_limits_ripple_reversals() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let mut mesh = synthetic_mesh(8, 8, |_, _| -512);
+    mesh.cells[8 + 2].flags = 0x0800;
+    mesh.cells[8 + 2].media_height = 0;
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: 64,
+        height: 64,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let settings = WaterSettings {
+        wind_ripples: true,
+        shelter: false,
+        ripples: false,
+        ..Default::default()
+    };
+    let mut water = WaterShading::new(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &settings,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+    );
+
+    let ang_diff = |a: f64, b: f64| -> f64 {
+        (a - b + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+    };
+
+    water.set_wind(&queue, 0.0, None);
+    assert!(!water.swell_direction_locked);
+    assert!((water.uniforms.swell_wave[3] - 32.0_f32.to_radians()).abs() < 1.0e-5);
+
+    water.set_wind(&queue, 0.0, Some([10 * 65536, 0, 0]));
+    assert!(water.swell_direction_locked);
+    let locked_theta = water.uniforms.swell_wave[3];
+    assert!((locked_theta.abs() - std::f32::consts::PI).abs() < 1.0e-5);
+    let (_, dir_t0) = water
+        .ripple_dir_state
+        .expect("ripple_dir_state initialized");
+    assert!((ang_diff(dir_t0, std::f64::consts::PI)).abs() < 1.0e-9);
+
+    water.set_wind(&queue, 0.1, Some([-10 * 65536, 0, 0]));
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
+    let (_, dir_t01) = water
+        .ripple_dir_state
+        .expect("ripple_dir_state after reversal");
+    let first_reversal_step = ang_diff(dir_t01, dir_t0).abs();
+    assert!(
+        first_reversal_step <= 0.14 * 0.1 + 1.0e-12,
+        "180 deg wind reversal in 0.1 s must be slew-limited to <= 0.014 rad, got {first_reversal_step}"
+    );
+
+    let k = std::f32::consts::TAU / water.uniforms.swell_wave[1];
+    let omega = (9.81_f32 * k).sqrt();
+    let far_pos_m = [120.0_f32, 90.0_f32];
+    assert!((far_pos_m[0].hypot(far_pos_m[1]) - 150.0).abs() < 1.0e-4);
+    let spatial_phase =
+        |theta: f32| -> f32 { k * (theta.cos() * far_pos_m[0] + theta.sin() * far_pos_m[1]) };
+    let locked_spatial_phase = spatial_phase(locked_theta);
+
+    let mut prev_dir = dir_t01;
+    for step in 2..=100 {
+        let t = f64::from(step) * 0.1;
+        let wind_sample = if step <= 35 {
+            Some([-10 * 65536, 0, 0])
+        } else if step <= 70 {
+            Some([0, 12 * 65536, 0])
+        } else {
+            Some([-18 * 65536, 0, 0])
+        };
+        water.set_wind(&queue, t, wind_sample);
+        assert_eq!(
+            water.uniforms.swell_wave[3].to_bits(),
+            locked_theta.to_bits(),
+            "swell_wave[3] must remain strictly unchanged at t={t}"
+        );
+        let cur_spatial = spatial_phase(water.uniforms.swell_wave[3]);
+        assert_eq!(
+            cur_spatial.to_bits(),
+            locked_spatial_phase.to_bits(),
+            "zero spatial lever-arm phase shift at |pos_m|=150 m (omega={omega})"
+        );
+        let (_, cur_dir) = water.ripple_dir_state.expect("ripple_dir_state");
+        let turn = ang_diff(cur_dir, prev_dir).abs();
+        assert!(
+            turn <= 0.14 * 0.1 + 1.0e-12,
+            "ripple turn at t={t} exceeded slew limit: {turn}"
+        );
+        prev_dir = cur_dir;
+    }
+
+    for extra in 1..=240 {
+        let t = 10.0 + f64::from(extra) * 0.25;
+        water.set_wind(&queue, t, Some([-18 * 65536, 0, 0]));
+    }
+    let (_, converged_dir) = water.ripple_dir_state.expect("converged state");
+    assert!(
+        ang_diff(converged_dir, 0.0).abs() < 0.05,
+        "sustained wind must converge smoothly toward 0.0 rad, got {converged_dir}"
+    );
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
+
+    water.set_wind(&queue, 70.0, Some([0, 10 * 65536, 0]));
+    let (_, snap_same_dt) = water.ripple_dir_state.expect("dt == 0 snap");
+    assert!((ang_diff(snap_same_dt, std::f64::consts::FRAC_PI_2)).abs() < 1.0e-9);
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
+
+    water.set_wind(&queue, 76.0, Some([0, -10 * 65536, 0]));
+    let (_, snap_reset_dt) = water.ripple_dir_state.expect("dt > 5.0 snap");
+    assert!((ang_diff(snap_reset_dt, -std::f64::consts::FRAC_PI_2)).abs() < 1.0e-9);
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
 }
 
 #[test]

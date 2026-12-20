@@ -16,28 +16,60 @@ pub fn downloads_dir() -> Option<PathBuf> {
         .clone()
 }
 
-fn downloaded_plugin_heads() -> Vec<TagFileHead> {
-    let Some(dir) = downloads_dir() else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<TagFileHead> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "part"))
+fn is_skipped_download_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("part") || e.eq_ignore_ascii_case("etag"))
+}
+
+fn downloaded_plugin_heads_in(dir: &Path) -> Vec<TagFileHead> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut out: Vec<TagFileHead> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && !is_skipped_download_ext(p))
+            .filter_map(|path| {
+                let name = plugin_name(&path)?;
+                let mut file = std::fs::File::open(&path).ok()?;
+                let h = SBMonoHeader::read(&mut file).ok()?;
+                ((h.signature == SBMonoHeader::SIG_DNG2 || h.signature == SBMonoHeader::SIG_MTH2)
+                    && h.r#type == TYPE_PLUGIN
+                    && u32::from_be_bytes(h.checksum) != u32::MAX)
+                    .then_some(TagFileHead {
+                        path,
+                        name,
+                        header: h,
+                    })
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        return out;
+    }
+
+    let mut out: Vec<TagFileHead> = list_dir(dir)
+        .into_iter()
+        .filter(|p| is_file(p) && !is_skipped_download_ext(p))
         .filter_map(|path| {
             let name = plugin_name(&path)?;
-            let mut f = std::fs::File::open(&path).ok()?;
-            let header = SBMonoHeader::read(&mut f).ok()?;
-            (header.r#type == TYPE_PLUGIN
-                && (header.signature == SBMonoHeader::SIG_DNG2
-                    || header.signature == SBMonoHeader::SIG_MTH2))
-                .then_some(TagFileHead { path, name, header })
+            let h = header(&path)?;
+            (h.r#type == TYPE_PLUGIN && u32::from_be_bytes(h.checksum) != u32::MAX).then_some(
+                TagFileHead {
+                    path,
+                    name,
+                    header: h,
+                },
+            )
         })
         .collect();
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+fn downloaded_plugin_heads() -> Vec<TagFileHead> {
+    let Some(dir) = downloads_dir() else {
+        return Vec::new();
+    };
+    downloaded_plugin_heads_in(&dir)
 }
 
 pub fn downloaded_plugins() -> Vec<PathBuf> {
@@ -114,12 +146,12 @@ fn list_dir(dir: &Path) -> Vec<PathBuf> {
 const PLUGIN_NAME_MAX: usize = 0x1f;
 
 pub fn plugin_name(path: &Path) -> Option<String> {
-    let name = path.file_name()?.as_encoded_bytes();
-    let name = &name[..name.len().min(PLUGIN_NAME_MAX)];
-    Some(match std::str::from_utf8(name) {
-        Ok(ascii) if ascii.is_ascii() => ascii.to_owned(),
-        _ => mandrake_common::mac_roman::decode(name),
-    })
+    let raw = path.file_name()?.as_encoded_bytes();
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return Some(utf8.chars().take(PLUGIN_NAME_MAX).collect());
+    }
+    let name = &raw[..raw.len().min(PLUGIN_NAME_MAX)];
+    Some(mandrake_common::mac_roman::decode(name))
 }
 
 fn header(path: &Path) -> Option<SBMonoHeader> {
@@ -364,6 +396,132 @@ pub fn find_addon_tag(
     None
 }
 
+fn is_local_ignored_file(path: &str) -> bool {
+    if is_os_metadata_file(path) {
+        return true;
+    }
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with('.') || name == "Icon\r"
+}
+
+fn parse_m2_loose_tag(raw: &[u8]) -> Option<(crate::header::SBTagHeader, Vec<u8>)> {
+    if raw.len() < crate::header::SBTagHeader::SIZE {
+        return None;
+    }
+    let mut cursor = std::io::Cursor::new(&raw[..crate::header::SBTagHeader::SIZE]);
+    let header = crate::header::SBTagHeader::read(&mut cursor).ok()?;
+    if header.signature != crate::header::SBTagHeader::SIGNATURE
+        || header.tag_data_offset != crate::header::SBTagHeader::SIZE as i32
+        || header.owner_index != -1
+        || header.tag_type_idx != 0
+        || !(-1..=4).contains(&header.destination)
+    {
+        return None;
+    }
+    Some((header, raw[crate::header::SBTagHeader::SIZE..].to_vec()))
+}
+
+pub fn m2_local_loose_tag_count(game_dir: &Path) -> usize {
+    m2_local_loose_tag_count_in_vfs(mandrake_common::game_vfs(), game_dir)
+}
+
+pub fn m2_local_loose_tag_count_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+) -> usize {
+    resolve_child_dir(vfs, game_dir, "local")
+        .map(|dir| {
+            collect_loose_tag_files_in_vfs(vfs, &dir)
+                .into_iter()
+                .filter(|f| !is_local_ignored_file(f))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+pub fn m2_local_archive(game_dir: &Path) -> Result<crate::TagArchive, mandrake_common::M2Error> {
+    m2_local_archive_in_vfs(mandrake_common::game_vfs(), game_dir)
+}
+
+pub fn m2_local_archive_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+) -> Result<crate::TagArchive, mandrake_common::M2Error> {
+    let files: Vec<String> = resolve_child_dir(vfs, game_dir, "local")
+        .map(|dir| {
+            collect_loose_tag_files_in_vfs(vfs, &dir)
+                .into_iter()
+                .filter(|f| !is_local_ignored_file(f))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut tags = Vec::with_capacity(files.len());
+    for file in &files {
+        let raw = match vfs.read_file(file) {
+            Ok(raw) => raw,
+            Err(e) => {
+                eprintln!("warning: skipping unreadable loose tag '{file}': {e}");
+                continue;
+            }
+        };
+        match parse_m2_loose_tag(&raw) {
+            Some((header, data)) => tags.push(crate::archive_writer::MonolithTag { header, data }),
+            None => {
+                eprintln!("warning: skipping non-tag file in local directory '{file}'");
+            }
+        }
+    }
+    crate::TagArchive::from_monolith_tags("local", tags)
+}
+
+pub fn find_local_loose_tag(
+    game_dir: &Path,
+    group_folder: &str,
+    group: mandrake_common::FourCC,
+    id: mandrake_common::FourCC,
+) -> Option<(String, Vec<u8>)> {
+    find_local_loose_tag_in_vfs(
+        mandrake_common::game_vfs(),
+        game_dir,
+        group_folder,
+        group,
+        id,
+    )
+}
+
+pub fn find_local_loose_tag_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    group_folder: &str,
+    group: mandrake_common::FourCC,
+    id: mandrake_common::FourCC,
+) -> Option<(String, Vec<u8>)> {
+    let local_dir = resolve_child_dir(vfs, game_dir, "local")?;
+    let group_dir = resolve_child_dir(vfs, &local_dir, group_folder)?;
+    let mut files: Vec<String> = vfs
+        .list_dir(&group_dir.to_string_lossy())
+        .into_iter()
+        .filter(|entry| vfs.is_file(entry) && !is_local_ignored_file(entry))
+        .collect();
+    files.sort();
+    for entry in files.into_iter().rev() {
+        let Ok(raw) = vfs.read_file(&entry) else {
+            continue;
+        };
+        let Some((header, data)) = parse_m2_loose_tag(&raw) else {
+            continue;
+        };
+        if header.tag_type != group || header.tag_id != id {
+            continue;
+        }
+        let name = plugin_name(Path::new(&entry)).unwrap_or_default();
+        return Some((name, data));
+    }
+    None
+}
+
 pub fn engine_interface_tag_files(game_dir: &Path, plugins: &[&str]) -> EngineTagFiles {
     engine_tag_files(game_dir, plugins).with_international(game_dir)
 }
@@ -495,24 +653,29 @@ fn resolve_child_dir(
     parent: &Path,
     name: &str,
 ) -> Option<PathBuf> {
+    // Scan list_dir before probing parent.join(name) so case-insensitive
+    // filesystems preserve the existing on-disk directory casing.
+    let mut matches = Vec::new();
+    for entry in vfs.list_dir(&parent.to_string_lossy()) {
+        let path = PathBuf::from(&entry);
+        let Some(entry_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !entry_name.eq_ignore_ascii_case(name) || vfs.is_file(&entry) {
+            continue;
+        }
+        if entry_name == name {
+            return Some(path);
+        }
+        matches.push(path);
+    }
+    matches.sort();
+    if let Some(found) = matches.into_iter().next() {
+        return Some(found);
+    }
     let direct = parent.join(name);
     let direct_s = direct.to_string_lossy();
-    if vfs.exists(&direct_s) && !vfs.is_file(&direct_s) {
-        return Some(direct);
-    }
-    let mut matches: Vec<PathBuf> = vfs
-        .list_dir(&parent.to_string_lossy())
-        .into_iter()
-        .filter(|entry| !vfs.is_file(entry))
-        .map(PathBuf::from)
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        })
-        .collect();
-    matches.sort();
-    matches.into_iter().next()
+    (vfs.exists(&direct_s) && !vfs.is_file(&direct_s)).then_some(direct)
 }
 
 fn resolve_child_file(
@@ -520,23 +683,28 @@ fn resolve_child_file(
     parent: &Path,
     name: &str,
 ) -> Option<PathBuf> {
-    let direct = parent.join(name);
-    if vfs.is_file(&direct.to_string_lossy()) {
-        return Some(direct);
+    // Scan list_dir before probing parent.join(name) so case-insensitive
+    // filesystems preserve the existing on-disk file casing.
+    let mut matches = Vec::new();
+    for entry in vfs.list_dir(&parent.to_string_lossy()) {
+        let path = PathBuf::from(&entry);
+        let Some(entry_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !entry_name.eq_ignore_ascii_case(name) || !vfs.is_file(&entry) {
+            continue;
+        }
+        if entry_name == name {
+            return Some(path);
+        }
+        matches.push(path);
     }
-    let mut matches: Vec<PathBuf> = vfs
-        .list_dir(&parent.to_string_lossy())
-        .into_iter()
-        .filter(|entry| vfs.is_file(entry))
-        .map(PathBuf::from)
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        })
-        .collect();
     matches.sort();
-    matches.into_iter().next()
+    if let Some(found) = matches.into_iter().next() {
+        return Some(found);
+    }
+    let direct = parent.join(name);
+    vfs.is_file(&direct.to_string_lossy()).then_some(direct)
 }
 
 fn tfl_plugin_fallback_name(path: &Path) -> String {
@@ -552,6 +720,44 @@ fn tfl_plugin_fallback_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+fn read_tfl_external_plugin_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    path: &Path,
+) -> Option<TflExternalPlugin> {
+    let entry = path.to_string_lossy();
+    if !vfs.is_file(&entry) || is_os_metadata_file(&entry) {
+        return None;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+    {
+        return None;
+    }
+    let mut reader = vfs.open_reader(&entry).ok()?;
+    let (header, file_len) = crate::tfl::gor::read_gor_header(&mut reader).ok()??;
+    if !header.is_valid_external_plugin(file_len) {
+        return None;
+    }
+    let (header, tags) = crate::tfl::gor::read_gor_directory(&mut reader).ok()??;
+    if !header.holds_its_data(&tags) {
+        return None;
+    }
+    let header_name = header.name.trim();
+    let name = if !header_name.is_empty() {
+        header_name.to_owned()
+    } else {
+        tfl_plugin_fallback_name(path)
+    };
+    Some(TflExternalPlugin {
+        path: path.to_path_buf(),
+        name,
+        checksum: header.checksum,
+        tag_count: tags.len(),
+    })
 }
 
 pub fn tfl_external_plugins(game_dir: &Path) -> Vec<TflExternalPlugin> {
@@ -570,44 +776,10 @@ pub fn tfl_external_plugins_in_vfs(
     };
     let mut plugins = Vec::new();
     for entry in vfs.list_dir(&plugins_dir.to_string_lossy()) {
-        if !vfs.is_file(&entry) || is_os_metadata_file(&entry) {
-            continue;
-        }
         let path = PathBuf::from(&entry);
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("part"))
-        {
-            continue;
+        if let Some(plugin) = read_tfl_external_plugin_in_vfs(vfs, &path) {
+            plugins.push(plugin);
         }
-        let Ok(mut reader) = vfs.open_reader(&entry) else {
-            continue;
-        };
-        let Ok(Some((header, file_len))) = crate::tfl::gor::read_gor_header(&mut reader) else {
-            continue;
-        };
-        if !header.is_valid_external_plugin(file_len) {
-            continue;
-        }
-        let Ok(Some((header, tags))) = crate::tfl::gor::read_gor_directory(&mut reader) else {
-            continue;
-        };
-        if !header.holds_its_data(&tags) {
-            continue;
-        }
-        let header_name = header.name.trim();
-        let name = if !header_name.is_empty() {
-            header_name.to_owned()
-        } else {
-            tfl_plugin_fallback_name(&path)
-        };
-        plugins.push(TflExternalPlugin {
-            path,
-            name,
-            checksum: header.checksum,
-            tag_count: tags.len(),
-        });
     }
     plugins.sort_by(|a, b| {
         a.name
@@ -634,6 +806,49 @@ pub fn find_tfl_external_plugin_by_checksum_in_vfs(
     tfl_external_plugins_in_vfs(vfs, game_dir)
         .into_iter()
         .find(|plugin| plugin.checksum == checksum)
+}
+
+pub fn find_tfl_external_plugin_by_name(game_dir: &Path, name: &str) -> Option<TflExternalPlugin> {
+    find_tfl_external_plugin_by_name_in_vfs(mandrake_common::game_vfs(), game_dir, name)
+}
+
+pub fn find_tfl_external_plugin_by_name_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    name: &str,
+) -> Option<TflExternalPlugin> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let plugins = tfl_external_plugins_in_vfs(vfs, game_dir);
+    if let Some(found) = plugins.iter().find(|p| {
+        p.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(found.clone());
+    }
+    if let Some(found) = plugins.iter().find(|p| {
+        p.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(found.clone());
+    }
+    if let Some(found) = plugins
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(found.clone());
+    }
+    let candidate = Path::new(trimmed);
+    if let Some(found) = plugins.iter().find(|p| p.path == candidate) {
+        return Some(found.clone());
+    }
+    read_tfl_external_plugin_in_vfs(vfs, candidate)
 }
 
 fn read_tfl_gor_checksum(
@@ -1025,6 +1240,165 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    struct CaseInsensitiveVfs {
+        dirs: Vec<String>,
+        files: Vec<String>,
+        list_enabled: bool,
+    }
+
+    impl CaseInsensitiveVfs {
+        fn norm(path: &str) -> String {
+            path.replace('\\', "/").trim_end_matches('/').to_owned()
+        }
+
+        fn has_dir(&self, path: &str) -> bool {
+            let key = Self::norm(path);
+            self.dirs
+                .iter()
+                .any(|d| Self::norm(d).eq_ignore_ascii_case(&key))
+        }
+
+        fn has_file(&self, path: &str) -> bool {
+            let key = Self::norm(path);
+            self.files
+                .iter()
+                .any(|f| Self::norm(f).eq_ignore_ascii_case(&key))
+        }
+    }
+
+    impl mandrake_common::VirtualFileSystem for CaseInsensitiveVfs {
+        fn read_file(&self, path: &str) -> Result<Vec<u8>, mandrake_common::M2Error> {
+            Err(mandrake_common::M2Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                path,
+            )))
+        }
+
+        fn open_reader(
+            &self,
+            path: &str,
+        ) -> Result<Box<dyn mandrake_common::SeekableRead + Send>, mandrake_common::M2Error>
+        {
+            Err(mandrake_common::M2Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                path,
+            )))
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.has_dir(path) || self.has_file(path)
+        }
+
+        fn is_file(&self, path: &str) -> bool {
+            self.has_file(path)
+        }
+
+        fn list_dir(&self, dir: &str) -> Vec<String> {
+            if !self.list_enabled {
+                return Vec::new();
+            }
+            let prefix = format!("{}/", Self::norm(dir));
+            self.dirs
+                .iter()
+                .chain(self.files.iter())
+                .filter_map(|entry| {
+                    let entry_norm = Self::norm(entry);
+                    if entry_norm.len() <= prefix.len()
+                        || !entry_norm[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                    {
+                        return None;
+                    }
+                    let rest = &entry_norm[prefix.len()..];
+                    if rest.contains('/') {
+                        return None;
+                    }
+                    Some(Path::new(dir).join(rest).to_string_lossy().into_owned())
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn resolve_child_dir_and_file_preserve_on_disk_casing_on_case_insensitive_vfs() {
+        let vfs = CaseInsensitiveVfs {
+            dirs: vec![
+                "tfl/Tags".into(),
+                "tfl/Tags/Plugins".into(),
+                "both/Tags".into(),
+                "both/tags".into(),
+                "multi/Tags".into(),
+                "multi/TAGS".into(),
+                "onlydir/PRIVATE.GOR".into(),
+            ],
+            files: vec![
+                "tfl/Tags/Private.gor".into(),
+                "both/TAGS.GOR".into(),
+                "both/tags.gor".into(),
+                "multi/Tags.gor".into(),
+                "multi/TAGS.GOR".into(),
+                "onlyfile/tags".into(),
+            ],
+            list_enabled: true,
+        };
+
+        assert!(mandrake_common::VirtualFileSystem::exists(&vfs, "tfl/tags"));
+        let tags_dir = resolve_child_dir(&vfs, Path::new("tfl"), "tags").unwrap();
+        assert_eq!(tags_dir, Path::new("tfl").join("Tags"));
+        let plugins_dir = resolve_child_dir(&vfs, &tags_dir, "plugins").unwrap();
+        assert_eq!(plugins_dir, Path::new("tfl").join("Tags").join("Plugins"));
+
+        assert_eq!(
+            resolve_child_dir(&vfs, Path::new("both"), "tags"),
+            Some(Path::new("both").join("tags"))
+        );
+        assert_eq!(
+            resolve_child_dir(&vfs, Path::new("multi"), "tags"),
+            Some(Path::new("multi").join("TAGS"))
+        );
+        assert_eq!(resolve_child_dir(&vfs, Path::new("onlyfile"), "tags"), None);
+        assert_eq!(resolve_child_dir(&vfs, Path::new("missing"), "tags"), None);
+
+        assert!(mandrake_common::VirtualFileSystem::is_file(
+            &vfs,
+            "tfl/Tags/PRIVATE.GOR"
+        ));
+        assert_eq!(
+            resolve_child_file(&vfs, &tags_dir, "PRIVATE.GOR"),
+            Some(Path::new("tfl").join("Tags").join("Private.gor"))
+        );
+        assert_eq!(
+            resolve_child_file(&vfs, Path::new("both"), "tags.gor"),
+            Some(Path::new("both").join("tags.gor"))
+        );
+        assert_eq!(
+            resolve_child_file(&vfs, Path::new("multi"), "tags.gor"),
+            Some(Path::new("multi").join("TAGS.GOR"))
+        );
+        assert_eq!(
+            resolve_child_file(&vfs, Path::new("onlydir"), "PRIVATE.GOR"),
+            None
+        );
+        assert_eq!(
+            resolve_child_file(&vfs, Path::new("missing"), "PRIVATE.GOR"),
+            None
+        );
+
+        let no_list_vfs = CaseInsensitiveVfs {
+            dirs: vec!["tfl/tags".into()],
+            files: vec!["tfl/tags/PRIVATE.GOR".into()],
+            list_enabled: false,
+        };
+        let no_list_tags = Path::new("tfl").join("tags");
+        assert_eq!(
+            resolve_child_dir(&no_list_vfs, Path::new("tfl"), "tags"),
+            Some(no_list_tags.clone())
+        );
+        assert_eq!(
+            resolve_child_file(&no_list_vfs, &no_list_tags, "PRIVATE.GOR"),
+            Some(no_list_tags.join("PRIVATE.GOR"))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1234,5 +1608,197 @@ mod order_tests {
         assert_eq!(find_addon_tag(&dir, fc(b"mesh"), fc(b"00tm")), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_name_preserves_utf8_and_downloaded_plugin_heads_skips_part_and_etag() {
+        let utf8_path = Path::new("plugins/Mazzarin\u{2019}s Demise");
+        assert_eq!(
+            plugin_name(utf8_path).as_deref(),
+            Some("Mazzarin\u{2019}s Demise")
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("mandrake-tag-dl-heads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mono = SBMonoHeader {
+            r#type: TYPE_PLUGIN,
+            version: 1,
+            name: crate::header::encode_c_string::<32>("Downloaded Mod"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: 0x1357_9BDFu32.to_be_bytes(),
+            flags: 0,
+            size: SBMonoHeader::SIZE as u32,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let mut bytes = Vec::new();
+        mono.write(&mut bytes).unwrap();
+        std::fs::write(dir.join("Mazzarin\u{2019}s Demise"), &bytes).unwrap();
+        std::fs::write(dir.join("Mazzarin\u{2019}s Demise.part"), &bytes).unwrap();
+        std::fs::write(dir.join("Mazzarin\u{2019}s Demise.part.etag"), b"\"etag\"").unwrap();
+
+        let heads = super::downloaded_plugin_heads_in(&dir);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].name, "Mazzarin\u{2019}s Demise");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_loose_tag(
+        path: &Path,
+        name: &str,
+        group: [u8; 4],
+        id: [u8; 4],
+        owner_index: i8,
+        payload: &[u8],
+    ) {
+        let tag = crate::header::SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: crate::header::encode_c_string::<32>(name),
+            tag_type: mandrake_common::FourCC::new(group),
+            tag_id: mandrake_common::FourCC::new(id),
+            tag_data_offset: crate::header::SBTagHeader::SIZE as i32,
+            tag_data_size: 0,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index,
+            signature: crate::header::SBTagHeader::SIGNATURE,
+        };
+        let mut bytes = Vec::with_capacity(crate::header::SBTagHeader::SIZE + payload.len());
+        tag.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(payload);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn find_local_loose_tag_reads_case_insensitive_folder_and_skips_stray_files() {
+        let dir = std::env::temp_dir().join(format!("mandrake-local-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let form_dir = dir.join("Local/Formations");
+        std::fs::create_dir_all(&form_dir).unwrap();
+
+        let fc = |s: &[u8; 4]| mandrake_common::FourCC::new(*s);
+        assert_eq!(
+            find_local_loose_tag(&dir, "formations", fc(b"form"), fc(b"info")),
+            None
+        );
+
+        std::fs::write(form_dir.join("readme.txt"), b"not a tag").unwrap();
+        std::fs::write(form_dir.join("short"), [0u8; 16]).unwrap();
+        std::fs::write(form_dir.join(".DS_Store"), b"junk").unwrap();
+        std::fs::write(form_dir.join("Thumbs.db"), b"junk").unwrap();
+        write_loose_tag(
+            &form_dir.join("wrong_owner"),
+            "wrong_owner",
+            *b"form",
+            *b"info",
+            0,
+            &[0x99u8; 40],
+        );
+        write_loose_tag(
+            &form_dir.join("other_id"),
+            "other_id",
+            *b"form",
+            *b"othr",
+            -1,
+            &[0x88u8; 40],
+        );
+        assert_eq!(
+            find_local_loose_tag(&dir, "formations", fc(b"form"), fc(b"info")),
+            None
+        );
+
+        let payload = [0x3cu8; 40];
+        write_loose_tag(
+            &form_dir.join("custom formations"),
+            "internal formations",
+            *b"form",
+            *b"info",
+            -1,
+            &payload,
+        );
+        assert_eq!(
+            find_local_loose_tag(&dir, "formations", fc(b"form"), fc(b"info")),
+            Some(("custom formations".to_owned(), payload.to_vec()))
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn m2_local_archive_in_vfs_reads_loose_tags_and_skips_stray_files() {
+        let vfs = mandrake_common::MemoryVfs::new();
+        let game_dir = Path::new("/myth2");
+
+        let empty = m2_local_archive_in_vfs(&vfs, game_dir).expect("missing local/ is empty");
+        assert_eq!(empty.tag_count(), 0);
+        assert_eq!(m2_local_loose_tag_count_in_vfs(&vfs, game_dir), 0);
+
+        let make_tag = |name: &str, group: [u8; 4], id: [u8; 4], owner: i8, payload: &[u8]| {
+            let tag = crate::header::SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: crate::header::encode_c_string::<32>(name),
+                tag_type: mandrake_common::FourCC::new(group),
+                tag_id: mandrake_common::FourCC::new(id),
+                tag_data_offset: crate::header::SBTagHeader::SIZE as i32,
+                tag_data_size: payload.len() as i32,
+                user_data: u32::MAX,
+                version: 1,
+                destination: 0,
+                owner_index: owner,
+                signature: crate::header::SBTagHeader::SIGNATURE,
+            };
+            let mut bytes = Vec::with_capacity(crate::header::SBTagHeader::SIZE + payload.len());
+            tag.write(&mut bytes).unwrap();
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+
+        vfs.insert(
+            "/myth2/Local/meshes/my mesh",
+            make_tag("my mesh", *b"mesh", *b"m001", -1, b"mesh-payload"),
+        );
+        vfs.insert(
+            "/myth2/Local/monsters/my dwarf",
+            make_tag("my dwarf", *b"mons", *b"dwrf", -1, b"dwarf-payload"),
+        );
+        vfs.insert("/myth2/Local/meshes/readme.txt", b"not a tag".to_vec());
+        vfs.insert("/myth2/Local/meshes/.DS_Store", b"junk".to_vec());
+        vfs.insert("/myth2/Local/meshes/Thumbs.db", b"junk".to_vec());
+        vfs.insert(
+            "/myth2/Local/meshes/bad_owner",
+            make_tag("bad_owner", *b"mesh", *b"bad1", 0, b"nope"),
+        );
+        vfs.insert(
+            "/myth2/Local/__MACOSX/ignored",
+            make_tag("ignored", *b"text", *b"ign1", -1, b"nope"),
+        );
+
+        let archive = m2_local_archive_in_vfs(&vfs, game_dir).expect("open local archive");
+        assert_eq!(archive.tag_count(), 2);
+
+        let fc = |s: &[u8; 4]| mandrake_common::FourCC::new(*s);
+        let mesh = archive
+            .find_tag_by_id(fc(b"mesh"), fc(b"m001"))
+            .expect("loose mesh present");
+        assert_eq!(archive.get_tag_data(mesh).unwrap(), b"mesh-payload");
+
+        let mons = archive
+            .find_tag_by_id(fc(b"mons"), fc(b"dwrf"))
+            .expect("loose monster present");
+        assert_eq!(archive.get_tag_data(mons).unwrap(), b"dwarf-payload");
+        assert!(archive.find_tag_by_id(fc(b"mesh"), fc(b"bad1")).is_none());
+        assert!(archive.find_tag_by_id(fc(b"text"), fc(b"ign1")).is_none());
     }
 }

@@ -1,5 +1,6 @@
 mod chrome;
 mod editors;
+mod m2_workspace;
 mod mesh_modals;
 mod modals;
 mod project_ops;
@@ -37,11 +38,19 @@ use crate::importers::{
     load_image_from_path, load_luma_from_path, save_luma_png, save_rgb_png, save_rgba_png,
 };
 use crate::launch::{
-    LaunchOutcome, TestLaunchSpec, build_test_command, prepare_plugin_for_launch,
-    resolve_mandrake_binary, run_mandrake_blocking,
+    LaunchOutcome, Myth2TestLaunchSpec, TestLaunchSpec, build_myth2_test_command,
+    build_test_command, prepare_myth2_balance_for_launch, prepare_myth2_plugin_for_launch,
+    prepare_plugin_for_launch, resolve_mandrake_binary, run_mandrake_blocking,
 };
 use crate::lightmap_bake::GlliLightmapBaker;
-use crate::map_linter::{LintReport, LintTarget, lint_mesh, render_linter_panel};
+use crate::m2_target::{
+    Myth2TargetContext, convert_mesh_palettes_to_native_m2, discover_myth2_dir,
+    export_balance_overlay, export_m3_dependent_plugin, export_self_contained_pack,
+    project_manifest, project_uses_native_m2_units, resolve_m3_maps_dir, upsert_project_manifest,
+};
+use crate::map_linter::{
+    LintReport, LintTarget, M2LintContext, lint_mesh, lint_mesh_with_m2_target, render_linter_panel,
+};
 use crate::mesh_edit::{
     AxisMode, HeightLockMode, MARKER_FLAG_DETONATES_IMMEDIATELY, MARKER_FLAG_INVISIBLE,
     MARKER_FLAG_INVISIBLE_OBSERVER, MARKER_FLAG_NETGAME_TARGET, MARKER_FLAG_STONE, MESH_MAX_PIXELS,
@@ -53,7 +62,8 @@ use crate::mesh_edit::{
     palette_type_label, palette_type_tag_group, select_markers_for_palette, snap_mesh_pixels,
 };
 use crate::mesh_editor::{
-    ActiveViewportDrag, ColormapAccess, MeshBottomDrawer, MeshEditorSession, MeshUiAction,
+    ActiveViewportDrag, ColormapAccess, M2PaletteRowInfo, M2PaletteSidebarView, MeshBottomDrawer,
+    MeshEditorSession, MeshUiAction,
 };
 use crate::mesh_header_editor::{
     MeshHeaderModalAction, MeshHeaderModalState, render_mesh_header_window, render_tag_picker,
@@ -84,12 +94,15 @@ struct OpenTab {
     textures: Vec<(String, TextureHandle)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingAction {
     NewPlugin,
     OpenPlugin,
     BuildFromLocal,
     RevertPlugin,
+    M2NewPlugin,
+    M2OpenPlugin,
+    M2CloseTagTab(TagKey),
     Quit,
 }
 
@@ -244,10 +257,17 @@ enum ImageModalPickTarget {
 
 enum PickerRequest {
     Myth3Folder(Option<PathBuf>),
+    Myth2Folder(Option<PathBuf>),
     OpenPlugin(Option<PathBuf>),
     SavePlugin {
         path: Option<PathBuf>,
         after: Option<PendingAction>,
+    },
+    ExportM2DependentPlugin(Option<PathBuf>),
+    ExportM2SelfContainedPack(Option<PathBuf>),
+    ExportM2BalanceOverlay {
+        mesh_key: TagKey,
+        path: Option<PathBuf>,
     },
     ImportMapActions {
         mesh_key: TagKey,
@@ -288,12 +308,23 @@ enum PickerRequest {
         mesh_key: TagKey,
         path: Option<PathBuf>,
     },
+    OpenM2Plugin(Option<PathBuf>),
+    SaveM2Plugin {
+        path: Option<PathBuf>,
+        after: Option<PendingAction>,
+    },
+    OpenM2Preset(Option<PathBuf>),
+    SaveM2Preset {
+        path: Option<PathBuf>,
+        after: Option<PendingAction>,
+    },
 }
 
 struct RunningMandrake {
     rx: Receiver<LaunchOutcome>,
     command_display: String,
     temp_plugin: Option<PathBuf>,
+    temp_dir: Option<PathBuf>,
 }
 
 struct LightmapBakeJobInputs {
@@ -342,6 +373,19 @@ struct CatalogGroupCache {
     search_query: String,
     origin_filter: OriginFilter,
     groups: Vec<CachedCatalogGroup>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct M2PaletteSidebarCacheKey {
+    mesh_key: TagKey,
+    scene_revision: u64,
+    catalog_generation: u64,
+    native_m2: bool,
+}
+
+struct M2PaletteSidebarCache {
+    key: M2PaletteSidebarCacheKey,
+    view: M2PaletteSidebarView,
 }
 
 type CaptureSlot = Arc<Mutex<Option<Result<(), String>>>>;
@@ -399,6 +443,16 @@ pub struct BallisticApp {
     mesh_sessions: HashMap<TagKey, MeshEditorSession>,
     tag_editors: HashMap<TagKey, TagEditorSession>,
     catalog_revision: u64,
+    editor_game: crate::theme::EditorGame,
+    m2_studio: m2_workspace::M2StudioAppState,
+    m2_target_mode: bool,
+    myth2_dir: Option<PathBuf>,
+    m2_context: Option<Myth2TargetContext>,
+    m2_status_error: Option<String>,
+    m2_sprites_synced_key: Option<(TagKey, u64, bool)>,
+    m2_palette_sidebar_cache: Option<M2PaletteSidebarCache>,
+    #[cfg(test)]
+    m2_palette_sidebar_rebuilds: u64,
     capture: Option<CaptureScript>,
 }
 
@@ -423,12 +477,15 @@ impl BallisticApp {
         capture_ui_dir: Option<PathBuf>,
     ) -> Self {
         let config_dir = resolve_config_dir();
-        let saved_theme = config_dir
+        let saved_state = config_dir
             .as_deref()
             .map(BallisticState::load)
-            .unwrap_or_default()
-            .theme;
+            .unwrap_or_default();
+        let saved_theme = saved_state.theme;
         let active_theme = theme_override.unwrap_or(saved_theme);
+        let initial_m2_mode = saved_state.m2_target_mode;
+        let initial_editor_game = saved_state.editor_game;
+        let initial_m2_dir = saved_state.myth2_dir.or_else(discover_myth2_dir);
         let game_dir = initial_game_dir
             .map(|p| normalize_myth3_dir(&p))
             .or_else(discover_myth3_dir);
@@ -467,6 +524,16 @@ impl BallisticApp {
             mesh_sessions: HashMap::new(),
             tag_editors: HashMap::new(),
             catalog_revision: 1,
+            editor_game: crate::theme::EditorGame::Myth3,
+            m2_studio: m2_workspace::M2StudioAppState::default(),
+            m2_target_mode: false,
+            myth2_dir: initial_m2_dir,
+            m2_context: None,
+            m2_status_error: None,
+            m2_sprites_synced_key: None,
+            m2_palette_sidebar_cache: None,
+            #[cfg(test)]
+            m2_palette_sidebar_rebuilds: 0,
             capture: capture_ui_dir.map(CaptureScript::new),
         };
 
@@ -475,6 +542,12 @@ impl BallisticApp {
         }
         if let Some(plugin_path) = initial_plugin {
             app.open_plugin_path(&plugin_path);
+        }
+        if initial_m2_mode {
+            app.set_m2_target_mode_internal(true, false);
+        }
+        if initial_editor_game == crate::theme::EditorGame::Myth2 {
+            app.set_editor_game_internal(initial_editor_game, false);
         }
 
         app
@@ -488,12 +561,204 @@ impl BallisticApp {
         self.active_theme = theme;
         self.saved_theme = theme;
         ctx.set_theme(theme.to_egui_preference());
+        self.save_ballistic_state();
+    }
+
+    pub fn set_config_dir(&mut self, dir: Option<PathBuf>) {
+        self.config_dir = dir;
+    }
+
+    pub(super) fn save_ballistic_state(&mut self) {
         if let Some(dir) = self.config_dir.as_deref() {
-            let state = BallisticState { theme };
+            let state = BallisticState {
+                theme: self.saved_theme,
+                editor_game: self.editor_game,
+                m2_target_mode: self.m2_target_mode,
+                myth2_dir: self.myth2_dir.clone(),
+            };
             if let Err(err) = state.save(dir) {
                 self.error_banner = Some(format!("Failed to save ballistic.toml: {err}"));
             }
         }
+    }
+
+    pub fn is_m2_target_mode(&self) -> bool {
+        self.m2_target_mode
+    }
+
+    pub fn myth2_context(&self) -> Option<&Myth2TargetContext> {
+        self.m2_context.as_ref()
+    }
+
+    pub fn set_myth2_dir(&mut self, dir: PathBuf) {
+        self.myth2_dir = Some(dir.clone());
+        self.m2_sprites_synced_key = None;
+        self.invalidate_m2_palette_sidebar_cache();
+        if self.editor_game == crate::theme::EditorGame::Myth2 {
+            self.reload_m2_catalog(&dir);
+        }
+        if self.m2_target_mode {
+            self.load_myth2_context(&dir);
+            self.mark_all_mesh_lints_dirty();
+        }
+        self.save_ballistic_state();
+    }
+
+    pub fn set_m2_target_mode(&mut self, enabled: bool) {
+        self.set_m2_target_mode_internal(enabled, true);
+    }
+
+    fn set_m2_target_mode_internal(&mut self, enabled: bool, persist: bool) {
+        if self.m2_target_mode == enabled && (!enabled || self.m2_context.is_some()) {
+            return;
+        }
+        self.m2_target_mode = enabled;
+        self.m2_sprites_synced_key = None;
+        self.invalidate_m2_palette_sidebar_cache();
+        if enabled {
+            if self.myth2_dir.is_none() {
+                self.myth2_dir = discover_myth2_dir();
+            }
+            if let Some(dir) = self.myth2_dir.clone() {
+                self.load_myth2_context(&dir);
+            } else {
+                self.m2_context = None;
+                self.m2_status_error = Some(
+                    "Myth II data folder not found. Use File -> Select Myth II Folder... to enable unit picking & 2D sprites."
+                        .to_owned(),
+                );
+            }
+            self.status_message = if let Some(ctx) = &self.m2_context {
+                format!(
+                    "Myth II Target Mode enabled ({} Myth II units indexed)",
+                    ctx.units().len()
+                )
+            } else {
+                "Myth II Target Mode enabled (select Myth II folder to load units)".to_owned()
+            };
+        } else {
+            self.viewport.sync_m2_unit_sprites(false, None, None, false);
+            self.m2_status_error = None;
+            self.status_message =
+                "Myth II Target Mode disabled (standard Myth III mode)".to_owned();
+        }
+        self.mark_all_mesh_lints_dirty();
+        if persist {
+            self.save_ballistic_state();
+        }
+    }
+
+    fn load_myth2_context(&mut self, dir: &Path) {
+        self.invalidate_m2_palette_sidebar_cache();
+        match Myth2TargetContext::load(dir) {
+            Ok(ctx) => {
+                self.m2_status_error = None;
+                self.status_message = format!(
+                    "Loaded {} Myth II units from {}",
+                    ctx.units().len(),
+                    dir.display()
+                );
+                self.m2_context = Some(ctx);
+            }
+            Err(err) => {
+                self.m2_context = None;
+                self.m2_status_error = Some(format!("Myth II archive error: {err}"));
+            }
+        }
+    }
+
+    pub(super) fn invalidate_m2_palette_sidebar_cache(&mut self) {
+        self.m2_palette_sidebar_cache = None;
+    }
+
+    pub(super) fn ensure_m2_palette_sidebar_view(
+        &mut self,
+        mesh_key: TagKey,
+        mesh: &mandrake_tag::mesh::MeshTag,
+    ) {
+        if !self.m2_target_mode {
+            self.m2_palette_sidebar_cache = None;
+            return;
+        }
+        let Some(m2_ctx) = self.m2_context.as_ref() else {
+            self.m2_palette_sidebar_cache = None;
+            return;
+        };
+        let native_m2 = project_uses_native_m2_units(&self.project, mesh_key.id);
+        let key = M2PaletteSidebarCacheKey {
+            mesh_key,
+            scene_revision: self.catalog_revision,
+            catalog_generation: self.catalog_generation,
+            native_m2,
+        };
+        let needs_rebuild = self
+            .m2_palette_sidebar_cache
+            .as_ref()
+            .is_none_or(|c| c.key != key);
+        if !needs_rebuild {
+            return;
+        }
+        let m3_arch = self.project.effective_archive(self.catalog.as_ref()).ok();
+        let budgets = m2_ctx.compute_team_budgets(mesh, m3_arch.as_ref(), native_m2);
+        let imbalance = mandrake_m3_in_m2::check_team_point_imbalance(
+            &budgets,
+            M2LintContext::DEFAULT_TEAM_IMBALANCE_THRESHOLD,
+        );
+        let mut unit_rows = HashMap::new();
+        for b in &budgets {
+            for entry in &b.entries {
+                let is_missing = native_m2
+                    && m2_ctx
+                        .archive()
+                        .find_tag_by_id(FourCC(*b"unit"), entry.original_tag)
+                        .is_none();
+                unit_rows.insert(
+                    entry.palette_index,
+                    M2PaletteRowInfo {
+                        original_tag: entry.original_tag,
+                        resolved_m2_tag: entry.resolved_m2_tag,
+                        unit_name: entry.unit_name.clone(),
+                        point_cost: entry.point_cost,
+                        is_missing,
+                    },
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            self.m2_palette_sidebar_rebuilds = self.m2_palette_sidebar_rebuilds.wrapping_add(1);
+        }
+        self.m2_palette_sidebar_cache = Some(M2PaletteSidebarCache {
+            key,
+            view: M2PaletteSidebarView {
+                budgets,
+                imbalance,
+                native_m2_units: native_m2,
+                unit_rows,
+            },
+        });
+    }
+
+    pub(super) fn sync_viewport_m2_sprites(&mut self, mesh_key: TagKey) {
+        let rev = self.catalog_revision;
+        let enabled = self.m2_target_mode;
+        if self.m2_sprites_synced_key == Some((mesh_key, rev, enabled)) {
+            return;
+        }
+        if !enabled {
+            self.viewport.sync_m2_unit_sprites(false, None, None, false);
+            self.m2_sprites_synced_key = Some((mesh_key, rev, false));
+            return;
+        }
+        let native_m2 = project_uses_native_m2_units(&self.project, mesh_key.id);
+        let m3_archive = self.project.effective_archive(self.catalog.as_ref()).ok();
+        self.viewport.sync_m2_unit_sprites(
+            true,
+            self.m2_context.as_mut(),
+            m3_archive.as_ref(),
+            native_m2,
+        );
+        self.m2_sprites_synced_key = Some((mesh_key, rev, true));
     }
 
     pub fn active_theme(&self) -> BallisticTheme {
@@ -579,7 +844,11 @@ impl BallisticApp {
                     .stroke(Stroke::new(1.0, palette.chrome_border)),
             )
             .show(ui, |ui| {
-                self.render_toolbar(ui);
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    self.render_m2_toolbar(ui);
+                } else {
+                    self.render_toolbar(ui);
+                }
             });
 
         egui::Panel::bottom("ballistic_status_bar")
@@ -604,11 +873,30 @@ impl BallisticApp {
                         .stroke(Stroke::new(1.0, palette.chrome_border)),
                 )
                 .show(ui, |ui| {
-                    self.render_catalog_panel(ui);
+                    if self.editor_game == crate::theme::EditorGame::Myth2 {
+                        self.render_m2_catalog_panel(ui);
+                    } else {
+                        self.render_catalog_panel(ui);
+                    }
                 });
         }
 
-        if self.show_active_plugin_panel {
+        if self.editor_game == crate::theme::EditorGame::Myth2 {
+            if self.m2_studio.show_preset_studio {
+                egui::Panel::right("ballistic_m2_preset_studio")
+                    .default_size(310.0)
+                    .size_range(240.0..=480.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette.panel_bg)
+                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(1.0, palette.chrome_border)),
+                    )
+                    .show(ui, |ui| {
+                        self.render_m2_preset_studio_panel(ui);
+                    });
+            }
+        } else if self.show_active_plugin_panel {
             egui::Panel::right("ballistic_active_plugin")
                 .default_size(240.0)
                 .size_range(180.0..=480.0)
@@ -630,7 +918,11 @@ impl BallisticApp {
                     .inner_margin(Margin::same(12)),
             )
             .show(ui, |ui| {
-                self.render_central_workspace(ui);
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    self.render_m2_central_workspace(ui);
+                } else {
+                    self.render_central_workspace(ui);
+                }
             });
 
         self.render_modals(&ctx);
@@ -701,10 +993,150 @@ action 3 'endg' {
         key
     }
 
+    fn ensure_capture_mesh_preferred(
+        &mut self,
+        ctx: &egui::Context,
+        preferred_id: FourCC,
+    ) -> TagKey {
+        if let Some(catalog) = self.catalog.as_ref() {
+            let preferred = TagKey::new(FourCC(*b"mesh"), preferred_id);
+            if catalog.get(preferred).is_some() {
+                self.open_or_focus_tab(ctx, preferred);
+                return preferred;
+            }
+        }
+        self.ensure_capture_mesh(ctx)
+    }
+
     fn step_capture_script(&mut self, ctx: &egui::Context) {
         let Some(mut script) = self.capture.take() else {
             return;
         };
+
+        if self.m2_target_mode {
+            if script.stage == 0 && script.mesh_key.is_none() {
+                let mesh_key = self.ensure_capture_mesh_preferred(ctx, FourCC(*b"10ph"));
+                self.ensure_mesh_session(mesh_key);
+                script.mesh_key = Some(mesh_key);
+                self.show_all_tags_panel = false;
+                self.show_active_plugin_panel = false;
+                self.viewport.options.show_terrain_type = false;
+                if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+                    session.show_palette_sidebar = true;
+                    session.bottom_drawer = MeshBottomDrawer::None;
+                }
+                script.settle_frames = 5;
+            }
+            if script.stage == 0
+                && script.settle_frames == 2
+                && let Some(mesh_key) = script.mesh_key
+                && let Some(session) = self.mesh_sessions.get(&mesh_key)
+                && let Some(first_unit) = session.editable.mesh.markers.iter().find(|m| {
+                    m.marker_type == mandrake_tag::mesh::MarkerPaletteEntry::TYPE_UNIT
+                        && (m.flags & MARKER_FLAG_INVISIBLE) == 0
+                })
+            {
+                let half_w = f32::from(session.editable.mesh.cell_width) * 0.5;
+                let half_d = f32::from(session.editable.mesh.cell_height) * 0.5;
+                let col = first_unit.x as f32 / 512.0;
+                let row = first_unit.y as f32 / 512.0;
+                let gy = session.editable.mesh.terrain_height_at(col, row);
+                self.viewport.camera.target = [half_w - col, gy, row - half_d];
+                self.viewport.camera.distance = 11.0;
+                self.viewport.camera.pitch = 0.45;
+                self.viewport.mark_dirty();
+            }
+
+            if let Some(slot) = &script.pending_save {
+                self.viewport.poll_wgpu_device();
+                let done = slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(result) = done {
+                    script.pending_save = None;
+                    if let Err(err) = result {
+                        tracing::error!("capture error: {err}");
+                        eprintln!("capture error: {err}");
+                    }
+                    script.stage += 1;
+                    match script.stage {
+                        1 => {
+                            if let Some(mesh_key) = script.mesh_key {
+                                self.copy_tag_to_project(ctx, mesh_key);
+                                self.ensure_mesh_session(mesh_key);
+                                let unit_pal_idx =
+                                    self.mesh_sessions.get(&mesh_key).and_then(|s| {
+                                        s.editable.mesh.palettes.iter().position(|p| {
+                                            p.marker_type
+                                                == mandrake_tag::mesh::MarkerPaletteEntry::TYPE_UNIT
+                                        })
+                                    });
+                                self.open_palette_modal(mesh_key, unit_pal_idx);
+                            }
+                            script.settle_frames = 3;
+                        }
+                        2 => {
+                            self.modal = None;
+                            if let Some(mesh_key) = script.mesh_key {
+                                if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+                                    session.show_palette_sidebar = true;
+                                }
+                                self.open_problems_drawer(mesh_key);
+                            }
+                            script.settle_frames = 3;
+                        }
+                        _ => {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            return;
+                        }
+                    }
+                }
+                self.capture = Some(script);
+                ctx.request_repaint();
+                return;
+            }
+
+            if script.settle_frames > 0 {
+                script.settle_frames -= 1;
+                self.capture = Some(script);
+                ctx.request_repaint();
+                return;
+            }
+
+            let filename = match script.stage {
+                0 => "01_m2_target_viewport_and_budgets.png",
+                1 => "02_m2_unit_picker_modal.png",
+                _ => "03_m2_linter_problems.png",
+            };
+            let out_path = script.out_dir.join(filename);
+            let slot: CaptureSlot = Arc::new(Mutex::new(None));
+            let slot_cb = Arc::clone(&slot);
+            let repaint_ctx = ctx.clone();
+            let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                let width = image.resolution()[0] as u32;
+                let height = image.resolution()[1] as u32;
+                let mut rgba = Vec::with_capacity(image.pixels().len() * 4);
+                for p in image.pixels() {
+                    rgba.extend_from_slice(&p.to_array());
+                }
+                let res = out_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .map_err(|e| format!("{e}"))
+                    .and_then(|()| {
+                        save_rgba_png(&out_path, width, height, &rgba).map_err(|e| format!("{e}"))
+                    });
+                if let Ok(mut guard) = slot_cb.lock() {
+                    *guard = Some(res);
+                }
+                repaint_ctx.request_repaint();
+            });
+            script.pending_save = Some(slot);
+            self.capture = Some(script);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
+            ctx.request_repaint();
+            return;
+        }
 
         if let Some(slot) = &script.pending_save {
             self.viewport.poll_wgpu_device();

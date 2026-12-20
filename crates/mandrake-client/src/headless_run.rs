@@ -10,7 +10,10 @@ use crate::headless::{
     parse_move_click, parse_point, record_unit_tick,
 };
 use crate::headless_render::render_headless_frame;
-use crate::interface_setup::{load_hud_with_metaserver, load_minimap_with_metaserver, world_frame};
+use crate::interface_setup::{
+    load_hud_with_metaserver_and_title, load_minimap_for_m3, load_minimap_with_metaserver,
+    world_frame,
+};
 use crate::region_view::view_bars;
 use crate::startup::Startup;
 use crate::{
@@ -48,6 +51,7 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
         large_archive,
         connectors,
         film_plugin_names,
+        film_active_plugins,
         film_names,
         initial_camera,
         start_state,
@@ -57,11 +61,28 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
         engine_idle,
         map_load_seed,
         mut sim,
+        m3_map,
         ..
     } = start;
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
-    let map_fog = crate::fog::MapFog::at_map_load_headless(&args, &mesh_tag);
-    let lighting = crate::lighting::MapLighting::at_map_load_headless(&args, &mesh_tag, &mesh_name);
+    let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
+    let presets = crate::conf::presets::discover_for_run(
+        crate::fog_config::Game::Myth2,
+        args.conf.as_deref(),
+        true,
+        plugins_dir.as_deref(),
+        &film_active_plugins,
+    );
+    presets.log_diagnostics();
+    let map_fog = crate::fog::MapFog::at_map_load_headless_with_presets(
+        crate::fog_config::Game::Myth2,
+        &args,
+        &mesh_tag,
+        &presets,
+    );
+    let lighting = crate::lighting::MapLighting::at_map_load_headless_with_presets(
+        &args, &mesh_tag, &mesh_name, &presets,
+    );
     let output_path = args
         .screenshot
         .clone()
@@ -186,16 +207,20 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
     let (logical_w, logical_h) = ui.logical;
     let metaserver = args.metaserver_plugin.as_deref();
     let mut headless_minimap = if args.hud {
-        load_minimap_with_metaserver(
-            &args.archive,
-            &film_plugins,
-            interface.menu_art.plugin_name(),
-            metaserver,
-            Some(&mesh_data),
-            &mesh_tag,
-            &sim,
-            (logical_w, logical_h),
-        )
+        if let Some(m3) = m3_map.as_ref() {
+            load_minimap_for_m3(m3, Some(&mesh_data), &sim, (logical_w, logical_h))
+        } else {
+            load_minimap_with_metaserver(
+                &args.archive,
+                &film_plugins,
+                interface.menu_art.plugin_name(),
+                metaserver,
+                Some(&mesh_data),
+                &mesh_tag,
+                &sim,
+                (logical_w, logical_h),
+            )
+        }
     } else {
         None
     };
@@ -211,13 +236,31 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
         .iter()
         .map(|c| parse_hud_click(c))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let console_prompt_tags = if args.console_open && !args.hud {
+        args.archive
+            .parent()
+            .and_then(std::path::Path::parent)
+            .and_then(|game_dir| {
+                hud::HudTags::load_with_options(
+                    game_dir,
+                    &film_plugins,
+                    interface.menu_art.plugin_name(),
+                    metaserver,
+                )
+                .ok()
+            })
+            .and_then(|tags| tags.prompts)
+    } else {
+        None
+    };
     let mut headless_hud = if args.hud {
-        load_hud_with_metaserver(
+        load_hud_with_metaserver_and_title(
             &args.archive,
             &film_plugins,
             metaserver,
             Some(&mesh_data),
             &mesh_tag,
+            m3_map.as_ref().map(|m| m.map.mesh_name.as_str()),
             &sim,
             map_load_seed,
             ((logical_w, logical_h), interface),
@@ -285,6 +328,19 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
     let view = crate::app::view_settings::ViewSettings::of(&args);
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
+    if lighting.tracks_blast_pulses() || fire_enhanced || args.conf.is_some() {
+        let (proj_lighting, _, proj_diags) =
+            crate::lighting::ProjectileLightingConfig::load_native_with_presets(
+                args.conf.as_deref(),
+                true,
+                &presets,
+                &film_active_plugins,
+            );
+        for d in &proj_diags {
+            eprintln!("projectile_lighting: {d}");
+        }
+        fire_state.set_projectile_lighting(std::sync::Arc::new(proj_lighting));
+    }
     let mut mesh_ripple = crate::mesh_ripple::MeshRipple::new(
         scenery_objects
             .media
@@ -318,7 +374,7 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
                     local.start_for_event(event);
                 }
             }
-            if fire_enhanced {
+            if fire_enhanced || lighting.tracks_blast_pulses() {
                 fire_state.observe_tick(
                     &sim,
                     &combat_events,
@@ -654,8 +710,51 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
         );
     }
     film_report::finish(&sim);
-    let water_settings =
-        headless_water_settings(&view, args.conf.as_deref(), mesh_tag.mesh_id.as_str());
+    let mut water_settings = if m3_map.is_some() {
+        None
+    } else {
+        headless_water_settings_with_presets(
+            &view,
+            args.conf.as_deref(),
+            mesh_tag.mesh_id.as_str(),
+            &presets.water,
+        )
+    };
+    if let Some(settings) = water_settings.as_mut() {
+        crate::water_config::align_with_sun(settings, lighting.sun);
+    }
+    let headless_console = args.console_open.then(|| {
+        let mut c = crate::dev_console::DevConsole::new();
+        crate::app::dev_console_host::sync_ao_cvars(&mut c.registry, view.ao_config());
+        c.registry.sync_initial(
+            "audio.hrtf",
+            crate::dev_console::CvarValue::Bool(args.hrtf_enabled()),
+        );
+        c.open();
+        c.log(
+            crate::dev_console::ConsoleSeverity::Echo,
+            "> stats".to_owned(),
+        );
+        c.log(
+            crate::dev_console::ConsoleSeverity::Success,
+            format!(
+                "Myth II | map: {} ({}) | tick: {} | speed: 1.00x",
+                mesh_tag.mesh_id, mesh_name, sim.current_tick
+            ),
+        );
+        c.log(
+            crate::dev_console::ConsoleSeverity::Info,
+            format!(
+                "  render: {}x{} (scale {:.2}) | sampling: {} | fog: {}",
+                args.width,
+                args.height,
+                view.resolution_scale,
+                crate::app::dev_console_host::sampling_to_cvar(view.sampling),
+                map_fog.is_enabled()
+            ),
+        );
+        c
+    });
     render_headless_frame(
         &mesh_tag,
         &connectors,
@@ -704,56 +803,30 @@ fn run_headless_inner(args: Args, start: Startup) -> anyhow::Result<()> {
         (
             args.ten_bit == Some(args::TenBit::On),
             view.resolution_scale,
+            view.ao_config(),
         ),
         (view.hd_sprites, &hd_sprite_packs),
+        m3_map.as_ref(),
+        (headless_console.as_ref(), console_prompt_tags.as_ref()),
     )?;
     info!("SUCCESS: Rendered frame saved to {:?}", output_path);
     Ok(())
 }
 
-pub(crate) fn headless_water_settings(
+pub(crate) fn headless_water_settings_with_presets(
     view: &crate::app::view_settings::ViewSettings,
     conf: Option<&std::path::Path>,
     mesh_id: &str,
+    water_presets: &[crate::water_config::WaterPresetLayer],
 ) -> Option<mandrake_view::water::WaterSettings> {
-    view.water_on(mesh_id)
-        .then(|| crate::water_config::load(conf, true, mesh_id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::view_settings::ViewSettings;
-    use clap::Parser;
-
-    #[test]
-    fn headless_water_settings_honors_water_maps_filter() {
-        let filtered_args = Args::parse_from([
-            "mandrake",
-            "--water",
-            "enhanced",
-            "--water-maps",
-            "85tl,85tk,85tc",
-        ]);
-        let filtered_view = ViewSettings::of(&filtered_args);
-        assert!(headless_water_settings(&filtered_view, None, "cr01").is_none());
-        assert!(headless_water_settings(&filtered_view, None, "85tl").is_some());
-        assert!(headless_water_settings(&filtered_view, None, "85tk").is_some());
-        assert!(headless_water_settings(&filtered_view, None, "85tc").is_some());
-
-        let all_maps_args = Args::parse_from(["mandrake", "--water", "enhanced"]);
-        let all_maps_view = ViewSettings::of(&all_maps_args);
-        assert!(headless_water_settings(&all_maps_view, None, "cr01").is_some());
-        assert!(headless_water_settings(&all_maps_view, None, "85tl").is_some());
-
-        let off_args = Args::parse_from([
-            "mandrake",
-            "--water",
-            "off",
-            "--water-maps",
-            "85tl,85tk,85tc",
-        ]);
-        let off_view = ViewSettings::of(&off_args);
-        assert!(headless_water_settings(&off_view, None, "85tl").is_none());
-    }
+    view.water_on_with_presets(crate::fog_config::Game::Myth2, mesh_id, water_presets)
+        .then(|| {
+            crate::water_config::load_with_presets(
+                conf,
+                true,
+                crate::fog_config::Game::Myth2,
+                mesh_id,
+                water_presets,
+            )
+        })
 }

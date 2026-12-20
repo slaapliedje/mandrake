@@ -6,6 +6,7 @@ pub(super) enum Ambient {
     Deer,
     Soaring,
     Peasant,
+    Bear,
 }
 
 impl MapActions {
@@ -35,6 +36,7 @@ impl MapActions {
                 Ambient::Deer => deer(m, ctx)?,
                 Ambient::Soaring => soaring(m, ctx)?,
                 Ambient::Peasant => peasant(m, ctx)?,
+                Ambient::Bear => bear(m, ctx)?,
             }
         }
         Ok(0)
@@ -553,6 +555,119 @@ pub(super) fn set_deer(ctx: &mut MapActionContext, m: usize, f: impl FnOnce(&mut
     }
 }
 
+pub(super) fn bear(m: usize, ctx: &mut MapActionContext) -> Result<(), Unmodelled> {
+    let Some(AmbientData::Bear { flags, .. }) = ctx.world.monsters[m].ambient.clone() else {
+        return Err(Unmodelled::new(
+            draw_site::BEAR_WITHOUT_DATA,
+            "bear without bear data",
+        ));
+    };
+    if flags & 1 == 0 {
+        let w = &ctx.world;
+        let me = &w.monsters[m];
+        let (x, y) = me.position;
+        let (cw, ch) = w.mesh_cells;
+        let (x0, x1) = cell_window(x >> 9, 6, cw);
+        let (y0, y1) = cell_window(y >> 9, 6, ch);
+        let defs = &w.monster_definitions;
+        let target = w.first_monster(m, (x0, x1), (y0, y1), |o| {
+            o.definition != me.definition && o.flags_8 & 4 == 0 && defs[o.definition].field_1b6 != 5
+        });
+        if let Some(t) = target {
+            crate::map_attacks::handle_target_command(ctx.world, -2, 0, &[m], &[t])?;
+            return Ok(());
+        }
+    }
+    let me = &ctx.world.monsters[m];
+    let vitality = me.object.vitality as u16;
+    let Some(AmbientData::Bear { vitality: seen, .. }) = me.ambient.clone() else {
+        unreachable!()
+    };
+    if (vitality as i16) < (seen as i16) {
+        let attacker = usize::try_from(ctx.world.combat(m).attacker)
+            .ok()
+            .filter(|&a| a < ctx.world.monsters.len() && ctx.world.monsters[a].identifier != 0);
+        let (mx, my) = me.position;
+        if let (Some(a), Some(AmbientData::Bear { home, .. })) = (attacker, me.ambient.clone()) {
+            let (ax, ay) = ctx.world.monsters[a].position;
+            let angle = arctangent(mx - ax, my - ay);
+            let (cw, ch) = ctx.world.mesh_cells;
+            let p = polar(home, angle, 0x1e00);
+            let p = (clamp_world(p.0, cw), clamp_world(p.1, ch));
+            ctx.world.order_movement(&[m], p, 0x20, -2)?;
+            let t = 0x96 + ((i32::from(ctx.rng.draw(draw_site::BEAR_HURT_TIMER)) * 60) >> 16);
+            set_bear(ctx, m, |d| {
+                if let AmbientData::Bear { flags, timer, .. } = d {
+                    *flags |= 1;
+                    *timer = t;
+                }
+            });
+        }
+        let vitality = ctx.world.monsters[m].object.vitality as u16;
+        set_bear(ctx, m, |d| {
+            if let AmbientData::Bear { vitality: seen, .. } = d {
+                *seen = vitality;
+            }
+        });
+    }
+    let Some(AmbientData::Bear {
+        flags, timer, home, ..
+    }) = ctx.world.monsters[m].ambient.clone()
+    else {
+        unreachable!()
+    };
+    if timer > 0 {
+        set_bear(ctx, m, |d| {
+            if let AmbientData::Bear { timer, .. } = d {
+                *timer -= 30;
+            }
+        });
+        return Ok(());
+    }
+    let angle = ctx.rng.draw(draw_site::BEAR_WANDER_ANGLE);
+    let r = u32::from(ctx.rng.draw(draw_site::BEAR_WANDER_DISTANCE));
+    let d = ((r * 5) >> 6) as i32 + 0x200;
+    let home = if flags & 1 != 0 {
+        let pos = ctx.world.monsters[m].position;
+        set_bear(ctx, m, |d| {
+            if let AmbientData::Bear {
+                flags: f, home: h, ..
+            } = d
+            {
+                *f &= !1;
+                *h = pos;
+            }
+        });
+        pos
+    } else {
+        home
+    };
+    let (cw, ch) = ctx.world.mesh_cells;
+    let p = polar(home, angle, d);
+    let p = (clamp_world(p.0, cw), clamp_world(p.1, ch));
+    ctx.world.order_movement(&[m], p, 0, -2)?;
+    set_monster_movement_animation(m, 0x12, ctx)?;
+    let speed = i32::from(ctx.world.monsters[m].speed);
+    let mut t = 0;
+    if speed != 0 {
+        let (x, y) = ctx.world.monsters[m].position;
+        t = distance2d(x - p.0, y - p.1) / speed;
+    }
+    t += (i32::from(ctx.rng.draw(draw_site::BEAR_TIMER)) * 0xf0) >> 16;
+    set_bear(ctx, m, |d| {
+        if let AmbientData::Bear { timer, .. } = d {
+            *timer = t;
+        }
+    });
+    Ok(())
+}
+
+pub(super) fn set_bear(ctx: &mut MapActionContext, m: usize, f: impl FnOnce(&mut AmbientData)) {
+    if let Some(d) = ctx.world.monsters[m].ambient.as_mut() {
+        f(d);
+    }
+}
+
 pub(super) fn soaring(m: usize, ctx: &mut MapActionContext) -> Result<(), Unmodelled> {
     let Some(AmbientData::Soaring {
         timer,
@@ -636,6 +751,7 @@ pub fn set_monster_movement_animation(
     state: u8,
     ctx: &mut MapActionContext,
 ) -> Result<(), Unmodelled> {
+    ctx.world.apply_pending_orders()?;
     let w = &mut *ctx.world;
     let mon = &w.monsters[m];
     if (mon.flags as i32) < 0 {
@@ -669,6 +785,7 @@ pub fn set_monster_movement_animation(
     let crate::engine_rng::EngineWorld {
         monsters,
         collections,
+        movers,
         ..
     } = &mut *w;
     let mon = &mut monsters[m];
@@ -677,11 +794,13 @@ pub fn set_monster_movement_animation(
     mon.anim_state = state;
     mon.mode = 4;
     mon.object.velocity = [0; 3];
+    let mut clock = None;
     if sequence != -1 {
         let headers = collections
             .get(&collection)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let changed = i32::from(sequence) != i32::from(mon.object.sequence);
         set_object_shape(
             &mut mon.object,
             headers,
@@ -690,6 +809,89 @@ pub fn set_monster_movement_animation(
             3,
             ctx.rng,
         )?;
+        clock = changed.then_some((mon.object.tick, mon.object.ticks_per_frame));
+    }
+    if let Some(Some(mv)) = movers.get_mut(m) {
+        mv.mode = crate::engine_move::MoveMode::Walking;
+        mv.animation_state = state;
+        mv.velocity = [0; 3];
+        if let Some((tick, tpf)) = clock {
+            mv.frame_tick = tick;
+            mv.walk_phase = tick;
+            mv.ticks_per_frame = tpf;
+            mv.frame_advanced = false;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_monster_movement_animation_flushes_pending_retreat_and_clears_pose() {
+        let mut w = crate::collide::tests::world((4000, 4000), (6000, 6000));
+        w.mesh_cells = (32, 32);
+        let col = FourCC::new(*b"deer");
+        w.collections.insert(
+            col,
+            vec![
+                mandrake_tag::SequenceHeader {
+                    flags: 0,
+                    ticks_per_frame: 2,
+                    frames_per_view: 4,
+                    ..Default::default()
+                },
+                mandrake_tag::SequenceHeader {
+                    flags: 0,
+                    ticks_per_frame: 2,
+                    frames_per_view: 4,
+                    ..Default::default()
+                },
+                mandrake_tag::SequenceHeader {
+                    flags: 0,
+                    ticks_per_frame: 3,
+                    frames_per_view: 6,
+                    ..Default::default()
+                },
+            ],
+        );
+        w.monster_definitions[0].walk_sequence = 1;
+        w.monster_definitions[0].sequence_22 = 2;
+        w.monsters[0].object.collection = col;
+        w.monsters[0].object.sequence = 0;
+        w.monsters[0].object.flags |= crate::collide::OBJECT_POSED;
+        w.monsters[0].mode = 1;
+        w.movers = vec![
+            Some(Box::new(crate::collide::tests::mover((4000, 4000), (0, 0)))),
+            Some(Box::new(crate::collide::tests::mover((6000, 6000), (0, 0)))),
+        ];
+        w.movers[0].as_mut().unwrap().mode = crate::engine_move::MoveMode::Idle;
+
+        w.retreat_command(&[0], -2).unwrap();
+        assert_ne!(w.monsters[0].object.flags & crate::collide::OBJECT_POSED, 0);
+
+        let mut rng = mandrake_math::BungieRng::new(1);
+        let mut sites = Default::default();
+        let mut erng = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut ctx = MapActionContext {
+            world: &mut w,
+            rng: &mut erng,
+            time: 0,
+        };
+        set_monster_movement_animation(0, 0x13, &mut ctx).unwrap();
+
+        assert_eq!(w.monsters[0].object.flags & crate::collide::OBJECT_POSED, 0);
+        assert_eq!(w.monsters[0].object.sequence, 2);
+        assert_eq!(w.monsters[0].mode, 4);
+        assert_eq!(w.monsters[0].anim_state, 0x13);
+        let mv = w.movers[0].as_ref().unwrap();
+        assert_eq!(mv.mode, crate::engine_move::MoveMode::Walking);
+        assert_eq!(mv.animation_state, 0x13);
+        assert_eq!(mv.velocity, [0; 3]);
+    }
 }

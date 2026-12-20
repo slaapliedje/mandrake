@@ -88,8 +88,9 @@ as what they process is the game's art.
 There are three named exceptions:
 
 - the **height fog's noise**, computed in the shader (`fog.wgsl`, `--fog on`);
-- the **enhanced water's generated waves** (`--water enhanced`): the FFT wind-wave cascades, the
-  gusts, the shore swash and the glint points;
+- the **enhanced water's generated waves and surface effects** (`--water enhanced`): the choppy
+  FFT wind-wave cascades, the gusts, the shore swash, the shallow caustics, the channel flow
+  advection, the stochastic surf/wake/whitecap foam, and the glint points;
 - a fixed **dither** of about half an 8-bit step on the water's output, against colour banding.
 
 Anything else generated needs the same explicit decision.
@@ -114,8 +115,8 @@ of that budget and measure it with `mandrake --replay FILM --frame-budget 10` (s
   (`amiga/`): no threads, windows or file I/O in it.
 - **`mandrake-audio` has no audio device.** It owns the software mixer and `SoundManager`; `mandrake-client`
   opens the OS audio output.
-- **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` have zero
-  workspace dependencies. `mandrake-conf` owns shared TOML settings/controls/preferences parsing and
+- **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` depend only
+  on `mandrake-common`. `mandrake-conf` owns shared TOML settings/controls/preferences parsing and
   format-preserving patching for both `mandrake-client` and `mandrake-launcher`. Shared native desktop
   helpers (file dialogs, process launching, atomic file writes) live in `mandrake-common::desktop`.
 - **Shared code comes before copies.** The Fallen Lords and Myth III reuse Myth II's shell, dialogs,

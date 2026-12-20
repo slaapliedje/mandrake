@@ -339,6 +339,7 @@ pub struct M3MonsterSnapshot {
     pub max_vitality: i16,
     pub mana_fraction: Option<f32>,
     pub unit_tag: FourCC,
+    pub team_colors: Option<([u8; 3], [u8; 3])>,
     pub mons_tag: FourCC,
     pub skmd_tag: Option<FourCC>,
     pub skmd_part: u16,
@@ -390,6 +391,7 @@ pub struct M3ProjectileSnapshot {
     pub attached_skmds: M3AttachedSkmds,
     pub team_index: Option<i16>,
     pub unit_tag: Option<FourCC>,
+    pub team_colors: Option<([u8; 3], [u8; 3])>,
     pub spri_tag: Option<FourCC>,
     pub scale: i16,
     pub fade_counter: i8,
@@ -838,6 +840,7 @@ impl M3Sim {
                     max_vitality: obj.max_vitality,
                     mana_fraction,
                     unit_tag: m.unit_tag,
+                    team_colors: self.monster_team_color_override(m),
                     mons_tag: m.monster_tag,
                     skmd_tag,
                     skmd_part: obj.skmd_part,
@@ -910,6 +913,7 @@ impl M3Sim {
                     .and_then(|mi| self.monsters.get(mi))
                     .map_or((None, None), |m| (Some(m.team), Some(m.unit_tag)))
             };
+            let team_colors = self.projectile_team_color_override(obj, owner_monster, visual_owner);
             let spri_tag = self.data.proj_defs.get(&def_tag).and_then(|def| {
                 if (def.tag.flags & crate::data::PROJ_FLAG_SPRITE_CONTRAIL) != 0 {
                     def.tag.contrail_or_sprite_tag
@@ -945,6 +949,7 @@ impl M3Sim {
                 attached_skmds: M3AttachedSkmds::from_object_attachments(&obj.attached_skmds),
                 team_index,
                 unit_tag,
+                team_colors,
                 spri_tag,
                 scale: obj.scale,
                 fade_counter: obj.fade_counter,
@@ -1105,7 +1110,20 @@ impl M3Sim {
             blood_marks: self.visual_events.blood_marks.clone(),
             ground_stains: self.visual_events.ground_stains.clone(),
             sprite_contrails: self.visual_events.sprite_contrails.clone(),
-            lpgr_spawns: self.visual_events.lpgr_spawns.clone(),
+            lpgr_spawns: self
+                .visual_events
+                .lpgr_spawns
+                .iter()
+                .map(|ev| {
+                    let mut out = *ev;
+                    if out.team_colors.is_none()
+                        && let Some(team) = out.team_index
+                    {
+                        out.team_colors = self.team_color_override_for_unit(team, out.unit_tag);
+                    }
+                    out
+                })
+                .collect(),
             fire_cells: self
                 .fire
                 .cells
@@ -1149,6 +1167,106 @@ impl M3Sim {
         }
         let is_captain = self.mp_state.is_team_captain(local, local_team);
         m.owner_player == local || (m.owner_player < 0 && is_captain)
+    }
+
+    pub fn player_team_colors(&self, player_slot: i16) -> Option<([u8; 3], [u8; 3])> {
+        if !self.mp_state.enabled || player_slot < 0 {
+            return None;
+        }
+        let player = self.mp_state.players.get(player_slot as usize)?;
+        if (player.flags & 0x1) == 0 {
+            return None;
+        }
+        let to_rgb8 = |c: [u16; 3]| [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8];
+        Some((
+            to_rgb8(player.primary_color),
+            to_rgb8(player.secondary_color),
+        ))
+    }
+
+    pub fn team_color_override_for_unit(
+        &self,
+        team: i16,
+        unit_tag: Option<FourCC>,
+    ) -> Option<([u8; 3], [u8; 3])> {
+        if !self.mp_state.enabled || team < 0 {
+            return None;
+        }
+        if unit_tag.is_some_and(|ut| self.data.flag_10_units.contains(&ut)) {
+            return None;
+        }
+        let captain = self.mp_state.team_captain(team);
+        self.player_team_colors(captain)
+    }
+
+    pub fn monster_team_color_override(
+        &self,
+        m: &crate::setup::M3Monster,
+    ) -> Option<([u8; 3], [u8; 3])> {
+        if !self.mp_state.enabled || m.team < 0 {
+            return None;
+        }
+        if (m.flags2 & 0x1000) != 0 {
+            return None;
+        }
+        if (m.flags2 & 0x2) != 0 && self.mp_state.game_type == crate::scoring::M3GameType::None {
+            return None;
+        }
+        let owner_slot = if m.owner_player >= 0
+            && self
+                .mp_state
+                .players
+                .get(m.owner_player as usize)
+                .is_some_and(|p| p.team == m.team)
+        {
+            m.owner_player
+        } else {
+            self.mp_state.team_captain(m.team)
+        };
+        self.player_team_colors(owner_slot)
+    }
+
+    pub fn projectile_team_color_override(
+        &self,
+        obj: &M3Object,
+        owner_monster: Option<usize>,
+        visual_owner: Option<(i16, FourCC)>,
+    ) -> Option<([u8; 3], [u8; 3])> {
+        if !self.mp_state.enabled {
+            return None;
+        }
+        let monster = owner_monster
+            .or_else(|| {
+                obj.owner_object
+                    .and_then(|oo| self.objects.get(oo))
+                    .filter(|owner| owner.owner_type == 2)
+                    .and_then(|owner| owner.owner_index)
+            })
+            .and_then(|mi| self.monsters.get(mi));
+        if let Some(m) = monster {
+            return self.monster_team_color_override(m);
+        }
+        let (team, unit_tag) = visual_owner?;
+        self.team_color_override_for_unit(team, Some(unit_tag))
+    }
+
+    pub fn unit_allows_team_color_override(&self, unit_tag: FourCC) -> bool {
+        !self.data.flag_10_units.contains(&unit_tag)
+    }
+
+    pub fn distinct_multiplayer_team_colors(&self) -> Vec<([u8; 3], [u8; 3])> {
+        if !self.mp_state.enabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for i in 0..self.mp_state.players.len() {
+            if let Some(pair) = self.player_team_colors(i as i16)
+                && !out.contains(&pair)
+            {
+                out.push(pair);
+            }
+        }
+        out
     }
 
     pub fn planning_ticks_remaining(&self) -> u32 {
@@ -1369,5 +1487,356 @@ mod tests {
         let manual_heap = M3AttachedSkmds::Heap(vec![make(0), make(1)].into_boxed_slice());
         let manual_inline = M3AttachedSkmds::from(vec![make(0), make(1)]);
         assert_eq!(manual_heap, manual_inline);
+    }
+
+    fn make_synthetic_sim(
+        mode: i16,
+        game_type: i16,
+        players: Vec<mandrake_rec::m3::M3PlayerInfo>,
+    ) -> M3Sim {
+        let mut raw_mesh = vec![0u8; mandrake_tag::m3::M3MeshTag::HEADER_SIZE + 32 * 32 * 32];
+        raw_mesh[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x18..0x1c]
+            .copy_from_slice(&(mandrake_tag::m3::M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+        raw_mesh[0x1c..0x20].copy_from_slice(&((32 * 32 * 32) as u32).to_be_bytes());
+        raw_mesh[0x54..0x58].copy_from_slice(&2i32.to_be_bytes());
+        let mesh_id = FourCC::new(*b"test");
+        let archive = mandrake_tag::TagArchive::from_monolith_tags(
+            "synthetic",
+            vec![mandrake_tag::archive_writer::MonolithTag {
+                header: mandrake_tag::header::SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: mandrake_tag::header::encode_c_string("test mesh"),
+                    tag_type: FourCC::new(*b"mesh"),
+                    tag_id: mesh_id,
+                    tag_data_offset: 0,
+                    tag_data_size: 0,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: mandrake_tag::header::SBTagHeader::SIGNATURE,
+                },
+                data: raw_mesh,
+            }],
+        )
+        .expect("synthetic archive");
+        let film = mandrake_rec::m3::M3Recording {
+            header: mandrake_rec::m3::M3RecordingHeader {
+                name: String::new(),
+                tag_type: mandrake_rec::m3::M3RecordingHeader::TAG_TYPE,
+                tag_id: mesh_id,
+                version: 3,
+                sub_version: 0,
+                commands_offset: mandrake_rec::m3::M3RecordingHeader::FIXED_HEADER_SIZE as u32,
+                end_tick: 100,
+                mode,
+                game_type,
+                game_options_flags: mandrake_common::game_options::TEAMS,
+                time_limit: 0,
+                mesh_tag_id: mesh_id,
+                difficulty: 2,
+                max_players: 16,
+                team_size: -1,
+                initial_seed: 1,
+                planning_time: 0,
+                local_player: 0,
+                timestamp: String::new(),
+                active_plugins: Vec::new(),
+                players,
+                thumbnail: None,
+                monster_initializers: Vec::new(),
+            },
+            tick_commands: Vec::new(),
+        };
+        let data = crate::M3Data::load_from_archive(&archive, film).expect("load synthetic data");
+        M3Sim::from_data(data, false)
+    }
+
+    fn push_synthetic_monster(
+        sim: &mut M3Sim,
+        team: i16,
+        owner_player: i16,
+        unit_tag: FourCC,
+        flags2: u32,
+    ) -> usize {
+        let obj = M3Object {
+            object_tag: None,
+            skmd_tag: None,
+            is_skeletal: false,
+            x: 0,
+            y: 0,
+            z: 0,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            height_above_mesh: 0,
+            facing: 0,
+            pitch: 0,
+            roll: 0,
+            scale: 256,
+            radius: 64,
+            vitality: 100,
+            max_vitality: 100,
+            col_radius: 64,
+            min_z: 0,
+            max_z: 256,
+            hover_height: 0,
+            fade_counter: -1,
+            owner_object: None,
+            attached_object: None,
+            identifier: 100 + sim.objects.len() as i16,
+            owner_type: 2,
+            owner_index: Some(sim.monsters.len()),
+            dormant_proj_tag: None,
+            dormant_visual_owner: None,
+            active_proj_tag: None,
+            scenery_tag: None,
+            scenery_impassable: false,
+            animating_scenery: false,
+            sway: false,
+            skmd_part: 0,
+            attached_skmd_parts: Default::default(),
+            attached_skmds: Vec::new(),
+            txst_perm: 0,
+            flags: 0,
+            activation_flags: 0,
+            current_state: -1,
+            current_anim: None,
+            current_frame: 0,
+            prev_anim: None,
+            prev_frame: 0,
+            anim_speed: 0,
+            anim_accum: 0,
+            blend_weight: 0.0,
+            blend_duration: 0.0,
+            anim_just_changed: false,
+            anim_finished: false,
+            anim_origin: [0; 3],
+            anim_prev_facing: 0,
+            cell_order: 0,
+            generation: 0,
+            skelmodel_id: 0,
+            artifact_charges: 0,
+        };
+        let object_index = sim.objects.len();
+        sim.objects.push(obj);
+        let monster_index = sim.monsters.len();
+        sim.monsters.push(crate::setup::M3Monster {
+            identifier: 200 + monster_index as i16,
+            unit_tag,
+            monster_tag: unit_tag,
+            object_index,
+            team,
+            owner_player,
+            marker_index: None,
+            flags: 0,
+            flags2,
+            desired_facing: 0,
+            goal_facing: 0,
+            action: 0,
+            sub_action: 0,
+            field_0f: 0,
+            blocked_ticks: 0,
+            dist_to_dest: 0,
+            waypoint_count: 0,
+            waypoint_index: 0,
+            waypoints: Vec::new(),
+            has_path: false,
+            dest_x: 0,
+            dest_y: 0,
+            path_dest_x: 0,
+            path_dest_y: 0,
+            timer_b2: 0,
+            mana: 0,
+            ammo_remaining: 5,
+            movement_speed: 0x20,
+            field_df: 0,
+            confusion_timer: 0,
+            idle_timer: 0,
+            alive: true,
+            target: None,
+            formation_id: 0,
+            formation_type: 0,
+            formation_slot: 0,
+            formation_facing: 0,
+            attack_index: -1,
+            attack_cooldown: 0,
+            attack_vel: 0,
+            attack_flight_time: 0,
+            attack_pitch: 0,
+            attack_target_pos: None,
+            guard_pos: None,
+            special_requested: false,
+            kills: 0,
+            damage_dealt: 0,
+            damage_taken: 0,
+            experience: 0,
+            levels_survived: 0,
+            unit_perm: 0x1f,
+            name_index: 0,
+            custom_name: String::new(),
+            last_attacker: None,
+            controllable: true,
+            is_winning_team: false,
+            map_action_waypoint_reached: false,
+            map_action_index: None,
+            pickup_object: None,
+            pickup_object_gen: 0,
+            carried_object: None,
+            carried_artifact: None,
+            cell_impassability_flags: 0,
+        });
+        monster_index
+    }
+
+    #[test]
+    fn multiplayer_team_colors_override_unit_colors_and_respect_flags() {
+        let p0 = mandrake_rec::m3::M3PlayerInfo {
+            slot: 0,
+            team: 0,
+            field_02: 0,
+            flags: 0x11,
+            captain: -1,
+            net_id: 1,
+            name: "Captain".to_owned(),
+            team_name: "Green".to_owned(),
+            primary_color: [0x0000, 0xffff, 0x0000],
+            secondary_color: [0x0000, 0x0000, 0xffff],
+        };
+        let p1 = mandrake_rec::m3::M3PlayerInfo {
+            slot: 1,
+            team: 0,
+            field_02: 0,
+            flags: 0x11,
+            captain: 1,
+            net_id: 2,
+            name: "Teammate".to_owned(),
+            team_name: "Green".to_owned(),
+            primary_color: [0x0000, 0x0000, 0x0000],
+            secondary_color: [0xffff, 0x0000, 0x0000],
+        };
+        let p2 = mandrake_rec::m3::M3PlayerInfo {
+            slot: 2,
+            team: 1,
+            field_02: 1,
+            flags: 0,
+            captain: -1,
+            net_id: -1,
+            name: "AI".to_owned(),
+            team_name: String::new(),
+            primary_color: [0x4000, 0x4000, 0x4000],
+            secondary_color: [0x4000, 0x4000, 0x4000],
+        };
+        let mut sim = make_synthetic_sim(1, 0, vec![p0, p1, p2]);
+        let bers = FourCC(*b"bers");
+        let hero = FourCC(*b"hero");
+        sim.data.flag_10_units.insert(hero);
+
+        let team0 = sim.mp_state.players[0].team;
+        assert!(team0 >= 0);
+        assert_eq!(sim.mp_state.players[1].team, team0);
+
+        // Normal unit owned by captain gets captain's green/blue.
+        let m_cap = push_synthetic_monster(&mut sim, team0, 0, bers, 0);
+        // Unit detached to teammate gets teammate's pure black/pure red (not dropped as sentinel).
+        let m_mate = push_synthetic_monster(&mut sim, team0, 1, bers, 0);
+        // Unit with owner_player == -1 falls back to team captain's colors.
+        let m_unowned = push_synthetic_monster(&mut sim, team0, -1, bers, 0);
+        // Non-customizable unit (palette flag 0x10 -> flags2 0x1000) keeps unit tag colors.
+        let m_fixed = push_synthetic_monster(&mut sim, team0, 0, hero, 0x1000);
+        // Uncontrollable unit (palette flag 0x1 -> flags2 0x2) still gets colors in Body Count.
+        let m_unco = push_synthetic_monster(&mut sim, team0, 0, bers, 0x2);
+        // Neutral/negative team keeps unit tag colors.
+        let m_neutral = push_synthetic_monster(&mut sim, -1, -1, bers, 0);
+        // AI player with flags == 0 keeps unit tag colors.
+        let m_ai = push_synthetic_monster(&mut sim, 1, 2, bers, 0);
+
+        let snap = sim.snapshot();
+        assert_eq!(
+            snap.monsters[m_cap].team_colors,
+            Some(([0, 255, 0], [0, 0, 255]))
+        );
+        assert_eq!(
+            snap.monsters[m_mate].team_colors,
+            Some(([0, 0, 0], [255, 0, 0]))
+        );
+        assert_eq!(
+            snap.monsters[m_unowned].team_colors,
+            Some(([0, 255, 0], [0, 0, 255]))
+        );
+        assert_eq!(snap.monsters[m_fixed].team_colors, None);
+        assert_eq!(
+            snap.monsters[m_unco].team_colors,
+            Some(([0, 255, 0], [0, 0, 255]))
+        );
+        assert_eq!(snap.monsters[m_neutral].team_colors, None);
+        assert_eq!(snap.monsters[m_ai].team_colors, None);
+
+        // Distinct multiplayer colors include both human players and exclude AI (flags == 0).
+        let distinct = sim.distinct_multiplayer_team_colors();
+        assert_eq!(
+            distinct,
+            vec![([0, 255, 0], [0, 0, 255]), ([0, 0, 0], [255, 0, 0])]
+        );
+
+        // In M3GameType::None (coop), uncontrollable units (flags2 & 0x2) skip customization.
+        sim.mp_state.game_type = crate::scoring::M3GameType::None;
+        let snap_none = sim.snapshot();
+        assert_eq!(snap_none.monsters[m_unco].team_colors, None);
+        assert_eq!(
+            snap_none.monsters[m_cap].team_colors,
+            Some(([0, 255, 0], [0, 0, 255]))
+        );
+
+        // LPGR spawn events resolve team captain colors unless unit is flag_10_units.
+        sim.visual_events.emit_lpgr_spawn(
+            1,
+            [0, 0, 0],
+            0,
+            FourCC(*b"lpg1"),
+            Some(team0),
+            Some(bers),
+            None,
+        );
+        sim.visual_events.emit_lpgr_spawn(
+            1,
+            [0, 0, 0],
+            0,
+            FourCC(*b"lpg2"),
+            Some(team0),
+            Some(hero),
+            None,
+        );
+        let snap_lpgr = sim.snapshot();
+        assert_eq!(
+            snap_lpgr.lpgr_spawns[0].team_colors,
+            Some(([0, 255, 0], [0, 0, 255]))
+        );
+        assert_eq!(snap_lpgr.lpgr_spawns[1].team_colors, None);
+    }
+
+    #[test]
+    fn solo_mode_never_overrides_unit_tag_colors() {
+        let solo_p0 = mandrake_rec::m3::M3PlayerInfo {
+            slot: 0,
+            team: 0,
+            field_02: 0,
+            flags: 0x11,
+            captain: -1,
+            net_id: 0,
+            name: "Light".to_owned(),
+            team_name: String::new(),
+            primary_color: [0x0000, 0xffff, 0x0000],
+            secondary_color: [0x0000, 0x0000, 0xffff],
+        };
+        let mut sim = make_synthetic_sim(2, 13, vec![solo_p0]);
+        let m = push_synthetic_monster(&mut sim, 0, 0, FourCC(*b"bers"), 0);
+        let snap = sim.snapshot();
+        assert_eq!(snap.monsters[m].team_colors, None);
+        assert!(sim.distinct_multiplayer_team_colors().is_empty());
     }
 }

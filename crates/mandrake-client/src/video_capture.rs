@@ -380,6 +380,14 @@ fn decode_sound_tag_to_stereo(
     Ok(sound_buffer_to_stereo_f32(&resampled))
 }
 
+fn myth2_game_dir_from_archive(archive: &Path) -> PathBuf {
+    match archive.parent().and_then(Path::parent) {
+        Some(dir) if dir.as_os_str().is_empty() => PathBuf::from("."),
+        Some(dir) => dir.to_path_buf(),
+        None => mandrake_common::data_dirs::myth2_dir(),
+    }
+}
+
 pub(crate) fn export_menu_music(args: &crate::args::Args, output: &Path) -> anyhow::Result<()> {
     use mandrake_common::FourCC;
     use mandrake_tag::tfl::Game;
@@ -387,12 +395,7 @@ pub(crate) fn export_menu_music(args: &crate::args::Args, output: &Path) -> anyh
     let (game, data_dir) = crate::tfl_game::chosen_game(args);
     let (game_label, track_id, index_used, stereo) = match game {
         Game::Myth2 => {
-            let game_dir = args
-                .archive
-                .parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-                .unwrap_or_else(mandrake_common::data_dirs::myth2_dir);
+            let game_dir = myth2_game_dir_from_archive(&args.archive);
             let config = crate::interface_config::load(args.conf.as_deref(), true)
                 .with_menu_art(args.menu_art.clone());
             let files = mandrake_tag::tag_files::engine_interface_tag_files_with_options(

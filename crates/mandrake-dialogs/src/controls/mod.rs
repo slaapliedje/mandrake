@@ -175,6 +175,7 @@ const fn is_list(kind: &[u8; 4]) -> bool {
             | b"pbli"
             | b"poli"
             | b"gaml"
+            | b"roli"
             | b"chat"
             | b"cstt"
             | b"mpll"
@@ -429,6 +430,13 @@ impl Control {
     pub fn bitmap_mut(&mut self) -> Option<(&mut ItemState, &mut bitmap::BitmapItem)> {
         match &mut self.behaviour {
             Behaviour::Bitmap(b) => Some((&mut self.item, b)),
+            _ => None,
+        }
+    }
+
+    pub fn bitmap(&self) -> Option<&bitmap::BitmapItem> {
+        match &self.behaviour {
+            Behaviour::Bitmap(b) => Some(b),
             _ => None,
         }
     }

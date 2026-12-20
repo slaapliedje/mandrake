@@ -64,11 +64,24 @@ impl mandrake_session::films::tfl::FilmStore for ConfigStoreFilmStore {
     }
 }
 
-pub fn set_game_files(sink: fn(&str, Option<Vec<u8>>)) {
+type GameFilesSink = fn(&str, Option<Vec<u8>>);
+
+static GAME_FILES_SINK: std::sync::OnceLock<GameFilesSink> = std::sync::OnceLock::new();
+
+pub fn set_game_files(sink: GameFilesSink) {
+    let _ = GAME_FILES_SINK.set(sink);
     if let Some(dir) = crate::tfl_live::our_films_dir() {
         crate::config_store::mirror_into_game_files(&dir, sink);
     }
     let _ = mandrake_session::films::tfl::set_film_store(Box::new(ConfigStoreFilmStore));
+}
+
+pub(crate) fn insert_game_file(path: &str, bytes: Vec<u8>) -> Result<(), String> {
+    let Some(sink) = GAME_FILES_SINK.get() else {
+        return Err("browser game file store is not initialized".to_owned());
+    };
+    sink(path, Some(bytes));
+    Ok(())
 }
 
 pub fn push_log_line(line: &str) {
@@ -145,6 +158,13 @@ pub fn report_context_json() -> String {
 }
 
 pub fn last_recording_bytes() -> Option<Vec<u8>> {
+    if let Some(bytes) = crate::crash_report::snapshot_web_live_recording_bytes()
+        && !bytes.is_empty()
+        && bytes.len() <= MAX_FILM_BYTES
+        && validate_film_bytes("myth2", &bytes).is_ok()
+    {
+        return Some(bytes);
+    }
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
     if let Some(path) = crate::crash_report::last_recording_path() {
         candidates.push(path);
@@ -257,7 +277,7 @@ pub fn start(words: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-mod net_ws {
+pub(crate) mod net_ws {
     use std::io;
 
     use web_sys::wasm_bindgen::{JsCast, JsValue};
@@ -281,7 +301,7 @@ mod net_ws {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum State {
+    pub(crate) enum State {
         Connecting,
         Open,
         Closed,
@@ -293,21 +313,21 @@ mod net_ws {
     }
 
     impl Socket {
-        pub(super) fn open(address: &str) -> io::Result<Socket> {
+        pub(crate) fn open(address: &str) -> io::Result<Socket> {
             let id = call("open", &[JsValue::from_str(address)])?
                 .as_f64()
                 .ok_or_else(|| io::Error::other("m2Net.open: no id"))?;
             Ok(Socket { id })
         }
 
-        pub(super) fn url(&self) -> String {
+        pub(crate) fn url(&self) -> String {
             call("url", &[JsValue::from_f64(self.id)])
                 .ok()
                 .and_then(|v| v.as_string())
                 .unwrap_or_default()
         }
 
-        pub(super) fn state(&self) -> State {
+        pub(crate) fn state(&self) -> State {
             match call("state", &[JsValue::from_f64(self.id)])
                 .ok()
                 .and_then(|v| v.as_f64())
@@ -318,7 +338,7 @@ mod net_ws {
             }
         }
 
-        pub(super) fn why(&self) -> String {
+        pub(crate) fn why(&self) -> String {
             call("why", &[JsValue::from_f64(self.id)])
                 .ok()
                 .and_then(|v| v.as_string())
@@ -341,14 +361,22 @@ mod net_ws {
         }
 
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            const MAX_WS_WRITE_CHUNK: usize = 16_384;
             match self.state() {
                 State::Open => {}
                 State::Connecting => return Err(io::ErrorKind::WouldBlock.into()),
                 State::Closed => return Err(io::Error::new(io::ErrorKind::BrokenPipe, self.why())),
             }
-            let array = js_sys::Uint8Array::from(bytes);
-            call("send", &[JsValue::from_f64(self.id), array.into()])?;
-            Ok(bytes.len())
+            if bytes.is_empty() {
+                return Ok(0);
+            }
+            let chunk = &bytes[..bytes.len().min(MAX_WS_WRITE_CHUNK)];
+            let array = js_sys::Uint8Array::from(chunk);
+            let sent = call("send", &[JsValue::from_f64(self.id), array.into()])?;
+            if sent.as_bool() == Some(false) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, self.why()));
+            }
+            Ok(chunk.len())
         }
 
         fn close(&mut self) {
@@ -363,11 +391,19 @@ mod net_ws {
     }
 }
 
+enum JoinTransport {
+    Standard(mandrake_net::game_kind::GameKind),
+    Metaserver {
+        kind: mandrake_net::game_kind::GameKind,
+        expected_foundation_checksum: Option<u32>,
+    },
+}
+
 pub(crate) struct Connecting {
     socket: Option<net_ws::Socket>,
     request: Option<mandrake_net::player_data::JoinRequest>,
     since: crate::clock::Instant,
-    kind: mandrake_net::game_kind::GameKind,
+    transport: JoinTransport,
 }
 
 impl Connecting {
@@ -389,7 +425,39 @@ impl Connecting {
             socket: Some(socket),
             request: Some(request),
             since: crate::clock::Instant::now(),
-            kind,
+            transport: JoinTransport::Standard(kind),
+        })
+    }
+
+    pub(crate) fn start_metaserver(
+        url: &str,
+        request: mandrake_net::player_data::JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+    ) -> std::io::Result<Self> {
+        Self::start_metaserver_as(
+            mandrake_net::game_kind::GameKind::Myth2,
+            url,
+            request,
+            expected_foundation_checksum,
+        )
+    }
+
+    pub(crate) fn start_metaserver_as(
+        kind: mandrake_net::game_kind::GameKind,
+        url: &str,
+        request: mandrake_net::player_data::JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+    ) -> std::io::Result<Self> {
+        let socket = net_ws::Socket::open(url)?;
+        tracing::info!("net: connecting (metaserver) to {}", socket.url());
+        Ok(Self {
+            socket: Some(socket),
+            request: Some(request),
+            since: crate::clock::Instant::now(),
+            transport: JoinTransport::Metaserver {
+                kind,
+                expected_foundation_checksum,
+            },
         })
     }
 
@@ -415,15 +483,49 @@ impl Connecting {
             net_ws::State::Open => {
                 let socket = self.socket.take()?;
                 let request = self.request.take()?;
-                Some(Ok(mandrake_net::endpoint::Endpoint::join_over_as(
-                    self.kind,
-                    Box::new(socket),
-                    request,
-                    0,
-                )))
+                let endpoint = match self.transport {
+                    JoinTransport::Standard(kind) => {
+                        mandrake_net::endpoint::Endpoint::join_over_as(
+                            kind,
+                            Box::new(socket),
+                            request,
+                            0,
+                        )
+                    }
+                    JoinTransport::Metaserver {
+                        kind,
+                        expected_foundation_checksum,
+                    } => mandrake_net::endpoint::Endpoint::join_over_metaserver_as(
+                        kind,
+                        Box::new(socket),
+                        request,
+                        expected_foundation_checksum,
+                        0,
+                    ),
+                };
+                Some(Ok(endpoint))
             }
         }
     }
+}
+
+pub(crate) fn site_origin() -> Option<crate::metaserver::WebOrigin> {
+    use web_sys::wasm_bindgen::JsValue;
+    let loc = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("location")).ok()?;
+    let protocol = js_sys::Reflect::get(&loc, &JsValue::from_str("protocol"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let host = js_sys::Reflect::get(&loc, &JsValue::from_str("host"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    if host.is_empty() {
+        return None;
+    }
+    Some(crate::metaserver::WebOrigin::from_location(
+        &protocol, &host,
+    ))
 }
 
 pub(crate) fn site_address() -> String {
@@ -443,44 +545,61 @@ fn conf_path(conf: Option<&str>) -> Option<std::path::PathBuf> {
 }
 
 pub fn net_player(conf: Option<&str>) -> (String, [u16; 8]) {
-    let net = conf_path(conf)
-        .and_then(|path| crate::settings::load_net_settings(&path).ok())
-        .unwrap_or_else(crate::settings::net_defaults);
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref());
+    let net = crate::settings::load_net_settings_from_profile(
+        profile.as_deref(),
+        conf_file.as_deref(),
+        None,
+    )
+    .unwrap_or_else(|_| crate::settings::net_defaults());
     let name = net.name.0.iter().map(|&b| char::from(b)).collect();
     (name, net.colors)
 }
 
 pub fn set_net_player(name: &str, colors: [u16; 8], conf: Option<&str>) -> Result<(), String> {
-    let path = conf_path(conf).ok_or("no settings file")?;
-    let mut net = crate::settings::load_net_settings(&path)?;
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref())
+        .ok_or("no settings file")?;
+    let mut net = crate::settings::load_net_settings_from_profile(
+        Some(&profile),
+        conf_file.as_deref(),
+        None,
+    )?;
     net.name = mandrake_session::Text(crate::settings::typed_net_name(name));
     net.colors = colors;
-    crate::settings::save_net_settings(&path, &net)
+    crate::settings::save_net_settings_to_profile(&profile, &net, None)
 }
 
 pub fn tfl_net_player(conf: Option<&str>) -> (String, [u16; 8]) {
-    let net = conf_path(conf)
-        .and_then(|path| crate::settings::load_tfl_net_settings(&path).ok())
-        .unwrap_or_else(crate::settings::net_defaults);
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref());
+    let net = crate::settings::load_tfl_net_settings_from_profile(
+        profile.as_deref(),
+        conf_file.as_deref(),
+    )
+    .unwrap_or_else(|_| crate::settings::net_defaults());
     let name = net.name.0.iter().map(|&b| char::from(b)).collect();
     (name, net.colors)
 }
 
 pub fn set_tfl_net_player(name: &str, colors: [u16; 8], conf: Option<&str>) -> Result<(), String> {
-    let path = conf_path(conf).ok_or("no settings file")?;
-    let mut net = crate::settings::load_tfl_net_settings(&path)?;
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref())
+        .ok_or("no settings file")?;
+    let mut net =
+        crate::settings::load_tfl_net_settings_from_profile(Some(&profile), conf_file.as_deref())?;
     net.name = mandrake_session::Text(crate::settings::typed_net_name(name));
     net.colors = colors;
-    crate::settings::save_tfl_net_settings(&path, &net)
+    crate::settings::save_tfl_net_settings_to_profile(&profile, &net, None)
 }
 
 pub fn install_conf(name: &str, shipped: &str) -> Result<(), String> {
     let path = conf_path(Some(name)).ok_or("no settings file")?;
-    let text = match crate::config_store::read_to_string(&path) {
-        Ok(old) => crate::conf::with_table_of(shipped, &old, "net")?,
-        Err(_) => shipped.to_owned(),
-    };
-    crate::config_store::write(&path, &text).map_err(|e| e.to_string())
+    if let Some(profile) = crate::settings::net_profile_path_for_conf(Some(&path)) {
+        crate::settings::migrate_legacy_net_profile_files(&path, &profile)?;
+    }
+    crate::config_store::write(&path, shipped).map_err(|e| e.to_string())
 }
 
 pub(crate) fn quit_to_page() {
@@ -490,5 +609,196 @@ pub(crate) fn quit_to_page() {
         .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
     if let Some(quit) = quit {
         let _ = quit.call0(&JsValue::NULL);
+    }
+}
+
+pub(crate) mod web_fetch {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::wasm_bindgen::{JsCast, JsValue};
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct WebFetchMeta {
+        pub(crate) status: u16,
+        pub(crate) content_length: Option<u64>,
+        pub(crate) sha256_header: Option<String>,
+        pub(crate) name_header: Option<String>,
+    }
+
+    fn header_str(headers: &JsValue, name: &str) -> Option<String> {
+        let get_fn: js_sys::Function = js_sys::Reflect::get(headers, &JsValue::from_str("get"))
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        let val = get_fn.call1(headers, &JsValue::from_str(name)).ok()?;
+        val.as_string()
+    }
+
+    async fn send_fetch(url: &str, method: &str) -> Result<(JsValue, WebFetchMeta), String> {
+        let fetch_fn: js_sys::Function =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("fetch"))
+                .ok()
+                .and_then(|v| v.dyn_into().ok())
+                .ok_or_else(|| "browser fetch API is unavailable".to_owned())?;
+        let init = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &init,
+            &JsValue::from_str("method"),
+            &JsValue::from_str(method),
+        );
+        let _ = js_sys::Reflect::set(
+            &init,
+            &JsValue::from_str("cache"),
+            &JsValue::from_str("no-store"),
+        );
+        let promise_val = fetch_fn
+            .call2(&js_sys::global(), &JsValue::from_str(url), &init)
+            .map_err(|e| format!("fetch({url}) failed: {e:?}"))?;
+        let promise: js_sys::Promise = promise_val
+            .dyn_into()
+            .map_err(|_| "fetch did not return a Promise".to_owned())?;
+        let resp = JsFuture::from(promise)
+            .await
+            .map_err(|e| format!("fetch({url}) failed: {e:?}"))?;
+        let status = js_sys::Reflect::get(&resp, &JsValue::from_str("status"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|n| n as u16)
+            .unwrap_or(0);
+        let headers = js_sys::Reflect::get(&resp, &JsValue::from_str("headers"))
+            .unwrap_or(JsValue::UNDEFINED);
+        let content_length =
+            header_str(&headers, "content-length").and_then(|s| s.trim().parse::<u64>().ok());
+        let sha256_header = header_str(&headers, "x-plugin-sha256")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| mandrake_common::plugin_registry::is_valid_sha256_hex(s));
+        let name_header = header_str(&headers, "x-plugin-name")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok((
+            resp,
+            WebFetchMeta {
+                status,
+                content_length,
+                sha256_header,
+                name_header,
+            },
+        ))
+    }
+
+    pub(crate) async fn head_plugin(url: &str) -> Result<WebFetchMeta, String> {
+        let (_resp, meta) = send_fetch(url, "HEAD").await?;
+        Ok(meta)
+    }
+
+    fn cancel_reader(reader: &JsValue) {
+        if let Ok(cancel_fn) = js_sys::Reflect::get(reader, &JsValue::from_str("cancel"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let _ = cancel_fn.call0(reader);
+        }
+    }
+
+    pub(crate) async fn fetch_bytes_bounded(
+        url: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(WebFetchMeta, Vec<u8>), String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        let (resp, meta) = send_fetch(url, "GET").await?;
+        if meta.status != 200 {
+            return Err(format!("server returned HTTP {}", meta.status));
+        }
+        if let Some(len) = meta.content_length
+            && len > max_bytes
+        {
+            return Err(format!(
+                "{len} bytes exceeds plugin download limit of {max_bytes}"
+            ));
+        }
+        let expected_total = meta.content_length.unwrap_or(0);
+        on_progress(0, expected_total);
+
+        let body =
+            js_sys::Reflect::get(&resp, &JsValue::from_str("body")).unwrap_or(JsValue::UNDEFINED);
+        if body.is_object()
+            && !body.is_null()
+            && let Ok(get_reader) = js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
+                .and_then(|f| f.dyn_into::<js_sys::Function>())
+            && let Ok(reader) = get_reader.call0(&body)
+        {
+            let read_fn: js_sys::Function =
+                js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
+                    .ok()
+                    .and_then(|f| f.dyn_into().ok())
+                    .ok_or_else(|| "ReadableStream reader missing read()".to_owned())?;
+            let mut out = Vec::with_capacity(
+                usize::try_from(expected_total.min(8 * 1024 * 1024)).unwrap_or(0),
+            );
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    cancel_reader(&reader);
+                    return Err("cancelled".to_owned());
+                }
+                let chunk_promise: js_sys::Promise = read_fn
+                    .call0(&reader)
+                    .map_err(|e| format!("stream read failed: {e:?}"))?
+                    .dyn_into()
+                    .map_err(|_| "stream read did not return a Promise".to_owned())?;
+                let chunk = JsFuture::from(chunk_promise)
+                    .await
+                    .map_err(|e| format!("stream read failed: {e:?}"))?;
+                let done = js_sys::Reflect::get(&chunk, &JsValue::from_str("done"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                let val = js_sys::Reflect::get(&chunk, &JsValue::from_str("value"))
+                    .unwrap_or(JsValue::UNDEFINED);
+                if let Some(arr) = val.dyn_ref::<js_sys::Uint8Array>() {
+                    let chunk_len = arr.length() as u64;
+                    let next_len = (out.len() as u64).saturating_add(chunk_len);
+                    if next_len > max_bytes {
+                        cancel_reader(&reader);
+                        return Err(format!("download exceeds plugin cap of {max_bytes} bytes"));
+                    }
+                    let start = out.len();
+                    out.resize(start + chunk_len as usize, 0);
+                    arr.copy_to(&mut out[start..]);
+                    on_progress(out.len() as u64, expected_total.max(out.len() as u64));
+                }
+            }
+            return Ok((meta, out));
+        }
+
+        let buf_fn: js_sys::Function =
+            js_sys::Reflect::get(&resp, &JsValue::from_str("arrayBuffer"))
+                .ok()
+                .and_then(|f| f.dyn_into().ok())
+                .ok_or_else(|| "fetch response missing arrayBuffer()".to_owned())?;
+        let promise: js_sys::Promise = buf_fn
+            .call0(&resp)
+            .map_err(|e| format!("arrayBuffer() failed: {e:?}"))?
+            .dyn_into()
+            .map_err(|_| "arrayBuffer() did not return a Promise".to_owned())?;
+        let abuf = JsFuture::from(promise)
+            .await
+            .map_err(|e| format!("reading response body failed: {e:?}"))?;
+        let bytes = js_sys::Uint8Array::new(&abuf);
+        let len = bytes.length() as u64;
+        if len > max_bytes {
+            return Err(format!(
+                "{len} bytes exceeds plugin download limit of {max_bytes}"
+            ));
+        }
+        let mut out = vec![0u8; len as usize];
+        bytes.copy_to(&mut out);
+        on_progress(len, len);
+        Ok((meta, out))
     }
 }

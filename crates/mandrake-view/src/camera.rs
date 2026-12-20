@@ -249,6 +249,21 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
 
 pub const MYTH_HALF_FOV_DEG: f32 = 25.0;
 
+// Leaves 0.001 rad margin from vertical so look_at_rh with world-up [0, 1, 0] never flips.
+pub const MAX_FREE_PITCH: f32 = core::f32::consts::FRAC_PI_2 - 0.001;
+pub const FREECAM_SPEED: f32 = 409.6;
+pub const FREECAM_BOOST_SPEED: f32 = 1228.8;
+pub const FREECAM_VERTICAL_SCALE: f32 = 0.5;
+pub const FREECAM_MOUSE_SENSITIVITY: f32 = 0.1 * (core::f32::consts::PI / 180.0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FreecamInput {
+    pub forward: f32,
+    pub left: f32,
+    pub up: f32,
+    pub boost: bool,
+}
+
 pub mod myth_observer {
     pub const START_HEIGHT: f32 = 8.0;
     pub const MIN_TERRAIN_CLEARANCE: f32 = 2.0;
@@ -728,6 +743,58 @@ impl ObserverController {
         let ground_y = ground_height(self.origin[0], self.origin[2]);
         camera.place_eye(eye, self.yaw, elevation, ground_y);
     }
+
+    pub fn apply_free_to(&self, camera: &mut Camera) {
+        camera.place_free_eye(self.origin, self.yaw, self.base_elevation);
+    }
+
+    pub fn step_freecam(&mut self, velocities: &mut [f32; 3], input: FreecamInput) {
+        let axes = [
+            input.forward.clamp(-1.0, 1.0),
+            input.left.clamp(-1.0, 1.0),
+            input.up.clamp(-1.0, 1.0),
+        ];
+        for (v, axis) in velocities.iter_mut().zip(axes) {
+            *v = self
+                .constants
+                .forward
+                .step(*v, axis, myth_observer::MOVE_SCALE);
+        }
+        let speed = if input.boost {
+            FREECAM_BOOST_SPEED
+        } else {
+            FREECAM_SPEED
+        };
+        let scale = speed / (self.constants.forward.positive_max.max(1) as f32);
+        let (sin_e, cos_e) = self
+            .base_elevation
+            .clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH)
+            .sin_cos();
+        let (sin_y, cos_y) = self.yaw.sin_cos();
+        let view_fwd = [-cos_e * sin_y, -sin_e, -cos_e * cos_y];
+        let ground_left = [-cos_y, 0.0, sin_y];
+        let mut delta = [
+            view_fwd[0] * velocities[0] * scale + ground_left[0] * velocities[1] * scale,
+            view_fwd[1] * velocities[0] * scale + velocities[2] * scale * FREECAM_VERTICAL_SCALE,
+            view_fwd[2] * velocities[0] * scale + ground_left[2] * velocities[1] * scale,
+        ];
+        let mag = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        if mag > speed {
+            let factor = speed / mag;
+            delta[0] *= factor;
+            delta[1] *= factor;
+            delta[2] *= factor;
+        }
+        self.origin[0] += delta[0];
+        self.origin[1] += delta[1];
+        self.origin[2] += delta[2];
+    }
+
+    pub fn apply_freecam_look(&mut self, dx: f32, dy: f32) {
+        self.yaw = (self.yaw - dx * FREECAM_MOUSE_SENSITIVITY).rem_euclid(TAU);
+        self.base_elevation = (self.base_elevation + dy * FREECAM_MOUSE_SENSITIVITY)
+            .clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -877,6 +944,22 @@ impl Camera {
         ];
         self.distance = distance;
         self.yaw = yaw.rem_euclid(TAU);
+        self.pitch = elevation;
+    }
+
+    pub fn place_free_eye(&mut self, eye: [f32; 3], yaw: f32, elevation: f32) {
+        let elevation = elevation.clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+        let yaw = yaw.rem_euclid(TAU);
+        let distance = 10.0;
+        let (sin_e, cos_e) = elevation.sin_cos();
+        let (sin_y, cos_y) = yaw.sin_cos();
+        self.target = [
+            eye[0] - distance * cos_e * sin_y,
+            eye[1] - distance * sin_e,
+            eye[2] - distance * cos_e * cos_y,
+        ];
+        self.distance = distance;
+        self.yaw = yaw;
         self.pitch = elevation;
     }
 
@@ -1617,5 +1700,194 @@ mod tests {
             cam.target[2] - e[2],
         ]);
         assert!(dot3(dir, axis) > 0.99999);
+    }
+
+    #[test]
+    fn test_place_free_eye_round_trips_all_pitches_and_clamps() {
+        let mut cam = Camera::default();
+        let eye = [12.5, -3.25, 42.0];
+        for (yaw, elevation) in [
+            (0.0, 0.45),
+            (1.2, 0.0),
+            (3.7, -0.65),
+            (-0.8, MAX_FREE_PITCH),
+            (5.5, -MAX_FREE_PITCH),
+        ] {
+            cam.place_free_eye(eye, yaw, elevation);
+            let got = cam.eye_position();
+            for i in 0..3 {
+                assert!(
+                    (got[i] - eye[i]).abs() < 1e-4,
+                    "yaw={yaw} elev={elevation}: got {got:?} != {eye:?}"
+                );
+            }
+            let view = cam.view_matrix();
+            for col in view.cols {
+                for v in col {
+                    assert!(v.is_finite(), "non-finite view matrix entry");
+                }
+            }
+            let (r, u, f) = cam.view_axes();
+            assert!(dot3(r, r) > 0.99 && dot3(u, u) > 0.99 && dot3(f, f) > 0.99);
+            assert!(u[1] > 0.0, "up vector flipped at elevation {elevation}");
+        }
+
+        cam.place_free_eye(eye, 0.5, 5.0);
+        assert_eq!(cam.pitch, MAX_FREE_PITCH);
+        cam.place_free_eye(eye, 0.5, -5.0);
+        assert_eq!(cam.pitch, -MAX_FREE_PITCH);
+        let view = cam.view_matrix();
+        for col in view.cols {
+            for v in col {
+                assert!(v.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn test_step_freecam_flight_axes_boost_and_accel_decel() {
+        let mut ctl = ObserverController::from_camera(&Camera::default());
+        ctl.origin = [0.0, 0.0, 0.0];
+        ctl.yaw = 0.0;
+        ctl.base_elevation = -core::f32::consts::FRAC_PI_6;
+
+        let mut vel = [0.0; 3];
+        for _ in 0..20 {
+            ctl.step_freecam(
+                &mut vel,
+                FreecamInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let before = ctl.origin;
+        ctl.step_freecam(
+            &mut vel,
+            FreecamInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+        );
+        let d = [
+            ctl.origin[0] - before[0],
+            ctl.origin[1] - before[1],
+            ctl.origin[2] - before[2],
+        ];
+        let speed_cells = FREECAM_SPEED * myth_observer::MOVE_SCALE;
+        assert!(d[0].abs() < 1e-5);
+        assert!(
+            (d[1] - speed_cells * 0.5).abs() < 1e-4,
+            "upward climb {d:?}"
+        );
+        assert!(
+            (d[2] + speed_cells * (3.0f32).sqrt() * 0.5).abs() < 1e-4,
+            "forward Z {d:?}"
+        );
+
+        let boost_before = ctl.origin;
+        ctl.step_freecam(
+            &mut vel,
+            FreecamInput {
+                forward: 1.0,
+                boost: true,
+                ..Default::default()
+            },
+        );
+        let boost_mag = ((ctl.origin[0] - boost_before[0]).powi(2)
+            + (ctl.origin[1] - boost_before[1]).powi(2)
+            + (ctl.origin[2] - boost_before[2]).powi(2))
+        .sqrt();
+        assert!(
+            (boost_mag - FREECAM_BOOST_SPEED * myth_observer::MOVE_SCALE).abs() < 1e-4,
+            "boost speed {boost_mag}"
+        );
+
+        let decel_before = vel[0];
+        ctl.step_freecam(&mut vel, FreecamInput::default());
+        assert!(vel[0] < decel_before && vel[0] > 0.0);
+        for _ in 0..20 {
+            ctl.step_freecam(&mut vel, FreecamInput::default());
+        }
+        assert_eq!(vel, [0.0; 3]);
+
+        ctl.origin = [0.0, -50.0, 0.0];
+        ctl.yaw = core::f32::consts::FRAC_PI_2;
+        ctl.base_elevation = 0.7;
+        for _ in 0..20 {
+            ctl.step_freecam(
+                &mut vel,
+                FreecamInput {
+                    left: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let before = ctl.origin;
+        ctl.step_freecam(
+            &mut vel,
+            FreecamInput {
+                left: 1.0,
+                ..Default::default()
+            },
+        );
+        let d = [
+            ctl.origin[0] - before[0],
+            ctl.origin[1] - before[1],
+            ctl.origin[2] - before[2],
+        ];
+        assert!(d[0].abs() < 1e-5);
+        assert_eq!(d[1], 0.0);
+        assert!((d[2] - speed_cells).abs() < 1e-4, "left strafe {d:?}");
+
+        vel = [0.0; 3];
+        ctl.origin = [-1000.0, -500.0, -1000.0];
+        for _ in 0..20 {
+            ctl.step_freecam(
+                &mut vel,
+                FreecamInput {
+                    up: -1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let before = ctl.origin;
+        ctl.step_freecam(
+            &mut vel,
+            FreecamInput {
+                up: -1.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ctl.origin[0], before[0]);
+        assert_eq!(ctl.origin[2], before[2]);
+        assert!(
+            ((ctl.origin[1] - before[1]) + speed_cells * FREECAM_VERTICAL_SCALE).abs() < 1e-4,
+            "vertical delta {}",
+            ctl.origin[1] - before[1]
+        );
+    }
+
+    #[test]
+    fn test_apply_freecam_look_directions_and_clamp() {
+        let mut ctl = ObserverController::from_camera(&Camera::default());
+        ctl.yaw = 1.0;
+        ctl.base_elevation = 0.0;
+
+        ctl.apply_freecam_look(10.0, 0.0);
+        assert!((ctl.yaw - (1.0 - 10.0 * FREECAM_MOUSE_SENSITIVITY)).abs() < 1e-6);
+        assert_eq!(ctl.base_elevation, 0.0);
+
+        ctl.apply_freecam_look(0.0, 15.0);
+        assert!((ctl.base_elevation - 15.0 * FREECAM_MOUSE_SENSITIVITY).abs() < 1e-6);
+
+        ctl.apply_freecam_look(0.0, -30.0);
+        assert!((ctl.base_elevation + 15.0 * FREECAM_MOUSE_SENSITIVITY).abs() < 1e-6);
+
+        ctl.apply_freecam_look(0.0, 100_000.0);
+        assert_eq!(ctl.base_elevation, MAX_FREE_PITCH);
+
+        ctl.apply_freecam_look(0.0, -100_000.0);
+        assert_eq!(ctl.base_elevation, -MAX_FREE_PITCH);
     }
 }

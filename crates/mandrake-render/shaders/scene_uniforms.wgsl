@@ -40,6 +40,255 @@ var t_point_shadow_atlas: texture_depth_2d;
 @group(0) @binding(3)
 var s_point_shadow_cmp: sampler_comparison;
 
+struct SunShadowUniforms {
+    light_view_proj: mat4x4<f32>,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_shadow: vec4<f32>,
+    shadow_params: vec4<f32>,
+    pcf_params: vec4<f32>,
+};
+
+@group(0) @binding(4)
+var<uniform> sun_shadow: SunShadowUniforms;
+
+@group(0) @binding(5)
+var t_sun_shadow_map: texture_depth_2d;
+
+const SUN_VOGEL_GOLDEN_ANGLE: f32 = 2.39996323;
+
+fn sun_shadow_contact_pcf(
+    uv: vec2<f32>,
+    radius: vec2<f32>,
+    uv_min: vec2<f32>,
+    uv_max: vec2<f32>,
+    compare_depth: f32,
+) -> f32 {
+    let o0 = vec2<f32>(0.54, 0.22) * radius;
+    let o1 = vec2<f32>(-0.22, 0.54) * radius;
+    let o2 = vec2<f32>(0.38, 0.92) * radius;
+    let o3 = vec2<f32>(-0.92, 0.38) * radius;
+
+    var sum = textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        uv,
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv + o0, uv_min, uv_max),
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv - o0, uv_min, uv_max),
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv + o1, uv_min, uv_max),
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv - o1, uv_min, uv_max),
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv + o2, uv_min, uv_max),
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv - o2, uv_min, uv_max),
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv + o3, uv_min, uv_max),
+        compare_depth,
+    );
+    sum += textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        clamp(uv - o3, uv_min, uv_max),
+        compare_depth,
+    );
+    return sum * (1.0 / 9.0);
+}
+
+fn sun_shadow_visibility_biased(
+    world_pos: vec3<f32>,
+    receiver_offset: vec3<f32>,
+    ndotl_raw: f32,
+) -> f32 {
+    if (sun_shadow.shadow_params.x <= 0.0) {
+        return 1.0;
+    }
+    let sample_pos = world_pos + receiver_offset;
+    let clip = sun_shadow.light_view_proj * vec4<f32>(sample_pos, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let edge = max(abs(ndc.x), abs(ndc.y));
+    if (edge >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    let edge_fade = 1.0 - smoothstep(0.92, 1.0, edge);
+    let texel = sun_shadow.shadow_params.y;
+    let contact_radius = sun_shadow.pcf_params.xy;
+    let penumbra_scale_u = sun_shadow.pcf_params.z;
+    let slope_bias = sun_shadow.shadow_params.w * (1.0 - clamp(ndotl_raw, 0.0, 1.0));
+    let compare_depth = clamp(ndc.z - (sun_shadow.shadow_params.z + slope_bias), 0.0, 1.0);
+
+    if (penumbra_scale_u <= 1.0e-6) {
+        let pad = max(vec2<f32>(2.0 * texel), contact_radius * 1.5);
+        let uv_min = pad;
+        let uv_max = vec2<f32>(1.0) - pad;
+        let uv = clamp(
+            vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5),
+            uv_min,
+            uv_max,
+        );
+        let vis = sun_shadow_contact_pcf(uv, contact_radius, uv_min, uv_max, compare_depth);
+        return mix(1.0, vis, edge_fade);
+    }
+
+    let uv_min = vec2<f32>(1.5 * texel);
+    let uv_max = vec2<f32>(1.0 - 1.5 * texel);
+    let uv = clamp(
+        vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5),
+        uv_min,
+        uv_max,
+    );
+
+    let aspect_v_over_u = contact_radius.y / max(contact_radius.x, 1.0e-7);
+    let max_u = max(sun_shadow.pcf_params.w, contact_radius.x);
+    let max_v = max_u * aspect_v_over_u;
+    let search_radius = vec2<f32>(max_u, max_v);
+
+    let hash_phase = sin(dot(world_pos, vec3<f32>(3.17, 1.73, 4.11)))
+        + 0.5 * cos(dot(world_pos, vec3<f32>(7.13, -2.41, 5.89)));
+    let hash_angle = clamp(hash_phase * (0.35 / 1.5), -0.175, 0.175);
+
+    let center_vis = textureSampleCompareLevel(
+        t_sun_shadow_map,
+        s_point_shadow_cmp,
+        uv,
+        compare_depth,
+    );
+    var has_blocker = center_vis < 0.999;
+    var has_lit = center_vis > 0.001;
+    var best_uv = uv;
+    var best_vis = center_vis;
+    var best_score = select(10.0, center_vis, has_blocker);
+
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let r = sqrt((f32(i) + 0.5) * (1.0 / 8.0));
+        let theta = f32(i) * SUN_VOGEL_GOLDEN_ANGLE + hash_angle;
+        let offset = vec2<f32>(cos(theta), sin(theta)) * (r * search_radius);
+        let sample_uv = clamp(uv + offset, uv_min, uv_max);
+        let tap_vis = textureSampleCompareLevel(
+            t_sun_shadow_map,
+            s_point_shadow_cmp,
+            sample_uv,
+            compare_depth,
+        );
+        if (tap_vis > 0.001) {
+            has_lit = true;
+        }
+        if (tap_vis < 0.999) {
+            has_blocker = true;
+            let score = tap_vis + 0.08 * r;
+            if (score < best_score) {
+                best_score = score;
+                best_vis = tap_vis;
+                best_uv = sample_uv;
+            }
+        }
+    }
+
+    if (!has_blocker) {
+        return 1.0;
+    }
+    if (!has_lit) {
+        return mix(1.0, 0.0, edge_fade);
+    }
+
+    var filter_radius = contact_radius;
+    if (max_u > contact_radius.x + 1.0e-7) {
+        // Recover normalized blocker distance via comparison-sampler binary search so the shader
+        // translates cleanly to WebGL2 GLSL ES 3.00 as well as Vulkan, Metal, DX12, and WebGPU.
+        let d_max = (max_u - contact_radius.x) / penumbra_scale_u;
+        let threshold = 0.5 * (best_vis + 1.0);
+        var t_lo = 0.0;
+        var t_hi = 1.0;
+        for (var k = 0u; k < 5u; k = k + 1u) {
+            let t_mid = 0.5 * (t_lo + t_hi);
+            let slice_depth = clamp(compare_depth - t_mid * d_max, 0.0, 1.0);
+            let slice_vis = textureSampleCompareLevel(
+                t_sun_shadow_map,
+                s_point_shadow_cmp,
+                best_uv,
+                slice_depth,
+            );
+            if (slice_vis < threshold) {
+                t_lo = t_mid;
+            } else {
+                t_hi = t_mid;
+            }
+        }
+        let rad_u = mix(contact_radius.x, max_u, 0.5 * (t_lo + t_hi));
+        filter_radius = vec2<f32>(rad_u, rad_u * aspect_v_over_u);
+    }
+
+    var pcf_sum = 0.0;
+    var w_sum = 0.0;
+    for (var j = 0u; j < 24u; j = j + 1u) {
+        let u_tap = (f32(j) + 0.5) * (1.0 / 24.0);
+        let r_tap = sqrt(u_tap);
+        let theta_tap = f32(j) * SUN_VOGEL_GOLDEN_ANGLE + hash_angle;
+        let tap_offset = vec2<f32>(cos(theta_tap), sin(theta_tap)) * (r_tap * filter_radius);
+        let w_tap = exp(-1.5 * u_tap);
+        pcf_sum += w_tap * textureSampleCompareLevel(
+            t_sun_shadow_map,
+            s_point_shadow_cmp,
+            clamp(uv + tap_offset, uv_min, uv_max),
+            compare_depth,
+        );
+        w_sum += w_tap;
+    }
+    let vis = pcf_sum / max(w_sum, 1.0e-5);
+    return mix(1.0, vis, edge_fade);
+}
+
+fn sun_shadow_visibility(world_pos: vec3<f32>, receiver_offset: vec3<f32>) -> f32 {
+    return sun_shadow_visibility_biased(world_pos, receiver_offset, 1.0);
+}
+
+fn sun_sky_shadow_tint(
+    sun_shadow_strength: f32,
+    vis: f32,
+    ambient_luma: f32,
+    has_custom_ambient: bool,
+) -> vec3<f32> {
+    // Avoid double-crushing shadowed surfaces when custom ambient already dims unlit ground.
+    let ambient_guard = select(1.0, mix(0.32, 0.82, clamp(ambient_luma, 0.0, 1.0)), has_custom_ambient);
+    let s = clamp(sun_shadow_strength * ambient_guard, 0.0, 0.92);
+    let shaded = vec3<f32>(
+        clamp(1.0 - s * 1.10, 0.05, 1.0),
+        clamp(1.0 - s * 0.96, 0.05, 1.0),
+        clamp(1.0 - s * 0.72, 0.05, 1.0),
+    );
+    return mix(shaded, vec3<f32>(1.0), clamp(vis, 0.0, 1.0));
+}
+
 fn point_light_shadow_visibility(
     world_pos: vec3<f32>,
     light_idx: u32,

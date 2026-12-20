@@ -904,6 +904,77 @@ pub(crate) mod tests {
         assert_eq!(r & 4, 0);
     }
 
+    fn world_with_a_ball(ball: (i32, i32)) -> EngineWorld {
+        let mut w = world((6679, 65886), (20_000, 20_000));
+        let mut object = EngineObject::new(2000, C);
+        object.identifier = 32_000;
+        object.sequence = 0;
+        object.scale = 0x100;
+        object.flags = 0x50_0510;
+        object.kind = crate::flags::OBJECT_KIND_FLAG;
+        object.owner = w.flag_data.new_flag(2000, Some(C), -1, -1, 0, 0, ball);
+        w.scenery.push(crate::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 7,
+            first_draw: 0,
+            object,
+            position: ball,
+            facing: 0,
+            scenery_flags: 9,
+            projectile: Some(C),
+            cell_link: 5,
+            deleted: false,
+        });
+        w.monsters[0].flags |= 0x4020;
+        w.combat_mut(0).pick_up = (2000, 32_000);
+        w
+    }
+
+    #[test]
+    fn a_ball_is_no_obstacle_to_the_unit_ordered_to_it() {
+        let mut w = world_with_a_ball((7279, 65886));
+        let m = mover((6679, 65886), (0, 0));
+        let obstacles = |w: &EngineWorld| {
+            let (view, me) = w.path_views(0, &m).unwrap();
+            let def = w.definition(view.definition).unwrap();
+            crate::pathfinding::scan_obstacles(w, &view, &me, &def, 0, -1)
+                .unwrap()
+                .iter()
+                .map(|o| o.object)
+                .collect::<Vec<_>>()
+        };
+        assert!(obstacles(&w).is_empty());
+        w.combat_mut(0).pick_up = (2000, 31_999);
+        assert_eq!(obstacles(&w), [2000]);
+    }
+
+    #[test]
+    fn a_unit_at_a_ball_does_not_pick_it_up() {
+        let ball = (6700, 65886);
+        let mut w = world_with_a_ball(ball);
+        assert_eq!(w.monster_could_pick_up_object(0, 2000, 32_000).unwrap(), 3);
+        let mut m = mover((6679, 65886), (0, 0));
+        let (mut rng, mut sites) = (BungieRng::new(1), SiteCounts::default());
+        let mut er = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut host = crate::engine_attack::NoHost;
+        crate::engine_rng::WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut er,
+            monster: 0,
+            time: 0,
+            host: &mut host,
+        }
+        .pick_up_leg_start(&mut m)
+        .unwrap();
+        assert_ne!(m.mode, MoveMode::PickingUp);
+        assert_eq!(w.monsters[0].flags & 0x4000, 0);
+    }
+
     #[test]
     fn a_step_into_a_walking_ally_is_pushed_out_and_poses_the_walker() {
         let mut w = world((6679, 65886), (6831, 65787));

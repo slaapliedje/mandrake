@@ -110,7 +110,13 @@ fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
     return out;
 }
 
-fn shade_model(in: VertexOutput, tex: vec4<f32>, apply_envmap: bool) -> vec3<f32> {
+fn shade_model(
+    in: VertexOutput,
+    tex: vec4<f32>,
+    mask: vec4<f32>,
+    env_rgb: vec3<f32>,
+    apply_envmap: bool,
+) -> vec3<f32> {
     var light_srgb = in.vertex_light;
 
     let m3_count = min(m3_local_lights.count.x, 60u);
@@ -168,11 +174,9 @@ fn shade_model(in: VertexOutput, tex: vec4<f32>, apply_envmap: bool) -> vec3<f32
     }
 
     let light_clamped = clamp(light_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    let mask = textureSample(t_material_mask, s_diffuse, in.uv);
     let lit = mix(light_clamped, vec3<f32>(1.0), mask.r);
     var color_srgb = tex.rgb * in.tint.rgb * lit;
     if (apply_envmap && mask.g > 0.001) {
-        let env_rgb = textureSample(t_envmap, s_envmap, in.env_uv).rgb;
         color_srgb = min(color_srgb + env_rgb * mask.g, vec3<f32>(1.0));
     }
     let f = height_fog_factor(in.clip_position, in.world_pos);
@@ -182,27 +186,46 @@ fn shade_model(in: VertexOutput, tex: vec4<f32>, apply_envmap: bool) -> vec3<f32
 @fragment
 fn fs_main_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex = textureSample(t_diffuse, s_diffuse, in.uv);
-    let color_srgb = shade_model(in, tex, true);
+    let mask = textureSample(t_material_mask, s_diffuse, in.uv);
+    let env_rgb = textureSample(t_envmap, s_envmap, in.env_uv).rgb;
+    let color_srgb = shade_model(in, tex, mask, env_rgb, true);
     return scene_out(vec4<f32>(srgb_to_linear(color_srgb), 1.0));
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex = textureSample(t_diffuse, s_diffuse, in.uv);
+    let mask = textureSample(t_material_mask, s_diffuse, in.uv);
+    let env_rgb = textureSample(t_envmap, s_envmap, in.env_uv).rgb;
     let alpha = tex.a * in.alpha * in.tint.a;
     if (alpha < 0.5) {
         discard;
     }
-    let color_srgb = shade_model(in, tex, true);
+    let color_srgb = shade_model(in, tex, mask, env_rgb, true);
     return scene_out(vec4<f32>(srgb_to_linear(color_srgb), 1.0));
 }
 
 @fragment
 fn fs_main_translucent(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex = textureSample(t_diffuse, s_diffuse, in.uv);
+    let mask = textureSample(t_material_mask, s_diffuse, in.uv);
     if (tex.a * in.alpha < 0.5) {
         discard;
     }
-    let color_srgb = shade_model(in, tex, false);
+    let color_srgb = shade_model(in, tex, mask, vec3<f32>(0.0), false);
     return scene_out(vec4<f32>(srgb_to_linear(color_srgb), clamp(in.tint.a, 0.0, 1.0)));
+}
+
+@fragment
+fn fs_depth_opaque(_in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
+@fragment
+fn fs_depth_cutout(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_diffuse, s_diffuse, in.uv);
+    if (tex.a * in.alpha * in.tint.a < 0.5) {
+        discard;
+    }
+    return vec4<f32>(0.0);
 }

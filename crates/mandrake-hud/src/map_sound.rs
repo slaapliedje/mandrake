@@ -771,6 +771,19 @@ impl<D: AudioDevice> MapSound<D> {
         self.reverb_mode = reverb_mode;
     }
 
+    pub fn sound_3d(&self) -> bool {
+        self.manager.sound_3d
+    }
+
+    pub fn reverb_mode(&self) -> ReverbMode {
+        self.reverb_mode
+    }
+
+    pub fn set_sound_config(&mut self, sound_3d: bool, reverb_mode: ReverbMode, audio: &D) {
+        self.apply_sound_config(sound_3d, reverb_mode);
+        self.sync_reverb(audio);
+    }
+
     pub fn resolved_reverb_preset(&self) -> Option<usize> {
         resolve_reverb_preset(self.manager.sound_3d, self.reverb_mode, self.mesh_reverb)
     }

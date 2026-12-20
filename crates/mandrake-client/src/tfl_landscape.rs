@@ -27,13 +27,27 @@ pub(crate) fn tfl_terrain_mesh(
     device: &wgpu::Device,
     map: &TflMap,
     cells: &[TflCell],
+    detail: Option<&mandrake_render::detail::LandscapeDetail>,
 ) -> TerrainMesh {
     let mut drawn = map.mesh.clone();
     for (c, t) in drawn.cells.iter_mut().zip(cells) {
         c.physical_height = drawn_height(t);
     }
-    let vertices = grid_vertices(&drawn, TFL_CELL_SIZE, 0);
     let (w, h) = (u32::from(drawn.cell_width), u32::from(drawn.cell_height));
+    if let Some(detail) = detail {
+        let mut mesh =
+            TerrainMesh::from_tfl_detailed(device, &drawn, TFL_CELL_SIZE, detail, |col, row| {
+                let cell = (col < w && row < h)
+                    .then(|| cells.get((row * w + col) as usize))
+                    .flatten();
+                let is_drawn = cell.is_none_or(|c| c.flags & CELL_NOT_DRAWN == 0);
+                let first_pass = cell.is_some_and(|c| c.flags & CELL_FIRST_PASS != 0);
+                (is_drawn, first_pass)
+            });
+        mesh.occluder_rule = OccluderRule::TflBuckets;
+        return mesh;
+    }
+    let vertices = grid_vertices(&drawn, TFL_CELL_SIZE, 0);
     let vw = w + 1;
     let cell_of = |tri: &[u32; 3]| {
         let col = tri.iter().map(|i| i % vw).min().unwrap_or(0).min(w - 1);
@@ -179,6 +193,10 @@ impl TflWaves {
                 moved_scratch: Vec::with_capacity(cap),
             }
         })
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.time = None;
     }
 
     pub(crate) fn set_ground(&mut self, changed: &[(u32, i32)]) {

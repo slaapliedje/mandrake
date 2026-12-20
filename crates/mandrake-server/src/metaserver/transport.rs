@@ -194,6 +194,7 @@ pub(super) enum LoginStage {
         username: String,
         order_id: u16,
         is_guest: bool,
+        client_version_build: Option<(u16, u16)>,
     },
     Done,
 }
@@ -358,7 +359,9 @@ fn handle_login_connection(
                     Ok(n) => {
                         did_work = true;
                         last_activity = Instant::now();
-                        splitter.push(&read_buf[..n]);
+                        if splitter.try_push(&read_buf[..n]).is_err() {
+                            return;
+                        }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -513,7 +516,9 @@ fn handle_room_connection(
                         did_work = true;
                         conn.last_rx = Instant::now();
                         conn.pending_pings = 0;
-                        splitter.push(&read_buf[..n]);
+                        if splitter.try_push(&read_buf[..n]).is_err() {
+                            break;
+                        }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,

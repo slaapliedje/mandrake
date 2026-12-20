@@ -4,12 +4,7 @@ use crate::model::{ModelMesh, ModelRenderer};
 use crate::uniforms::PointLight;
 use crate::vertex::{TerrainVertex, VertexLayout};
 use bytemuck::{Pod, Zeroable};
-use mandrake_view::billboard::{
-    BILLBOARD_FLAG_ADDITIVE_EFFECT, BILLBOARD_FLAG_FACING_ARROW, BILLBOARD_FLAG_FIRE_ANY,
-    BILLBOARD_FLAG_FIRE_SMOKE, BILLBOARD_FLAG_INTERFACE_RECT, BILLBOARD_FLAG_MEDIA_EFFECT,
-    BILLBOARD_FLAG_REFLECTION, BILLBOARD_FLAG_SCREEN_OVERLAY, BILLBOARD_FLAG_SUBMERGED,
-    BILLBOARD_FLAG_VELOCITY_QUAD, BILLBOARD_FLAG_WORLD_QUAD, BillboardInstance,
-};
+use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::model::ModelVertex;
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::util::DeviceExt;
@@ -74,17 +69,7 @@ pub const POINT_SHADOW_ALPHA_CUTOFF: f32 = 0.45;
 pub const POINT_SHADOW_DEDUP_RADIUS: f32 = 0.5;
 pub const POINT_SHADOW_GROUND_LIFT: f32 = 0.45;
 
-pub const BILLBOARD_SHADOW_SKIP_MASK: u32 = BILLBOARD_FLAG_FIRE_SMOKE
-    | BILLBOARD_FLAG_INTERFACE_RECT
-    | BILLBOARD_FLAG_FACING_ARROW
-    | BILLBOARD_FLAG_FIRE_ANY
-    | BILLBOARD_FLAG_SCREEN_OVERLAY
-    | BILLBOARD_FLAG_REFLECTION
-    | BILLBOARD_FLAG_SUBMERGED
-    | BILLBOARD_FLAG_VELOCITY_QUAD
-    | BILLBOARD_FLAG_MEDIA_EFFECT
-    | BILLBOARD_FLAG_WORLD_QUAD
-    | BILLBOARD_FLAG_ADDITIVE_EFFECT;
+pub use mandrake_view::billboard::BILLBOARD_SHADOW_SKIP_MASK;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
@@ -270,10 +255,33 @@ pub fn scene_uniform_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroup
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: core::num::NonZeroU64::new(core::mem::size_of::<
+                        crate::sun_shadow::SunShadowUniforms,
+                    >() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_scene_uniform_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -281,6 +289,8 @@ pub(crate) fn create_scene_uniform_bind_group(
     shadow_uniform_buffer: &wgpu::Buffer,
     shadow_depth_view: &wgpu::TextureView,
     shadow_comparison_sampler: &wgpu::Sampler,
+    sun_uniform_buffer: &wgpu::Buffer,
+    sun_depth_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Scene Uniform Bind Group"),
@@ -302,6 +312,14 @@ pub(crate) fn create_scene_uniform_bind_group(
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(shadow_comparison_sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: sun_uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(sun_depth_view),
+            },
         ],
     })
 }
@@ -312,6 +330,7 @@ pub(crate) struct DefaultPointShadowBindings {
     pub(crate) _depth_texture: wgpu::Texture,
     pub(crate) depth_view: wgpu::TextureView,
     pub(crate) comparison_sampler: wgpu::Sampler,
+    pub(crate) sun_uniform_buffer: wgpu::Buffer,
 }
 
 impl DefaultPointShadowBindings {
@@ -320,6 +339,12 @@ impl DefaultPointShadowBindings {
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Default Point Shadow Uniform Buffer"),
             contents: bytemuck::bytes_of(&disabled),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let sun_disabled = crate::sun_shadow::SunShadowUniforms::disabled();
+        let sun_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Default Sun Shadow Uniform Buffer"),
+            contents: bytemuck::bytes_of(&sun_disabled),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -343,6 +368,7 @@ impl DefaultPointShadowBindings {
             _depth_texture: depth_texture,
             depth_view,
             comparison_sampler,
+            sun_uniform_buffer,
         }
     }
 }
@@ -410,7 +436,7 @@ pub fn select_shadowed_lights(
                 || !light.pos[1].is_finite()
                 || !light.pos[2].is_finite()
                 || radius <= POINT_SHADOW_Z_NEAR + 0.08
-                || intensity <= 0.0
+                || intensity == 0.0
                 || max_rgb <= 0.0
             {
                 return None;
@@ -419,7 +445,7 @@ pub fn select_shadowed_lights(
             let dy = light.pos[1] - camera_target[1];
             let dz = light.pos[2] - camera_target[2];
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            let score = (intensity * radius) / (1.0 + 0.015 * dist_sq);
+            let score = (intensity.abs() * radius) / (1.0 + 0.015 * dist_sq);
             Some((idx, score))
         })
         .collect();
@@ -490,12 +516,12 @@ pub fn select_shadowed_lights(
 
 #[derive(Clone)]
 pub struct PointShadowPipelines {
-    face_bind_group_layout: wgpu::BindGroupLayout,
-    empty_bind_group: wgpu::BindGroup,
-    terrain_pipeline: wgpu::RenderPipeline,
-    model_pipeline: wgpu::RenderPipeline,
-    billboard_single_pipeline: wgpu::RenderPipeline,
-    billboard_multi_pipeline: wgpu::RenderPipeline,
+    pub(crate) face_bind_group_layout: wgpu::BindGroupLayout,
+    pub(crate) empty_bind_group: wgpu::BindGroup,
+    pub(crate) terrain_pipeline: wgpu::RenderPipeline,
+    pub(crate) model_pipeline: wgpu::RenderPipeline,
+    pub(crate) billboard_single_pipeline: wgpu::RenderPipeline,
+    pub(crate) billboard_multi_pipeline: wgpu::RenderPipeline,
 }
 
 impl PointShadowPipelines {
@@ -688,6 +714,12 @@ struct PointShadowAtlasStorage {
     face_uniform_buffer: wgpu::Buffer,
     face_stride: usize,
     face_bind_group: wgpu::BindGroup,
+}
+
+impl Drop for PointShadowAtlasStorage {
+    fn drop(&mut self) {
+        self._atlas_texture.destroy();
+    }
 }
 
 impl PointShadowAtlasStorage {
@@ -886,6 +918,10 @@ impl PointLightShadowAtlas {
 
     pub fn is_allocated(&self) -> bool {
         self.storage.get().is_some()
+    }
+
+    pub fn shared_pipelines(&self) -> Arc<OnceLock<PointShadowPipelines>> {
+        Arc::clone(&self.pipelines)
     }
 
     pub fn ensure_allocated(&self, device: &wgpu::Device) -> bool {
@@ -1149,6 +1185,44 @@ impl PointLightShadowAtlas {
         billboards: &[BillboardInstance],
         billboard_range: core::ops::Range<u32>,
     ) {
+        self.render_myth2_tfl_with_terrain_vertices(
+            device,
+            queue,
+            encoder,
+            selected,
+            terrain_mesh,
+            None,
+            opaque_models,
+            opaque_model_bounds,
+            billboard_renderer,
+            atlas,
+            team_atlas,
+            team_flag,
+            billboard_buf,
+            billboards,
+            billboard_range,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_myth2_tfl_with_terrain_vertices<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        selected: &SelectedPointShadows,
+        terrain_mesh: &'a TerrainMesh,
+        terrain_vertices: Option<&'a wgpu::Buffer>,
+        opaque_models: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        opaque_model_bounds: Option<&[([f32; 3], f32)]>,
+        billboard_renderer: &'a BillboardRenderer,
+        atlas: &'a TextureAtlas,
+        team_atlas: Option<&'a TextureAtlas>,
+        team_flag: u32,
+        billboard_buf: &'a wgpu::Buffer,
+        billboards: &[BillboardInstance],
+        billboard_range: core::ops::Range<u32>,
+    ) {
         if selected.count == 0 {
             self.upload_disabled(queue);
             return;
@@ -1242,8 +1316,9 @@ impl PointLightShadowAtlas {
         let mut pass = self.begin_atlas_pass(encoder);
 
         if terrain_mesh.num_indices > 0 {
+            let terrain_vb = terrain_vertices.unwrap_or(&terrain_mesh.vertex_buffer);
             pass.set_pipeline(&pipelines.terrain_pipeline);
-            pass.set_vertex_buffer(0, terrain_mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, terrain_vb.slice(..));
             self.draw_terrain_shadow_chunks(&mut pass, selected, terrain_mesh);
         }
 
@@ -1347,14 +1422,20 @@ impl PointLightShadowAtlas {
     }
 }
 
-fn draw_opaque_model_ranges(pass: &mut wgpu::RenderPass<'_>, mesh: &ModelMesh) {
+pub(crate) fn draw_opaque_model_ranges(pass: &mut wgpu::RenderPass<'_>, mesh: &ModelMesh) {
     if mesh.submeshes.is_empty() {
         pass.draw_indexed(0..mesh.num_indices, 0, 0..1);
         return;
     }
     let mut run: Option<core::ops::Range<u32>> = None;
     for sub in &mesh.submeshes {
-        if sub.index_count == 0 || sub.translucent || sub.category2 {
+        if sub.index_count == 0
+            || sub.translucent
+            || sub.category2
+            || (sub.bitmap_index.is_none()
+                && sub.texture_bind_group.is_none()
+                && mesh.texture_bind_group.is_none())
+        {
             continue;
         }
         let start = sub.index_offset;
@@ -2035,5 +2116,49 @@ mod tests {
             behind_wall < lit_open * 0.5,
             "near model should cast shadow: wall={behind_wall} lit={lit_open}"
         );
+    }
+
+    #[test]
+    fn magic_and_lightning_glow_billboards_skip_point_shadow_casting() {
+        use mandrake_view::billboard::{BILLBOARD_FLAG_LIGHTNING_GLOW, BILLBOARD_FLAG_MAGIC_GLOW};
+        assert_ne!(BILLBOARD_FLAG_MAGIC_GLOW & BILLBOARD_SHADOW_SKIP_MASK, 0);
+        assert_ne!(
+            BILLBOARD_FLAG_LIGHTNING_GLOW & BILLBOARD_SHADOW_SKIP_MASK,
+            0
+        );
+    }
+
+    #[test]
+    fn select_shadowed_lights_includes_negative_lights_ranked_by_abs_intensity() {
+        let target = [0.0, 0.0, 0.0];
+        let lights = [
+            PointLight {
+                pos: [2.0, 1.5, 0.0, 10.0],
+                color: [1.0, 0.6, 0.2, 1.0],
+            },
+            PointLight {
+                pos: [2.0, 1.5, 5.0, 12.0],
+                color: [1.0, 1.0, 1.0, -5.0],
+            },
+            PointLight {
+                pos: [1.0, 1.5, 0.0, 12.0],
+                color: [1.0, 1.0, 1.0, 0.0],
+            },
+            PointLight {
+                pos: [1.0, 1.5, 2.0, 12.0],
+                color: [1.0, 1.0, 1.0, f32::NEG_INFINITY],
+            },
+        ];
+        let res = select_shadowed_lights(&lights, target, MAX_SHADOWED_POINT_LIGHTS, |_, _| 0.0);
+        assert_eq!(res.count, 2);
+        assert_eq!(
+            res.selected[0].light_index, 1,
+            "strong negative light must outrank weaker positive light"
+        );
+        assert_eq!(res.selected[1].light_index, 0);
+        assert_eq!(res.uniforms.slot_for_light(1), Some(0));
+        assert_eq!(res.uniforms.slot_for_light(0), Some(1));
+        assert_eq!(res.uniforms.slot_for_light(2), None);
+        assert_eq!(res.uniforms.slot_for_light(3), None);
     }
 }

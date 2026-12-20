@@ -32,15 +32,18 @@ fn render_profile_name_modal_window(
 ) -> NameModalAction {
     let mut open = true;
     let mut submitted = false;
+    let max_modal_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 420.0);
+    let input_w = (max_modal_w - 28.0).clamp(180.0, 300.0);
     egui::Window::new(&spec.title)
         .collapsible(false)
         .resizable(false)
+        .max_width(max_modal_w)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             let palette = LauncherPalette::for_ui(ui);
             ui.label(&spec.prompt);
             let resp = ui.add_sized(
-                Vec2::new(300.0, 28.0),
+                Vec2::new(input_w, 28.0),
                 egui::TextEdit::singleline(name_input),
             );
             let trimmed = name_input.trim();
@@ -227,9 +230,11 @@ impl PluginsTabState {
     ) {
         let mut open = true;
         let mut confirm = false;
+        let max_modal_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 440.0);
         egui::Window::new("Delete Mod Profile")
             .collapsible(false)
             .resizable(false)
+            .max_width(max_modal_w)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 let palette = LauncherPalette::for_ui(ui);
@@ -287,13 +292,15 @@ impl PluginsTabState {
 
         match state {
             InstallModalState::Inspecting { .. } => {
+                let min_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 360.0);
                 egui::Window::new("Install Mods & Archives")
                     .collapsible(false)
                     .resizable(false)
+                    .max_width(min_w)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let palette = LauncherPalette::for_ui(ui);
-                        ui.set_min_width(360.0);
+                        ui.set_min_width(min_w);
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
@@ -308,13 +315,15 @@ impl PluginsTabState {
                     });
             }
             InstallModalState::Installing { .. } => {
+                let min_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 360.0);
                 egui::Window::new("Install Mods & Archives")
                     .collapsible(false)
                     .resizable(false)
+                    .max_width(min_w)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let palette = LauncherPalette::for_ui(ui);
-                        ui.set_min_width(360.0);
+                        ui.set_min_width(min_w);
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
@@ -325,10 +334,14 @@ impl PluginsTabState {
                     });
             }
             InstallModalState::Preview(modal) => {
+                let screen = ctx.content_rect();
+                let default_w = (screen.width() - 24.0).clamp(280.0, 660.0);
+                let default_h = (screen.height() - 40.0).clamp(240.0, 440.0);
                 egui::Window::new("Install Mods & Archives")
                     .collapsible(false)
                     .resizable(true)
-                    .default_size(Vec2::new(660.0, 440.0))
+                    .default_size(Vec2::new(default_w, default_h))
+                    .max_width((screen.width() - 24.0).max(280.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let palette = LauncherPalette::for_ui(ui);

@@ -1145,6 +1145,20 @@ mod tests {
     }
 
     #[test]
+    fn m3_selection_wgsl_uniform_texture_sampling() {
+        let src = M3SelectionRenderer::shader_src();
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("M3 selection WGSL parse failed: {e:?}"));
+        for entry in ["fs_ring", "fs_column"] {
+            crate::shader_uniformity_tests::assert_fragment_entry_uniform_sampling(
+                &module,
+                "m3_selection.wgsl",
+                entry,
+            );
+        }
+    }
+
+    #[test]
     fn selection_ignores_non_finite_and_clamps_huge_radius() {
         let mesh = flat_mesh(16, 16, 0);
         let nan_unit = M3SelectionUnitDraw {

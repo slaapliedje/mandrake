@@ -24,6 +24,7 @@ fn film(file: &str, mesh: FourCC, found: bool) -> FilmFile {
             difficulty: 3,
             plugins: vec![FilmPlugin {
                 name: "Patch 1.8.5 Maps".to_owned(),
+                url: String::new(),
                 checksum: 7,
             }],
             map_name: found.then(|| text("Down a Broken Path")),

@@ -14,12 +14,6 @@ pub const REFERENCE_PLUGINS: [&str; 2] = ["Patch 1.8.5 Maps", "Patch 1.8.5 Unity
 const MESH_FLAG_SOLO: u32 = 0x10000;
 
 const PARTIAL: &[(&str, &[&str], &str)] = &[
-    (
-        "ctrl",
-        &[],
-        "parameters outside UNIT_CONTROL_PARAMETERS stop",
-    ),
-    ("tuni", &[], "parameters outside TEST_UNITS_PARAMETERS stop"),
     ("atta", &[], "proj naming a fade record's object"),
     (
         "geom",
@@ -102,21 +96,9 @@ pub fn ported_kinds(src: &str) -> BTreeSet<String> {
         .collect()
 }
 
-pub fn const_list(src: &str, name: &str) -> Vec<String> {
-    let Some(k) = src.find(&format!("const {name}: &[&[u8; 4]] = &[")) else {
-        return Vec::new();
-    };
-    let body = &src[k..];
-    let end = body.find("];").unwrap_or(body.len());
-    byte_tags(&body[..end])
-}
-
 pub struct SimCoverage {
     pub ported: BTreeSet<String>,
     pub no_proc: bool,
-    framework: Vec<String>,
-    unit_control: Vec<String>,
-    test_units: Vec<String>,
 }
 
 impl SimCoverage {
@@ -124,9 +106,6 @@ impl SimCoverage {
         Self {
             ported: ported_kinds(src),
             no_proc: src.contains("pub fn registered_map_action_proc("),
-            framework: const_list(src, "FRAMEWORK_PARAMETERS"),
-            unit_control: const_list(src, "UNIT_CONTROL_PARAMETERS"),
-            test_units: const_list(src, "TEST_UNITS_PARAMETERS"),
         }
     }
 
@@ -145,29 +124,15 @@ impl SimCoverage {
     }
 
     pub fn unported_parameters(&self, kind: &str, params: &[String]) -> Vec<String> {
-        let accepted = match kind {
-            "ctrl" => Some(&self.unit_control),
-            "tuni" => Some(&self.test_units),
-            _ => None,
-        };
-        let mut out: Vec<String> = match accepted {
-            Some(list) => params
-                .iter()
-                .filter(|p| !list.contains(p) && !self.framework.contains(p))
-                .cloned()
-                .collect(),
-            None => {
-                let names = PARTIAL
-                    .iter()
-                    .find(|(k, _, _)| *k == kind)
-                    .map_or(&[][..], |(_, n, _)| n);
-                params
-                    .iter()
-                    .filter(|p| names.contains(&p.as_str()))
-                    .cloned()
-                    .collect()
-            }
-        };
+        let names = PARTIAL
+            .iter()
+            .find(|(k, _, _)| *k == kind)
+            .map_or(&[][..], |(_, n, _)| n);
+        let mut out: Vec<String> = params
+            .iter()
+            .filter(|p| names.contains(&p.as_str()))
+            .cloned()
+            .collect();
         out.dedup();
         out
     }
@@ -621,27 +586,29 @@ mod tests {
     #[test]
     fn sim_coverage_reads_the_dispatch() {
         let cov = SimCoverage::current();
-        for k in ["soun", "ctrl", "tuni", "plmo", "plsc", "anim", "endg"] {
+        for k in [
+            "soun", "ctrl", "tuni", "plmo", "plsc", "anim", "endg", "goal", "uind", "scor", "quni",
+            "math",
+        ] {
             assert!(cov.ported.contains(k), "{k} should be ported");
         }
-        assert!(!cov.ported.contains("math"));
         assert!(cov.no_proc);
         let table: BTreeSet<String> = procs().into_iter().map(|p| p.tag).collect();
         assert_eq!(table.len(), 62);
-        for k in &cov.ported {
-            assert!(table.contains(k), "{k} is not in the proc table");
-        }
+        assert_eq!(cov.ported, table);
         for (k, _, _) in PARTIAL {
             assert!(cov.ported.contains(*k), "partial kind {k} isn't ported");
         }
-        assert!(cov.unit_control.contains(&"hefr".to_string()));
-        assert!(cov.unit_control.contains(&"heig".to_string()));
-        assert!(cov.test_units.contains(&"hei>".to_string()));
-        assert!(cov.framework.contains(&"trsi".to_string()));
+        assert_eq!(cov.status("ctrl"), "yes");
+        assert_eq!(cov.status("tuni"), "yes");
         let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            cov.unported_parameters("ctrl", &p(&["subj", "held", "acoa"])),
-            p(&["held"])
+        assert!(
+            cov.unported_parameters("ctrl", &p(&["subj", "held", "acoa"]))
+                .is_empty()
+        );
+        assert!(
+            cov.unported_parameters("tuni", &p(&["subj", "fwan", "zzzz"]))
+                .is_empty()
         );
         assert!(
             cov.unported_parameters("atta", &p(&["subj", "chrm"]))

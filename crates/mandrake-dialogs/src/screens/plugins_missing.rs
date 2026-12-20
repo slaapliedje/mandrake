@@ -17,12 +17,15 @@ const LIST_SLOT: i16 = 3;
 const TITLE: i16 = 4;
 pub const LIST: i16 = 5;
 pub const RELOAD: i16 = 6;
+pub const FIND: i16 = 7;
 const LIST_HEIGHT: i32 = 0xcc;
 const TITLE_DOWN: i32 = 8;
 const RELOAD_RECT: Rect = Rect::new(0xfd, 0x1a, 0xfd + 0x16, 0x1a + 0x3c);
+const FIND_RECT: Rect = Rect::new(0xfd, 0x62, 0xfd + 0x16, 0x62 + 0x58);
 const TITLE_TEXT: &[u8] = b"Missing Plugins:";
 const LIST_NAME: &[u8] = b"Plugins";
 const RELOAD_NAME: &[u8] = b"Reload";
+const FIND_NAME: &[u8] = b"Find Plugins";
 
 pub fn rows_of(plugins: &[Plugin]) -> Vec<MissingPluginRow> {
     let until_nul = |b: &[u8]| b.split(|&c| c == 0).next().unwrap_or_default().to_vec();
@@ -62,6 +65,7 @@ pub fn open(
         t.set_text(item, TITLE_TEXT);
     }
     dialog.add_control(BUTT, RELOAD, RELOAD_RECT, RELOAD_NAME, res);
+    dialog.add_control(BUTT, FIND, FIND_RECT, FIND_NAME, res);
     let rows = rows_of(plugins);
     if let Some(list) = dialog.control_mut(LIST).and_then(|c| c.list_mut()) {
         list.set_missing_plugin_rows(rows.clone());
@@ -103,6 +107,7 @@ impl OpenScreen for Open {
             match item {
                 OK => frame.out.actions.push(Action::Ok),
                 RELOAD => frame.out.actions.push(Action::ReloadPlugins),
+                FIND => frame.out.actions.push(Action::FindMissingPlugins),
                 _ => {}
             }
         }

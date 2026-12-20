@@ -3,8 +3,9 @@ use mandrake_session::{Action, NewGame, Overlay, Screen};
 use mandrake_tag::font::text_flags;
 
 use super::{
-    DIBA, PARCHMENT_HEADER_INK, PARCHMENT_INK, open_panel, open_parchment_panel, set_preview_art,
-    style_button, style_button_colored, style_parchment_list, style_static_colored,
+    DIBA, DIFFICULTY_MAX_STOP, PARCHMENT_HEADER_INK, PARCHMENT_INK, difficulty_to_stop, open_panel,
+    open_parchment_panel, set_preview_art, stop_to_difficulty, style_button, style_button_colored,
+    style_parchment_list, style_static_colored,
 };
 use crate::core::{DialogStack, dialog_flags};
 use crate::resources::Resources;
@@ -36,16 +37,6 @@ pub const NEWR_DIFF_LABEL: i16 = 6;
 pub const NEWR_TICK_WEAK: i16 = 7;
 pub const NEWR_TICK_MIGHTY: i16 = 8;
 pub const NEWR_TICK_LEGENDARY: i16 = 9;
-
-const DIFFICULTY_MAX_STOP: i32 = 2;
-
-fn difficulty_to_stop(difficulty: i16) -> i32 {
-    i32::from(difficulty / 2).clamp(0, DIFFICULTY_MAX_STOP)
-}
-
-fn stop_to_difficulty(stop: i32) -> i16 {
-    (stop.clamp(0, DIFFICULTY_MAX_STOP) * 2) as i16
-}
 
 pub fn open(
     data: &NewGame,

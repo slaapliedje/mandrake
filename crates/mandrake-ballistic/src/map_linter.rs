@@ -3,12 +3,22 @@ use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use mandrake_common::FourCC;
+use mandrake_m3_in_m2::{
+    M3BalanceOverlay, UnitMappingSource, check_team_point_imbalance,
+    collect_solid_m3_scenery_cells, compute_team_point_budgets, is_m2_terrain_impassable_at,
+    map_m3_unit_to_m2_optional,
+};
 use mandrake_m3_render::m3_cell_render_height;
-use mandrake_tag::m3::{M3EditableMesh, M3UnitTag, TxstTag};
+use mandrake_tag::TagArchive;
+use mandrake_tag::m3::{
+    M3_MARKER_TYPE_LOCAL_PROJ_GROUP, M3_MARKER_TYPE_PROJECTILE, M3EditableMesh, M3SceneryTag,
+    M3UnitTag, TxstTag,
+};
 use mandrake_tag::mesh::MarkerPaletteEntry;
 use mandrake_tag::unit::MonsterTerrain;
 
 use crate::catalog::{TagCatalog, TagKey};
+use crate::m2_target::validate_project_self_contained;
 use crate::map_actions_ui::{
     action_display_name, param_value_to_action_id, parameter_marker_type, parameter_tag_group,
 };
@@ -62,16 +72,18 @@ pub enum LintCategory {
     MeshHeader,
     Media,
     Terrain,
+    Myth2Target,
 }
 
 impl LintCategory {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::MapActions,
         Self::Markers,
         Self::Palettes,
         Self::MeshHeader,
         Self::Media,
         Self::Terrain,
+        Self::Myth2Target,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -82,6 +94,30 @@ impl LintCategory {
             Self::MeshHeader => "Mesh Header",
             Self::Media => "Media",
             Self::Terrain => "Terrain",
+            Self::Myth2Target => "Myth II Target",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct M2LintContext<'a> {
+    pub m2_archive: &'a TagArchive,
+    pub native_m2_units: bool,
+    pub check_self_contained: bool,
+    pub balance_overlay: Option<&'a M3BalanceOverlay>,
+    pub team_imbalance_threshold: f32,
+}
+
+impl<'a> M2LintContext<'a> {
+    pub const DEFAULT_TEAM_IMBALANCE_THRESHOLD: f32 = 0.15;
+
+    pub fn new(m2_archive: &'a TagArchive, native_m2_units: bool) -> Self {
+        Self {
+            m2_archive,
+            native_m2_units,
+            check_self_contained: false,
+            balance_overlay: None,
+            team_imbalance_threshold: Self::DEFAULT_TEAM_IMBALANCE_THRESHOLD,
         }
     }
 }
@@ -362,15 +398,34 @@ pub fn lint_mesh<'a>(
     project: &PluginProject,
     catalog: impl Into<Option<&'a TagCatalog>>,
 ) -> LintReport {
+    lint_mesh_with_m2_target(editable, project, catalog, None)
+}
+
+pub fn lint_mesh_with_m2_target<'a>(
+    editable: &M3EditableMesh,
+    project: &PluginProject,
+    catalog: impl Into<Option<&'a TagCatalog>>,
+    m2_ctx: Option<M2LintContext<'_>>,
+) -> LintReport {
     let catalog = catalog.into();
     let mut report = LintReport::default();
     let mut unit_cache = UnitLintCache::new(project, catalog);
 
     lint_mesh_header_and_media(editable, project, catalog, &mut report);
     lint_terrain(editable, &mut report);
-    lint_palettes(editable, project, catalog, &mut unit_cache, &mut report);
+    lint_palettes(
+        editable,
+        project,
+        catalog,
+        m2_ctx.as_ref(),
+        &mut unit_cache,
+        &mut report,
+    );
     lint_markers(editable, &mut unit_cache, &mut report);
     lint_map_actions(editable, project, catalog, &mut report);
+    if let Some(m2) = m2_ctx {
+        lint_m2_target(editable, project, catalog, m2, &mut report);
+    }
 
     report
         .issues
@@ -622,6 +677,7 @@ fn lint_palettes(
     editable: &M3EditableMesh,
     project: &PluginProject,
     catalog: Option<&TagCatalog>,
+    m2_ctx: Option<&M2LintContext<'_>>,
     unit_cache: &mut UnitLintCache<'_>,
     report: &mut LintReport,
 ) {
@@ -640,8 +696,29 @@ fn lint_palettes(
             );
             continue;
         }
+        if let Some(m2) = m2_ctx
+            && pal.marker_type == MarkerPaletteEntry::TYPE_UNIT
+            && m2
+                .m2_archive
+                .find_tag_by_id(FourCC(*b"unit"), pal.tag_id)
+                .is_some()
+        {
+            continue;
+        }
+        if let Some(m2) = m2_ctx
+            && pal.marker_type == MarkerPaletteEntry::TYPE_SCENERY
+            && m2
+                .m2_archive
+                .find_tag_by_id(FourCC(*b"scen"), pal.tag_id)
+                .is_some()
+        {
+            continue;
+        }
         let key = TagKey::new(group, pal.tag_id);
         if !tag_exists(project, catalog, key) {
+            if m2_ctx.is_some() && pal.marker_type == MarkerPaletteEntry::TYPE_UNIT {
+                continue;
+            }
             report.push(
                 LintSeverity::Error,
                 LintCategory::Palettes,
@@ -666,6 +743,225 @@ fn lint_palettes(
                     LintTarget::Palette(pal_idx),
                 );
             }
+        }
+    }
+}
+
+fn lint_m2_target(
+    editable: &M3EditableMesh,
+    project: &PluginProject,
+    catalog: Option<&TagCatalog>,
+    m2: M2LintContext<'_>,
+    report: &mut LintReport,
+) {
+    let unit_group = FourCC(*b"unit");
+    let m3_effective = project.effective_archive(catalog).ok();
+
+    for (pal_idx, pal) in editable.mesh.palettes.iter().enumerate() {
+        match pal.marker_type {
+            MarkerPaletteEntry::TYPE_UNIT => {
+                if is_unset_fourcc(pal.tag_id) {
+                    continue;
+                }
+                if m2.native_m2_units {
+                    if m2
+                        .m2_archive
+                        .find_tag_by_id(unit_group, pal.tag_id)
+                        .is_none()
+                    {
+                        report.push(
+                            LintSeverity::Error,
+                            LintCategory::Myth2Target,
+                            "m2.missing_unit",
+                            format!(
+                                "Palette #{pal_idx}: Myth II unit tag '{}' not found in Myth II archive",
+                                pal.tag_id
+                            ),
+                            LintTarget::Palette(pal_idx),
+                        );
+                    }
+                } else {
+                    let mapping = map_m3_unit_to_m2_optional(
+                        pal.tag_id,
+                        m2.m2_archive,
+                        m3_effective.as_ref(),
+                        false,
+                    );
+                    if m2
+                        .m2_archive
+                        .find_tag_by_id(unit_group, mapping.m2_tag)
+                        .is_none()
+                    {
+                        report.push(
+                            LintSeverity::Error,
+                            LintCategory::Myth2Target,
+                            "m2.missing_unit",
+                            format!(
+                                "Palette #{pal_idx}: unit '{}' mapped to missing Myth II unit '{}'",
+                                pal.tag_id, mapping.m2_tag
+                            ),
+                            LintTarget::Palette(pal_idx),
+                        );
+                    } else if matches!(
+                        mapping.source,
+                        UnitMappingSource::ClassifiedFallback | UnitMappingSource::DefaultFallback
+                    ) {
+                        report.push(
+                            LintSeverity::Warning,
+                            LintCategory::Myth2Target,
+                            "m2.fallback_unit",
+                            format!(
+                                "Palette #{pal_idx}: M3 unit '{}' is not in Myth II or the curated map (falls back to '{}')",
+                                pal.tag_id, mapping.m2_tag
+                            ),
+                            LintTarget::Palette(pal_idx),
+                        );
+                    }
+                }
+            }
+            M3_MARKER_TYPE_PROJECTILE | M3_MARKER_TYPE_LOCAL_PROJ_GROUP => {
+                let kind = if pal.marker_type == M3_MARKER_TYPE_PROJECTILE {
+                    "M3 Projectile (type 9)"
+                } else {
+                    "M3 Local Projectile Group (type 10)"
+                };
+                report.push(
+                    LintSeverity::Warning,
+                    LintCategory::Myth2Target,
+                    "m2.stripped_marker_type",
+                    format!(
+                        "Palette #{pal_idx} ({kind}, '{}') will be stripped when running in Myth II",
+                        pal.tag_id
+                    ),
+                    LintTarget::Palette(pal_idx),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(overlay) = m2.balance_overlay {
+        for diag in overlay.validate_against_m2_archive(m2.m2_archive) {
+            report.push(
+                LintSeverity::Error,
+                LintCategory::Myth2Target,
+                "m2.balance_missing_unit",
+                diag.message,
+                LintTarget::MeshHeader,
+            );
+        }
+    }
+
+    let solid_cells =
+        collect_solid_m3_scenery_cells(&editable.mesh, Some(m2.m2_archive), |scen_id| {
+            let key = TagKey::new(FourCC(*b"scen"), scen_id);
+            let bytes = resolve_tag_cow(project, catalog, key)?;
+            M3SceneryTag::from_bytes(&bytes).ok().map(|s| s.flags)
+        });
+
+    let cw = i32::from(editable.mesh.cell_width);
+    let ch = i32::from(editable.mesh.cell_height);
+    let max_x = cw * WORLD_UNITS_PER_CELL;
+    let max_y = ch * WORLD_UNITS_PER_CELL;
+
+    for (idx, m) in editable.mesh.markers.iter().enumerate() {
+        let target = LintTarget::Marker(u16::try_from(idx).unwrap_or(u16::MAX));
+        if matches!(
+            m.marker_type,
+            M3_MARKER_TYPE_PROJECTILE | M3_MARKER_TYPE_LOCAL_PROJ_GROUP
+        ) {
+            if global_palette_index_for_marker(editable, m).is_none() {
+                report.push(
+                    LintSeverity::Warning,
+                    LintCategory::Myth2Target,
+                    "m2.stripped_marker_type",
+                    format!(
+                        "Marker #{idx} (M3 type {}, id {}) will be stripped in Myth II",
+                        m.marker_type, m.marker_id
+                    ),
+                    target,
+                );
+            }
+            continue;
+        }
+
+        if m.marker_type != MarkerPaletteEntry::TYPE_UNIT || (m.flags & 0x0001) != 0 {
+            continue;
+        }
+        if cw == 0 || ch == 0 || !point_in_world_bounds(m.x, m.y, max_x, max_y) {
+            continue;
+        }
+        let cell_c = (m.x >> 9).clamp(0, cw - 1) as usize;
+        let cell_r = (m.y >> 9).clamp(0, ch - 1) as usize;
+
+        if let Some(scenery_ids) = solid_cells.get(&(cell_c, cell_r)) {
+            let tags_str = scenery_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            report.push(
+                LintSeverity::Warning,
+                LintCategory::Myth2Target,
+                "m2.unit_on_solid_obstacle",
+                format!(
+                    "Unit marker #{idx} (id {}) overlaps stamped solid M3 obstacle ({tags_str}) at cell ({cell_c}, {cell_r})",
+                    m.marker_id
+                ),
+                target,
+            );
+        }
+
+        if let Some(cell) = editable.mesh.cell_at(cell_c, cell_r)
+            && (cell.flags & MESH_FLAG_CELL_VOID) == 0
+            && is_m2_terrain_impassable_at(cell.flags, m.x, m.y)
+        {
+            let t = cell_terrain_type_at(cell.flags, m.x, m.y);
+            let t_name = TERRAIN_TYPES[usize::from(t & 0x0f)].name;
+            report.push(
+                LintSeverity::Warning,
+                LintCategory::Myth2Target,
+                "m2.unit_on_impassable_cell",
+                format!(
+                    "Unit marker #{idx} (id {}) spawns on impassable Myth II cell ({cell_c}, {cell_r}) ('{t_name}', type {t})",
+                    m.marker_id
+                ),
+                target,
+            );
+        }
+    }
+
+    let budgets = compute_team_point_budgets(
+        &editable.mesh,
+        m2.m2_archive,
+        m3_effective.as_ref(),
+        m2.native_m2_units,
+    );
+    if let Some(imb) = check_team_point_imbalance(&budgets, m2.team_imbalance_threshold) {
+        report.push(
+            LintSeverity::Warning,
+            LintCategory::Myth2Target,
+            "m2.team_point_imbalance",
+            format!(
+                "Team starting point imbalance: Team {} has {} pts vs Team {} with {} pts (diff {} pts)",
+                imb.max_team, imb.max_points, imb.min_team, imb.min_points, imb.difference
+            ),
+            LintTarget::MeshHeader,
+        );
+    }
+
+    if m2.check_self_contained
+        && let Ok(violations) =
+            validate_project_self_contained(project, catalog, Some(m2.m2_archive))
+    {
+        for v in violations {
+            report.push(
+                LintSeverity::Error,
+                LintCategory::Myth2Target,
+                "m2.base_asset_violation",
+                v.describe(),
+                LintTarget::MeshHeader,
+            );
         }
     }
 }

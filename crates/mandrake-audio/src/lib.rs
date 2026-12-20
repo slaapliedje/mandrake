@@ -4,6 +4,7 @@
 pub mod device;
 pub mod device3d;
 pub mod dsound;
+pub mod hrtf;
 pub mod mixer;
 pub mod mp3;
 pub mod output;
@@ -16,6 +17,7 @@ pub mod sound_manager;
 
 pub use device::{AudioDevice, ReverbMode};
 pub use device3d::{Listener3d, Place3d};
+pub use hrtf::ChannelHrtf;
 pub use mp3::{DecodedMp3, Mp3Error, Mp3Stream, decode_mp3_bytes, decode_mp3_file};
 pub use output::{SharedAudio, resample_buffer, resample_buffer_with_pitch};
 pub use reverb::ReverbPreset;

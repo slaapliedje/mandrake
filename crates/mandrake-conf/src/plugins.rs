@@ -75,7 +75,7 @@ impl EnhancementMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Myth2PluginProfile {
     pub interface: Option<String>,
     pub enhancement_mode: EnhancementMode,
@@ -84,6 +84,22 @@ pub struct Myth2PluginProfile {
     pub camera_addon: AddonChoice,
     pub metaserver: Option<String>,
     pub disabled_plugins: Vec<String>,
+    pub local_overrides: bool,
+}
+
+impl Default for Myth2PluginProfile {
+    fn default() -> Self {
+        Self {
+            interface: None,
+            enhancement_mode: EnhancementMode::default(),
+            enhancement_packs: Vec::new(),
+            formation_addon: AddonChoice::default(),
+            camera_addon: AddonChoice::default(),
+            metaserver: None,
+            disabled_plugins: Vec::new(),
+            local_overrides: true,
+        }
+    }
 }
 
 impl Myth2PluginProfile {
@@ -117,12 +133,16 @@ impl Myth2PluginProfile {
                 args.push(trimmed.to_owned());
             }
         }
+        if !self.local_overrides {
+            args.push("--no-local".to_owned());
+        }
         args
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TflPluginProfile {
+    pub external_plugin: Option<String>,
     pub enhancement_mode: EnhancementMode,
     pub enhancement_packs: Vec<String>,
 }
@@ -130,15 +150,33 @@ pub struct TflPluginProfile {
 impl TflPluginProfile {
     pub fn cli_args(&self) -> Vec<String> {
         let mut args = Vec::new();
+        if let Some(plugin) = self
+            .external_plugin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--tfl-plugin".to_owned());
+            args.push(plugin.to_owned());
+        }
         push_enhancement_args(&mut args, self.enhancement_mode, &self.enhancement_packs);
         args
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct M3PluginProfile {
     pub plugins: Vec<String>,
     pub local_overrides: bool,
+}
+
+impl Default for M3PluginProfile {
+    fn default() -> Self {
+        Self {
+            plugins: Vec::new(),
+            local_overrides: true,
+        }
+    }
 }
 
 impl M3PluginProfile {
@@ -151,8 +189,8 @@ impl M3PluginProfile {
                 args.push(trimmed.to_owned());
             }
         }
-        if self.local_overrides {
-            args.push("--m3-local".to_owned());
+        if !self.local_overrides {
+            args.push("--no-local".to_owned());
         }
         args
     }
@@ -630,11 +668,20 @@ impl PluginProfilesConfig {
                 Value::Strs(profile.disabled_plugins.clone()).repr()
             )
             .unwrap();
+            writeln!(out, "local_overrides = {}", profile.local_overrides).unwrap();
         }
 
         for (name, profile) in &self.tfl {
             writeln!(out).unwrap();
             writeln!(out, "[tfl.profiles.{}]", key_repr(name)).unwrap();
+            if let Some(plugin) = profile
+                .external_plugin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                writeln!(out, "external_plugin = {}", toml_string(plugin)).unwrap();
+            }
             writeln!(
                 out,
                 "enhancement_mode = {}",
@@ -765,6 +812,12 @@ fn parse_myth2_profile(
         .unwrap_or_default();
     let metaserver = read_optional_string(table, "metaserver")?;
     let disabled_plugins = read_string_array(table, "disabled_plugins")?;
+    let local_overrides = match table.get("local_overrides") {
+        None => true,
+        Some(item) => item.as_bool().ok_or_else(|| {
+            format!("Profile '{profile_name}' key 'local_overrides' must be a bool")
+        })?,
+    };
     Ok(Myth2PluginProfile {
         interface,
         enhancement_mode,
@@ -773,6 +826,7 @@ fn parse_myth2_profile(
         camera_addon,
         metaserver,
         disabled_plugins,
+        local_overrides,
     })
 }
 
@@ -780,9 +834,11 @@ fn parse_tfl_profile(
     profile_name: &str,
     table: &dyn toml_edit::TableLike,
 ) -> Result<TflPluginProfile, String> {
+    let external_plugin = read_optional_string(table, "external_plugin")?;
     let enhancement_mode = read_enhancement_mode(profile_name, table)?;
     let enhancement_packs = read_string_array(table, "enhancement_packs")?;
     Ok(TflPluginProfile {
+        external_plugin,
         enhancement_mode,
         enhancement_packs,
     })
@@ -794,7 +850,7 @@ fn parse_m3_profile(
 ) -> Result<M3PluginProfile, String> {
     let plugins = read_string_array(table, "plugins")?;
     let local_overrides = match table.get("local_overrides") {
-        None => false,
+        None => true,
         Some(item) => item.as_bool().ok_or_else(|| {
             format!("Profile '{profile_name}' key 'local_overrides' must be a bool")
         })?,
@@ -827,16 +883,18 @@ mod tests {
         m2.camera_addon = AddonChoice::Stock;
         m2.metaserver = Some("GateofStormsNet".to_owned());
         m2.disabled_plugins = vec!["Chimera Multiplayer".to_owned(), "Old Mod".to_owned()];
+        m2.local_overrides = false;
 
         cfg.create_profile(PluginGame::Tfl, "Purist").unwrap();
         let tfl = cfg.active_tfl_mut();
+        tfl.external_plugin = Some("Fallen Campaign.gor".to_owned());
         tfl.enhancement_mode = EnhancementMode::None;
 
         cfg.create_profile(PluginGame::Myth3, "Wolf Age Modded")
             .unwrap();
         let m3 = cfg.active_myth3_mut();
         m3.plugins = vec!["First.tag".to_owned(), "Second.tag".to_owned()];
-        m3.local_overrides = true;
+        m3.local_overrides = false;
 
         let serialized = cfg.to_toml_string();
         let parsed = PluginProfilesConfig::from_toml_str(&serialized).unwrap();
@@ -860,8 +918,10 @@ enhancement_mode = "none"
 "#;
         let parsed = PluginProfilesConfig::from_toml_str(partial).unwrap();
         assert_eq!(parsed.active_profile_name(PluginGame::Myth2), "Custom");
+        assert!(parsed.active_myth2().unwrap().local_overrides);
         assert_eq!(parsed.active_profile_name(PluginGame::Tfl), "Default");
         assert_eq!(parsed.active_profile_name(PluginGame::Myth3), "Default");
+        assert!(parsed.active_myth3().unwrap().local_overrides);
     }
 
     #[test]
@@ -919,6 +979,7 @@ enhancement_mode = "none"
             camera_addon: AddonChoice::Stock,
             metaserver: Some("GateofStormsNet".to_owned()),
             disabled_plugins: vec!["Mod A".to_owned(), "Mod B".to_owned()],
+            local_overrides: false,
         };
         assert_eq!(
             m2.cli_args(),
@@ -939,6 +1000,7 @@ enhancement_mode = "none"
                 "Mod A",
                 "--disabled-plugins",
                 "Mod B",
+                "--no-local",
             ]
         );
 
@@ -953,19 +1015,33 @@ enhancement_mode = "none"
         );
 
         let tfl_none = TflPluginProfile {
+            external_plugin: None,
             enhancement_mode: EnhancementMode::None,
             enhancement_packs: vec!["Ignored".to_owned()],
         };
         assert_eq!(tfl_none.cli_args(), vec!["--enhancement-pack", "none"]);
 
         let tfl_custom = TflPluginProfile {
+            external_plugin: Some("  Campaign Mod.gor  ".to_owned()),
             enhancement_mode: EnhancementMode::Custom,
             enhancement_packs: vec!["TFL Detail".to_owned()],
         };
         assert_eq!(
             tfl_custom.cli_args(),
-            vec!["--enhancement-pack", "TFL Detail"]
+            vec![
+                "--tfl-plugin",
+                "Campaign Mod.gor",
+                "--enhancement-pack",
+                "TFL Detail",
+            ]
         );
+
+        let tfl_blank_plugin = TflPluginProfile {
+            external_plugin: Some("   ".to_owned()),
+            enhancement_mode: EnhancementMode::Auto,
+            enhancement_packs: Vec::new(),
+        };
+        assert!(tfl_blank_plugin.cli_args().is_empty());
 
         let m3 = M3PluginProfile {
             plugins: vec!["WolfPack.tag".to_owned(), "Extras.tag".to_owned()],
@@ -973,13 +1049,16 @@ enhancement_mode = "none"
         };
         assert_eq!(
             m3.cli_args(),
-            vec![
-                "--plugin",
-                "WolfPack.tag",
-                "--plugin",
-                "Extras.tag",
-                "--m3-local",
-            ]
+            vec!["--plugin", "WolfPack.tag", "--plugin", "Extras.tag",]
+        );
+
+        let m3_no_local = M3PluginProfile {
+            plugins: vec!["WolfPack.tag".to_owned()],
+            local_overrides: false,
+        };
+        assert_eq!(
+            m3_no_local.cli_args(),
+            vec!["--plugin", "WolfPack.tag", "--no-local"]
         );
     }
 
@@ -1008,5 +1087,36 @@ enhancement_mode = "none"
         assert_eq!(reloaded, updated);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tfl_external_plugin_normalizes_whitespace_and_omits_blank_in_toml() {
+        let raw = r#"
+[active]
+tfl = "Trimmed"
+
+[tfl.profiles."Blank"]
+external_plugin = "   "
+enhancement_mode = "auto"
+enhancement_packs = []
+
+[tfl.profiles."Trimmed"]
+external_plugin = "  CustomCampaign.gor  "
+enhancement_mode = "auto"
+enhancement_packs = []
+"#;
+        let parsed = PluginProfilesConfig::from_toml_str(raw).unwrap();
+        assert_eq!(parsed.tfl["Blank"].external_plugin, None);
+        assert_eq!(
+            parsed.tfl["Trimmed"].external_plugin.as_deref(),
+            Some("CustomCampaign.gor")
+        );
+
+        let mut with_blank = PluginProfilesConfig::default();
+        with_blank.active_tfl_mut().external_plugin = Some(" \t ".to_owned());
+        let serialized = with_blank.to_toml_string();
+        assert!(!serialized.contains("external_plugin"));
+        let reparsed = PluginProfilesConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed.active_tfl().unwrap().external_plugin, None);
     }
 }

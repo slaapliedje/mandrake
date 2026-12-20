@@ -131,17 +131,47 @@ pub fn dir_is_writable(dir: &Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn resolve_portable_or_os_config_dir(
+pub fn resolve_portable_or_os_config_dir_with(
+    portable_dir: Option<PathBuf>,
     os_dir: Option<PathBuf>,
     allow_portable: bool,
 ) -> Option<PathBuf> {
-    if allow_portable && let Some(dir) = crate::data_dirs::portable_exe_dir() {
+    if allow_portable && let Some(dir) = portable_dir {
         let portable = dir.join(DEFAULT_CONF_NAME);
         if portable.is_file() || dir_is_writable(&dir) {
             return Some(dir);
         }
     }
     os_dir
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_portable_or_os_config_dir(
+    os_dir: Option<PathBuf>,
+    allow_portable: bool,
+) -> Option<PathBuf> {
+    resolve_portable_or_os_config_dir_with(
+        crate::data_dirs::portable_exe_dir(),
+        os_dir,
+        allow_portable,
+    )
+}
+
+pub fn config_dir_from_conf_path(conf_path: &Path) -> Option<PathBuf> {
+    let parent = conf_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let is_launcher_shipped = parent.file_name().and_then(|n| n.to_str()) == Some("shipped")
+        && conf_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("mandrake.") && n.ends_with(".toml"));
+    if is_launcher_shipped {
+        parent
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    } else {
+        Some(parent.to_path_buf())
+    }
 }
 
 #[cfg(test)]
@@ -230,5 +260,67 @@ mod tests {
             cache(&[("USERPROFILE", r"C:\Users\u")], true),
             Some(PathBuf::from(r"C:\Users\u").join("AppData").join("Local"))
         );
+    }
+
+    #[test]
+    fn portable_dir_wins_over_os_config_dir_when_writable() {
+        let base = std::env::temp_dir().join(format!(
+            "mandrake-common-portable-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let portable = base.join("portable");
+        let missing_portable = base.join("nonexistent");
+        let os_dir = base.join("os_config");
+        std::fs::create_dir_all(&portable).unwrap();
+        std::fs::create_dir_all(&os_dir).unwrap();
+
+        assert_eq!(
+            resolve_portable_or_os_config_dir_with(
+                Some(portable.clone()),
+                Some(os_dir.clone()),
+                true,
+            ),
+            Some(portable.clone())
+        );
+        assert_eq!(
+            resolve_portable_or_os_config_dir_with(
+                Some(portable.clone()),
+                Some(os_dir.clone()),
+                false,
+            ),
+            Some(os_dir.clone())
+        );
+        assert_eq!(
+            resolve_portable_or_os_config_dir_with(
+                Some(missing_portable),
+                Some(os_dir.clone()),
+                true,
+            ),
+            Some(os_dir)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_dir_from_conf_path_unwraps_launcher_shipped_presets() {
+        assert_eq!(
+            config_dir_from_conf_path(Path::new("/portable/mandrake.toml")),
+            Some(PathBuf::from("/portable"))
+        );
+        assert_eq!(
+            config_dir_from_conf_path(Path::new("/portable/mandrake.custom.toml")),
+            Some(PathBuf::from("/portable"))
+        );
+        assert_eq!(
+            config_dir_from_conf_path(Path::new("/portable/shipped/mandrake.modernretro.toml")),
+            Some(PathBuf::from("/portable"))
+        );
+        assert_eq!(
+            config_dir_from_conf_path(Path::new("/portable/shipped/mandrake.original.toml")),
+            Some(PathBuf::from("/portable"))
+        );
+        assert_eq!(config_dir_from_conf_path(Path::new("mandrake.toml")), None);
     }
 }

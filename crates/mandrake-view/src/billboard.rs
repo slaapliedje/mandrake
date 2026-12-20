@@ -17,6 +17,14 @@ pub const BILLBOARD_FLAG_FIRE_FLAME: u32 = 1 << 6;
 
 pub const BILLBOARD_FLAG_FIRE_EXPLOSION: u32 = 1 << 7;
 
+pub const BILLBOARD_FLAG_FIRE_CONTRAIL: u32 =
+    BILLBOARD_FLAG_FIRE_FLAME | BILLBOARD_FLAG_FIRE_EXPLOSION;
+
+pub const BILLBOARD_FLAG_MAGIC_GLOW: u32 = BILLBOARD_FLAG_FIRE_SMOKE | BILLBOARD_FLAG_FIRE_FLAME;
+
+pub const BILLBOARD_FLAG_LIGHTNING_GLOW: u32 =
+    BILLBOARD_FLAG_FIRE_SMOKE | BILLBOARD_FLAG_FIRE_EXPLOSION;
+
 pub const BILLBOARD_FLAG_FIRE_ANY: u32 = BILLBOARD_FLAG_FIRE_FLAME | BILLBOARD_FLAG_FIRE_EXPLOSION;
 
 pub const BILLBOARD_FLAG_CONNECTOR: u32 = 256;
@@ -1697,6 +1705,24 @@ pub fn sprite_category_steps(
     }
     push_billboards(&mut steps, order.overlay.clone());
     steps
+}
+
+/// Billboards that never cast a shadow (effects, overlays, reflections, quads).
+pub const BILLBOARD_SHADOW_SKIP_MASK: u32 = BILLBOARD_FLAG_FIRE_SMOKE
+    | BILLBOARD_FLAG_INTERFACE_RECT
+    | BILLBOARD_FLAG_FACING_ARROW
+    | BILLBOARD_FLAG_FIRE_ANY
+    | BILLBOARD_FLAG_SCREEN_OVERLAY
+    | BILLBOARD_FLAG_REFLECTION
+    | BILLBOARD_FLAG_SUBMERGED
+    | BILLBOARD_FLAG_VELOCITY_QUAD
+    | BILLBOARD_FLAG_MEDIA_EFFECT
+    | BILLBOARD_FLAG_WORLD_QUAD
+    | BILLBOARD_FLAG_ADDITIVE_EFFECT;
+
+/// Whether a billboard casts a sun shadow: not an effect or overlay, and mostly opaque.
+pub fn is_sun_shadow_caster_billboard(b: &BillboardInstance) -> bool {
+    (b.flags & BILLBOARD_SHADOW_SKIP_MASK) == 0 && b.tint[3] >= 0.7
 }
 
 #[cfg(test)]

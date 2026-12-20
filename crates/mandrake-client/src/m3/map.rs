@@ -163,6 +163,8 @@ pub(super) fn load_m3_map_with_options(
     plugins: &[String],
     include_local: bool,
 ) -> anyhow::Result<M3Map> {
+    let has_local_tags = include_local
+        && mandrake_tag::m3::m3_local_archive(game_dir).is_ok_and(|a| a.tag_count() > 0);
     let loaded_film = if let Some(f) = film {
         let path = resolve_m3_film(f, game_dir);
         let bytes = mandrake_common::game_vfs()
@@ -175,7 +177,7 @@ pub(super) fn load_m3_map_with_options(
             rec.header.name, rec.header.mesh_tag_id, rec.header.end_tick
         );
         Some(rec)
-    } else if mesh_arg.is_none() && plugins.is_empty() && !include_local {
+    } else if mesh_arg.is_none() && plugins.is_empty() && !has_local_tags {
         let default_rec = game_dir.join("recordings").join("Last Recording");
         mandrake_common::game_vfs()
             .read_file(&default_rec.to_string_lossy())
@@ -348,6 +350,48 @@ pub(super) fn object_scale_for(archive: &TagArchive, object_tag: Option<FourCC>)
     }
 }
 
+pub(super) fn should_place_static_scenery_marker(
+    marker: &mandrake_tag::MarkerEntry,
+    pal: &mandrake_tag::MarkerPaletteEntry,
+    scen_flags: u32,
+    netgame_flag_type: Option<i16>,
+    film: Option<&M3Recording>,
+) -> bool {
+    let (mode, game_type, difficulty) = film.map_or((2, 13, 2), |f| {
+        (f.header.mode, f.header.game_type, f.header.difficulty)
+    });
+    if difficulty < marker.difficulty_flags {
+        return false;
+    }
+    if mode == 1 {
+        let game_type_bit = u32::try_from(game_type)
+            .ok()
+            .and_then(|g| 1u32.checked_shl(g))
+            .unwrap_or(0);
+        if (pal.game_type_mask() & game_type_bit) == 0 {
+            return false;
+        }
+    }
+    if (scen_flags & 0x8) != 0 {
+        if mode != 1 || netgame_flag_type != Some(game_type) {
+            return false;
+        }
+        let pal_team = pal.team_index();
+        if pal_team >= 0
+            && let Some(rec) = film
+            && !rec.header.players.is_empty()
+            && !rec
+                .header
+                .players
+                .iter()
+                .any(|p| !p.is_observer() && p.team == pal_team)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) type SkmdCacheKey = (FourCC, Option<[u8; 3]>, Option<[u8; 3]>);
 
 #[allow(clippy::type_complexity)]
@@ -375,7 +419,16 @@ pub(super) fn collect_placed_models_and_lights(
     let mut scen_count = 0usize;
 
     const SCENERY_FLAG_RANDOM_FACING: u32 = 0x2;
-    let mut scen_skmd: HashMap<FourCC, Option<(FourCC, f32, i16, bool)>> = HashMap::new();
+    #[derive(Clone, Copy)]
+    struct CachedScenMarkerInfo {
+        skmd_id: FourCC,
+        scale: f32,
+        sequence_index: i16,
+        random_facing: bool,
+        scen_flags: u32,
+        netgame_flag_type: Option<i16>,
+    }
+    let mut scen_skmd: HashMap<FourCC, Option<CachedScenMarkerInfo>> = HashMap::new();
     #[allow(clippy::type_complexity)]
     let mut unit_skmd: HashMap<
         FourCC,
@@ -423,11 +476,41 @@ pub(super) fn collect_placed_models_and_lights(
                     let skmd_id = scen.intact_skmd?;
                     let scale = object_scale_for(&map.archive, scen.object_tag);
                     let random_facing = (scen.flags & SCENERY_FLAG_RANDOM_FACING) != 0;
-                    Some((skmd_id, scale, scen.sequence_index, random_facing))
+                    let netgame_flag_type = if (scen.flags & 0x8) != 0 {
+                        raw.get(0x10..0x12)
+                            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+                    } else {
+                        None
+                    };
+                    Some(CachedScenMarkerInfo {
+                        skmd_id,
+                        scale,
+                        sequence_index: scen.sequence_index,
+                        random_facing,
+                        scen_flags: scen.flags,
+                        netgame_flag_type,
+                    })
                 });
                 match info {
-                    Some((id, scale, seq, rand_f)) => {
-                        (Some((id, scale)), false, seq, rand_f, None, None, None)
+                    Some(info) => {
+                        if !should_place_static_scenery_marker(
+                            marker,
+                            pal,
+                            info.scen_flags,
+                            info.netgame_flag_type,
+                            map.film.as_ref(),
+                        ) {
+                            continue;
+                        }
+                        (
+                            Some((info.skmd_id, info.scale)),
+                            false,
+                            info.sequence_index,
+                            info.random_facing,
+                            None,
+                            None,
+                            None,
+                        )
                     }
                     None => (None, false, -1, false, None, None, None),
                 }
@@ -976,13 +1059,36 @@ mod tests {
             cli.replay.as_deref(),
             cli.mesh.as_deref(),
             &cli.plugin,
-            cli.m3_local,
+            cli.include_local(),
         )
         .expect("load synthetic plugin mesh by id");
         assert_eq!(map_by_id.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
         assert_eq!(map_by_id.mesh_name, "90 custom");
         assert_eq!(
             tag_data(&map_by_id.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"local override".as_slice())
+        );
+
+        let cli_no_local = Args::parse_from([
+            "mandrake",
+            "--game",
+            "myth3",
+            "--plugin",
+            "customarena",
+            "--mesh",
+            "cstm",
+            "--no-local",
+        ]);
+        let map_no_local = load_m3_map_with_options(
+            &dir,
+            cli_no_local.replay.as_deref(),
+            cli_no_local.mesh.as_deref(),
+            &cli_no_local.plugin,
+            cli_no_local.include_local(),
+        )
+        .expect("load synthetic plugin mesh with --no-local");
+        assert_eq!(
+            tag_data(&map_no_local.archive, b"text", FourCC::new(*b"note")).as_deref(),
             Some(b"plugin".as_slice())
         );
 
@@ -1054,5 +1160,182 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_scenery_marker_placement_matches_mode_mask_and_flag_rules() {
+        let make_palette = |team: i16, mask: u32| {
+            let mut user_data = [0u8; 24];
+            user_data[0..2].copy_from_slice(&team.to_be_bytes());
+            user_data[4..8].copy_from_slice(&mask.to_be_bytes());
+            mandrake_tag::MarkerPaletteEntry {
+                marker_type: MARKER_TYPE_SCENERY,
+                flags: 0,
+                tag_id: FourCC::new(*b"scen"),
+                user_data,
+            }
+        };
+        let make_marker = |difficulty_flags: i16| mandrake_tag::MarkerEntry {
+            flags: 0,
+            marker_type: MARKER_TYPE_SCENERY,
+            palette_index: 0,
+            marker_id: 1,
+            difficulty_flags,
+            x: 1024,
+            y: 1024,
+            z: 0,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            type_data: [0; 32],
+        };
+        let make_film = |mode: i16,
+                         game_type: i16,
+                         difficulty: i16,
+                         players: Vec<mandrake_rec::m3::M3PlayerInfo>| {
+            M3Recording {
+                header: mandrake_rec::m3::M3RecordingHeader {
+                    name: String::new(),
+                    tag_type: mandrake_rec::m3::M3RecordingHeader::TAG_TYPE,
+                    tag_id: FourCC::new(*b"test"),
+                    version: 3,
+                    sub_version: 0,
+                    commands_offset: mandrake_rec::m3::M3RecordingHeader::FIXED_HEADER_SIZE as u32,
+                    end_tick: 10,
+                    mode,
+                    game_type,
+                    game_options_flags: 0,
+                    time_limit: 0,
+                    mesh_tag_id: FourCC::new(*b"test"),
+                    difficulty,
+                    max_players: 16,
+                    team_size: -1,
+                    initial_seed: 1,
+                    planning_time: 0,
+                    local_player: 0,
+                    timestamp: String::new(),
+                    active_plugins: Vec::new(),
+                    players,
+                    thumbnail: None,
+                    monster_initializers: Vec::new(),
+                },
+                tick_commands: Vec::new(),
+            }
+        };
+        let make_player = |slot: usize, team: i16, flags: u16| mandrake_rec::m3::M3PlayerInfo {
+            slot,
+            team,
+            field_02: 0,
+            flags,
+            captain: -1,
+            net_id: (slot + 1) as i32,
+            name: format!("P{slot}"),
+            team_name: String::new(),
+            primary_color: [0; 3],
+            secondary_color: [0; 3],
+        };
+
+        let normal_marker = make_marker(2);
+        let hard_marker = make_marker(3);
+        let zero_mask_pal = make_palette(0, 0);
+        let ctf_team0_pal = make_palette(0, 1u32 << 5);
+        let ctf_team2_pal = make_palette(2, 1u32 << 5);
+        let ctf_neutral_pal = make_palette(-1, 1u32 << 5);
+        let bc_team0_pal = make_palette(0, 1u32 << 0);
+
+        assert!(should_place_static_scenery_marker(
+            &normal_marker,
+            &zero_mask_pal,
+            0,
+            None,
+            None,
+        ));
+        assert!(!should_place_static_scenery_marker(
+            &hard_marker,
+            &zero_mask_pal,
+            0,
+            None,
+            None,
+        ));
+        assert!(!should_place_static_scenery_marker(
+            &normal_marker,
+            &ctf_team0_pal,
+            0x8,
+            Some(13),
+            None,
+        ));
+
+        let solo_film = make_film(2, 13, 2, Vec::new());
+        assert!(should_place_static_scenery_marker(
+            &normal_marker,
+            &zero_mask_pal,
+            0,
+            None,
+            Some(&solo_film),
+        ));
+        assert!(!should_place_static_scenery_marker(
+            &normal_marker,
+            &ctf_team0_pal,
+            0x8,
+            Some(13),
+            Some(&solo_film),
+        ));
+
+        let net_players = vec![
+            make_player(0, 0, 0),
+            make_player(1, 1, 0),
+            make_player(2, 2, mandrake_rec::m3::M3PlayerInfo::OBSERVER_FLAG),
+        ];
+        let ctf_film = make_film(1, 5, 2, net_players);
+
+        assert!(!should_place_static_scenery_marker(
+            &normal_marker,
+            &bc_team0_pal,
+            0,
+            None,
+            Some(&ctf_film),
+        ));
+        assert!(should_place_static_scenery_marker(
+            &normal_marker,
+            &ctf_team0_pal,
+            0,
+            None,
+            Some(&ctf_film),
+        ));
+        assert!(!should_place_static_scenery_marker(
+            &normal_marker,
+            &ctf_team0_pal,
+            0x8,
+            Some(9),
+            Some(&ctf_film),
+        ));
+        assert!(!should_place_static_scenery_marker(
+            &normal_marker,
+            &bc_team0_pal,
+            0x8,
+            Some(5),
+            Some(&ctf_film),
+        ));
+        assert!(should_place_static_scenery_marker(
+            &normal_marker,
+            &ctf_neutral_pal,
+            0x8,
+            Some(5),
+            Some(&ctf_film),
+        ));
+        assert!(should_place_static_scenery_marker(
+            &normal_marker,
+            &ctf_team0_pal,
+            0x8,
+            Some(5),
+            Some(&ctf_film),
+        ));
+        assert!(!should_place_static_scenery_marker(
+            &normal_marker,
+            &ctf_team2_pal,
+            0x8,
+            Some(5),
+            Some(&ctf_film),
+        ));
     }
 }

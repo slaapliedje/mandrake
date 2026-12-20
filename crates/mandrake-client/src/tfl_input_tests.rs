@@ -237,10 +237,24 @@ mod rules_tests {
             control: true,
             ..MouseAction::default()
         };
-        let f = input_action(&a, false, true).flags;
+        let f = input_action(&a, false, true, false).flags;
         assert!(f.test(si::OPTION) && f.test(si::CONTROL));
-        let f = input_action(&a, false, false).flags;
+        let f = input_action(&a, false, false, false).flags;
         assert!(!f.test(si::OPTION) && !f.test(si::CONTROL));
+        let rd = MouseAction {
+            right_double: true,
+            ..MouseAction::default()
+        };
+        assert!(
+            !input_action(&rd, false, false, false)
+                .flags
+                .test(si::RIGHT_DOUBLE)
+        );
+        assert!(
+            input_action(&rd, false, false, true)
+                .flags
+                .test(si::RIGHT_DOUBLE)
+        );
     }
 }
 

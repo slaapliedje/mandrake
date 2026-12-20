@@ -1,0 +1,15 @@
+[package]
+name = "mandrake-m3-in-m2-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mandrake-common.workspace = true
+mandrake-tag.workspace = true
+mandrake-view.workspace = true
+mandrake-render.workspace = true
+mandrake-m3-render.workspace = true
+mandrake-m3-in-m2.workspace = true
+wgpu.workspace = true
+tracing.workspace = true

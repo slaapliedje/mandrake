@@ -18,7 +18,9 @@ use crate::tfl_map::TflMap;
 use crate::tfl_objects::{TflObjectSprites, TflSprites, WORLD_PER_RENDER_UNIT};
 use crate::world_assembly::{ObjectRule, WorldFeed, WorldFrame, WorldGpu, WorldLists, WorldModels};
 
-use super::cache::{DynamicTickEntry, StaticTickObject, TflShadowCache, TflTickCacheKey};
+use super::cache::{
+    DynamicTickEntry, StaticTickObject, TflShadowCache, TflStaticCasterGrid, TflTickCacheKey,
+};
 use super::cull::{TflViewFrustum, object_in_view};
 use super::ground::{OBJECT_NO_SHADOW, shadow_shape_of, tfl_ground_height_at};
 use super::weather::TflWeather;
@@ -26,6 +28,132 @@ use super::{
     Framed, OBJECT_FLIPPED, RULES, TflScene, framed_of, glide, glide_allowed, in_water,
     observer_view, reflection_ripple, shared_random, world_frame,
 };
+
+pub(super) const TFL_DAYTIME_LOCAL_LIGHT_INTENSITY: f32 = 0.20;
+const TFL_DAYTIME_DEDUP_RADIUS_SQ: f32 = 4.0 * 4.0;
+
+pub(super) fn tfl_projectile_light(
+    scale: crate::lighting::LightScaleMode,
+    resolution: crate::lighting::ProjectileLightResolution,
+    world_pos: [f32; 3],
+    is_moving: bool,
+    obj_idx: u32,
+    time_seconds: f32,
+) -> Option<mandrake_render::PointLight> {
+    match resolution {
+        crate::lighting::ProjectileLightResolution::Configured(Some(spec)) => {
+            let base_intensity = scale.projectile_intensity(&spec);
+            if base_intensity == 0.0 {
+                return None;
+            }
+            let flick = if spec.flicker > 0.0 {
+                let phase = crate::fire_fx::hash_f32(obj_idx) * core::f32::consts::TAU;
+                crate::fire_fx::flicker_factor(time_seconds, phase, spec.flicker).max(0.25)
+            } else {
+                1.0
+            };
+            Some(mandrake_render::PointLight {
+                pos: [
+                    world_pos[0],
+                    world_pos[1],
+                    world_pos[2],
+                    scale.radius(spec.radius),
+                ],
+                color: [
+                    spec.color[0],
+                    spec.color[1],
+                    spec.color[2],
+                    base_intensity * flick,
+                ],
+            })
+        }
+        crate::lighting::ProjectileLightResolution::Heuristic => match scale {
+            crate::lighting::LightScaleMode::Night(_) => {
+                let base = if is_moving { 1.85 } else { 1.0 };
+                let intensity = scale.heuristic_intensity(base);
+                (intensity > 0.0).then(|| crate::lighting::fire_light_at(world_pos, intensity))
+            }
+            crate::lighting::LightScaleMode::Daytime
+            | crate::lighting::LightScaleMode::Blended { .. } => None,
+        },
+        crate::lighting::ProjectileLightResolution::Disabled
+        | crate::lighting::ProjectileLightResolution::Configured(None) => None,
+    }
+}
+
+pub(super) fn push_tfl_daytime_deduped(
+    lights: &mut Vec<mandrake_render::PointLight>,
+    candidate: mandrake_render::PointLight,
+) {
+    if let Some(existing) = lights.iter_mut().find(|other| {
+        let dx = other.pos[0] - candidate.pos[0];
+        let dy = other.pos[1] - candidate.pos[1];
+        let dz = other.pos[2] - candidate.pos[2];
+        dx * dx + dy * dy + dz * dz <= TFL_DAYTIME_DEDUP_RADIUS_SQ
+            && other.color[3] * candidate.color[3] > 0.0
+    }) {
+        if candidate.color[3].abs() > existing.color[3].abs() {
+            *existing = candidate;
+        }
+    } else {
+        lights.push(candidate);
+    }
+}
+
+pub(super) fn merge_tfl_daytime_lights(
+    mut lightning: Vec<mandrake_render::PointLight>,
+    fire_lights: &mut [mandrake_render::PointLight],
+    local_lights: Vec<mandrake_render::PointLight>,
+    focus: [f32; 3],
+) -> Vec<mandrake_render::PointLight> {
+    let dist_sq = |l: &mandrake_render::PointLight| {
+        (l.pos[0] - focus[0]).powi(2)
+            + (l.pos[1] - focus[1]).powi(2)
+            + (l.pos[2] - focus[2]).powi(2)
+    };
+    lightning.sort_by(|a, b| {
+        dist_sq(a)
+            .partial_cmp(&dist_sq(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    fire_lights.sort_by(|a, b| {
+        dist_sq(a)
+            .partial_cmp(&dist_sq(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut out = Vec::with_capacity(crate::lighting::MAX_ACTIVE_LIGHTS);
+    for light in lightning {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            return out;
+        }
+        out.push(light);
+    }
+    for &light in fire_lights.iter() {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            return out;
+        }
+        out.push(light);
+    }
+    let scale = crate::lighting::LightScaleMode::Daytime;
+    for mut light in local_lights {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            break;
+        }
+        light.pos[3] = scale.radius(light.pos[3]);
+        let overlapped = out.iter().any(|existing| {
+            let dx = existing.pos[0] - light.pos[0];
+            let dy = existing.pos[1] - light.pos[1];
+            let dz = existing.pos[2] - light.pos[2];
+            dx * dx + dy * dy + dz * dz <= TFL_DAYTIME_DEDUP_RADIUS_SQ
+                && existing.color[3] * light.color[3] > 0.0
+        });
+        if !overlapped {
+            out.push(light);
+        }
+    }
+    out
+}
 
 fn merge_sorted_shadows(
     a: &[(i32, ObjectShadow)],
@@ -55,6 +183,37 @@ fn merge_sorted_shadows(
 }
 
 impl TflScene {
+    pub(super) fn follow_detail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &TflMap,
+    ) {
+        if !std::mem::replace(&mut self.detail_applied, true) {
+            self.terrain_renderer
+                .set_detail(device, queue, self.look.detail.as_deref());
+        }
+        let next_detail = self
+            .look
+            .detail
+            .as_ref()
+            .map(|d| std::sync::Arc::as_ptr(d) as usize);
+        if self.applied_detail != next_detail {
+            self.terrain_mesh = crate::tfl_landscape::tfl_terrain_mesh(
+                device,
+                map,
+                &self.cell_flags,
+                self.look.detail.as_deref(),
+            );
+            self.applied_detail = next_detail;
+            if let Some(w) = self.waves.as_mut() {
+                w.invalidate();
+            }
+            self.water_followed = false;
+            self.prepared_sun_bounds = None;
+        }
+    }
+
     pub(super) fn follow_water(
         &mut self,
         device: &wgpu::Device,
@@ -74,6 +233,7 @@ impl TflScene {
                 },
                 map,
                 &self.cell_flags,
+                &self.terrain_mesh,
                 settings,
                 self.ground.as_ref().map(|g| &g.stains.texels),
             )
@@ -105,6 +265,25 @@ impl TflScene {
         }
     }
 
+    fn poll_reloads_and_apply(&mut self, queue: &wgpu::Queue) {
+        let reloaded = self.look.poll_reloads();
+        if reloaded.any_changed {
+            self.prepared = None;
+            self.prepared_sun_bounds = None;
+        }
+        if let Some(dir) = reloaded.water_light_changed
+            && let Some(water) = self.water.as_mut()
+        {
+            water.set_light_direction(queue, dir);
+        }
+        if self.look.water_settings_dirty {
+            self.look.water_settings_dirty = false;
+            if let (Some(water), Some(settings)) = (self.water.as_mut(), self.look.water.as_ref()) {
+                let _ = water.update_settings(queue, settings);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_changed(
         &mut self,
@@ -116,6 +295,7 @@ impl TflScene {
         world: u64,
         fraction: i32,
     ) {
+        self.poll_reloads_and_apply(queue);
         if self
             .prepared
             .as_ref()
@@ -166,7 +346,7 @@ impl TflScene {
             w.set_ground(&changed);
         }
         if let Some(w) = self.water.as_mut() {
-            w.follow_ground(device, queue, &self.cell_flags);
+            w.follow_ground(device, queue, &self.cell_flags, &self.terrain_mesh);
         }
         if let Some(g) = self.ground.as_mut() {
             let vw = self.cells.0 + 1;
@@ -196,6 +376,7 @@ impl TflScene {
         let eye = self.eye_world(camera);
         let time = replay.map_or(0, TflReplay::tick);
         let frame_time = replay.map_or(FrameTime::whole(0), |r| r.time_at(fraction));
+        self.follow_detail(device, queue, map);
         self.follow_water(device, queue, map);
         self.follow_ground(device, queue, replay);
         self.water_time = frame_time;
@@ -274,6 +455,33 @@ impl TflScene {
             (0, None)
         };
 
+        let cells = self.cells;
+        let cell_flags = &self.cell_flags;
+        let sun = self.look.lighting.as_ref().and_then(|l| l.sun);
+        let sun_shadow_info = sun.map(|sun| {
+            let aspect = if self.render_size.1 > 0 {
+                self.render_size.0 as f32 / self.render_size.1 as f32
+            } else {
+                4.0 / 3.0
+            };
+            let sun_dir = sun.direction();
+            let bounds = crate::world_assembly::compute_sun_shadow_bounds(
+                camera,
+                aspect,
+                sun_dir,
+                &self.terrain_mesh,
+                |x, z| tfl_ground_height_at(cells, cell_flags, x, z),
+            );
+            (bounds, bounds.caster_xz_bounds(sun_dir))
+        });
+        self.prepared_sun_bounds = sun_shadow_info.map(|(bounds, _)| super::PreparedSunBounds {
+            camera: camera.clone(),
+            size: self.render_size,
+            sun,
+            bounds,
+        });
+        let sun_caster_xz = sun_shadow_info.map(|(_, xz)| xz);
+
         self.framed.clear();
         self.scratch.dynamic_objects.clear();
         self.scratch.dynamic_scenery_shadows.clear();
@@ -281,7 +489,14 @@ impl TflScene {
         self.scratch.local_ground.clear();
 
         if let Some(r) = replay {
-            self.prepare_replay_objects(map, r, fraction, cull_region_ver, cull_frustum);
+            self.prepare_replay_objects(
+                map,
+                r,
+                fraction,
+                cull_region_ver,
+                cull_frustum,
+                sun_caster_xz,
+            );
         } else {
             let (cols, rows) = self.cells;
             let cells = &self.cell_flags;
@@ -395,6 +610,7 @@ impl TflScene {
             frame_time,
             cull_region_ver,
             cull_frustum,
+            sun_caster_xz,
         );
     }
 
@@ -405,6 +621,7 @@ impl TflScene {
         fraction: i32,
         cull_region_ver: u64,
         cull_frustum: Option<TflViewFrustum>,
+        sun_caster_xz: Option<([f32; 2], [f32; 2])>,
     ) {
         let tick = r.tick();
         let observer = r.observer();
@@ -445,6 +662,8 @@ impl TflScene {
             self.caches.tick.static_unit_shadows.clear();
             self.caches.tick.dynamic_entries.clear();
             self.caches.tick.visible_static_key = None;
+            self.caches.tick.offscreen_sun_rect_key = None;
+            self.caches.tick.offscreen_sun_static_key = None;
 
             let mut static_shadow_slot = 0usize;
             let mut static_shadows_changed = false;
@@ -489,10 +708,7 @@ impl TflScene {
                 let flags = base.flags;
                 let [x, y, _] = base.world;
                 let seen = match sight {
-                    Some(s) => {
-                        let cell = (x >> 10, y >> 10);
-                        RULES.sight.rule(flags, s.bits_at((x, y)), s.explored(cell))
-                    }
+                    Some(s) => RULES.sight.rule(flags, s.bits_at((x, y))),
                     None => Some(true),
                 };
                 let (c, row_i) = (x >> 10, y >> 10);
@@ -558,6 +774,8 @@ impl TflScene {
                     .shadow
                     .finish_static(static_shadow_slot, static_shadows_changed);
             }
+            self.caches.tick.static_caster_grid =
+                TflStaticCasterGrid::build(&self.caches.tick.static_objects, self.cells);
             self.caches.tick.key = Some(tick_key);
             self.caches.tick.version = self.caches.tick.version.wrapping_add(1);
         }
@@ -589,10 +807,7 @@ impl TflScene {
             let [x, y, _] = drawn.world;
             let obj_index = drawn.object as usize;
             let seen = match sight {
-                Some(s) => {
-                    let cell = (x >> 10, y >> 10);
-                    RULES.sight.rule(flags, s.bits_at((x, y)), s.explored(cell))
-                }
+                Some(s) => RULES.sight.rule(flags, s.bits_at((x, y))),
                 None => Some(true),
             };
             let (c, row_i) = (x >> 10, y >> 10);
@@ -641,14 +856,23 @@ impl TflScene {
                 && drawn.flags & OBJECT_NO_SHADOW == 0;
             let is_framed = !self.markers.framed.is_empty()
                 && self.markers.framed.iter().any(|f| f.object == obj_index);
+            let is_offscreen_sun_caster = !visible
+                && rule.own
+                && !rule.half
+                && sun_caster_xz.is_some_and(|(cmin, cmax)| {
+                    drawn.position[0] >= cmin[0]
+                        && drawn.position[0] <= cmax[0]
+                        && drawn.position[2] >= cmin[1]
+                        && drawn.position[2] <= cmax[1]
+                });
 
-            if !visible && !shadow_eligible && !is_framed {
+            if !visible && !shadow_eligible && !is_framed && !is_offscreen_sun_caster {
                 let still = live_obj.is_none_or(|l| l.velocity == [0; 3]);
                 self.scratch.dynamic_objects.push((drawn, rule, still));
                 continue;
             }
 
-            if visible || is_framed {
+            if visible || is_framed || is_offscreen_sun_caster {
                 if !self.sprites.decode(map, &drawn) {
                     continue;
                 }
@@ -766,6 +990,7 @@ impl TflScene {
         frame_time: FrameTime,
         cull_region_ver: u64,
         cull_frustum: Option<TflViewFrustum>,
+        sun_caster_xz: Option<([f32; 2], [f32; 2])>,
     ) {
         let cull_region = cull_frustum
             .and_then(|_| self.caches.view_region.get_by_version(cull_region_ver))
@@ -813,6 +1038,29 @@ impl TflScene {
             Some((o.object, own, reflection, rule))
         };
 
+        let draw_shadow_only = |sprites: &TflSprites,
+                                atlas: &mandrake_render::TextureAtlas,
+                                o: &DrawnObject|
+         -> Option<BillboardInstance> {
+            let frame = ObjectFrame {
+                sprites: &TflObjectSprites {
+                    sprites,
+                    atlas,
+                    reflection: None,
+                },
+                camera_ground: eye,
+                axes,
+                tick: time as i32,
+                local_time: 0,
+                stopped: false,
+            };
+            let ObjectDraw { own: Some(own), .. } = object_draw(o, &frame, rows)? else {
+                return None;
+            };
+            mandrake_render::is_sun_shadow_caster_billboard(&own).then_some(own)
+        };
+
+        self.sun_shadow_casters.clear();
         self.scratch.dynamic_drawn.clear();
         for (o, rule, still) in &self.scratch.dynamic_objects {
             if let (Some(reg), Some(frustum)) = (cull_region, cull_frustum)
@@ -825,6 +1073,17 @@ impl TflScene {
                     0.0,
                 )
             {
+                if let Some((cmin, cmax)) = sun_caster_xz
+                    && rule.own
+                    && !rule.half
+                    && o.position[0] >= cmin[0]
+                    && o.position[0] <= cmax[0]
+                    && o.position[2] >= cmin[1]
+                    && o.position[2] <= cmax[1]
+                    && let Some(own) = draw_shadow_only(&self.sprites, &self.atlas, o)
+                {
+                    self.sun_shadow_casters.push(own);
+                }
                 continue;
             }
             if let Some(item) = draw_one(
@@ -878,6 +1137,59 @@ impl TflScene {
                     }
                 }
                 self.caches.tick.visible_static_key = Some(static_key);
+            }
+
+            if let (Some(xz), Some(reg), Some(frustum)) = (sun_caster_xz, cull_region, cull_frustum)
+            {
+                let (quant_key, (qmin, qmax)) = crate::world_assembly::quantize_caster_xz(xz);
+                let rect_key = (self.caches.tick.version, quant_key);
+                if self.caches.tick.offscreen_sun_rect_key != Some(rect_key) {
+                    self.caches.tick.static_caster_grid.collect_xz_indices(
+                        self.cells,
+                        qmin,
+                        qmax,
+                        &mut self.caches.tick.offscreen_sun_rect_indices,
+                    );
+                    self.caches.tick.offscreen_sun_rect_key = Some(rect_key);
+                }
+                let off_key = (
+                    self.caches.tick.version,
+                    cull_region_ver,
+                    self.atlas_images,
+                    quant_key,
+                );
+                if self.caches.tick.offscreen_sun_static_key != Some(off_key) {
+                    self.caches.tick.offscreen_sun_static_drawn.clear();
+                    for &idx in &self.caches.tick.offscreen_sun_rect_indices {
+                        let s = &self.caches.tick.static_objects[idx as usize];
+                        if !s.rule.own
+                            || s.rule.half
+                            || s.drawn.position[0] < qmin[0]
+                            || s.drawn.position[0] > qmax[0]
+                            || s.drawn.position[2] < qmin[1]
+                            || s.drawn.position[2] > qmax[1]
+                        {
+                            continue;
+                        }
+                        if object_in_view(
+                            reg,
+                            &frustum,
+                            &s.drawn,
+                            s.rule.reflected,
+                            self.sprites
+                                .cull_bounds(s.drawn.collection, s.drawn.sequence),
+                            0.0,
+                        ) {
+                            continue;
+                        }
+                        if let Some(own) = draw_shadow_only(&self.sprites, &self.atlas, &s.drawn) {
+                            self.caches.tick.offscreen_sun_static_drawn.push(own);
+                        }
+                    }
+                    self.caches.tick.offscreen_sun_static_key = Some(off_key);
+                }
+                self.sun_shadow_casters
+                    .extend_from_slice(&self.caches.tick.offscreen_sun_static_drawn);
             }
 
             self.scratch.rippling_drawn.clear();
@@ -971,6 +1283,8 @@ impl TflScene {
         size: (u32, u32),
         camera: &Camera,
     ) {
+        self.poll_reloads_and_apply(queue);
+        self.pump_streaming(device, queue);
         let lists = self.lists(camera, size);
         self.follow_soft_edge(device, size);
         if let Some(w) = self.water.as_mut() {
@@ -983,7 +1297,6 @@ impl TflScene {
                 self.water_clock_override,
             );
         }
-        self.look.poll_reloads();
         if !std::mem::replace(&mut self.detail_applied, true) {
             self.terrain_renderer
                 .set_detail(device, queue, self.look.detail.as_deref());
@@ -993,6 +1306,14 @@ impl TflScene {
         let models = &self.models;
         let cells = self.cells;
         let cell_flags = &self.cell_flags;
+        let sun = self.look.lighting.as_ref().and_then(|l| l.sun);
+        let baked_shadow_scale =
+            crate::scenery_billboards::baked_shadow_scale_for_sun(sun.map(|s| s.shadow_strength));
+        let precomputed_sun_bounds = self
+            .prepared_sun_bounds
+            .as_ref()
+            .filter(|p| p.camera == *camera && p.size == size && p.sun == sun)
+            .map(|p| p.bounds);
         let frame = WorldFrame::prepare(
             device,
             queue,
@@ -1005,6 +1326,7 @@ impl TflScene {
                 look: self.look.world_look(&self.lights),
                 lists,
                 shadows: Vec::new(),
+                sun_shadow_bounds: precomputed_sun_bounds,
             },
             &mut None,
             |x, z| tfl_ground_height_at(cells, cell_flags, x, z),
@@ -1018,12 +1340,14 @@ impl TflScene {
                         size,
                         pending_static,
                         pending_dynamic,
+                        baked_shadow_scale,
                     );
                 }
             },
             || {
                 let draws = models.draws();
                 WorldModels {
+                    opaque: draws.clone(),
                     category2: draws.clone(),
                     translucent: draws,
                     reflections: models.reflection_draws(),
@@ -1035,6 +1359,20 @@ impl TflScene {
             self.terrain_renderer
                 .attach_point_shadow_atlas(device, &self.point_shadow_atlas);
         }
+        if frame.sun_shadow.is_some() && self.sun_shadow_map.ensure_allocated(device) {
+            self.terrain_renderer
+                .attach_sun_shadow_map(device, &self.sun_shadow_map);
+        }
+        mandrake_render::GtaoPass::prepare_slot(
+            &mut self.gtao,
+            device,
+            queue,
+            targets.depth,
+            size,
+            self.terrain_renderer.config.target_format,
+            camera,
+            self.look.view.ao_config,
+        );
         frame.encode(
             &WorldGpu {
                 terrain_renderer: &self.terrain_renderer,
@@ -1052,6 +1390,8 @@ impl TflScene {
                 device: Some(device),
                 queue: Some(queue),
                 point_shadow_atlas: Some(&self.point_shadow_atlas),
+                sun_shadow_map: Some(&self.sun_shadow_map),
+                gtao: self.gtao.as_ref(),
             },
             encoder,
             targets,
@@ -1107,29 +1447,92 @@ impl TflScene {
         camera: &Camera,
     ) {
         self.lights.clear();
-        let Some(lighting) = self.look.lit().copied() else {
-            return;
+        self.look
+            .update_ambient_pulse(replay, self.water_time.fraction);
+        let (scale, local_light_intensity) = match self.look.lit().copied() {
+            Some(lighting) => (
+                crate::lighting::LightScaleMode::Night(lighting.light_intensity),
+                lighting.light_intensity,
+            ),
+            None if self.look.daytime_bounce_enabled() => match self.look.active_ambient_pulse() {
+                Some(pulse) => {
+                    let resolved =
+                        crate::lighting::apply_ambient_pulse([1.0, 1.0, 1.0], false, Some(pulse));
+                    let map_intensity = crate::lighting::DEFAULT_LIGHT_INTENSITY;
+                    (
+                        crate::lighting::LightScaleMode::Blended {
+                            blend: resolved.ambient_blend,
+                            map_intensity,
+                        },
+                        crate::fire_fx::lerp_f32(
+                            TFL_DAYTIME_LOCAL_LIGHT_INTENSITY,
+                            map_intensity,
+                            resolved.ambient_blend,
+                        ),
+                    )
+                }
+                None => (
+                    crate::lighting::LightScaleMode::Daytime,
+                    TFL_DAYTIME_LOCAL_LIGHT_INTENSITY,
+                ),
+            },
+            None => return,
         };
         let frame = world_frame(self.cells);
+        let proj_config = &self.look.projectile_lighting;
         let fires = self
             .fires
             .get_or_insert_with(|| crate::lighting::tfl::TflFires::of(&map.archive));
         let live_ver = replay.map(|_| self.caches.live.version());
-        if self.caches.lit_projectiles_version != live_ver {
+        let cache_key = (live_ver, self.look.projectile_lighting_gen);
+        if self.caches.lit_projectiles_version != Some(cache_key) {
             self.caches.lit_projectiles.clear();
             if let Some(sim) = replay.and_then(TflReplay::sim) {
-                self.caches.lit_projectiles.extend(
-                    sim.projectiles
-                        .iter()
-                        .filter(|(_, p)| p.definition.is_some_and(|d| fires.lights(d)))
-                        .map(|(_, p)| p.object),
-                );
+                for (_, p) in sim.projectiles.iter() {
+                    let Some(def) = p.definition else {
+                        continue;
+                    };
+                    let emits = match proj_config
+                        .resolve_projectile(mandrake_tag::tfl::Game::Tfl, def)
+                    {
+                        crate::lighting::ProjectileLightResolution::Configured(Some(_)) => true,
+                        crate::lighting::ProjectileLightResolution::Heuristic => fires.lights(def),
+                        crate::lighting::ProjectileLightResolution::Disabled
+                        | crate::lighting::ProjectileLightResolution::Configured(None) => false,
+                    };
+                    if emits {
+                        self.caches.lit_projectiles.push((p.object, def));
+                    }
+                }
             }
-            self.caches.lit_projectiles_version = live_ver;
+            self.caches.lit_projectiles_version = Some(cache_key);
         }
+
+        let time_seconds =
+            self.water_time.live as f32 / 30.0 + (self.water_time.fraction as f32 / 65536.0) / 30.0;
+
+        let mut lightning_lights = Vec::new();
+        if let Some(sim) = replay.and_then(TflReplay::sim) {
+            lightning_lights = crate::lighting::tfl_lightning_lights_from(
+                sim.lightning.iter().map(|(_, b)| b),
+                |tag| {
+                    map.tag(b"ligh", tag)
+                        .and_then(|d| {
+                            d.get(0x0c..0x10)
+                                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i32)
+                        })
+                        .unwrap_or(8)
+                },
+                frame,
+                scale,
+                time_seconds,
+                proj_config,
+            );
+        }
+
         self.scratch.fire_lights.clear();
         if !self.caches.lit_projectiles.is_empty() {
-            for &obj_idx in &self.caches.lit_projectiles {
+            for &(obj_idx, def) in &self.caches.lit_projectiles {
                 let target = obj_idx as i32;
                 let found = self
                     .scratch
@@ -1156,27 +1559,84 @@ impl TflScene {
                     && !o.hidden
                     && o.sequence != 0xff
                 {
-                    self.scratch.fire_lights.push(crate::lighting::fire_light(
-                        frame,
-                        o.world,
-                        lighting.light_intensity,
-                    ));
+                    let world_pos = frame.from_engine(o.world.map(|c| c as f32));
+                    let res = proj_config.resolve_projectile(mandrake_tag::tfl::Game::Tfl, def);
+                    if let Some(light) = tfl_projectile_light(
+                        scale,
+                        res,
+                        world_pos,
+                        o.velocity != [0, 0, 0],
+                        obj_idx as u32,
+                        time_seconds,
+                    ) {
+                        match scale {
+                            crate::lighting::LightScaleMode::Daytime
+                            | crate::lighting::LightScaleMode::Blended { .. } => {
+                                push_tfl_daytime_deduped(&mut self.scratch.fire_lights, light);
+                            }
+                            crate::lighting::LightScaleMode::Night(_) => {
+                                self.scratch.fire_lights.push(light);
+                            }
+                        }
+                    }
                 }
             }
         }
+        let focus = camera.target;
         let (surfaces, sprites) = match self.local.as_ref() {
             Some(l) => (l.surfaces.as_slice(), l.sprites.as_ref()),
             None => (&[][..], None),
         };
         let none = crate::projectile_local::LocalSprites::default();
-        self.lights = crate::lighting::scene_lights(
-            surfaces,
-            sprites.unwrap_or(&none),
-            frame,
-            camera.eye_position(),
-            &self.scratch.fire_lights,
-            lighting.light_intensity,
-        );
+        if matches!(
+            scale,
+            crate::lighting::LightScaleMode::Daytime
+                | crate::lighting::LightScaleMode::Blended { .. }
+        ) {
+            let local_lights = crate::lighting::scene_lights_with_config(
+                surfaces,
+                sprites.unwrap_or(&none),
+                frame,
+                focus,
+                &[],
+                local_light_intensity,
+                mandrake_tag::tfl::Game::Tfl,
+                Some(proj_config),
+            );
+            self.lights = merge_tfl_daytime_lights(
+                lightning_lights,
+                &mut self.scratch.fire_lights,
+                local_lights,
+                focus,
+            );
+            return;
+        }
+        lightning_lights.sort_by(|a, b| {
+            let da = (a.pos[0] - focus[0]).powi(2)
+                + (a.pos[1] - focus[1]).powi(2)
+                + (a.pos[2] - focus[2]).powi(2);
+            let db = (b.pos[0] - focus[0]).powi(2)
+                + (b.pos[1] - focus[1]).powi(2)
+                + (b.pos[2] - focus[2]).powi(2);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        lightning_lights.truncate(crate::lighting::MAX_ACTIVE_LIGHTS);
+
+        let remaining = crate::lighting::MAX_ACTIVE_LIGHTS.saturating_sub(lightning_lights.len());
+        if remaining > 0 {
+            let rest = crate::lighting::scene_lights_with_config(
+                surfaces,
+                sprites.unwrap_or(&none),
+                frame,
+                focus,
+                &self.scratch.fire_lights,
+                local_light_intensity,
+                mandrake_tag::tfl::Game::Tfl,
+                Some(proj_config),
+            );
+            lightning_lights.extend(rest.into_iter().take(remaining));
+        }
+        self.lights = lightning_lights;
     }
 
     pub(super) fn follow_effects(
@@ -1301,6 +1761,11 @@ impl TflScene {
         for &(b, reflection, rule) in &self.drawn {
             rule.billboards(RULES, b, reflection, &mut lists.objects);
         }
+        if !self.sun_shadow_casters.is_empty() {
+            lists
+                .sun_shadow_casters
+                .extend_from_slice(&self.sun_shadow_casters);
+        }
         self.view_size = size;
         self.render_size = size;
         lists.lightning = self.bolts.billboards(
@@ -1364,5 +1829,98 @@ impl TflScene {
             }
         }
         lists
+    }
+}
+
+#[cfg(test)]
+mod negative_light_tests {
+    use super::*;
+    use crate::lighting::projectiles::SparkStyle;
+    use crate::lighting::{DAYTIME_BOUNCE_SCALE, LightScaleMode, ProjectileLightResolution};
+
+    #[test]
+    fn tfl_negative_projectile_lights_emit_and_preserve_polarity() {
+        let spec = crate::lighting::ProjectileLightSpec {
+            color: [1.0, 1.0, 1.0],
+            radius: 12.0,
+            intensity: -2.0,
+            daytime_intensity: None,
+            flicker: 0.0,
+            glow: None,
+            spark_style: SparkStyle::None,
+        };
+        let res = ProjectileLightResolution::Configured(Some(spec));
+        let night = tfl_projectile_light(
+            LightScaleMode::Night(1.0),
+            res,
+            [5.0, 1.0, 5.0],
+            true,
+            1,
+            0.0,
+        )
+        .expect("night negative light");
+        assert!((night.color[3] - (-2.0)).abs() < 1e-6);
+
+        let day = tfl_projectile_light(LightScaleMode::Daytime, res, [5.0, 1.0, 5.0], true, 1, 0.0)
+            .expect("daytime negative light");
+        assert!((day.color[3] - (-2.0 * DAYTIME_BOUNCE_SCALE)).abs() < 1e-6);
+
+        let zero_spec = crate::lighting::ProjectileLightSpec {
+            intensity: 0.0,
+            daytime_intensity: Some(-1.2),
+            ..spec
+        };
+        assert!(
+            tfl_projectile_light(
+                LightScaleMode::Night(1.0),
+                ProjectileLightResolution::Configured(Some(zero_spec)),
+                [5.0, 1.0, 5.0],
+                false,
+                2,
+                0.0,
+            )
+            .is_none()
+        );
+        let day_only = tfl_projectile_light(
+            LightScaleMode::Daytime,
+            ProjectileLightResolution::Configured(Some(zero_spec)),
+            [5.0, 1.0, 5.0],
+            false,
+            2,
+            0.0,
+        )
+        .expect("daytime-only negative light");
+        assert!((day_only.color[3] - (-1.2)).abs() < 1e-6);
+
+        let mut fire_lights = Vec::new();
+        let neg_weak = mandrake_render::PointLight {
+            pos: [5.0, 1.0, 5.0, 8.0],
+            color: [1.0, 1.0, 1.0, -0.8],
+        };
+        let neg_strong = mandrake_render::PointLight {
+            pos: [5.5, 1.0, 5.0, 10.0],
+            color: [1.0, 1.0, 0.2, -2.2],
+        };
+        let pos_overlap = mandrake_render::PointLight {
+            pos: [5.2, 1.0, 5.0, 8.0],
+            color: [1.0, 0.55, 0.15, 0.9],
+        };
+        push_tfl_daytime_deduped(&mut fire_lights, neg_weak);
+        push_tfl_daytime_deduped(&mut fire_lights, neg_strong);
+        push_tfl_daytime_deduped(&mut fire_lights, pos_overlap);
+        assert_eq!(fire_lights.len(), 2);
+        assert!(fire_lights.contains(&neg_strong));
+        assert!(fire_lights.contains(&pos_overlap));
+
+        let local_pos = mandrake_render::PointLight {
+            pos: [5.1, 1.0, 5.0, 8.0],
+            color: [1.0, 0.55, 0.15, 0.2],
+        };
+        let mut neg_only = vec![neg_strong];
+        let merged =
+            merge_tfl_daytime_lights(Vec::new(), &mut neg_only, vec![local_pos], [5.0, 0.0, 5.0]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|l| l.color[3] < 0.0));
+        assert!(merged.iter().any(|l| l.color[3] > 0.0));
     }
 }

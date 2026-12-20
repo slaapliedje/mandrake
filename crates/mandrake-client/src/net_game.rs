@@ -36,25 +36,22 @@ const READY_AFTER: Duration = Duration::from_millis(250);
 const HOST_POSTGAME: Duration = Duration::from_secs(2);
 
 pub(crate) fn join_request_for(args: &Args, kind: GameKind) -> JoinRequest {
-    let mut settings = crate::settings::user_settings_path()
-        .and_then(|path| {
-            let loaded = match kind {
-                GameKind::Myth2 => crate::settings::load_net_settings(&path),
-                GameKind::Tfl => crate::settings::load_tfl_net_settings(&path),
-                GameKind::Myth3 => crate::settings::load_m3_net_settings(&path),
-            };
-            match loaded {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    warn!(
-                        "settings: {}: {e}; the net table is ignored",
-                        path.display()
-                    );
-                    None
-                }
-            }
-        })
-        .unwrap_or_else(crate::settings::net_defaults);
+    let game_dir = (kind == GameKind::Myth2)
+        .then(|| args.archive.parent().and_then(std::path::Path::parent))
+        .flatten();
+    let persist = crate::conf::persist_imported_profile(args.conf.as_deref(), args.is_headless());
+    let loaded = match kind {
+        GameKind::Myth2 => crate::settings::load_user_net_settings_with_persist(game_dir, persist),
+        GameKind::Tfl => crate::settings::load_user_tfl_net_settings(),
+        GameKind::Myth3 => crate::settings::load_user_m3_net_settings(),
+    };
+    let mut settings = match loaded {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("settings: {e}; the net table is ignored");
+            crate::settings::net_defaults()
+        }
+    };
     if let Some(name) = &args.net_name {
         settings.set_name(&mandrake_session::Text(name.as_bytes().to_vec()));
     }
@@ -132,8 +129,104 @@ impl Connecting {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_PENDING_PROXY_PEERS: usize = 8;
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PROXY_DIAL_ADDRS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn proxy_target_allowed(ip: std::net::IpAddr, allow_private: bool) -> bool {
+    allow_private || !mandrake_net::is_private_or_special_ip(ip)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_proxy_host(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ActiveProxyDialGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ActiveProxyDialGuard {
+    fn try_acquire(
+        counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max: usize,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(std::sync::Arc::clone(counter)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ActiveProxyDialGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dial_proxy_peer(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+    timeout: Duration,
+) -> std::io::Result<std::net::TcpStream> {
+    let deadline = std::time::Instant::now() + timeout;
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()?
+        .take(MAX_PROXY_DIAL_ADDRS)
+        .collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no addresses resolved for {host}:{port}"),
+        ));
+    }
+    let mut last_err = None;
+    let mut blocked_any = false;
+    for addr in addrs {
+        if !proxy_target_allowed(addr.ip(), allow_private) {
+            blocked_any = true;
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            last_err = Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("reverse-connect to {host}:{port} timed out"),
+            ));
+            break;
+        }
+        info!("net: opening reverse-connect peer to {addr}");
+        match std::net::TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if blocked_any && last_err.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("blocked reverse-connect to private/special address {host}:{port}"),
+        ));
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::other(format!("reverse-connect to {host}:{port} failed"))
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PendingProxyPeer {
-    result: mpsc::Receiver<std::io::Result<mandrake_net::transport::Connection>>,
+    result: mpsc::Receiver<std::io::Result<std::net::TcpStream>>,
     pub(crate) target: String,
 }
 
@@ -142,30 +235,72 @@ impl PendingProxyPeer {
     pub(crate) fn start(
         host: String,
         port: u16,
+        allow_private: bool,
+        active_dials: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_dials: usize,
         waker: Option<mandrake_net::transport::Waker>,
-    ) -> Self {
-        let (send, result) = mpsc::channel();
-        let target = format!("{host}:{port}");
-        let connect_target = target.clone();
-        std::thread::spawn(move || {
-            let connected = resolve(&connect_target)
-                .map_err(std::io::Error::other)
-                .and_then(|addr| {
-                    info!("net: opening reverse-connect peer to {addr}");
-                    mandrake_net::transport::Connection::connect_outbound_host_peer(
-                        addr,
-                        mandrake_net::transport::CONNECT_TIMEOUT,
-                    )
-                });
-            let _ = send.send(connected);
-            if let Some(wake) = waker {
-                wake();
-            }
-        });
-        Self { result, target }
+    ) -> std::io::Result<Self> {
+        Self::start_with_timeout(
+            host,
+            port,
+            allow_private,
+            active_dials,
+            max_dials,
+            mandrake_net::transport::CONNECT_TIMEOUT,
+            waker,
+        )
     }
 
-    pub(crate) fn poll(&self) -> Option<std::io::Result<mandrake_net::transport::Connection>> {
+    pub(crate) fn start_with_timeout(
+        host: String,
+        port: u16,
+        allow_private: bool,
+        active_dials: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_dials: usize,
+        timeout: Duration,
+        waker: Option<mandrake_net::transport::Waker>,
+    ) -> std::io::Result<Self> {
+        let normalized = normalize_proxy_host(&host).to_owned();
+        if normalized.is_empty() || port == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("malformed reverse-connect target ({host:?}:{port})"),
+            ));
+        }
+        let target = if normalized.contains(':') {
+            format!("[{normalized}]:{port}")
+        } else {
+            format!("{normalized}:{port}")
+        };
+        if let Ok(ip) = normalized.parse::<std::net::IpAddr>()
+            && !proxy_target_allowed(ip, allow_private)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("blocked reverse-connect to private/special address {target}"),
+            ));
+        }
+        let Some(guard) = ActiveProxyDialGuard::try_acquire(active_dials, max_dials) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("reverse-connect limit ({max_dials}) reached for {target}"),
+            ));
+        };
+        let (send, result) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("m2-proxy-dial".to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                let connected = dial_proxy_peer(&normalized, port, allow_private, timeout);
+                let _ = send.send(connected);
+                if let Some(wake) = waker {
+                    wake();
+                }
+            })?;
+        Ok(Self { result, target })
+    }
+
+    pub(crate) fn poll(&self) -> Option<std::io::Result<std::net::TcpStream>> {
         match self.result.try_recv() {
             Ok(r) => Some(r),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -272,6 +407,8 @@ pub(crate) struct NetPlay {
     lobby_logged: Option<Instant>,
     pub(crate) window_occluded: Option<bool>,
     pub(crate) joined_host: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) peer_addr: Option<SocketAddr>,
     pub(crate) download: Option<download::Download>,
     waker_set: bool,
     barrier_waiting: Option<i32>,
@@ -294,6 +431,7 @@ impl std::ops::Deref for NetPlay {
 impl NetPlay {
     pub(crate) fn new(endpoint: Endpoint, clock: Instant, forward: bool) -> Self {
         let local_id = endpoint.joiner().local_id().unwrap_or(0);
+        let peer_addr = endpoint.peer_addr();
         let role = if endpoint.as_host().is_some() {
             NetRole::Host
         } else {
@@ -315,6 +453,7 @@ impl NetPlay {
             lobby_logged: None,
             window_occluded: None,
             joined_host: String::new(),
+            peer_addr,
             download: None,
             waker_set: false,
             barrier_waiting: None,
@@ -332,6 +471,14 @@ impl NetPlay {
         self.role == NetRole::Host
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_host_accepting(&self) -> bool {
+        self.core
+            .endpoint
+            .as_host()
+            .is_some_and(|h| h.topology().accepting())
+    }
+
     pub(crate) fn ensure_waker(&mut self, waker: &mandrake_net::transport::Waker) {
         if !self.waker_set {
             self.core.endpoint.set_waker(Some(waker.clone()));
@@ -344,11 +491,8 @@ impl NetPlay {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn accept_outbound_peer(
-        &mut self,
-        connection: mandrake_net::transport::Connection,
-    ) -> Option<u8> {
-        self.core.endpoint.accept_outbound_peer(connection)
+    pub(crate) fn accept_outbound_stream(&mut self, stream: std::net::TcpStream) -> bool {
+        self.core.endpoint.accept_outbound_stream(stream)
     }
 
     pub(crate) fn as_owner(
@@ -1020,6 +1164,18 @@ pub(crate) fn join_lobby_for_game(
     if downloads.allow {
         mandrake_tag::tag_files::set_downloads_dir(crate::settings::downloads_dir());
     }
+    let mandrake_dir = crate::settings::mandrake_m3_dir_for_conf(args.conf.as_deref());
+    let mut m3_catalog = (kind == GameKind::Myth2 && args.experimental_m3_maps_enabled())
+        .then(|| {
+            let dir = mandrake_dir.as_deref()?;
+            let sources = mandrake_m3_in_m2::discover_m3_assets(dir, args.m3_data.as_deref());
+            let mut cat = mandrake_m3_in_m2::M3MapsetCatalog::build(sources).ok()?;
+            if let Some(bal) = args.m3_balance.as_deref() {
+                let _ = crate::m3_in_m2_adapter::register_cli_balance_into_catalog(&mut cat, bal);
+            }
+            Some(cat)
+        })
+        .flatten();
     let mut download_url: Option<String> = None;
     let mut download: Option<download::Download> = None;
     let mut downloaded = false;
@@ -1091,12 +1247,36 @@ pub(crate) fn join_lobby_for_game(
             if let Some(done) = d.poll().done {
                 download = None;
                 match done {
-                    Ok(()) => info!("download: done; reloading plugins from disk..."),
+                    Ok(()) => {
+                        info!("download: done; reloading plugins from disk...");
+                        if kind == GameKind::Myth2
+                            && args.experimental_m3_maps_enabled()
+                            && let Some(dir) = mandrake_dir.as_deref()
+                        {
+                            let sources =
+                                mandrake_m3_in_m2::discover_m3_assets(dir, args.m3_data.as_deref());
+                            m3_catalog = mandrake_m3_in_m2::M3MapsetCatalog::build(sources).ok();
+                            if let (Some(cat), Some(bal)) =
+                                (m3_catalog.as_mut(), args.m3_balance.as_deref())
+                            {
+                                let _ = crate::m3_in_m2_adapter::register_cli_balance_into_catalog(
+                                    cat, bal,
+                                );
+                            }
+                        }
+                    }
                     Err(e) => anyhow::bail!("download: failed: {e}"),
                 }
             }
         } else if let Some(description) = endpoint.joiner().description()
-            && let Err(why) = game_check(args, kind, description, m3_foundation_checksum)
+            && let Err(why) = game_check(
+                args,
+                kind,
+                description,
+                m3_foundation_checksum,
+                m3_catalog.as_ref(),
+                downloads.allow && !downloaded && endpoint.joiner().server_is_ours(),
+            )
         {
             endpoint.leave();
             anyhow::bail!("net: can't join: {why}");
@@ -1105,14 +1285,34 @@ pub(crate) fn join_lobby_for_game(
             && !downloaded
             && let Some(description) = endpoint.joiner().description()
         {
-            let missing = missing_plugins(&game_dir, description);
+            let missing = missing_plugins(&game_dir, description, m3_catalog.as_ref());
             let ours = endpoint.joiner().server_is_ours();
             let since = *described_at.get_or_insert_with(Instant::now);
-            match (
-                &download_url,
-                downloads.allow,
-                crate::settings::downloads_dir(),
-            ) {
+            let m3_ctx = args
+                .experimental_m3_maps_enabled()
+                .then(|| {
+                    mandrake_dir
+                        .as_ref()
+                        .map(|dir| download::M3DownloadContext {
+                            m3_maps_dir: dir.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR),
+                            base: m3_catalog.as_ref().and_then(|c| c.sources.base.clone()),
+                            stock_mp_content_crc: m3_catalog
+                                .as_ref()
+                                .and_then(|c| c.stock_mp_content_crc),
+                            catalog: m3_catalog.clone(),
+                        })
+                })
+                .flatten();
+            let all_m3 = !missing.is_empty()
+                && missing
+                    .iter()
+                    .all(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin);
+            let target_dir = crate::settings::downloads_dir().or_else(|| {
+                all_m3
+                    .then(|| m3_ctx.as_ref().map(|c| c.m3_maps_dir.clone()))
+                    .flatten()
+            });
+            match (&download_url, downloads.allow, target_dir) {
                 _ if missing.is_empty() => {}
                 (None, true, Some(_)) if ours && since.elapsed() < URL_WAIT => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -1124,20 +1324,34 @@ pub(crate) fn join_lobby_for_game(
                         missing.len(),
                         missing
                             .iter()
-                            .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                            .map(|p| mandrake_common::mac_roman::decode(
+                                mandrake_net::player_data::until_nul(&p.name)
+                            ))
                             .collect::<Vec<_>>()
                     );
-                    download = Some(download::Download::start(
+                    download = Some(download::Download::start_with_m3_and_peer(
                         url,
                         download::host_of(address),
+                        endpoint.peer_addr(),
                         missing,
                         dir,
                         downloads.max_bytes,
+                        m3_ctx,
                     ));
                     downloaded = true;
                     continue;
                 }
-                _ => warn!("net: {} of the game's plugins are missing", missing.len()),
+                _ => {
+                    if let Err(refusal) = mandrake_session::m3_in_m2::check_m3_net_plugins(
+                        &description.plugins.0,
+                        args.experimental_m3_maps_enabled(),
+                        m3_catalog.as_ref(),
+                    ) {
+                        endpoint.leave();
+                        anyhow::bail!("net: can't join: {}", refusal.join_notice_str());
+                    }
+                    warn!("net: {} of the game's plugins are missing", missing.len());
+                }
             }
         }
         if download.is_some() {
@@ -1151,7 +1365,11 @@ pub(crate) fn join_lobby_for_game(
             && described_at.get_or_insert_with(Instant::now).elapsed() >= READY_AFTER
         {
             if downloaded {
-                let missing = missing_plugins(&game_dir, j.description().expect("checked"));
+                let missing = missing_plugins(
+                    &game_dir,
+                    j.description().expect("checked"),
+                    m3_catalog.as_ref(),
+                );
                 anyhow::ensure!(
                     missing.is_empty(),
                     "download: {} plugins still missing",
@@ -1190,12 +1408,30 @@ fn game_check(
     kind: GameKind,
     description: &GameDescription,
     m3_foundation_checksum: Option<u32>,
+    m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+    may_download_missing: bool,
 ) -> Result<(), String> {
     let theirs = GameKind::of(description);
     if theirs != kind {
         return Err(
             String::from_utf8_lossy(&mandrake_session::net::other_game_text(theirs).0).into_owned(),
         );
+    }
+    if kind == GameKind::Myth2
+        && let Err(refusal) = mandrake_session::m3_in_m2::check_m3_net_plugins(
+            &description.plugins.0,
+            args.experimental_m3_maps_enabled(),
+            m3_catalog,
+        )
+    {
+        let defer_for_download = may_download_missing
+            && matches!(
+                refusal,
+                mandrake_session::m3_in_m2::M3VirtualRefusal::MissingPlugin { .. }
+            );
+        if !defer_for_download {
+            return Err(refusal.join_notice_str());
+        }
     }
     if kind == GameKind::Tfl {
         let tfl_dir = args
@@ -1263,6 +1499,39 @@ pub(crate) fn host_game_description(args: &Args) -> anyhow::Result<GameDescripti
             0,
         ),
     };
+    if let Some(m3_query) = &args.m3_map {
+        let mandrake_dir = crate::settings::mandrake_m3_dir_for_conf(args.conf.as_deref())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Cannot resolve Mandrake user directory for Myth III map assets")
+            })?;
+        let sources = mandrake_m3_in_m2::discover_m3_assets(&mandrake_dir, args.m3_data.as_deref());
+        let catalog = mandrake_m3_in_m2::M3MapsetCatalog::build(sources)
+            .map_err(|e| anyhow::anyhow!("Myth III map catalog: {e}"))?;
+        let (mapset, entry) = if let Some(bal_spec) = args.m3_balance.as_deref() {
+            let mapset = crate::m3_in_m2_adapter::resolve_cli_balance_mapset(&catalog, bal_spec)?;
+            let entry = crate::m3_in_m2_adapter::find_map_in_mapset(&mapset, m3_query)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--m3-map {m3_query:?}: Myth III map not found in balance mapset '{}'",
+                        mapset.display_name
+                    )
+                })?;
+            (mapset, entry)
+        } else {
+            let (mapset, entry) = catalog
+                .find_map(m3_query)
+                .ok_or_else(|| anyhow::anyhow!("--m3-map {m3_query:?}: Myth III map not found"))?;
+            (mapset.clone(), entry.clone())
+        };
+        d.parameters.mesh = entry.id.0;
+        let mut map_name = mandrake_rec::mac_roman::encode(&entry.name);
+        map_name.truncate(63);
+        d.map_name = map_name;
+        d.plugins.0 = vec![mandrake_session::m3_in_m2::virtual_plugin_for_mapset(
+            &mapset,
+        )];
+    }
     host_overrides(args, &mut d)?;
     Ok(d)
 }
@@ -1386,6 +1655,19 @@ pub(crate) fn host_lobby_with_mode(
     let clock = Instant::now();
     let mut endpoint = Endpoint::host_with_mode(port, options, mode, 0)
         .map_err(|e| anyhow::anyhow!("net: listening on port {port}: {e}"))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if kind == GameKind::Myth2
+        && let Some(game_dir) = args.archive.parent().and_then(std::path::Path::parent)
+    {
+        let peer_hash_cache = mandrake_net::plugin_transfer::HostPluginHashCache::default();
+        crate::app::shell_net::sync_host_peer_plugins_with(
+            args,
+            game_dir,
+            &peer_hash_cache,
+            &endpoint,
+            None,
+        );
+    }
     endpoint.set_internal_messages(internal_strings(&args.archive));
     info!("net: listening on {:?}", endpoint.listen_addr());
     prepare(&mut endpoint)?;
@@ -1471,21 +1753,30 @@ pub(crate) fn internal_strings(archive: &std::path::Path) -> Vec<Vec<u8>> {
 fn missing_plugins(
     game_dir: &std::path::Path,
     description: &GameDescription,
+    m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
 ) -> Vec<mandrake_net::game_description::Plugin> {
     let names: Vec<String> = description
         .plugins
         .0
         .iter()
-        .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+        .filter(|p| !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p))
+        .map(|p| mandrake_common::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name)))
         .collect();
-    let installed: Vec<_> = crate::app::recording::plugin_infos(game_dir, &names)
+    let mut installed: Vec<_> = crate::app::recording::plugin_infos(game_dir, &names)
         .into_iter()
         .map(|p| mandrake_net::game_description::Plugin {
             checksum: p.checksum,
-            name: p.name.into_bytes(),
-            url: p.url.into_bytes(),
+            name: mandrake_common::mac_roman::encode(&p.name),
+            url: mandrake_common::mac_roman::encode(&p.url),
         })
         .collect();
+    if let Some(cat) = m3_catalog {
+        installed.extend(
+            cat.mapsets
+                .iter()
+                .map(mandrake_session::m3_in_m2::virtual_plugin_for_mapset),
+        );
+    }
     mandrake_session::net::missing_plugins(description, &installed)
 }
 
@@ -1939,5 +2230,55 @@ mod tests {
         full[7] = 0x80;
         full[0x0c..0x10].copy_from_slice(b"le3e");
         assert_eq!(game_save_info(Some(&NewGameData(full))), (true, *b"le3e"));
+    }
+
+    #[test]
+    fn headless_join_request_without_conf_does_not_persist_imported_profile() {
+        use clap::Parser;
+        let root = std::env::temp_dir().join(format!(
+            "mandrake-headless-net-profile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let game_dir = root.join("game");
+        let tags_dir = game_dir.join("tags");
+        let prefs_dir = game_dir.join("preferences");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+
+        let mut net_pref = vec![0u8; 0x40 + 0x64c];
+        net_pref[0x24..0x28].copy_from_slice(b"pref");
+        net_pref[0x28..0x2c].copy_from_slice(b"netw");
+        net_pref[0x2c..0x30].copy_from_slice(&0x40u32.to_be_bytes());
+        net_pref[0x38..0x3a].copy_from_slice(&3u16.to_be_bytes());
+        net_pref[0x3c..0x40].copy_from_slice(b"mth2");
+        net_pref[0x40 + 0x2f4..0x40 + 0x2fd].copy_from_slice(b"Headless\0");
+        std::fs::write(prefs_dir.join("networking"), &net_pref).unwrap();
+
+        let conf_file = cfg_dir.join("mandrake.toml");
+        let profile = cfg_dir.join(crate::settings::NET_PROFILE_NAME);
+        let _guard = crate::conf::TestInUseGuard::set(Some(conf_file));
+
+        let archive = tags_dir.join("international");
+        let args = Args::try_parse_from([
+            "mandrake",
+            "--headless",
+            "--archive",
+            archive.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(args.is_headless());
+        assert!(args.conf.is_none());
+
+        let req = join_request_for(&args, GameKind::Myth2);
+
+        assert_eq!(req.name, b"Headless");
+        assert!(
+            !profile.exists(),
+            "headless run without --conf must not persist net_profile.toml"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

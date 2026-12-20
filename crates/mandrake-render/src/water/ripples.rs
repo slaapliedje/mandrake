@@ -19,17 +19,16 @@ pub const MAX_DISTURBANCES: usize = 32;
 /// Courant number squared held below this (the 2D scheme is stable to 0.5).
 const MAX_COURANT2: f32 = 0.45;
 const GRAVITY: f32 = 9.81;
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+const CHURN_HALF_LIFE: f32 = 2.2;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// An object in the water this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Disturbance {
-    /// Render space.
     pub position: [f32; 3],
-    /// Height added at the centre this frame (render units, before `ripple_strength`).
+    pub velocity: [f32; 2],
     pub amount: f32,
-    /// Radius (cells).
     pub radius: f32,
+    pub churn: f32,
 }
 
 #[repr(C)]
@@ -39,6 +38,7 @@ struct RippleUniforms {
     wave: [f32; 4],
     count: [u32; 4],
     disturbances: [[f32; 4]; MAX_DISTURBANCES],
+    disturbances_vel: [[f32; 4]; MAX_DISTURBANCES],
 }
 
 /// The heightfield, its two states and the step's pipeline.
@@ -63,6 +63,14 @@ pub struct RippleField {
     strength: f32,
     /// The disturbances of frames since the last step, merged by place.
     pending: Vec<Disturbance>,
+}
+
+impl Drop for RippleField {
+    fn drop(&mut self) {
+        for tex in &self._textures {
+            tex.destroy();
+        }
+    }
 }
 
 /// Pending disturbances kept between steps.
@@ -109,6 +117,13 @@ impl RippleField {
             size.width,
             size.height
         );
+        let tex_usage = if cfg!(test) {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+        };
         let make = |label: &str| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -117,8 +132,7 @@ impl RippleField {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: tex_usage,
                 view_formats: &[],
             })
         };
@@ -138,10 +152,11 @@ impl RippleField {
                 GRAVITY * per_render * dt * dt / (dx * dx),
                 MAX_COURANT2,
                 (1.0 - damping.clamp(0.0, 1.0)).powf(dt),
-                0.0,
+                0.5_f32.powf(dt / CHURN_HALF_LIFE),
             ],
             count: [0; 4],
             disturbances: [[0.0; 4]; MAX_DISTURBANCES],
+            disturbances_vel: [[0.0; 4]; MAX_DISTURBANCES],
         };
         let uniform_buffers = [0, 1].map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -263,6 +278,22 @@ impl RippleField {
         &self.views
     }
 
+    #[cfg(test)]
+    pub(crate) fn current_texture(&self) -> &wgpu::Texture {
+        &self._textures[self.current]
+    }
+
+    pub fn set_params(&mut self, queue: &wgpu::Queue, strength: f32, damping: f32) {
+        self.strength = strength;
+        let keep = (1.0 - damping.clamp(0.0, 1.0)).powf(1.0 / STEP_HZ);
+        if (self.uniforms.wave[2] - keep).abs() > 1.0e-6 {
+            self.uniforms.wave[2] = keep;
+            for b in &self.uniform_buffers {
+                queue.write_buffer(b, 0, bytemuck::bytes_of(&self.uniforms));
+            }
+        }
+    }
+
     /// Grid column and row of texel (0, 0) and texels per cell.
     pub fn region(&self) -> [f32; 3] {
         [
@@ -326,6 +357,9 @@ impl RippleField {
             match near {
                 Some(p) => {
                     p.amount += d.amount;
+                    p.velocity[0] += d.velocity[0];
+                    p.velocity[1] += d.velocity[1];
+                    p.churn += d.churn;
                     p.position = d.position;
                 }
                 None if room => self.pending.push(*d),
@@ -338,16 +372,26 @@ impl RippleField {
             return;
         }
         self.accumulator -= steps as f32 / STEP_HZ;
-        // The strongest first.
-        self.pending
-            .sort_by(|a, b| b.amount.abs().total_cmp(&a.amount.abs()));
+        self.pending.sort_by(|a, b| {
+            (b.amount.abs() + 0.1 * b.churn).total_cmp(&(a.amount.abs() + 0.1 * a.churn))
+        });
+        let churn_scale = if self.strength > 0.0 {
+            self.strength.clamp(0.25, 2.5)
+        } else {
+            0.0
+        };
         let mut n = 0usize;
         for d in self.pending.drain(..).take(MAX_DISTURBANCES) {
             let (c, r) = (
                 (self.grid[0] - d.position[0]) / self.grid[2],
                 (d.position[2] + self.grid[1]) / self.grid[2],
             );
+            let (vc, vr) = (-d.velocity[0] / self.grid[2], d.velocity[1] / self.grid[2]);
+            let is_impulse = vc * vc + vr * vr <= 1.0e-8;
+            let churn = (d.churn * churn_scale).max(0.0);
+            let splash = if is_impulse { churn * 0.85 } else { 0.0 };
             self.uniforms.disturbances[n] = [c, r, d.amount * self.strength, d.radius];
+            self.uniforms.disturbances_vel[n] = [vc, vr, churn, splash];
             n += 1;
         }
         if n > 0 {

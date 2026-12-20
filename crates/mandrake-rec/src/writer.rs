@@ -285,6 +285,26 @@ impl CommandPayload {
                     out.extend_from_slice(&p.to_be_bytes());
                 }
             }
+            Self::Inventory(i) => {
+                out.extend_from_slice(&i.projectile_definition.to_be_bytes());
+                out.extend_from_slice(&i.slot.to_be_bytes());
+                ids(&mut out, &i.unit_ids);
+            }
+            Self::InventoryDrop(i) => {
+                out.extend_from_slice(&i.projectile_definition.to_be_bytes());
+                out.extend_from_slice(&i.slot.to_be_bytes());
+                ids(&mut out, &i.unit_ids);
+            }
+            Self::InventoryPrev(i) => {
+                out.extend_from_slice(&i.projectile_definition.to_be_bytes());
+                out.extend_from_slice(&i.slot.to_be_bytes());
+                ids(&mut out, &i.unit_ids);
+            }
+            Self::InventoryNext(i) => {
+                out.extend_from_slice(&i.projectile_definition.to_be_bytes());
+                out.extend_from_slice(&i.slot.to_be_bytes());
+                ids(&mut out, &i.unit_ids);
+            }
             Self::Unknown(raw) => out.extend_from_slice(&raw.data),
             _ => return None,
         }
@@ -622,6 +642,70 @@ mod tests {
         assert_eq!(rec.header.active_plugins.len(), 5);
         for (i, p) in rec.header.active_plugins.iter().enumerate() {
             assert_eq!(p.checksum, 0x1000 + i as u32);
+        }
+    }
+
+    #[test]
+    fn inventory_prev_and_next_roundtrip_through_recorder() {
+        use crate::command::{CommandType, InventoryNextCommand, InventoryPrevCommand};
+
+        let packets = [
+            CommandPacket {
+                tick: 42,
+                player_index: 1,
+                command_type: CommandType::InventoryPrev,
+                payload: CommandPayload::InventoryPrev(InventoryPrevCommand {
+                    projectile_definition: -1,
+                    slot: -1,
+                    unit_ids: vec![0x2710, 0x2711],
+                }),
+                raw_payload: Vec::new(),
+            },
+            CommandPacket {
+                tick: 43,
+                player_index: 1,
+                command_type: CommandType::InventoryNext,
+                payload: CommandPayload::InventoryNext(InventoryNextCommand {
+                    projectile_definition: 4,
+                    slot: 2,
+                    unit_ids: vec![0x2710],
+                }),
+                raw_payload: Vec::new(),
+            },
+            CommandPacket {
+                tick: 44,
+                player_index: 0,
+                command_type: CommandType::InventoryNext,
+                payload: CommandPayload::InventoryNext(InventoryNextCommand {
+                    projectile_definition: 0,
+                    slot: 0,
+                    unit_ids: Vec::new(),
+                }),
+                raw_payload: Vec::new(),
+            },
+        ];
+
+        let game = NewGameData::solo(&SoloNewGame {
+            mesh: FourCC(*b"lots"),
+            difficulty: 2,
+            seed: 9,
+            options: 0,
+            plugins: Vec::new(),
+        });
+        let mut recorder = Recorder::new(game, &[]);
+        for pkt in &packets {
+            recorder.record_packet(pkt);
+        }
+        let bytes = film_file(b"InvCycle", FourCC(*b"invc"), &recorder.finish(50));
+        let parsed = Recording::from_bytes(&bytes).unwrap();
+        let decoded: Vec<&CommandPacket> = parsed.iter_commands().collect();
+        assert_eq!(decoded.len(), packets.len());
+        for (got, want) in decoded.iter().zip(&packets) {
+            assert_eq!(got.tick, want.tick);
+            assert_eq!(got.player_index, want.player_index);
+            assert_eq!(got.command_type, want.command_type);
+            assert_eq!(got.payload, want.payload);
+            assert_eq!(got.raw_payload, want.payload.encode().unwrap());
         }
     }
 }

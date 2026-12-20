@@ -696,11 +696,16 @@ impl Simulation {
         (i, mv): (usize, &mut engine_move::EngineMover),
         f: impl FnOnce(&mut Simulation) -> R,
     ) -> R {
-        if world.movers.len() <= i {
-            world.movers.resize(i + 1, None);
+        let seq_before = world.monster_creation_seq(i);
+        let installed = world.monsters.get(i).is_some_and(|m| m.identifier != 0)
+            && world.movers.get(i).is_none_or(Option::is_none);
+        if installed {
+            if world.movers.len() <= i {
+                world.movers.resize(i + 1, None);
+            }
+            world.movers[i] = Some(Box::new(mv.clone()));
+            world.move_monster(i, (mv.x, mv.y));
         }
-        world.movers[i] = Some(Box::new(mv.clone()));
-        world.move_monster(i, (mv.x, mv.y));
         std::mem::swap(&mut self.rng, rng.rng);
         std::mem::swap(&mut self.engine_sites, rng.sites);
         std::mem::swap(
@@ -708,6 +713,7 @@ impl Simulation {
             &mut world.projectile_records,
         );
         std::mem::swap(&mut self.combat.flight.dormant, &mut world.dormant_objects);
+        std::mem::swap(&mut self.combat.explosions, &mut world.explosions);
         self.engine = std::mem::take(world);
         self.sync_solid_objects();
         self.return_movers();
@@ -726,10 +732,15 @@ impl Simulation {
             &mut world.projectile_records,
         );
         std::mem::swap(&mut self.combat.flight.dormant, &mut world.dormant_objects);
+        std::mem::swap(&mut self.combat.explosions, &mut world.explosions);
         world.solid_elsewhere.clear();
         std::mem::swap(&mut self.rng, rng.rng);
         std::mem::swap(&mut self.engine_sites, rng.sites);
-        if let Some(m) = world.movers.get_mut(i).and_then(Option::take) {
+        if installed
+            && world.monsters.get(i).is_some_and(|m| m.identifier != 0)
+            && world.monster_creation_seq(i) == seq_before
+            && let Some(m) = world.movers.get_mut(i).and_then(Option::take)
+        {
             *mv = *m;
         }
         r

@@ -34,6 +34,7 @@ pub(crate) struct TflMap {
     pub(crate) archive: TagArchive,
     pub(crate) film: Option<TflFilmHeader>,
     pub(crate) film_bytes: Option<Vec<u8>>,
+    pub(crate) active_plugin: Option<crate::conf::presets::ActivePlugin>,
 }
 
 impl TflMap {
@@ -52,6 +53,7 @@ pub(crate) fn with_game_colours(mut header: TflFilmHeader) -> TflFilmHeader {
     header
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_tfl_map(
     game_dir: &Path,
     film: Option<&Path>,
@@ -136,6 +138,7 @@ pub(crate) fn load_tfl_map_with_plugin(
             .map_err(|e| warn!("TFL landscape {}: {e}", tfl_mesh.landscape_tag))
             .ok()
     });
+    let active_plugin = plugin_path.and_then(crate::conf::presets::active_plugin_from_path);
     Ok(TflMap {
         tfl_mesh,
         mesh,
@@ -144,6 +147,7 @@ pub(crate) fn load_tfl_map_with_plugin(
         archive,
         film,
         film_bytes,
+        active_plugin,
     })
 }
 

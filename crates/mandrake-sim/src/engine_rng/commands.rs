@@ -108,13 +108,20 @@ impl EngineWorld {
     }
 
     pub fn renamed_unit(&self, unit: u32) -> u32 {
-        self.renamed_monsters.iter().fold(unit, |u, &(old, new)| {
-            if unit_key(old) == Some(u) {
-                unit_key(new).unwrap_or(u)
-            } else {
-                u
-            }
-        })
+        self.renamed_unit_since(0, unit)
+    }
+
+    pub fn renamed_unit_since(&self, start: usize, unit: u32) -> u32 {
+        let start = start.min(self.renamed_monsters.len());
+        self.renamed_monsters[start..]
+            .iter()
+            .fold(unit, |u, &(old, new)| {
+                if unit_key(old) == Some(u) {
+                    unit_key(new).unwrap_or(u)
+                } else {
+                    u
+                }
+            })
     }
 
     pub fn monster_index_by_identifier(&self, id: u16) -> Option<usize> {
@@ -583,12 +590,18 @@ impl EngineWorld {
         if !(11..=14).contains(&self.monsters[i].mode) {
             let r = u32::from(rng.draw(draw_site::PANIC));
             let state = 3 + ((r * 3) >> 16) as i8;
+            if self.movers.get(i).is_none_or(Option::is_none) {
+                self.ensure_mover(i)?;
+            }
+            let seq_before = self.monster_creation_seq(i);
             let Some(mut mv) = self.movers.get_mut(i).and_then(Option::take) else {
                 return Err(Unmodelled::new(
                     draw_site::PANIC_NO_MOVER,
                     format!("monster {id} taunts without a movement model"),
                 ));
             };
+            let prev_active = self.active_mover_monster;
+            self.active_mover_monster = Some(i);
             let mut actions = self.map_actions.take();
             let mut host = crate::engine_attack::NoHost;
             let mut hooks = WorldHooks {
@@ -600,8 +613,13 @@ impl EngineWorld {
                 host: &mut host,
             };
             let done = mv.set_mode(MoveMode::Taunting, ModeState::Value(state), &mut hooks);
-            self.map_actions = actions;
-            self.movers[i] = Some(mv);
+            self.active_mover_monster = prev_active;
+            self.restore_map_actions(actions);
+            if self.monsters.get(i).is_some_and(|m| m.identifier != 0)
+                && self.monster_creation_seq(i) == seq_before
+            {
+                self.movers[i] = Some(mv);
+            }
             done?;
         }
         let m = &mut self.monsters[i];
@@ -623,12 +641,18 @@ impl EngineWorld {
         let id = self.monsters[i].identifier;
         let r = rng.draw(draw_site::CELEBRATE);
         let state = celebration_runs(r);
+        if self.movers.get(i).is_none_or(Option::is_none) {
+            self.ensure_mover(i)?;
+        }
+        let seq_before = self.monster_creation_seq(i);
         let Some(mut mv) = self.movers.get_mut(i).and_then(Option::take) else {
             return Err(Unmodelled::new(
                 draw_site::CELEBRATE_NO_MOVER,
                 format!("monster {id} celebrates without a movement model"),
             ));
         };
+        let prev_active = self.active_mover_monster;
+        self.active_mover_monster = Some(i);
         let mut actions = self.map_actions.take();
         let mut host = crate::engine_attack::NoHost;
         let mut hooks = WorldHooks {
@@ -644,8 +668,13 @@ impl EngineWorld {
             ModeState::Value(state as _),
             &mut hooks,
         );
-        self.map_actions = actions;
-        self.movers[i] = Some(mv);
+        self.active_mover_monster = prev_active;
+        self.restore_map_actions(actions);
+        if self.monsters.get(i).is_some_and(|m| m.identifier != 0)
+            && self.monster_creation_seq(i) == seq_before
+        {
+            self.movers[i] = Some(mv);
+        }
         done
     }
 
@@ -670,7 +699,7 @@ impl EngineWorld {
             host: &mut host,
         };
         let done = mv.set_mode(MoveMode::Holding, ModeState::Value(0), &mut hooks);
-        self.map_actions = actions;
+        self.restore_map_actions(actions);
         self.movers[i] = Some(mv);
         done
     }
@@ -847,8 +876,9 @@ impl EngineWorld {
         header: MovementHeader,
         action: i32,
     ) -> Result<(), Unmodelled> {
-        let player = self.local_player;
-        self.execute_movement_command(monsters, points, header, action, player)
+        // The original makes these orders with player byte -1, so they take the default formation
+        // definition and not the one the local player's SYNC_FORMATION gave.
+        self.execute_movement_command(monsters, points, header, action, -1)
     }
 
     pub fn execute_movement_command(
@@ -997,11 +1027,16 @@ impl EngineWorld {
         }
     }
 
-    pub(super) fn player_formation(&self, player: i16) -> crate::formations::FormationDefinition {
+    /// The formations `player` sent, else the engine's built-in ones. The `form` tag only holds
+    /// what a player broadcasts: scripted orders never use it, whatever tag a plugin brings.
+    pub(crate) fn player_formation(&self, player: i16) -> crate::formations::FormationDefinition {
         self.player_formations
             .iter()
             .find(|(p, _)| *p == player && player != -1)
-            .map_or(self.formation_definition, |(_, d)| *d)
+            .map_or(
+                crate::formations::FormationDefinition::STATIC_DEFAULT,
+                |(_, d)| *d,
+            )
     }
 
     pub fn attack_location_command(

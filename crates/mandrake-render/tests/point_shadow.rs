@@ -1047,3 +1047,849 @@ fn lazy_point_shadow_atlas_allocates_on_first_use_and_shares_pipelines() {
         atlas_c.face_bind_group_layout()
     );
 }
+
+#[test]
+fn night_billboard_soft_knee_compresses_blast_blood_without_clipping_to_lava() {
+    let Some((device, queue)) = gpu("billboard soft knee test", wgpu::Features::empty()) else {
+        return;
+    };
+
+    let size = (64u32, 64u32);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+
+    let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
+    let atlas = PointLightShadowAtlas::new(&device, &queue);
+    atlas.upload_disabled(&queue);
+    terrain_renderer.attach_point_shadow_atlas(&device, &atlas);
+
+    let blood_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([115, 10, 10, 255]));
+    let sprite_atlas = create_atlas_from_images(
+        &device,
+        &queue,
+        &billboard_renderer.texture_bind_group_layout,
+        &[blood_img],
+    );
+    let mut blood = sprite_atlas
+        .create_instance_with_world_size(0, [0.0, 0.0, 0.0], [3.0, 3.0], false)
+        .expect("blood frame 0");
+    blood.flags |= BILLBOARD_FLAG_SCREEN_ALIGNED;
+    blood.anchor = [0.5, 0.5];
+    let billboards = [blood];
+    let billboard_buf = billboard_renderer.upload_instances(&device, &queue, &billboards);
+
+    let view = Mat4::look_at_rh([0.0, 0.0, 6.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let proj = Mat4::perspective_rh_zo(50.0f32.to_radians(), 1.0, 0.5, 100.0);
+    let vp = proj.mul_mat4(&view);
+
+    let blast_lights = [PointLight {
+        pos: [0.0, 0.0, 0.0, 12.5],
+        color: [1.0, 0.56, 0.16, 5.5],
+    }];
+    let uniforms = SceneUniforms {
+        view_proj: vp.to_cols_array_2d(),
+        camera_pos: [0.0, 0.0, 6.0, 1.0],
+        ..Default::default()
+    }
+    .with_lighting([0.325, 0.377, 0.481], true, &blast_lights);
+    terrain_renderer.update_uniforms(&queue, &uniforms);
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Soft Knee Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Soft Knee Billboard Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &target.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        billboard_renderer.render_range(
+            &mut pass,
+            Some(&terrain_renderer.uniform_bind_group),
+            Some(&sprite_atlas.bind_group),
+            &billboard_buf,
+            0..1,
+        );
+    }
+    queue.submit([encoder.finish()]);
+
+    let px = target.read(&device, &queue);
+    let idx = (((size.1 / 2) * size.0 + (size.0 / 2)) * 4) as usize;
+    let r = f32::from(px[idx]) / 255.0;
+    let g = f32::from(px[idx + 1]) / 255.0;
+    let b = f32::from(px[idx + 2]) / 255.0;
+    assert!(
+        r > 0.45 && r < 0.80,
+        "blood inside blast should be brightly lit crimson without clipping to neon red: rgb=({r:.3}, {g:.3}, {b:.3})"
+    );
+    assert!(
+        g < 0.12 && b < 0.12,
+        "blood green/blue channels should stay dark crimson: rgb=({r:.3}, {g:.3}, {b:.3})"
+    );
+}
+
+#[test]
+fn daytime_smoke_and_model_bounce_preserve_blue_lightning_hue() {
+    let Some((device, queue)) = gpu("daytime bounce color test", wgpu::Features::empty()) else {
+        return;
+    };
+    let size = (96u32, 96u32);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+    let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
+    let model_renderer = ModelRenderer::new(&device, &queue, &config);
+    let atlas = PointLightShadowAtlas::new(&device, &queue);
+    atlas.upload_disabled(&queue);
+    terrain_renderer.attach_point_shadow_atlas(&device, &atlas);
+
+    let grey_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([102, 102, 102, 255]));
+    let sprite_atlas = create_atlas_from_images(
+        &device,
+        &queue,
+        &billboard_renderer.texture_bind_group_layout,
+        std::slice::from_ref(&grey_img),
+    );
+    let mut smoke = sprite_atlas
+        .create_instance_with_world_size(0, [0.0, 0.0, 0.0], [3.0, 3.0], false)
+        .expect("smoke frame 0");
+    smoke.flags |=
+        BILLBOARD_FLAG_SCREEN_ALIGNED | mandrake_view::billboard::BILLBOARD_FLAG_FIRE_SMOKE;
+    smoke.anchor = [0.5, 0.5];
+    let billboard_buf = billboard_renderer.upload_instances(&device, &queue, &[smoke]);
+
+    let view = Mat4::look_at_rh([0.0, 0.0, 6.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let proj = Mat4::perspective_rh_zo(50.0f32.to_radians(), 1.0, 0.5, 100.0);
+    let vp = proj.mul_mat4(&view);
+
+    let blue_light = [PointLight {
+        pos: [0.0, -0.5, 0.5, 14.0],
+        color: [0.35, 0.72, 1.0, 1.4],
+    }];
+    let uniforms = SceneUniforms {
+        view_proj: vp.to_cols_array_2d(),
+        camera_pos: [0.0, 0.0, 6.0, 1.0],
+        ..Default::default()
+    }
+    .with_fire_bounce_lights(&blue_light);
+    assert_eq!(uniforms.ambient_tint[3], 0.0);
+    assert_eq!(uniforms.light_params, [1, 1, 0, 0]);
+    terrain_renderer.update_uniforms(&queue, &uniforms);
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Daytime Bounce Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Daytime Smoke Bounce Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &target.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        billboard_renderer.render_range(
+            &mut pass,
+            Some(&terrain_renderer.uniform_bind_group),
+            Some(&sprite_atlas.bind_group),
+            &billboard_buf,
+            0..1,
+        );
+    }
+    queue.submit([encoder.finish()]);
+
+    let px = target.read(&device, &queue);
+    let idx = (((size.1 * 2 / 3) * size.0 + (size.0 / 2)) * 4) as usize;
+    let r = f32::from(px[idx]) / 255.0;
+    let g = f32::from(px[idx + 1]) / 255.0;
+    let b = f32::from(px[idx + 2]) / 255.0;
+    assert!(
+        b > g && g > r && b > 0.55,
+        "smoke under blue lightning bounce must stay cool blue-white: rgb=({r:.3}, {g:.3}, {b:.3})"
+    );
+
+    let quad_verts = [
+        ModelVertex::new([-2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ModelVertex::new([2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+        ModelVertex::new([2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        ModelVertex::new([-2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+    ];
+    let model_mesh = ModelMesh::from_raw(&device, "daytime_quad", &quad_verts, &[0, 1, 2, 0, 2, 3]);
+    let model_tex_bg =
+        model_renderer.create_texture_bind_group(&device, &queue, &grey_img, Some("grey"));
+    let (_model_buf, model_bg) = model_renderer.create_model_bind_group(
+        &device,
+        &ModelUniforms::default().model_matrix,
+        &[1.0, 1.0, 1.0, 1.0],
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Daytime Model Bounce Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &target.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        model_renderer.render(
+            &mut pass,
+            &terrain_renderer.uniform_bind_group,
+            Some(&model_tex_bg),
+            Some(&model_bg),
+            &model_mesh,
+        );
+    }
+    queue.submit([encoder.finish()]);
+
+    let px = target.read(&device, &queue);
+    let idx = (((size.1 / 2) * size.0 + (size.0 / 2)) * 4) as usize;
+    let mr = f32::from(px[idx]) / 255.0;
+    let mg = f32::from(px[idx + 1]) / 255.0;
+    let mb = f32::from(px[idx + 2]) / 255.0;
+    assert!(
+        mb > mg && mg > mr,
+        "3D model under blue daytime bounce must preserve cool blue hue: rgb=({mr:.3}, {mg:.3}, {mb:.3})"
+    );
+}
+
+#[test]
+fn negative_lights_darken_terrain_models_billboards_and_respect_point_shadows() {
+    let Some((device, queue)) = gpu("negative light shader test", wgpu::Features::empty()) else {
+        return;
+    };
+    let size = (96u32, 96u32);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+    let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
+    let model_renderer = ModelRenderer::new(&device, &queue, &config);
+    let atlas = PointLightShadowAtlas::new(&device, &queue);
+    atlas.upload_disabled(&queue);
+    terrain_renderer.attach_point_shadow_atlas(&device, &atlas);
+
+    let grey_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([180, 180, 180, 255]));
+    let terrain_bg =
+        terrain_renderer.create_texture_bind_group(&device, &queue, 16, 16, grey_img.as_raw());
+    let model_tex_bg =
+        model_renderer.create_texture_bind_group(&device, &queue, &grey_img, Some("grey_mod"));
+    let (_model_buf, model_bg) = model_renderer.create_model_bind_group(
+        &device,
+        &ModelUniforms::default().model_matrix,
+        &[1.0, 1.0, 1.0, 1.0],
+    );
+    let sprite_atlas = create_atlas_from_images(
+        &device,
+        &queue,
+        &billboard_renderer.texture_bind_group_layout,
+        std::slice::from_ref(&grey_img),
+    );
+
+    let floor_verts = [
+        TerrainVertex::new([-8.0, 0.0, -8.0], [0.0, 0.0], 0),
+        TerrainVertex::new([-8.0, 0.0, 8.0], [0.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, 8.0], [1.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, -8.0], [1.0, 0.0], 0),
+    ];
+    let floor_mesh = TerrainMesh::from_raw(&device, "neg_floor", &floor_verts, &[0, 1, 2, 0, 2, 3]);
+
+    let quad_verts = [
+        ModelVertex::new([-2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ModelVertex::new([2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+        ModelVertex::new([2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        ModelVertex::new([-2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+    ];
+    let model_mesh = ModelMesh::from_raw(&device, "neg_quad", &quad_verts, &[0, 1, 2, 0, 2, 3]);
+
+    let mut plain_bb = sprite_atlas
+        .create_instance_with_world_size(0, [0.0, 0.0, 0.0], [3.0, 3.0], false)
+        .expect("bb frame 0");
+    plain_bb.flags |= BILLBOARD_FLAG_SCREEN_ALIGNED;
+    plain_bb.anchor = [0.5, 0.5];
+    let mut smoke_bb = plain_bb;
+    smoke_bb.flags |= mandrake_view::billboard::BILLBOARD_FLAG_FIRE_SMOKE;
+    let plain_buf = billboard_renderer.upload_instances(&device, &queue, &[plain_bb]);
+    let smoke_buf = billboard_renderer.upload_instances(&device, &queue, &[smoke_bb]);
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Neg Light Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let view_front = Mat4::look_at_rh([0.0, 0.0, 6.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let proj = Mat4::perspective_rh_zo(50.0f32.to_radians(), 1.0, 0.5, 100.0);
+    let vp_front = proj.mul_mat4(&view_front);
+
+    let view_top = Mat4::look_at_rh([0.0, 16.0, 0.001], [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let vp_top = proj.mul_mat4(&view_top);
+
+    let sample_center = |px: &[u8]| -> [f32; 3] {
+        let idx = (((size.1 / 2) * size.0 + (size.0 / 2)) * 4) as usize;
+        [
+            f32::from(px[idx]) / 255.0,
+            f32::from(px[idx + 1]) / 255.0,
+            f32::from(px[idx + 2]) / 255.0,
+        ]
+    };
+
+    let render_kind = |uniforms: &SceneUniforms, kind: u8| -> [f32; 3] {
+        terrain_renderer.update_uniforms(&queue, uniforms);
+        let target = OffscreenTarget::new(&device, config.target_format, size);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Neg Light Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    depth_slice: None,
+                    view: &target.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            match kind {
+                0 => terrain_renderer.render_terrain(&mut pass, &floor_mesh, Some(&terrain_bg)),
+                1 => model_renderer.render(
+                    &mut pass,
+                    &terrain_renderer.uniform_bind_group,
+                    Some(&model_tex_bg),
+                    Some(&model_bg),
+                    &model_mesh,
+                ),
+                2 => billboard_renderer.render_range(
+                    &mut pass,
+                    Some(&terrain_renderer.uniform_bind_group),
+                    Some(&sprite_atlas.bind_group),
+                    &plain_buf,
+                    0..1,
+                ),
+                _ => billboard_renderer.render_range(
+                    &mut pass,
+                    Some(&terrain_renderer.uniform_bind_group),
+                    Some(&sprite_atlas.bind_group),
+                    &smoke_buf,
+                    0..1,
+                ),
+            }
+        }
+        queue.submit([encoder.finish()]);
+        sample_center(&target.read(&device, &queue))
+    };
+
+    let neutral_void_top = [PointLight {
+        pos: [0.0, 0.8, 0.0, 12.0],
+        color: [1.0, 1.0, 1.0, -4.0],
+    }];
+    let tinted_void_top = [PointLight {
+        pos: [0.0, 0.8, 0.0, 12.0],
+        color: [1.0, 1.0, 0.15, -4.0],
+    }];
+    let neutral_void_front = [PointLight {
+        pos: [0.0, 0.0, 0.8, 12.0],
+        color: [1.0, 1.0, 1.0, -4.0],
+    }];
+    let tinted_void_front = [PointLight {
+        pos: [0.0, 0.0, 0.8, 12.0],
+        color: [1.0, 1.0, 0.15, -4.0],
+    }];
+
+    for (mode_name, is_night) in [("night", true), ("daytime", false)] {
+        for kind in 0..4u8 {
+            let (vp, cam, neutral, tinted) = if kind == 0 {
+                (
+                    vp_top,
+                    [0.0, 16.0, 0.001, 1.0],
+                    &neutral_void_top,
+                    &tinted_void_top,
+                )
+            } else {
+                (
+                    vp_front,
+                    [0.0, 0.0, 6.0, 1.0],
+                    &neutral_void_front,
+                    &tinted_void_front,
+                )
+            };
+            let base_u = SceneUniforms {
+                view_proj: vp.to_cols_array_2d(),
+                camera_pos: cam,
+                ..Default::default()
+            };
+            let unlit = if is_night {
+                base_u.with_lighting([0.7, 0.7, 0.7], true, &[])
+            } else {
+                base_u.with_fire_bounce_lights(&[])
+            };
+            let dark_neutral = if is_night {
+                base_u.with_lighting([0.7, 0.7, 0.7], true, neutral)
+            } else {
+                base_u.with_fire_bounce_lights(neutral)
+            };
+            let dark_tinted = if is_night {
+                base_u.with_lighting([0.7, 0.7, 0.7], true, tinted)
+            } else {
+                base_u.with_fire_bounce_lights(tinted)
+            };
+
+            let c_base = render_kind(&unlit, kind);
+            let c_neg = render_kind(&dark_neutral, kind);
+            let c_tint = render_kind(&dark_tinted, kind);
+
+            assert!(
+                c_neg[0] < c_base[0] * 0.25
+                    && c_neg[1] < c_base[1] * 0.25
+                    && c_neg[2] < c_base[2] * 0.25,
+                "{mode_name} kind={kind}: neutral void must strongly darken all channels: base={c_base:?} neg={c_neg:?}"
+            );
+            assert!(
+                c_tint[2] > c_tint[0] * 2.5 && c_tint[2] > c_tint[1] * 2.5,
+                "{mode_name} kind={kind}: tinted [1,1,0.15] void must drain R/G while leaving B: tint={c_tint:?}"
+            );
+        }
+    }
+
+    let blocker_verts = [
+        ModelVertex::new([0.0, 0.0, -2.0], [-1.0, 0.0, 0.0], [0.0, 1.0]),
+        ModelVertex::new([0.0, 0.0, 2.0], [-1.0, 0.0, 0.0], [1.0, 1.0]),
+        ModelVertex::new([0.0, 3.0, 2.0], [-1.0, 0.0, 0.0], [1.0, 0.0]),
+        ModelVertex::new([0.0, 3.0, -2.0], [-1.0, 0.0, 0.0], [0.0, 0.0]),
+    ];
+    let blocker_mesh =
+        ModelMesh::from_raw(&device, "neg_blocker", &blocker_verts, &[0, 1, 2, 0, 2, 3]);
+    let mut blocker_matrix = ModelUniforms::default().model_matrix;
+    blocker_matrix[3] = [2.0, 0.0, 0.0, 1.0];
+    let (_blocker_buf, blocker_bg) =
+        model_renderer.create_model_bind_group(&device, &blocker_matrix, &[1.0, 1.0, 1.0, 1.0]);
+
+    let shadow_light = [PointLight {
+        pos: [0.0, 1.0, 0.0, 12.0],
+        color: [1.0, 1.0, 1.0, -5.0],
+    }];
+    let selected = select_shadowed_lights(
+        &shadow_light,
+        [0.0, 0.0, 0.0],
+        MAX_SHADOWED_POINT_LIGHTS,
+        |_, _| 0.0,
+    );
+    assert_eq!(selected.count, 1);
+
+    let shadow_u = SceneUniforms {
+        view_proj: vp_top.to_cols_array_2d(),
+        camera_pos: [0.0, 16.0, 0.001, 1.0],
+        ..Default::default()
+    }
+    .with_fire_bounce_lights(&shadow_light);
+    terrain_renderer.update_uniforms(&queue, &shadow_u);
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    atlas.render_myth2_tfl(
+        Some(&device),
+        &queue,
+        &mut encoder,
+        &selected,
+        &floor_mesh,
+        &[(&blocker_bg, &blocker_mesh)],
+        &billboard_renderer,
+        &sprite_atlas,
+        None,
+        0,
+        &plain_buf,
+        &[],
+        0..0,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Neg Shadow Floor Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &target.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        terrain_renderer.render_terrain(&mut pass, &floor_mesh, Some(&terrain_bg));
+    }
+    queue.submit([encoder.finish()]);
+    let px = target.read(&device, &queue);
+    let p_open = world_to_pixel(&vp_top, [-4.0, 0.0, 0.0], size.0, size.1);
+    let p_occluded = world_to_pixel(&vp_top, [4.0, 0.0, 0.0], size.0, size.1);
+    let l_open = luma_at(&px, size.0, p_open.0, p_open.1);
+    let l_occluded = luma_at(&px, size.0, p_occluded.0, p_occluded.1);
+    assert!(
+        l_occluded > l_open * 1.4,
+        "occluded side behind blocker must stay brighter than unblocked void side: occluded={l_occluded:.3} open={l_open:.3}"
+    );
+}
+
+#[test]
+fn continuous_ambient_blend_interpolates_terrain_models_and_billboards_with_pos_and_neg_lights() {
+    let Some((device, queue)) = gpu("continuous ambient blend test", wgpu::Features::empty())
+    else {
+        return;
+    };
+    let size = (96u32, 96u32);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+    let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
+    let model_renderer = ModelRenderer::new(&device, &queue, &config);
+    let atlas = PointLightShadowAtlas::new(&device, &queue);
+    atlas.upload_disabled(&queue);
+    terrain_renderer.attach_point_shadow_atlas(&device, &atlas);
+
+    let bright_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([210, 200, 190, 255]));
+    let terrain_bg =
+        terrain_renderer.create_texture_bind_group(&device, &queue, 16, 16, bright_img.as_raw());
+    let model_tex_bg =
+        model_renderer.create_texture_bind_group(&device, &queue, &bright_img, Some("blend_mod"));
+    let (_model_buf, model_bg) = model_renderer.create_model_bind_group(
+        &device,
+        &ModelUniforms::default().model_matrix,
+        &[1.0, 1.0, 1.0, 1.0],
+    );
+    let sprite_atlas = create_atlas_from_images(
+        &device,
+        &queue,
+        &billboard_renderer.texture_bind_group_layout,
+        std::slice::from_ref(&bright_img),
+    );
+
+    let floor_verts = [
+        TerrainVertex::new([-8.0, 0.0, -8.0], [0.0, 0.0], 0),
+        TerrainVertex::new([-8.0, 0.0, 8.0], [0.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, 8.0], [1.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, -8.0], [1.0, 0.0], 0),
+    ];
+    let floor_mesh =
+        TerrainMesh::from_raw(&device, "blend_floor", &floor_verts, &[0, 1, 2, 0, 2, 3]);
+
+    let quad_verts = [
+        ModelVertex::new([-2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ModelVertex::new([2.0, -2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+        ModelVertex::new([2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        ModelVertex::new([-2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+    ];
+    let model_mesh = ModelMesh::from_raw(&device, "blend_quad", &quad_verts, &[0, 1, 2, 0, 2, 3]);
+
+    let mut plain_bb = sprite_atlas
+        .create_instance_with_world_size(0, [0.0, 0.0, 0.0], [3.0, 3.0], false)
+        .expect("bb frame 0");
+    plain_bb.flags |= BILLBOARD_FLAG_SCREEN_ALIGNED;
+    plain_bb.anchor = [0.5, 0.5];
+    let mut smoke_bb = plain_bb;
+    smoke_bb.flags |= mandrake_view::billboard::BILLBOARD_FLAG_FIRE_SMOKE;
+    let plain_buf = billboard_renderer.upload_instances(&device, &queue, &[plain_bb]);
+    let smoke_buf = billboard_renderer.upload_instances(&device, &queue, &[smoke_bb]);
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Blend Light Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let view_front = Mat4::look_at_rh([0.0, 0.0, 6.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let proj = Mat4::perspective_rh_zo(50.0f32.to_radians(), 1.0, 0.5, 100.0);
+    let vp_front = proj.mul_mat4(&view_front);
+    let view_top = Mat4::look_at_rh([0.0, 16.0, 0.001], [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let vp_top = proj.mul_mat4(&view_top);
+
+    let render_kind = |u: &SceneUniforms, kind: u8| -> [f32; 3] {
+        terrain_renderer.update_uniforms(&queue, u);
+        let target = OffscreenTarget::new(&device, config.target_format, size);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Continuous Blend Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    depth_slice: None,
+                    view: &target.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            match kind {
+                0 => terrain_renderer.render_terrain(&mut pass, &floor_mesh, Some(&terrain_bg)),
+                1 => model_renderer.render(
+                    &mut pass,
+                    &terrain_renderer.uniform_bind_group,
+                    Some(&model_tex_bg),
+                    Some(&model_bg),
+                    &model_mesh,
+                ),
+                2 => billboard_renderer.render_range(
+                    &mut pass,
+                    Some(&terrain_renderer.uniform_bind_group),
+                    Some(&sprite_atlas.bind_group),
+                    &plain_buf,
+                    0..1,
+                ),
+                _ => billboard_renderer.render_range(
+                    &mut pass,
+                    Some(&terrain_renderer.uniform_bind_group),
+                    Some(&sprite_atlas.bind_group),
+                    &smoke_buf,
+                    0..1,
+                ),
+            }
+        }
+        queue.submit([encoder.finish()]);
+        let px = target.read(&device, &queue);
+        let idx = ((size.1 / 2) * size.0 + (size.0 / 2)) as usize * 4;
+        [
+            f32::from(px[idx]) / 255.0,
+            f32::from(px[idx + 1]) / 255.0,
+            f32::from(px[idx + 2]) / 255.0,
+        ]
+    };
+
+    let tint = [0.22, 0.27, 0.44];
+    let pos_top = [PointLight {
+        pos: [0.0, 2.0, 0.0, 12.0],
+        color: [0.48, 0.82, 1.0, 2.5],
+    }];
+    let pos_front = [PointLight {
+        pos: [0.0, 0.0, 2.0, 12.0],
+        color: [0.48, 0.82, 1.0, 2.5],
+    }];
+    let neg_top = [PointLight {
+        pos: [0.0, 2.0, 0.0, 12.0],
+        color: [1.0, 1.0, 0.2, -2.0],
+    }];
+    let neg_front = [PointLight {
+        pos: [0.0, 0.0, 2.0, 12.0],
+        color: [1.0, 1.0, 0.2, -2.0],
+    }];
+
+    for kind in 0..4u8 {
+        let (vp, cam, pos_l, neg_l) = if kind == 0 {
+            (vp_top, [0.0, 16.0, 0.001, 1.0], &pos_top, &neg_top)
+        } else {
+            (vp_front, [0.0, 0.0, 6.0, 1.0], &pos_front, &neg_front)
+        };
+        let base_u = SceneUniforms {
+            view_proj: vp.to_cols_array_2d(),
+            camera_pos: cam,
+            ..Default::default()
+        };
+
+        let c_default = render_kind(&base_u, kind);
+        let c0 = render_kind(&base_u.with_blended_lighting(tint, 0.0, &[]), kind);
+        let c25 = render_kind(&base_u.with_blended_lighting(tint, 0.25, &[]), kind);
+        let c50 = render_kind(&base_u.with_blended_lighting(tint, 0.50, &[]), kind);
+        let c75 = render_kind(&base_u.with_blended_lighting(tint, 0.75, &[]), kind);
+        let c100 = render_kind(&base_u.with_blended_lighting(tint, 1.0, &[]), kind);
+        let c_night = render_kind(&base_u.with_lighting(tint, true, &[]), kind);
+
+        assert_eq!(c0, c_default, "kind={kind}: a==0 must match unlit default");
+        assert_eq!(c100, c_night, "kind={kind}: a==1 must match night path");
+        for ch in 0..3 {
+            assert!(
+                c0[ch] > c25[ch] && c25[ch] > c50[ch] && c50[ch] > c75[ch] && c75[ch] > c100[ch],
+                "kind={kind} ch={ch}: unlit blend must darken monotonically: {c0:?} -> {c25:?} -> {c50:?} -> {c75:?} -> {c100:?}"
+            );
+            let expected_mid = 0.5 * (c0[ch] + c100[ch]);
+            assert!(
+                (c50[ch] - expected_mid).abs() < 0.04,
+                "kind={kind} ch={ch}: blend=0.5 should sit near midpoint {expected_mid:.3}, got {:.3}",
+                c50[ch]
+            );
+        }
+
+        let day_pos = render_kind(&base_u.with_fire_bounce_lights(pos_l), kind);
+        let mid_pos = render_kind(
+            &base_u
+                .with_blended_lighting(tint, 0.5, &[])
+                .with_fire_bounce_lights(pos_l),
+            kind,
+        );
+        let night_pos = render_kind(&base_u.with_lighting(tint, true, pos_l), kind);
+        for ch in 0..3 {
+            let lo = day_pos[ch].min(night_pos[ch]) - 0.03;
+            let hi = day_pos[ch].max(night_pos[ch]) + 0.03;
+            assert!(
+                mid_pos[ch] >= lo && mid_pos[ch] <= hi,
+                "kind={kind} ch={ch}: positive light mid={:.3} outside [{lo:.3}, {hi:.3}] (day={day_pos:?}, night={night_pos:?})",
+                mid_pos[ch]
+            );
+        }
+
+        let day_neg = render_kind(&base_u.with_fire_bounce_lights(neg_l), kind);
+        let mid_neg = render_kind(
+            &base_u
+                .with_blended_lighting(tint, 0.5, &[])
+                .with_fire_bounce_lights(neg_l),
+            kind,
+        );
+        let night_neg = render_kind(&base_u.with_lighting(tint, true, neg_l), kind);
+        for ch in 0..3 {
+            let lo = day_neg[ch].min(night_neg[ch]) - 0.03;
+            let hi = day_neg[ch].max(night_neg[ch]) + 0.03;
+            assert!(
+                mid_neg[ch] >= lo && mid_neg[ch] <= hi,
+                "kind={kind} ch={ch}: negative light mid={:.3} outside [{lo:.3}, {hi:.3}] (day={day_neg:?}, night={night_neg:?})",
+                mid_neg[ch]
+            );
+        }
+        assert!(
+            mid_neg[2] > mid_neg[0] && mid_neg[2] > mid_neg[1],
+            "kind={kind}: tinted negative light must preserve cool blue bias during blend: {mid_neg:?}"
+        );
+    }
+}

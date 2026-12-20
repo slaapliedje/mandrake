@@ -424,7 +424,9 @@ pub struct EngineWorld {
     pub map_actions: Option<MapActions>,
     pub monster_map_actions: BTreeMap<usize, usize>,
     pub pending_map_actions: Vec<crate::map_actions::PendingMonsterAction>,
+    pub pending_deleted_map_actions: Vec<usize>,
     pub pending_orders: Vec<MovementOrder>,
+    pub(crate) pending_order_sources: Vec<(usize, i16)>,
     pub attack_queue: crate::map_attacks::AttackQueue,
     pub pending_attacks: Vec<crate::map_attacks::AttackOrder>,
     pub target_log: Option<Vec<(usize, u32, i16)>>,
@@ -464,26 +466,41 @@ pub struct EngineWorld {
     pub projectile_records:
         crate::record_list::RecordList<Box<crate::projectiles::FlightProjectile>>,
     pub dormant_objects: Vec<crate::flight::DormantObject>,
+    pub explosions: Vec<crate::explosions::Explosion>,
+    pub scenery_damage: BTreeMap<i32, crate::explosions::SceneryDamage>,
+    pub(crate) detonate_depth: u32,
+    pub(crate) detonate_overflow: bool,
+    pub(crate) area_scans: u32,
+    pub(crate) relinked: Vec<(i32, u64)>,
+    pub(crate) current_time: i32,
     pub(crate) solid_elsewhere: Vec<(u64, crate::pathfinding::ObjectView)>,
     pub fade_records: crate::record_list::RecordList<FadeRecord>,
     pub lightning: crate::lightning::LightningData,
     pub reserved_records: crate::record_list::RecordList<i32>,
+    pub(crate) died_monsters_during_reserved: Vec<i16>,
+    pub(crate) updating_record_depth: u32,
     pub unit_markers: Vec<crate::geometry_filter::UnitMarker>,
     pub sound_sources: Vec<crate::lightning_action::SoundSource>,
     pub launched_groups: Vec<(crate::projectile_groups::GroupDescriptor, i16)>,
     pub scenery_taken: Vec<i32>,
+    pub scenery_moved: Vec<(i32, i32, i32, i32)>,
     pub group_events: Vec<crate::CombatEvent>,
     pub free_objects: std::collections::BTreeSet<i32>,
     pub object_history: crate::flight::ObjectHistoryMap,
     pub combat: Vec<crate::attack_ai::MonsterCombat>,
     pub movers: Vec<Option<Box<EngineMover>>>,
+    pub(crate) active_mover_monster: Option<usize>,
     pub marker_creation: Option<std::sync::Arc<MarkerCreation>>,
     pub monster_def_index: crate::entities::TagIdMap<usize>,
     pub shown_monsters: Vec<usize>,
+    pub(crate) recreated_monsters: Vec<usize>,
+    pub(crate) next_creation_seq: u64,
+    pub(crate) monster_creation_seq: Vec<u64>,
     pub marker_unplaced: BTreeMap<i16, bool>,
     pub marker_owners: BTreeMap<i16, i16>,
     pub marker_places: BTreeMap<i16, MarkerPlace>,
     pub renamed_monsters: Vec<(i16, i16)>,
+    pub(crate) renames_applied: usize,
     pub ingame_fade: IngameFade,
 }
 
@@ -526,7 +543,9 @@ impl EngineWorld {
             map_actions: self.map_actions.clone(),
             monster_map_actions: self.monster_map_actions.clone(),
             pending_map_actions: self.pending_map_actions.clone(),
+            pending_deleted_map_actions: self.pending_deleted_map_actions.clone(),
             pending_orders: self.pending_orders.clone(),
+            pending_order_sources: self.pending_order_sources.clone(),
             attack_queue: self.attack_queue.clone(),
             pending_attacks: self.pending_attacks.clone(),
             target_log: self.target_log.clone(),
@@ -565,29 +584,74 @@ impl EngineWorld {
             mesh_effects: self.mesh_effects.clone(),
             projectile_records: self.projectile_records.clone(),
             dormant_objects: self.dormant_objects.clone(),
+            explosions: self.explosions.clone(),
+            scenery_damage: self.scenery_damage.clone(),
+            detonate_depth: self.detonate_depth,
+            detonate_overflow: self.detonate_overflow,
+            area_scans: self.area_scans,
+            relinked: self.relinked.clone(),
+            current_time: self.current_time,
             solid_elsewhere: self.solid_elsewhere.clone(),
             fade_records: self.fade_records.clone(),
             lightning: self.lightning.clone(),
             reserved_records: self.reserved_records.clone(),
+            died_monsters_during_reserved: self.died_monsters_during_reserved.clone(),
+            updating_record_depth: self.updating_record_depth,
             unit_markers: self.unit_markers.clone(),
             sound_sources: self.sound_sources.clone(),
             launched_groups: self.launched_groups.clone(),
             scenery_taken: self.scenery_taken.clone(),
             scenery_changes: self.scenery_changes,
+            scenery_moved: self.scenery_moved.clone(),
             group_events: self.group_events.clone(),
             free_objects: self.free_objects.clone(),
             object_history: self.object_history.clone(),
             combat: self.combat.clone(),
             movers: self.movers.clone(),
+            active_mover_monster: None,
             marker_creation: self.marker_creation.clone(),
             monster_def_index: self.monster_def_index.clone(),
             shown_monsters: self.shown_monsters.clone(),
+            recreated_monsters: self.recreated_monsters.clone(),
+            next_creation_seq: self.next_creation_seq,
+            monster_creation_seq: self.monster_creation_seq.clone(),
             marker_unplaced: self.marker_unplaced.clone(),
             marker_owners: self.marker_owners.clone(),
             marker_places: self.marker_places.clone(),
             renamed_monsters: self.renamed_monsters.clone(),
+            renames_applied: self.renames_applied,
             ingame_fade: self.ingame_fade,
         }
+    }
+
+    pub fn next_creation_seq(&self) -> u64 {
+        self.next_creation_seq
+    }
+
+    pub(crate) fn restore_map_actions(&mut self, actions: Option<MapActions>) {
+        if let Some(mut a) = actions {
+            a.drain_pending_deletions(&mut self.pending_deleted_map_actions);
+            self.map_actions = Some(a);
+        } else if let Some(a) = self.map_actions.as_mut() {
+            a.drain_pending_deletions(&mut self.pending_deleted_map_actions);
+        }
+    }
+
+    pub fn monster_creation_seq(&self, index: usize) -> u64 {
+        self.monster_creation_seq.get(index).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn bump_monster_creation_seq(&mut self, index: usize) -> u64 {
+        self.next_creation_seq = self.next_creation_seq.wrapping_add(1);
+        let seq = self.next_creation_seq;
+        if self.monster_creation_seq.len() <= index {
+            self.monster_creation_seq.resize(index + 1, 0);
+        }
+        self.monster_creation_seq[index] = seq;
+        if self.active_mover_monster == Some(index) {
+            self.active_mover_monster = None;
+        }
+        seq
     }
 
     pub fn register_projectile_definition(&mut self, tag: FourCC) -> i16 {

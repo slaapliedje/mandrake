@@ -115,7 +115,9 @@ pub struct M3LpgrSpawnEvent {
     pub z: i32,
     pub facing: u16,
     pub lpgr_tag: FourCC,
+    pub team_index: Option<i16>,
     pub unit_tag: Option<FourCC>,
+    pub team_colors: Option<([u8; 3], [u8; 3])>,
     pub start_fade_out: bool,
     pub target_bounds: Option<M3LpgrTargetBounds>,
 }
@@ -185,12 +187,14 @@ impl M3ProjectileVisualEvents {
     pub fn drain_explosion_events(&mut self) -> Vec<M3ExplosionVisualEvent> {
         std::mem::take(&mut self.explosion_events)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_lpgr_spawn(
         &mut self,
         tick: u32,
         pos: [i32; 3],
         facing: u16,
         lpgr_tag: FourCC,
+        team_index: Option<i16>,
         unit_tag: Option<FourCC>,
         target_bounds: Option<M3LpgrTargetBounds>,
     ) {
@@ -199,6 +203,7 @@ impl M3ProjectileVisualEvents {
             pos,
             facing,
             lpgr_tag,
+            team_index,
             unit_tag,
             false,
             target_bounds,
@@ -212,6 +217,7 @@ impl M3ProjectileVisualEvents {
         pos: [i32; 3],
         facing: u16,
         lpgr_tag: FourCC,
+        team_index: Option<i16>,
         unit_tag: Option<FourCC>,
         start_fade_out: bool,
         target_bounds: Option<M3LpgrTargetBounds>,
@@ -225,7 +231,9 @@ impl M3ProjectileVisualEvents {
             z: pos[2],
             facing,
             lpgr_tag,
+            team_index,
             unit_tag,
+            team_colors: None,
             start_fade_out,
             target_bounds,
         });

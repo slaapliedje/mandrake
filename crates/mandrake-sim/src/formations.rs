@@ -30,6 +30,10 @@ impl FormationDefinition {
     fn at(&self, offset: usize) -> i32 {
         i32::from(self.fields[offset / 2])
     }
+
+    fn at_u16(&self, offset: usize) -> i32 {
+        i32::from(self.fields[offset / 2] as u16)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +81,8 @@ pub fn build_formation(
             rows(side, def.at(0x10), point, f, count, &mut out);
         }
         5 => scattered(def, point, f, count, &mut out),
-        6 => arc(def, globals, def.at(0x1a), point, f, count, &mut out)?,
-        7 => arc(def, globals, def.at(0x1c), point, f, count, &mut out)?,
+        6 => arc(def, globals, def.at_u16(0x1a), point, f, count, &mut out)?,
+        7 => arc(def, globals, def.at_u16(0x1c), point, f, count, &mut out)?,
         8 => wedge(def, globals, point, f, count, &mut out),
         9 => circle(def, point, f, count, &mut out),
         _ => {
@@ -434,5 +438,21 @@ mod tests {
         let scattered_slots =
             build_formation(&neg, G, 5, (i32::MAX - 10, i32::MIN + 10), 0, 4).unwrap();
         assert_eq!(scattered_slots.len(), 4);
+    }
+
+    #[test]
+    fn arc_formation_angle_is_unsigned_u16() {
+        let mut def = FormationDefinition::STATIC_DEFAULT;
+        def.fields[0x1a / 2] = 0x8000u16 as i16;
+        def.fields[0x1c / 2] = 0x8000u16 as i16;
+        let point = (10_000, 10_000);
+        for formation in [6, 7] {
+            let slots = build_formation(&def, G, formation, point, 0, 10).unwrap();
+            assert_eq!(slots.len(), 10);
+            assert_eq!(slots[0].0, (12_304, 12_304));
+            assert_eq!(slots[0].1, 0xc000);
+            assert_eq!(slots[9].0, (12_304, 7_696));
+            assert_eq!(slots[9].1, 0x4000);
+        }
     }
 }

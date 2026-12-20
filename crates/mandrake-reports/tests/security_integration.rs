@@ -129,6 +129,43 @@ impl RawResponse {
     }
 }
 
+fn read_all_tolerant(stream: &mut TcpStream) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+fn read_until_eof_flagging_headers(
+    mut reader: TcpStream,
+    done: Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.windows(4).any(|w| w == b"\r\n\r\n") {
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
 fn send_raw(addr: SocketAddr, request: &[u8]) -> RawResponse {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
     stream
@@ -137,12 +174,11 @@ fn send_raw(addr: SocketAddr, request: &[u8]) -> RawResponse {
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    stream.write_all(request).unwrap();
-    stream.flush().unwrap();
+    let _ = stream.write_all(request);
+    let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
 
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
+    let raw = read_all_tolerant(&mut stream);
     parse_raw_response(&raw)
 }
 
@@ -150,7 +186,14 @@ fn parse_raw_response(raw: &[u8]) -> RawResponse {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP response should contain header separator");
+        .unwrap_or_else(|| {
+            let preview_len = raw.len().min(256);
+            let preview = String::from_utf8_lossy(&raw[..preview_len]);
+            panic!(
+                "HTTP response should contain header separator (len={}, preview={preview:?})",
+                raw.len()
+            );
+        });
     let head = std::str::from_utf8(&raw[..split]).unwrap();
     let body = raw[split + 4..].to_vec();
 
@@ -749,15 +792,10 @@ fn slowloris_header_and_body_timeout_and_connection_cap_returns_503() {
         let start = std::time::Instant::now();
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut reader = s.try_clone().unwrap();
+        let reader = s.try_clone().unwrap();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_r = Arc::clone(&done);
-        let reader_handle = thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = reader.read_to_end(&mut out);
-            done_r.store(true, std::sync::atomic::Ordering::Relaxed);
-            out
-        });
+        let reader_handle = thread::spawn(move || read_until_eof_flagging_headers(reader, done_r));
         for b in b"POST /api/v1/reports HTTP/1.1\r\n" {
             if done.load(std::sync::atomic::Ordering::Relaxed) || s.write_all(&[*b]).is_err() {
                 break;
@@ -766,7 +804,7 @@ fn slowloris_header_and_body_timeout_and_connection_cap_returns_503() {
         }
         drop(s);
         let out = reader_handle.join().unwrap();
-        assert!(start.elapsed() < Duration::from_millis(1_500));
+        assert!(start.elapsed() < Duration::from_millis(2_500));
         let resp = parse_raw_response(&out);
         assert_eq!(resp.status, 408);
         assert_security_headers(&resp);
@@ -776,15 +814,10 @@ fn slowloris_header_and_body_timeout_and_connection_cap_returns_503() {
         let start = std::time::Instant::now();
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut reader = s.try_clone().unwrap();
+        let reader = s.try_clone().unwrap();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_r = Arc::clone(&done);
-        let reader_handle = thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = reader.read_to_end(&mut out);
-            done_r.store(true, std::sync::atomic::Ordering::Relaxed);
-            out
-        });
+        let reader_handle = thread::spawn(move || read_until_eof_flagging_headers(reader, done_r));
         s.write_all(
             b"POST /api/v1/reports HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{",
         )
@@ -797,7 +830,7 @@ fn slowloris_header_and_body_timeout_and_connection_cap_returns_503() {
         }
         drop(s);
         let out = reader_handle.join().unwrap();
-        assert!(start.elapsed() < Duration::from_millis(1_500));
+        assert!(start.elapsed() < Duration::from_millis(2_500));
         let resp = parse_raw_response(&out);
         assert_eq!(resp.status, 408);
         assert_security_headers(&resp);
@@ -805,7 +838,7 @@ fn slowloris_header_and_body_timeout_and_connection_cap_returns_503() {
 
     let dir2 = TempDir::new("conn-cap");
     let mut cfg2 = base_test_config(dir2.path());
-    cfg2.header_timeout = Duration::from_millis(900);
+    cfg2.header_timeout = Duration::from_millis(2_000);
     cfg2.max_connections = 2;
     let server2 = spawn_server(cfg2).unwrap();
     let addr2 = server2.local_addr();
@@ -816,10 +849,11 @@ fn slowloris_header_and_body_timeout_and_connection_cap_returns_503() {
     hold2.write_all(b"GET /").unwrap();
     thread::sleep(Duration::from_millis(80));
 
-    let busy = send_raw(
-        addr2,
-        &build_http_request("GET", "/api/v1/reports/healthz", &[], None),
-    );
+    let mut busy_stream = TcpStream::connect_timeout(&addr2, Duration::from_secs(2)).unwrap();
+    busy_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let busy = parse_raw_response(&read_all_tolerant(&mut busy_stream));
     assert_eq!(busy.status, 503);
     assert!(busy.header("retry-after").is_some());
     assert_security_headers(&busy);

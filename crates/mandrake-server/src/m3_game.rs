@@ -9,7 +9,7 @@ use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim};
 use mandrake_net::endpoint::{Endpoint, Event};
 use mandrake_net::game_description::{GameDescription, Plugin};
 use mandrake_net::game_kind::GameKind;
-use mandrake_net::player_data::until_nul;
+use mandrake_net::player_data::{PlayerData, until_nul};
 use mandrake_rec::m3::{M3Recording, M3RecordingHeader};
 use mandrake_rec::{CommandPacket, TickCommands};
 use mandrake_session::net_game::NetNews;
@@ -155,6 +155,7 @@ struct M3Driver {
     net: NetGame,
     archive: TagArchive,
     game: M3RecordingHeader,
+    lobby_players: Vec<PlayerData>,
     names: Vec<String>,
     next_mesh: Option<(FourCC, Vec<u8>)>,
 }
@@ -230,7 +231,11 @@ impl DedicatedGameDriver for M3Driver {
         } else {
             server.m3_veterans.clear();
         }
-        server.write_m3_film(&self.game, &self.net.recorded, self.sim.tick)
+        let film = server.write_m3_film(&self.game, &self.net.recorded, self.sim.tick);
+        if let Some(meta) = &mut server.metaserver {
+            meta.on_m3_game_end(&self.sim, &self.game, &self.lobby_players);
+        }
+        film
     }
 
     fn sync_summary(&self) -> SyncSummary {
@@ -265,6 +270,7 @@ impl Server {
         endpoint: Endpoint,
         clock: Instant,
         mut game: M3RecordingHeader,
+        lobby_players: Vec<PlayerData>,
         owner: &mut Owner,
     ) -> anyhow::Result<(GameResult, Next)> {
         let mut net = MatchNet::new(endpoint, clock);
@@ -312,11 +318,15 @@ impl Server {
             loading.elapsed().as_millis(),
             game.monster_initializers.len()
         );
+        if let Some(meta) = &mut self.metaserver {
+            meta.on_m3_sim_loaded(&sim, &game, &lobby_players);
+        }
         let driver = M3Driver {
             sim,
             net: NetGame::new(0, self.m3_sync_counter),
             archive,
             game,
+            lobby_players,
             names,
             next_mesh: None,
         };
@@ -334,7 +344,7 @@ impl Server {
             .filter(|c| c.tick < end_tick)
             .cloned()
             .collect();
-        let name = format!("Server Game {}", self.games);
+        let name = self.film_name();
         match film(header, &name, end_tick, &ran) {
             Ok(data) => self.save_film("m3rec", &data, end_tick, ran.len()),
             Err(e) => {

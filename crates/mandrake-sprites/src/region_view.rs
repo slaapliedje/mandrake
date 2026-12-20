@@ -202,3 +202,20 @@ pub fn engine_ground_pick(
     )?;
     Some((point[0], point[1]))
 }
+
+/// Where billboards outside the view region go when they can still cast a sun shadow into it.
+pub struct SunCasterSink<'a> {
+    pub out: &'a mut Vec<mandrake_view::billboard::BillboardInstance>,
+    pub min_xz: [f32; 2],
+    pub max_xz: [f32; 2],
+}
+
+impl SunCasterSink<'_> {
+    #[inline]
+    pub fn contains_xz(&self, pos: [f32; 3]) -> bool {
+        pos[0] >= self.min_xz[0]
+            && pos[0] <= self.max_xz[0]
+            && pos[2] >= self.min_xz[1]
+            && pos[2] <= self.max_xz[1]
+    }
+}

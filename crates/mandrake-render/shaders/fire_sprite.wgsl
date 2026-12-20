@@ -80,13 +80,19 @@ fn fs_fire_hdr(in: VertexOutput) -> @location(0) vec4<f32> {
         length(vec2<f32>(tex0_dx.y, tex0_dy.y)),
     );
 
-    let is_explosion = (in.flags & FIRE_FLAG_EXPLOSION) != 0u;
-    let is_flame = (in.flags & FIRE_FLAG_FLAME) != 0u;
+    let has_smoke = (in.flags & FIRE_FLAG_SMOKE) != 0u;
+    let has_explosion = (in.flags & FIRE_FLAG_EXPLOSION) != 0u;
+    let has_flame = (in.flags & FIRE_FLAG_FLAME) != 0u;
+    let is_magic_glow = has_smoke && has_flame && !has_explosion;
+    let is_lightning_glow = has_smoke && !has_flame && has_explosion;
+    let is_contrail = !has_smoke && has_flame && has_explosion;
+    let is_explosion = !has_smoke && has_explosion && !has_flame;
+    let is_flame = !has_smoke && has_flame && !has_explosion;
     let time = fire_u.params.x;
     let seed = in.overlay.x * 0.73 + in.overlay.z * 1.19;
 
     var sample_uv = in.uv;
-    if (is_flame && !is_explosion) {
+    if (is_flame) {
         let height_t = clamp(1.0 - in.uv.y, 0.0, 1.0);
         let tip_weight = smoothstep(0.08, 0.82, height_t);
         let edge_fade = smoothstep(0.0, 0.14, in.uv.x)
@@ -136,7 +142,8 @@ fn fs_fire_hdr(in: VertexOutput) -> @location(0) vec4<f32> {
         if (depth_diff <= 0.0) {
             discard;
         }
-        let feather = select(fire_u.tuning.x, fire_u.tuning.y, is_explosion);
+        let base_feather = select(fire_u.tuning.x, fire_u.tuning.y, is_explosion);
+        let feather = select(base_feather, 0.12, is_lightning_glow);
         soft_alpha = smoothstep(0.0, max(feather, 0.05), depth_diff);
     }
 
@@ -156,12 +163,38 @@ fn fs_fire_hdr(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var hdr_lin = lin;
     var out_alpha = alpha;
-    if (is_explosion) {
+    if (is_magic_glow) {
+        let peak = max(srgb.r, max(srgb.g, srgb.b));
+        let chroma = peak - min(srgb.r, min(srgb.g, srgb.b));
+        let hot_core = smoothstep(0.45, 0.94, max(luma, peak * 0.85))
+            * max(smoothstep(0.08, 0.35, chroma), white_hot);
+        let core2 = hot_core * hot_core;
+        let boost = fire_u.tuning.w;
+        let core_tint = mix(lin, vec3<f32>(1.0), 0.35);
+        hdr_lin = lin * (1.0 + core2 * boost)
+            + core_tint * (hot_core * 0.22 + core2 * 0.32) * (boost * 0.38);
+    } else if (is_lightning_glow) {
+        let peak = max(srgb.r, max(srgb.g, srgb.b));
+        let hot_core = smoothstep(0.35, 0.90, max(luma, peak));
+        let core2 = hot_core * hot_core;
+        let boost = fire_u.tuning.w * 0.85;
+        let core_tint = mix(lin, vec3<f32>(1.0), 0.42);
+        hdr_lin = lin * (1.0 + core2 * boost)
+            + core_tint * (hot_core * 0.24 + core2 * 0.34) * (boost * 0.38);
+    } else if (is_explosion) {
         let hot_core = smoothstep(0.42, 0.92, luma) * max(warmth, white_hot);
         let core2 = hot_core * hot_core;
         let boost = fire_u.tuning.w;
         hdr_lin = lin * (1.0 + core2 * boost)
             + vec3<f32>(1.0, 0.46, 0.09) * (hot_core * 0.30 + core2 * 0.42) * (boost * 0.36);
+    } else if (is_contrail) {
+        let hot_core = smoothstep(0.58, 0.96, luma) * max(warmth, white_hot);
+        let core2 = hot_core * hot_core;
+        let boost = fire_u.tuning.z * 0.40;
+        let rich_lin = pow(max(lin, vec3<f32>(1.0e-5)), vec3<f32>(1.02, 1.06, 1.12));
+        hdr_lin = rich_lin * (1.0 + core2 * boost)
+            + vec3<f32>(1.0, 0.40, 0.06) * (hot_core * 0.12 + core2 * 0.18) * (boost * 0.36);
+        out_alpha = pow(clamp(alpha, 0.0, 1.0), 1.04);
     } else {
         let hot_core = smoothstep(0.50, 0.95, luma) * max(warmth, white_hot);
         let core2 = hot_core * hot_core;

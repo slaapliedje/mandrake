@@ -58,6 +58,14 @@ The code expects a TFL 1.5 install: the retail data (the 1.2 CD's `.gor` archive
 - `mandrake_tag::tag_files::open_tfl_tags` opens that list as one `mandrake_tag::TagArchive`
   (`TagArchive::with_overrides`) and puts `tags/Local`'s loose tags (`mandrake_tag::tfl::loose_archive`)
   on top of them all.
+- **External `.gor` plugins:** `mandrake_tag::tag_files::tfl_external_plugins` (and
+  `tfl_external_plugins_in_vfs`) discovers third-party `.gor` plugin archives (`TflExternalPlugin`)
+  and layers a selected plugin via `tfl_tag_files_with_plugin` / `open_tfl_tags_with_plugin` (or
+  matches one by checksum via `find_tfl_external_plugin_by_checksum`). `tfl_data_checksums` computes
+  the install's two data words (base tag-archive checksum + active plugin checksum) for films and
+  multiplayer. Bundled `*.preset.toml` and `*.lighting.toml` sidecars (and `presets/*.toml` /
+  `lighting/*.toml`) in `<tfl dir>/tags/plugins/` are discovered and live-watched automatically by
+  `mandrake-client` (`conf/presets.rs`).
 - The install is treated as **read-only**. The client writes its own TFL films to
   `<config dir>/tfl/RECO` (`our_films_dir` in `tfl_live.rs`), and Saved Films lists those before
   the install's. Campaign progress goes to `mandrake_session::tfl::TFL_PROGRESS_FILE` in the config
@@ -113,7 +121,10 @@ Each directory entry, and the start of each loose tag file, is the 64-byte `myth
 
 `mandrake_tag::TagArchive` opens a `.gor` the same way it opens a monolith
 (`mandrake_tag::archive::ArchiveFormat::TflGor`; loose tags are `ArchiveFormat::TflLoose`), so every
-lookup (`find_tag_by_id`, `get_tag_data`) works for either game.
+lookup (`find_tag_by_id`, `get_tag_data`) works for either game. `mandrake_tag::tfl::write_gor`
+(`GorTagEntry`) packs `.gor` archives starting payloads at `0x80` with a trailing 64-byte `myth`
+directory, and `tools/m2-tag-dump` exposes round-trip CLI authoring commands (`export-tfl-landscape`,
+`import-tfl-landscape`, `export-tfl-overhead`, `import-tfl-overhead`, `patch-tfl-mesh`, `pack-gor`).
 
 ### Tag definitions (`mandrake_tag::tfl::defs`)
 
@@ -570,18 +581,18 @@ by-name lookup of the `float_targets-*` binary would break. Myth II does the sam
 | `statistics` | scores, rankings, permanent rankings carried between levels, the epilogue report's numbers |
 | `sounds`, `stains`, `local_groups`, `tracking` | presentation event queues (sounds, stains/blood/footprints, local projectile groups, camera interest events) |
 
-## Networking (`mandrake_net::game_kind`, `mandrake_net::tfl`)
+## Networking and Metaserver (`mandrake_net::game_kind`, `mandrake_net::tfl`, `mandrake_dialogs::tfl`)
 
-TFL games run **between this project's clients only**, on Myth II 1.8.5's wire: the same
-framing, net layer, lobby, barriers and server ([networking.md](networking.md)). They are not
-wire-compatible with original TFL 1.5 peers.
+TFL multiplayer rides on Myth II's wire framing, net layer, lobby, barriers, and server
+([networking.md](networking.md)), with two wire modes (`mandrake_net::tfl::TflWireMode`):
 
-- **The game kind travels in the description.** A TFL game's gameplay version (parameters
-  `+0x24`) is `mandrake_net::game_kind::TFL_GAMEPLAY_VERSION`, the bytes `"TFL5"`, which is outside
-  the original 1.8.5 engine's accepted range. That engine therefore refuses to join it.
-  `mandrake_net::game_kind::GameKind::of` reads the kind back out of a description. Myth II's bytes on
-  the wire are unchanged. The marker never reaches a film, because films zero parameters
-  `+0x20..+0x28`.
+- **`TflWireMode::Mandrake` (default):** sets parameters `+0x24` to
+  `mandrake_net::game_kind::TFL_GAMEPLAY_VERSION` (`"TFL5"`), so original Myth II 1.8.5 joiners
+  refuse it cleanly while Mandrake clients identify it automatically (`GameKind::of`).
+- **`TflWireMode::Stock15` (`--tfl-15-wire`, or `tfl_wire = "1.5"` in `mandrake-server`):** writes
+  `0` at parameters `+0x24` (`description_with_mode`), matching original TFL 1.5 peers on the wire.
+  In either mode, the marker never reaches a film because films zero parameters `+0x20..+0x28`.
+
 - **Command codes differ** (`mandrake_net::game_kind::CommandCodes`):
 
   | command | Myth II | TFL |
@@ -597,11 +608,11 @@ wire-compatible with original TFL 1.5 peers.
   | highest type | 0x18 | 13 |
 
   `Joiner::send_command` refuses a type that TFL doesn't have.
-- **The description** (`mandrake_net::tfl::description`) carries TFL's parameters, no plugin list, and
-  the host's `mandrake_net::tfl::DataChecksums`. Description body `+0x22c` holds the inverted
-  tag-archive checksum. Body `+0x230` holds the active external archive's checksum, or
-  `mandrake_net::tfl::NO_PLUGIN`. These are the same two words a TFL film keeps at header
-  `+0x71c`/`+0x720` (`mandrake_net::tfl::film_checksums`).
+- **The description** (`mandrake_net::tfl::description` / `description_with_mode`) carries TFL's
+  parameters, no plugin list, and the host's `mandrake_net::tfl::DataChecksums`. Description body
+  `+0x22c` holds the inverted tag-archive checksum. Body `+0x230` holds the active external `.gor`
+  archive's checksum, or `mandrake_net::tfl::NO_PLUGIN`. These are the same two words a TFL film
+  keeps at header `+0x71c`/`+0x720` (`mandrake_net::tfl::film_checksums`).
 - **Data check** (`mandrake_net::tfl::check_data`): a joiner's plugin word must match the host's, then
   its archive checksum. Failures are `mandrake_net::tfl::DataMismatch::Plugin` and
   `DataMismatch::Archive`.
@@ -614,9 +625,28 @@ wire-compatible with original TFL 1.5 peers.
 - **Heartbeat.** The server sends a heartbeat after more than 3 server ticks with nothing sent
   (`mandrake_net::server`).
 
-The `mandrake-net` crate's `tests/tfl.rs` runs a TFL host and joiners over in-memory pipes. The
-client's menus do not offer TFL multiplayer yet. Only the solo campaign and film replay are
-wired up.
+### TFL multiplayer and metaserver menus
+
+TFL multiplayer and metaserver play are wired end to end in both the native and WebGPU browser
+clients:
+
+- **Dialogs (`mandrake_dialogs::tfl`):** uses TFL's own dialog tags: `nesp` (network player &
+  protocol / metaserver login in `tfl/net.rs`), `Inet` (TCP/IP host/join), `medi` (metaserver room
+  lobby via `TflRoomScreen` and `TflMetaserverController` in `tfl/metaserver.rs`), `prdn`
+  (connecting/error notice), `gapd` (game password prompt), `meud` (URL prompt), `ne#1` (game lobby
+  with rank icons in `tfl/lobby.rs`), `nepd` (game options in `tfl/options.rs`), and `endi`
+  (postgame in `tfl/endi.rs`).
+- **Client transport, settings, reverse-connect, and scoring (`crates/mandrake-client/src/tfl/metaserver.rs`, `tfl_net.rs`, `tfl_net_menu.rs`):**
+  - Persistent settings live in `[net.tfl]` and `[net.tfl.metaserver]` in `mandrake.toml`
+    (`settings::load_tfl_metaserver_settings` / `save_tfl_metaserver_settings`).
+  - `discover_tfl_metaserver_config` reads TFL's `inms` string list (`read_tfl_inms_strings`) for
+    default login host and room names, with `--metaserver-host` override and browser WebSocket
+    bridge URL mapping.
+  - Game joins use no-greeting metaserver streams (`Endpoint::join_metaserver` /
+    `Endpoint::join_over_metaserver_as`), and TFL hosts support metaserver reverse-connect proxy
+    peers (`Endpoint::accept_outbound_peer`) with `is_private_or_special_ip` SSRF validation.
+  - Post-game team registration (`tfl_game_player_teams_from_sim`) and scoring
+    (`tfl_game_score_from_sim`) build on `mandrake_session::metaserver_scoring`.
 
 ## Menus and session (`mandrake_session::tfl`)
 
@@ -671,8 +701,8 @@ What a TFL run reuses and what is its own:
 | shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell.rs` + `tfl/game_scene.rs`, `TflApp`), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
 | menus | the dialog engine, `mandrake_session::Screen::Tfl`, the cutscene player, the post-game page, shared `mandrake_hud::menu_sound` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
 | sim state to drawing | `world_view::WorldView`, read by every drawing module; the interpolation between ticks | the adapter `world_view/tfl.rs` and `TflReplay` (`tfl_game.rs`), which work out each object's colours when it appears |
-| rendering | the frame's passes, the model renderer, the sprite path, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local.rs` with `Rules::Tfl`), the fog and lighting config (keys `tfl.map` / `tfl.<mesh>`) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene.rs`) |
-| interface | score line layout (`scores.rs`) | status bar and HUD (`tfl_hud.rs`), score table (`tfl_hud_scores.rs`), the 8-bit overhead map (`tfl_minimap.rs`) |
+| rendering | the frame's passes, the model renderer, the sprite path, point-light & directional sun shadows, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local.rs` with `Rules::Tfl`), fog, lighting, projectile lighting, and enhanced water config (keys `tfl.map` / `[water.tfl.map.*]` / `[projectile_lighting.tfl.*]` and unified plugin presets) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene/{mod,cache,cull,ground,look,passes,weather}.rs`) |
+| interface | score line layout (`scores.rs`), `F10` Film Theater replay HUD (`replay_hud/`, `tfl/replay_theater.rs`) | status bar and HUD (`tfl_hud.rs`), score table (`tfl_hud_scores.rs`), the 8-bit overhead map (`tfl_minimap.rs`) |
 | input | the controls file, camera keys and observer, selection rules with TFL's parameters (`SelectionRules::TFL`, `ClientRules::TFL`) | TFL's mouse and selection (`tfl_input.rs`, `tfl/input.rs`); TFL's default key sets as presets (`mandrake_conf::controls_tfl`, `controls_tfl.rs`) |
 | sound | the mixer and `mandrake_audio::SoundManager` (`SoundRules::TFL` or Myth II's rules via `[display.tfl] sound_rules`) | the sim's sound events played by `tfl_sound.rs` |
 | live game and films | the film command stream | `tfl_live.rs` (the solo game, 30 ticks a second, recording `LAST RECORDING`), `tfl_live_film.rs` (the solo film header) |

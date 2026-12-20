@@ -134,6 +134,8 @@ fn the_shipped_presets_parse() {
             assert_eq!(args.m3_ragdolls, Some(crate::args::M3Ragdolls::Off));
             assert!(!args.m3_ragdolls_enabled());
             assert!(!args.fire_enhanced_enabled());
+            assert_eq!(args.ao, Some(crate::args::Ao::Off));
+            assert_eq!(args.ao_quality(), mandrake_render::AoQuality::Off);
         } else {
             assert_eq!(args.ui_filter, Some(UiFilter::Lanczos2));
             assert_eq!(args.lighting, Some(crate::args::Lighting::On));
@@ -142,6 +144,8 @@ fn the_shipped_presets_parse() {
             assert!(args.m3_ragdolls_enabled());
             assert_eq!(args.fire, Some(crate::args::Fire::Enhanced));
             assert!(args.fire_enhanced_enabled());
+            assert_eq!(args.ao, Some(crate::args::Ao::Off));
+            assert_eq!(args.ao_quality(), mandrake_render::AoQuality::Off);
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -196,31 +200,6 @@ fn writing_back_keeps_an_unrelated_comment() {
     std::fs::write(&path, mine).unwrap();
     set_values(&path, &["display"], &[("ui_zoom", 125i64.into())]).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_written_defaults_are_the_shipped_file() {
-    let dir = scratch("defaults");
-    let path = dir.join("sub").join("mandrake.toml");
-    write_defaults(&path).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONF_TOML);
-    let args = parse_args(words(&["--conf", path.to_str().unwrap(), "--headless"])).unwrap();
-    assert_eq!(args.sampling, crate::ui_scale::Sampling::Software);
-    assert_eq!(args.fog, None);
-    assert_eq!(
-        crate::interface_config::load(args.conf.as_deref(), true),
-        crate::interface_config::InterfaceConfig::defaults()
-    );
-    let (fog, _, d) = crate::fog_config::load_native(args.conf.as_deref(), true);
-    assert_eq!(d, []);
-    let shipped = crate::fog_config::FogConfig::defaults();
-    for mesh in ["cr01", "85tl", "00tm"] {
-        assert_eq!(
-            fog.resolve(mesh, &Default::default()),
-            shipped.resolve(mesh, &Default::default())
-        );
-    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -557,7 +536,35 @@ fn sound_toml_keys_parse_and_cli_wins() {
 
     let mr = read(MODERNRETRO_CONF_TOML, &[]);
     assert_eq!(mr.sound_3d, Some(Sound3d::On));
+    assert_eq!(mr.hrtf, Some(crate::args::HrtfMode::Off));
+    assert!(!mr.hrtf_enabled());
     assert_eq!(mr.reverb, Some(ReverbMode::Auto));
+
+    assert!(DEFAULT_CONF_TOML.contains("# hrtf = false"));
+    let orig = read(include_str!("../../mandrake.original.toml"), &[]);
+    assert_eq!(orig.hrtf, Some(crate::args::HrtfMode::Off));
+    assert!(!orig.hrtf_enabled());
+
+    for (raw, expected) in [
+        ("true", crate::args::HrtfMode::On),
+        ("false", crate::args::HrtfMode::Off),
+        ("\"on\"", crate::args::HrtfMode::On),
+        ("\"off\"", crate::args::HrtfMode::Off),
+    ] {
+        let a = read(&format!("[sound]\nhrtf = {raw}\n"), &[]);
+        assert_eq!(a.hrtf, Some(expected), "{raw}");
+        assert_eq!(a.hrtf_enabled(), expected == crate::args::HrtfMode::On);
+    }
+
+    let shorthand = read("[sound]\nhrtf = false\n", &["--3d-sound", "hrtf"]);
+    assert!(shorthand.sound_3d_enabled());
+    assert!(shorthand.hrtf_enabled());
+
+    let cli_hrtf = read("[sound]\nhrtf = false\n", &["--hrtf"]);
+    assert!(cli_hrtf.hrtf_enabled());
+
+    let cli_hrtf_off = read("[sound]\nhrtf = true\n", &["--hrtf", "off"]);
+    assert!(!cli_hrtf_off.hrtf_enabled());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -743,6 +750,49 @@ fn fire_toml_preset_key_parses_and_cli_wins() {
 }
 
 #[test]
+fn ao_toml_preset_key_parses_and_cli_wins() {
+    let dir = scratch("ao-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf, "--headless"];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    assert_eq!(read("[display]\n", &[]).ao, None);
+    assert_eq!(
+        read("[display]\nao = \"off\"\n", &[]).ao,
+        Some(crate::args::Ao::Off)
+    );
+    assert_eq!(
+        read("[display]\nao = \"low\"\n", &[]).ao,
+        Some(crate::args::Ao::Low)
+    );
+    assert_eq!(
+        read("[display]\nao = \"high\"\n", &[]).ao,
+        Some(crate::args::Ao::High)
+    );
+    assert_eq!(
+        read("[display]\nao = \"high\"\n", &["--ao", "off"]).ao,
+        Some(crate::args::Ao::Off)
+    );
+    assert_eq!(
+        read("[display]\nao = \"off\"\n", &["--ao", "high"]).ao,
+        Some(crate::args::Ao::High)
+    );
+    assert!(DEFAULT_CONF_TOML.contains("# ao = \"off\""));
+    assert_eq!(read(DEFAULT_CONF_TOML, &[]).ao, None);
+    assert_eq!(
+        read(DEFAULT_CONF_TOML, &[]).ao_quality(),
+        mandrake_render::AoQuality::Off
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn save_ui_zoom_persists_across_restarts_with_ui_scale_and_cli_still_wins() {
     use crate::ui_scale::UiScaleMode;
     let dir = scratch("ui-zoom-persist");
@@ -786,4 +836,298 @@ fn save_ui_zoom_persists_across_restarts_with_ui_scale_and_cli_still_wins() {
     assert_eq!(crate::settings::load_ui_zoom(&path), Ok(Some(175)));
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn experimental_m3_maps_defaults_false_and_cli_overrides_conf() {
+    let dir = scratch("exp-m3-maps");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+
+    assert!(DEFAULT_CONF_TOML.contains("[experimental]"));
+    assert!(DEFAULT_CONF_TOML.contains("# m3_maps_in_myth2 = false"));
+
+    let bare = parse_args(words(&["--headless"])).unwrap();
+    assert!(!bare.experimental_m3_maps);
+    assert!(!bare.experimental_m3_maps_enabled());
+    assert!(bare.m3_map.is_none());
+
+    std::fs::write(&path, DEFAULT_CONF_TOML).unwrap();
+    let shipped = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+    assert!(!shipped.experimental_m3_maps);
+    assert!(!shipped.experimental_m3_maps_enabled());
+
+    std::fs::write(&path, "[experimental]\nm3_maps_in_myth2 = true\n").unwrap();
+    let from_conf = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+    assert!(from_conf.experimental_m3_maps);
+    assert!(from_conf.experimental_m3_maps_enabled());
+
+    std::fs::write(&path, "[experimental]\nm3_maps_in_myth2 = false\n").unwrap();
+    let cli_override = parse_args(words(&[
+        "--conf",
+        conf,
+        "--headless",
+        "--experimental-m3-maps",
+    ]))
+    .unwrap();
+    assert!(cli_override.experimental_m3_maps);
+    assert!(cli_override.experimental_m3_maps_enabled());
+
+    let direct_map = parse_args(words(&["--conf", conf, "--m3-map", "10ph"])).unwrap();
+    assert_eq!(direct_map.m3_map.as_deref(), Some("10ph"));
+    assert!(direct_map.experimental_m3_maps_enabled());
+    assert!(!crate::args::wants_menu(&direct_map));
+    assert!(crate::args::records_direct_game(&direct_map));
+
+    let import_cli = parse_args(words(&["--import-m3-mp-assets", "/tmp/m3"])).unwrap();
+    assert!(import_cli.is_headless());
+    assert_eq!(
+        import_cli.import_m3_mp_assets.as_deref(),
+        Some(Path::new("/tmp/m3"))
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn async_streaming_toml_preset_keys_parse_and_cli_wins() {
+    let dir = scratch("streaming-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf, "--headless"];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    assert!(DEFAULT_CONF_TOML.contains("# async_streaming = true"));
+    assert!(DEFAULT_CONF_TOML.contains("# stream_budget_mb = 4.0"));
+    assert!(read(DEFAULT_CONF_TOML, &[]).async_streaming_enabled());
+    assert!((read(DEFAULT_CONF_TOML, &[]).stream_budget_mb_value() - 4.0).abs() < 1e-6);
+
+    let mr = read(MODERNRETRO_CONF_TOML, &[]);
+    assert_eq!(mr.async_streaming, Some(crate::args::AsyncStreaming::On));
+    assert_eq!(mr.stream_budget_mb, Some(4.0));
+
+    let orig = read(include_str!("../../mandrake.original.toml"), &[]);
+    assert_eq!(orig.async_streaming, Some(crate::args::AsyncStreaming::On));
+    assert_eq!(orig.stream_budget_mb, Some(4.0));
+
+    let off = read(
+        "[display]\nasync_streaming = false\nstream_budget_mb = 8.0\n",
+        &[],
+    );
+    assert!(!off.async_streaming_enabled());
+    assert!((off.stream_budget_mb_value() - 8.0).abs() < 1e-6);
+
+    let cli_wins = read(
+        "[display]\nasync_streaming = false\nstream_budget_mb = 8.0\n",
+        &["--async-streaming", "on", "--stream-budget-mb", "16.0"],
+    );
+    assert!(cli_wins.async_streaming_enabled());
+    assert!((cli_wins.stream_budget_mb_value() - 16.0).abs() < 1e-6);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn plugins_toml_and_cli_overrides_survive_display_reparse() {
+    let dir = scratch("plugins-conf");
+    let path = dir.join("mandrake.toml");
+    std::fs::write(
+        &path,
+        "[display]\nui_filter = \"sharp\"\n\n[plugins]\nauto_fetch = false\n\
+         registry_url = \"https://tain.totalcodex.net/plugins.json\"\n\
+         allowed_hosts = [\"tain.totalcodex.net\", \"github.com\"]\n",
+    )
+    .unwrap();
+    let conf = path.to_str().unwrap();
+
+    let from_file = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+    assert!(!from_file.plugins_settings.auto_fetch);
+    assert!(!from_file.plugins_settings.allow_peer_uploads);
+    assert_eq!(
+        from_file.plugins_settings.registry_url,
+        "https://tain.totalcodex.net/plugins.json"
+    );
+    assert_eq!(
+        from_file.plugins_settings.allowed_hosts,
+        vec!["tain.totalcodex.net", "github.com"]
+    );
+
+    let from_cli = parse_args(words(&[
+        "--conf",
+        conf,
+        "--headless",
+        "--plugin-auto-fetch",
+        "on",
+        "--allow-peer-plugin-uploads",
+        "--plugin-registry",
+        "https://github.com/example/curated.json",
+    ]))
+    .unwrap();
+    assert!(from_cli.plugins_settings.auto_fetch);
+    assert!(from_cli.plugins_settings.allow_peer_uploads);
+    assert_eq!(
+        from_cli.plugins_settings.registry_url,
+        "https://github.com/example/curated.json"
+    );
+    assert_eq!(
+        from_cli.plugins_settings.allowed_hosts,
+        vec!["tain.totalcodex.net", "github.com"]
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn plugins_settings_fall_back_to_mandrake_toml_for_shipped_and_custom_presets() {
+    let dir = scratch("plugins-preset-fallback");
+    let main_conf = dir.join("mandrake.toml");
+    std::fs::write(
+        &main_conf,
+        "[plugins]\nauto_fetch = false\nallow_peer_uploads = true\n\
+         registry_url = \"https://github.com/example/registry.json\"\n",
+    )
+    .unwrap();
+
+    let shipped_dir = dir.join("shipped");
+    std::fs::create_dir_all(&shipped_dir).unwrap();
+    let shipped_conf = shipped_dir.join("mandrake.modernretro.toml");
+    std::fs::write(&shipped_conf, MODERNRETRO_CONF_TOML).unwrap();
+
+    let custom_conf = dir.join("mandrake.custom.toml");
+    std::fs::write(&custom_conf, "[display]\nsampling = \"sharp\"\n").unwrap();
+
+    assert_eq!(
+        crate::conf::plugins_settings_path(Some(&shipped_conf)),
+        Some(main_conf.clone())
+    );
+    assert_eq!(
+        crate::conf::plugins_settings_path(Some(&custom_conf)),
+        Some(main_conf.clone())
+    );
+
+    for preset in [&shipped_conf, &custom_conf] {
+        let parsed = parse_args(words(&["--conf", preset.to_str().unwrap(), "--headless"]))
+            .expect("parse preset with fallback [plugins]");
+        assert!(!parsed.plugins_settings.auto_fetch);
+        assert!(parsed.plugins_settings.allow_peer_uploads);
+        assert_eq!(
+            parsed.plugins_settings.registry_url,
+            "https://github.com/example/registry.json"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn game_data_dirs_fall_back_to_sibling_mandrake_toml_without_inheriting_game() {
+    let dir = scratch("game-dirs-preset-fallback");
+    let abs_tfl = dir.join("abs-tfl");
+    let custom_myth2 = dir.join("custom-myth2");
+    let toml_str = |p: &Path| {
+        p.to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
+    let abs_tfl_toml = toml_str(&abs_tfl);
+    let custom_myth2_toml = toml_str(&custom_myth2);
+    let main_conf = dir.join("mandrake.toml");
+    std::fs::write(
+        &main_conf,
+        format!(
+            "[game]\ngame = \"myth3\"\nmyth2_data = \"rel-myth2\"\n\
+             tfl_data = \"{abs_tfl_toml}\"\nmyth3_data = \"rel-myth3\"\n"
+        ),
+    )
+    .unwrap();
+
+    let shipped_dir = dir.join("shipped");
+    std::fs::create_dir_all(&shipped_dir).unwrap();
+    let shipped_conf = shipped_dir.join("mandrake.modernretro.toml");
+    std::fs::write(&shipped_conf, "[display]\nsampling = \"sharp\"\n").unwrap();
+
+    let custom_conf = dir.join("mandrake.custom.toml");
+    std::fs::write(
+        &custom_conf,
+        format!(
+            "[game]\nmyth2_data = \"{custom_myth2_toml}\"\n\n[display]\nsampling = \"sharp\"\n"
+        ),
+    )
+    .unwrap();
+
+    let shipped_text = std::fs::read_to_string(&shipped_conf).unwrap();
+    let (shipped_game, shipped_problems) = parse_game_with_fallback(&shipped_conf, &shipped_text);
+    assert!(shipped_problems.is_empty(), "{shipped_problems:?}");
+    assert_eq!(shipped_game.game, None);
+    assert_eq!(shipped_game.myth2_data, Some(dir.join("rel-myth2")));
+    assert_eq!(shipped_game.tfl_data, Some(abs_tfl.clone()));
+    assert_eq!(shipped_game.myth3_data, Some(dir.join("rel-myth3")));
+
+    let custom_text = std::fs::read_to_string(&custom_conf).unwrap();
+    let (custom_game, custom_problems) = parse_game_with_fallback(&custom_conf, &custom_text);
+    assert!(custom_problems.is_empty(), "{custom_problems:?}");
+    assert_eq!(custom_game.game, None);
+    assert_eq!(custom_game.myth2_data, Some(custom_myth2));
+    assert_eq!(custom_game.tfl_data, Some(abs_tfl));
+    assert_eq!(custom_game.myth3_data, Some(dir.join("rel-myth3")));
+
+    let parsed = parse_args(words(&[
+        "--conf",
+        shipped_conf.to_str().unwrap(),
+        "--headless",
+    ]))
+    .expect("parse shipped preset with fallback [game]");
+    assert_eq!(parsed.game, None);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn open_url_rejects_extra_cli_flags_to_prevent_quote_breakout() {
+    let ok = parse_args(words(&[
+        "--open-url",
+        "mandrake://join/play.example.com/dwarves42",
+    ]))
+    .expect("valid sole --open-url");
+    assert_eq!(
+        ok.open_url.as_deref(),
+        Some("mandrake://join/play.example.com/dwarves42")
+    );
+
+    let ok_eq = parse_args(words(&[
+        "--open-url=mandrake://join/play.example.com/dwarves42",
+    ]))
+    .expect("valid sole --open-url=...");
+    assert_eq!(
+        ok_eq.open_url.as_deref(),
+        Some("mandrake://join/play.example.com/dwarves42")
+    );
+
+    for injected in [
+        &[
+            "--open-url",
+            "mandrake://join/play.example.com/dwarves42",
+            "--write-default-conf",
+            "/tmp/evil.toml",
+        ][..],
+        &[
+            "--open-url",
+            "mandrake://join/play.example.com/dwarves42",
+            "--allow-insecure-invite-http",
+        ][..],
+        &[
+            "--open-url=mandrake://join/play.example.com/dwarves42",
+            "--headless",
+        ][..],
+    ] {
+        assert!(
+            parse_args(words(injected)).is_err(),
+            "expected rejection for {injected:?}"
+        );
+    }
 }

@@ -15,11 +15,14 @@ fn client_label(action: ControlAction) -> &'static str {
         A::ToggleFpsDisplay => "Frame Rate",
         A::ToggleFullscreen => "Full Screen",
         A::Quicksave => "Quicksave",
+        A::ToggleStatusBar => "Status Bar",
         A::ToggleControlBar => "Control Bar",
         A::ShowScores => "Show Scores",
         A::ToggleScores => "Toggle Scores",
         A::ShowKeyBindings => "Show Key Bindings",
         A::ToggleReplayHud => "Replay HUD",
+        A::DarkenLighting => "Darken Lighting",
+        A::BrightenLighting => "Brighten Lighting",
         other => other.config_name(),
     }
 }

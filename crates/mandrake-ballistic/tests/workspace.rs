@@ -713,7 +713,10 @@ note = \"keep me\"
     fs::write(tmp.path().join(BALLISTIC_STATE_NAME), seed).expect("write seed ballistic.toml");
 
     for theme in BallisticTheme::ALL {
-        let state = BallisticState { theme };
+        let state = BallisticState {
+            theme,
+            ..Default::default()
+        };
         state.save(tmp.path()).expect("save ballistic.toml");
         let loaded = BallisticState::load(tmp.path());
         assert_eq!(loaded.theme, theme);

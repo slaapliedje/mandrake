@@ -179,17 +179,22 @@ pub fn volume_feedback_parts(
     (title, value)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const AUDIO_CHUNK_FRAMES: usize = mandrake_audio::mixer::MIX_CHUNK_FRAMES;
+
 pub(crate) fn apply_master_volume(samples: &mut [f32], start_gain: f32, end_gain: f32) {
     let frames = samples.len() / 2;
     if frames == 0 {
         return;
     }
     if (start_gain - end_gain).abs() < f32::EPSILON {
-        if (end_gain - 1.0).abs() < f32::EPSILON {
-            return;
-        }
         for s in samples.iter_mut() {
-            *s = (*s * end_gain).clamp(-1.0, 1.0);
+            let scaled = *s * end_gain;
+            *s = if scaled.is_finite() {
+                scaled.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
         return;
     }
@@ -197,8 +202,18 @@ pub(crate) fn apply_master_volume(samples: &mut [f32], start_gain: f32, end_gain
     let inv = 1.0 / frames as f32;
     for (frame, pair) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let gain = start_gain + delta * ((frame + 1) as f32 * inv);
-        pair[0] = (pair[0] * gain).clamp(-1.0, 1.0);
-        pair[1] = (pair[1] * gain).clamp(-1.0, 1.0);
+        let l = pair[0] * gain;
+        let r = pair[1] * gain;
+        pair[0] = if l.is_finite() {
+            l.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        pair[1] = if r.is_finite() {
+            r.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -317,6 +332,53 @@ pub struct AudioOutput {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn mix_into_output_chunks<T>(
+    data: &mut [T],
+    channels: usize,
+    scratch: &mut [f32; AUDIO_CHUNK_FRAMES * 2],
+    audio: &SharedAudio,
+    start_gain: f32,
+    target_gain: f32,
+) -> f32
+where
+    T: SizedSample + FromSample<f32>,
+{
+    if channels == 0 {
+        return 0.0;
+    }
+    let total_frames = data.len() / channels;
+    if total_frames == 0 {
+        return 0.0;
+    }
+    let usable = total_frames * channels;
+    let mut peak = 0.0_f32;
+    let mut processed_frames = 0usize;
+    for out_chunk in data[..usable].chunks_mut(AUDIO_CHUNK_FRAMES * channels) {
+        let chunk_frames = out_chunk.len() / channels;
+        let buf = &mut scratch[..chunk_frames * 2];
+        audio.fill_stereo_unclamped(buf);
+        let t0 = processed_frames as f32 / total_frames as f32;
+        let t1 = (processed_frames + chunk_frames) as f32 / total_frames as f32;
+        let g0 = start_gain + (target_gain - start_gain) * t0;
+        let g1 = start_gain + (target_gain - start_gain) * t1;
+        apply_master_volume(buf, g0, g1);
+        for &s in buf.iter() {
+            peak = peak.max(s.abs());
+        }
+        for (frame, st) in out_chunk
+            .chunks_mut(channels)
+            .zip(buf.as_chunks::<2>().0.iter())
+        {
+            for (c, out) in frame.iter_mut().enumerate() {
+                *out = T::from_sample(if c < 2 { st[c] } else { 0.0 });
+            }
+        }
+        processed_frames += chunk_frames;
+    }
+    peak
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -327,25 +389,23 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let mut scratch: Vec<f32> = Vec::new();
+    let mut scratch = Box::new([0.0_f32; AUDIO_CHUNK_FRAMES * 2]);
     let mut current_gain = stats.master_volume();
     device.build_output_stream(
         config,
         move |data: &mut [T], _| {
-            let frames = data.len() / channels;
-            scratch.resize(frames * 2, 0.0);
-            audio.fill_stereo(&mut scratch);
             let target_gain = stats.master_volume();
-            apply_master_volume(&mut scratch, current_gain, target_gain);
+            let peak = mix_into_output_chunks(
+                data,
+                channels,
+                &mut scratch,
+                &audio,
+                current_gain,
+                target_gain,
+            );
             current_gain = target_gain;
             stats.callbacks.fetch_add(1, Ordering::Relaxed);
-            let peak = scratch.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             stats.peak_bits.fetch_max(peak.to_bits(), Ordering::Relaxed);
-            for (frame, st) in data.chunks_mut(channels).zip(scratch.chunks(2)) {
-                for (c, out) in frame.iter_mut().enumerate() {
-                    *out = T::from_sample(if c < 2 { st[c] } else { 0.0 });
-                }
-            }
         },
         |e| alog!("stream error: {e}"),
         None,
@@ -476,7 +536,7 @@ pub fn set_web_rate(rate: u32) {
 pub fn web_mix(out: &mut [f32]) -> bool {
     WEB_AUDIO.with(|a| match a.borrow_mut().as_mut() {
         Some((link, current_gain)) => {
-            link.audio.fill_stereo(out);
+            link.audio.fill_stereo_unclamped(out);
             let target_gain = link.master_volume();
             apply_master_volume(out, *current_gain, target_gain);
             *current_gain = target_gain;
@@ -596,6 +656,32 @@ mod tests {
         let mut boosted = [0.8, -0.8];
         super::apply_master_volume(&mut boosted, 2.0, 2.0);
         assert_eq!(boosted, [1.0, -1.0]);
+
+        let mut unity_over = [1.6, -1.6];
+        super::apply_master_volume(&mut unity_over, 1.0, 1.0);
+        assert_eq!(unity_over, [1.0, -1.0]);
+
+        let mut headroom = [1.6, -1.6];
+        super::apply_master_volume(&mut headroom, 0.5, 0.5);
+        assert_eq!(headroom, [0.8, -0.8]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chunked_callback_mixes_large_buffers_with_preclamp_headroom() {
+        let audio = mandrake_audio::SharedAudio::new(48_000, 1.0);
+        let frames = super::AUDIO_CHUNK_FRAMES * 2 + 113;
+        let loud = mandrake_audio::SoundBuffer::from_f32_mono(vec![0.8; frames], 48_000);
+        audio.channel_set_gains(0, 1.0, 1.0);
+        audio.channel_set_gains(1, 1.0, 1.0);
+        audio.channel_queue(0, &loud, 1.0);
+        audio.channel_queue(1, &loud, 1.0);
+
+        let mut scratch = Box::new([0.0_f32; super::AUDIO_CHUNK_FRAMES * 2]);
+        let mut out = vec![0.0_f32; frames * 2];
+        let peak = super::mix_into_output_chunks(&mut out, 2, &mut scratch, &audio, 0.5, 0.5);
+        assert!((peak - 0.8).abs() < 1e-5, "peak={peak}");
+        assert!(out.iter().all(|&s| (s - 0.8).abs() < 1e-5));
     }
 
     #[test]

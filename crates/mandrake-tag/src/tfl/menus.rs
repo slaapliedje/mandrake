@@ -17,6 +17,16 @@ fn expect_version(what: &str, id: FourCC, found: u16, expected: u16) -> Result<(
     }
 }
 
+fn expect_max_version(what: &str, id: FourCC, found: u16, max: u16) -> Result<(), M2Error> {
+    if found <= max {
+        Ok(())
+    } else {
+        Err(M2Error::TagParse(format!(
+            "TFL {what} '{id}': version {found}, the TFL 1.5 reader knows up to {max}"
+        )))
+    }
+}
+
 pub const TFL_DIALOG_TAG_VERSION: u16 = 0;
 pub const TFL_DIALOG_VERSION: u16 = 1;
 
@@ -121,10 +131,11 @@ pub struct TflStringList {
 
 impl TflStringList {
     pub fn from_tag(id: FourCC, version: u16, d: &[u8]) -> Result<Self, M2Error> {
-        expect_version("stli", id, version, TFL_STRING_VERSION)?;
+        expect_max_version("stli", id, version, TFL_STRING_VERSION)?;
+        let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
         Ok(Self {
-            strings: d
-                .split(|&b| b == 0 || b == b'\n' || b == b'\r')
+            strings: d[..end]
+                .split(|&b| b == b'\n' || b == b'\r')
                 .filter(|s| !s.is_empty())
                 .map(<[u8]>::to_vec)
                 .collect(),
@@ -149,9 +160,40 @@ impl TflStringList {
 }
 
 pub fn tfl_text(id: FourCC, version: u16, d: &[u8]) -> Result<Vec<u8>, M2Error> {
-    expect_version("text", id, version, TFL_STRING_VERSION)?;
+    expect_max_version("text", id, version, TFL_STRING_VERSION)?;
     let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
     Ok(d[..end].to_vec())
+}
+
+pub fn pack_tfl_text_tag(text_mac_roman: &[u8]) -> Vec<u8> {
+    let end = text_mac_roman
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(text_mac_roman.len());
+    let slice = &text_mac_roman[..end];
+    let mut out = Vec::with_capacity(slice.len());
+    let mut i = 0;
+    while i < slice.len() {
+        match slice[i] {
+            b'\r' => {
+                out.push(b'\r');
+                if slice.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 pub fn tfl_ditl(d: &[u8]) -> Vec<Vec<u8>> {
@@ -318,6 +360,15 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert_eq!(s.get(1), b"Simple");
         assert_eq!(s.get(9), b"");
+        let v0 =
+            TflStringList::from_tag(fc(b"zs00"), 0, b"~ Credits ~\0trailing\rignored").unwrap();
+        assert_eq!(v0.len(), 1);
+        assert_eq!(v0.get(0), b"~ Credits ~");
+        let spaced = TflStringList::from_tag(fc(b"inms"), 1, b"first\r \rthird\0after").unwrap();
+        assert_eq!(
+            spaced.strings,
+            [b"first".to_vec(), b" ".to_vec(), b"third".to_vec()]
+        );
         assert!(TflStringList::from_tag(fc(b"indl"), 2, b"x").is_err());
         assert_eq!(
             tfl_ditl(b"OK\r\rCancel\r"),
@@ -326,6 +377,17 @@ mod tests {
         assert_eq!(
             tfl_text(fc(b"01cb"), 1, b"one\rtwo\0x").unwrap(),
             b"one\rtwo"
+        );
+        assert_eq!(
+            tfl_text(fc(b"zs00"), 0, b"prologue\0x").unwrap(),
+            b"prologue"
+        );
+        assert!(tfl_text(fc(b"01cb"), 2, b"x").is_err());
+        let packed = pack_tfl_text_tag(b"alpha\r\nbeta\ngamma\rdelta\0ignored");
+        assert_eq!(packed, b"alpha\rbeta\rgamma\rdelta");
+        assert_eq!(
+            tfl_text(fc(b"01cb"), 1, &packed).unwrap(),
+            b"alpha\rbeta\rgamma\rdelta"
         );
     }
 

@@ -89,11 +89,6 @@ pub fn open_over_game(
     if let Some((item, edit)) = dialog.control_mut(FILTER).and_then(|c| c.edit_mut()) {
         edit.set_text(item, NO_FILTER);
     }
-    if let Some(list) = list_of(&mut dialog, CAMPAIGNS) {
-        for (index, name) in data.campaigns.iter().enumerate() {
-            list.add_row(&name.0, index as i32, true);
-        }
-    }
     if let Some(list) = list_of(&mut dialog, DIFFICULTIES) {
         for (index, difficulty) in data.difficulties.iter().enumerate() {
             list.add_row(&difficulty.name.0, index as i32, true);
@@ -108,6 +103,7 @@ pub fn open_over_game(
         campaigns_by_name: false,
         warning_open: false,
     };
+    screen.sync_campaigns(&mut dialog, data);
     screen.shown.update(&mut dialog, data, res, 0);
     stack.push(dialog);
     Some(Box::new(screen))
@@ -115,6 +111,7 @@ pub fn open_over_game(
 
 #[derive(Default)]
 struct Shown {
+    campaigns: Vec<mandrake_session::Text>,
     levels: Vec<mandrake_session::LevelEntry>,
     level: Option<FourCC>,
     campaign: Option<usize>,
@@ -249,19 +246,25 @@ struct Open {
 }
 
 impl Open {
-    fn filter_campaigns(&mut self, dialog: &mut Dialog) {
-        let Some(text) = dialog
-            .control(FILTER)
-            .and_then(|c| c.edit())
-            .map(|e| e.text())
-        else {
-            return;
-        };
-        if text == self.filter.as_slice() {
+    fn sync_campaigns(&mut self, dialog: &mut Dialog, data: &NewGame) {
+        if self.shown.campaigns == data.campaigns {
             return;
         }
-        self.filter.clear();
-        self.filter.extend_from_slice(text);
+        if let Some(list) = list_of(dialog, CAMPAIGNS) {
+            list.clear();
+            for (index, name) in data.campaigns.iter().enumerate() {
+                list.add_row(&name.0, index as i32, true);
+            }
+        }
+        self.shown.campaigns.clone_from(&data.campaigns);
+        self.shown.campaign = None;
+        if self.campaigns_by_name {
+            self.apply_campaign_sort(dialog, data);
+        }
+        self.apply_campaign_filter_rows(dialog);
+    }
+
+    fn apply_campaign_filter_rows(&self, dialog: &mut Dialog) {
         if self.filter == NO_FILTER {
             return;
         }
@@ -276,8 +279,7 @@ impl Open {
         }
     }
 
-    fn sort_campaigns(&mut self, dialog: &mut Dialog, data: &NewGame) {
-        self.campaigns_by_name = !self.campaigns_by_name;
+    fn apply_campaign_sort(&self, dialog: &mut Dialog, data: &NewGame) {
         let mut order: Vec<usize> = (0..data.campaigns.len()).collect();
         if self.campaigns_by_name {
             let first = order.len().min(1);
@@ -292,6 +294,27 @@ impl Open {
             });
             list.show_selected();
         }
+    }
+
+    fn filter_campaigns(&mut self, dialog: &mut Dialog) {
+        let Some(text) = dialog
+            .control(FILTER)
+            .and_then(|c| c.edit())
+            .map(|e| e.text())
+        else {
+            return;
+        };
+        if text == self.filter.as_slice() {
+            return;
+        };
+        self.filter.clear();
+        self.filter.extend_from_slice(text);
+        self.apply_campaign_filter_rows(dialog);
+    }
+
+    fn sort_campaigns(&mut self, dialog: &mut Dialog, data: &NewGame) {
+        self.campaigns_by_name = !self.campaigns_by_name;
+        self.apply_campaign_sort(dialog, data);
     }
 
     fn ok(&mut self, frame: &mut ScreenFrame<'_>, data: &NewGame) {
@@ -422,6 +445,7 @@ impl OpenScreen for Open {
         }
         let tick = frame.now_tick;
         if let Some(dialog) = frame.stack.find_mut(NEW_GAME) {
+            self.sync_campaigns(dialog, data);
             self.filter_campaigns(dialog);
             self.shown.update(dialog, data, frame.res, tick);
         }

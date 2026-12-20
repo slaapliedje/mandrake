@@ -14,8 +14,8 @@
 # control bar ([interface] control_bar), Ctrl +/- ([display] ui_zoom) and the multiplayer name,
 # team and colours ([net]).
 #
-# The [fog] and [lighting] tables are read again when the file changes, with the game running;
-# the other tables are read at the start (or, [water], at a map's load).
+# The [fog], [lighting] and [projectile_lighting] tables are read again when the file changes,
+# with the game running; the other tables are read at the start (or, [water], at a map's load).
 
 # ---------------------------------------------------------------------------------------------
 # [game]: which game a run plays and where the games' data is (read at the start, before the data
@@ -56,6 +56,7 @@
 # water = "off"             # --water: enhanced or off
 # water_maps = ["85tl"]     # --water-maps: only these maps' water enhanced (default all)
 # fire = "off"              # --fire: enhanced or off
+# ao = "off"                # --ao: off (default), low or high (opt-in half-resolution GTAO)
 
 # The look switches, for whichever game is run (Myth II or The Fallen Lords); each game has its
 # own default when a key is left out. The [fog] and [lighting] tables below give the values, by
@@ -65,6 +66,8 @@
 #                           # Lords on (engine is TFL 1.5's: no fog)
 # lighting = "on"           # --lighting: on or off. On by default in both games (maps without a
 #                           # [lighting] table stay unlit)
+# night_brightness = 0      # --night-brightness: -50..=100 (step 10). Adjusts night-map ambient
+#                           # brightness while keeping real-time lights and shadows active
 # detail_shadows = true     # --detail-shadows: The Fallen Lords only: Myth II 1.8.5's detail
 #                           # shadows under its objects (on by default), or false for TFL 1.5's
 #                           # shadow bitmaps. Myth II always draws its detail shadows, as 1.8.5 does
@@ -76,6 +79,12 @@
 # Explicit type-6 enhancement packs in precedence order (--enhancement-packs), overriding
 # automatic discovery and ranking; empty (default) auto-discovers installed packs.
 # enhancement_packs = []
+# Stream terrain detail textures, HD sprites, and Myth III textures on background worker threads
+# within a per-frame GPU upload budget (--async-streaming); on by default.
+# async_streaming = true
+# Per-frame GPU upload budget in MiB for async asset streaming (--stream-budget-mb, 0.5..=64.0);
+# 4.0 by default.
+# stream_budget_mb = 4.0
 # Wait for the display's refresh (--vsync); off by default.
 # vsync = false
 # A 10-bit surface where the GPU and the display server offer one (--ten-bit); on by default.
@@ -119,6 +128,30 @@
 # ragdolls = false
 
 # ---------------------------------------------------------------------------------------------
+# [experimental]: opt-in experimental features (all off by default; read at the start).
+# ---------------------------------------------------------------------------------------------
+[experimental]
+# Allow loading Myth III: The Wolf Age multiplayer maps inside Myth II (Mandrake-to-Mandrake only).
+# Requires a Myth III data folder ([game] myth3_data, MYTH3_DATA_DIR, or auto-detected install),
+# a drop-in <mandrake_dir>/m3_assets/ folder, or a locally imported myth3_mp_base.tag.
+# m3_maps_in_myth2 = false
+
+# ---------------------------------------------------------------------------------------------
+# [plugins]: missing-plugin auto-fetch and registry configuration (read at startup and in menus).
+# ---------------------------------------------------------------------------------------------
+[plugins]
+# Prompt to download missing plugins from a peer host or curated registry when joining
+# multiplayer games or opening Saved Films with missing dependencies (--plugin-auto-fetch on|off).
+# auto_fetch = true
+# Opt in to share third-party plugins currently active in your hosted lobby with joining
+# Mandrake peers over the game port (--allow-peer-plugin-uploads on|off). Disabled by default.
+# allow_peer_uploads = false
+# HTTPS URL of a curated JSON or TOML plugin registry manifest (schema_version = 1; empty disables).
+# registry_url = ""
+# Hosts approved for plugin registry manifests, downloads, and HTTP redirects.
+# allowed_hosts = ["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]
+
+# ---------------------------------------------------------------------------------------------
 # [net]: your multiplayer player (what the game's player and TCP/IP dialogs keep), written by the
 # client. The name and the team are the game's bytes, one Latin-1 character each, so that every
 # byte comes back as it was. The game's text is Mac Roman: the default team's "Õ" is the byte
@@ -143,9 +176,13 @@
 # where the loudest moments can clip. --master-volume wins for a run.
 # volume = 1.0
 # sound_3d: 3D spatial panning and Doppler across Myth II, The Fallen Lords, and Myth III
-# (overrides legacy preferences/sound). false uses 2D software panning and disables reverb.
-# --3d-sound on|off (or true|false) wins for a run.
+# (overrides legacy preferences/sound). false uses 2D software panning and disables reverb;
+# "hrtf" enables both 3D sound and binaural headphone HRTF. --3d-sound on|off|hrtf wins for a run.
 # sound_3d = true
+# hrtf: binaural HRTF headphone spatialization when sound_3d is on (inter-aural time delay,
+# spherical head shadowing, and elevation/front-back pinna cues). --hrtf on|off (or
+# --3d-sound hrtf) wins for a run.
+# hrtf = false
 # reverb: EAX reverb when sound_3d is on. "auto" (default) enables EAX reverb only for
 # indoor/enclosed presets (1..=14, 21), keeping open/outdoor maps (unconfigured 0 and outdoor
 # presets 15..=20) clean and dry in both Myth II and Myth III; "on" enables full engine EAX
@@ -165,6 +202,12 @@
 # the game runs (toggle_fullscreen in the controls), without changing this file. Headless runs,
 # --screenshot and --frame-budget always keep a window.
 fullscreen = true
+
+# Whether the status bar shows at the top of the screen. With false, the 3D view takes its space.
+# F6 (toggle_status_bar in the controls) shows or hides it while the game runs, and at quit saves
+# status_bar_visible to the file in use, keeping the file's other lines; a headless run saves
+# nothing.
+status_bar_visible = true
 
 # Whether the control bar shows at the bottom of the screen. With false, the 3D view takes its
 # space and the keys for the bar's actions still work, as in Myth II with the bar turned off.
@@ -310,6 +353,10 @@ toggle_fullscreen = "Alt+F11"
 # the screenshot's.
 quicksave = ["F5", "F12"]
 
+# Myth II's fixed key too: F6 without Shift shows or hides the status bar at the top, and the 3D
+# view takes or gives back its strip at once.
+toggle_status_bar = "F6"
+
 # Myth II's fixed key too: F6 with Shift, in a game. Shows or hides the control bar, and the 3D view
 # takes or gives back its strip at once; a film has none. The bar keeps its state for the rest of
 # the run; the next run starts from [interface] `control_bar` (the client writes nothing to the
@@ -328,6 +375,10 @@ show_key_bindings = "F8"  # held
 # Opt-in Film Theater overlay during replays (hidden by default).
 toggle_replay_hud = "F10"
 
+# Adjust night-map ambient brightness in steps of 10% (-50%..=+100%).
+darken_lighting = "Left Brace"
+brighten_lighting = "Right Brace"
+
 [controls.options]
 right_click = "gesture_move"        # ignored | gesture_move | attack_ground | deselect_units
 mouse_wheel = "zoom"                # ignored | move | zoom | cycle_presets | cycle_inventory
@@ -335,6 +386,7 @@ mouse_wheel = "zoom"                # ignored | move | zoom | cycle_presets | cy
 caps_lock = "selection_boxes"       # ignored | selection_boxes | health_bars | player_stats | chat_backlog
 horiz_mouse_movement = "move"       # ignored | move | rotate | orbit
 enable_mouse_movement = true        # edge scrolling
+confine_cursor = true               # fullscreen: keep the mouse on the game's screen
 top_corners_rotate_camera = false
 bottom_corners_orbit_camera = false
 reverse_axis = false
@@ -346,6 +398,7 @@ right_click_through_ui = false
 tilde_ignores_inventory = false
 system_keyboard_layout = true
 alternate_unit_selection = false
+modern_mouse_controls = false       # left click/drag selects; right click moves/attacks, right drag sets facing
 
 # ---------------------------------------------------------------------------------------------
 # [fog]: the height fog (--fog on). Read again when the file changes, with the game running.
@@ -363,6 +416,13 @@ alternate_unit_selection = false
 # mesh tags overlap (both have 00tm). [fog.default] is both games'. TFL's meshes have no fog
 # density, so a TFL map is fogged only when a [fog.tfl.map.<mesh tag>] table names it or a --fog-*
 # flag is given.
+#
+# Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+# `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can also define `[fog]`,
+# `[fog.default]`, `[fog.map.<mesh tag>]`, and `[fog.tfl.map.<mesh tag>]`, layered between these
+# shipped defaults and your `mandrake.toml` (CLI flags still win over all layers), and re-applied
+# live when `mandrake.toml` reloads.
 # ---------------------------------------------------------------------------------------------
 [fog]
 
@@ -464,6 +524,24 @@ softness = 0.5
 # games' mesh tags overlap (both have 00tm). A TFL map is lit only when one names it, or a flag is
 # given. A lit TFL map has Myth II's point lights too: its flaming projectiles (the dwarves'
 # bottles, their bursts and flames) light the ground around them.
+#
+# Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+# `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can define per-map ambient
+# lighting with `[lighting]`, `[lighting.default]`, `[lighting.map.<mesh tag>]`, and
+# `[lighting.tfl.map.<mesh tag>]` (plus legacy `[map.<mesh tag>]` / `[tfl.map.<mesh tag>]`
+# shorthand, scoped by optional top-level `game = "myth2" | "tfl"`, default `"myth2"`), layered
+# between these shipped defaults and your `mandrake.toml` (CLI flags still win over all layers),
+# and re-applied live when `mandrake.toml` reloads.
+#
+# Optional directional sun & cast shadows (in [lighting.default], [lighting.map.<mesh tag>], or
+# [lighting.tfl.map.<mesh tag>]; inactive unless sun_intensity > 0 or sun_shadow_strength > 0):
+#   sun_elevation = 25.0              # degrees above horizon, 3.0..=89.0 (lower = longer shadows)
+#   sun_azimuth = -134.3              # compass degrees, -360.0..=360.0 (same frame as water light)
+#   sun_color = [1.0, 0.85, 0.65]     # RGB [0.0..=1.0] directional sunlight tint
+#   sun_intensity = 0.0               # directional sunlight boost on lit surfaces, 0.0..=3.0
+#   sun_shadow_strength = 0.0         # cast shadow darkening factor, 0.0..=1.0
+#   sun_softness = 1.0                # contact-hardening penumbra softness, 0.0..=3.0 (0 = fixed contact PCF)
 # ---------------------------------------------------------------------------------------------
 [lighting]
 
@@ -527,6 +605,601 @@ ambient_color = [0.76, 0.75, 0.77]
 light_intensity = 0.55
 
 # ---------------------------------------------------------------------------------------------
+# [projectile_lighting]: per-projectile and per-lightning dynamic point lights (--lighting on).
+# Read again when the file changes, with the game running.
+#
+# Keyed by 4-character `proj` or `ligh` tag ID, with separate tables for Myth II and TFL
+# (`[projectile_lighting.tfl.proj.<tag>]`, `[projectile_lighting.tfl.ligh.<tag>]`) and optional
+# per-plugin scoping (`[projectile_lighting.plugin."Plugin Name".proj.<tag>]`). Standalone
+# preset sidecar files are also discovered in `plugins/<plugin>.preset.toml`,
+# `plugins/<plugin>.lighting.toml`, `plugins/presets/*.toml`, `plugins/lighting/*.toml`,
+# `<config_dir>/presets/synced/*.toml`, `<config_dir>/presets/*.toml`, and
+# `<config_dir>/lighting/*.toml`, and may combine `[lighting]`, `[fog]`, `[water]`, and
+# `[projectile_lighting]` (or legacy `[map.*]` / `[proj.*]` / `[ligh.*]` / `[tfl.*]` shorthand)
+# in a single file.
+#
+# Precedence (lowest to highest): built-in heuristics, shipped base, synced presets
+# (`<config_dir>/presets/synced/`), plugin-bundled sidecars, user local sidecars, shipped plugin
+# overrides, user base, user plugin overrides. Set `enabled = false` to suppress
+# lighting and HDR glow (including heuristics) for a tag. Optional `daytime_intensity` overrides
+# the daytime bounce intensity (defaults to `intensity * 0.25`). `intensity`, `daytime_intensity`,
+# and `blast_intensity` accept any finite number: positive values emit light, `0` disables the
+# light, and negative values create subtractive darkness/void lights that drain light in their
+# `color` channels (`color = [1.0, 1.0, 1.0]` drains all channels toward pitch black; tinted
+# colors selectively drain their channels). Optional `glow` ("none", "fire", "magic", or
+# "lightning") selects the color-preserving HDR bloom mode under `--fire enhanced` (auto-inferred
+# from `ligh` / light color when omitted). Optional `spark_style` and `blast_spark_style` ("none",
+# "fire", "electric", or "arcane") control flight/lightning and detonation particle styles;
+# `blast_shockwave = true` enables a subtle radial refractive ripple (`shockwave_radius` in cells,
+# `shockwave_strength` in px). Optional `blast_ambient_darkness` (`0.0..=1.0`, `0` disables),
+# `blast_ambient_color` (`[r, g, b]` in `0.0..=1.0`, defaults to `[0.42, 0.50, 0.78]`), and
+# `blast_ambient_lifetime` (`> 0` seconds, defaults to `1.6`) trigger a transient global ambient
+# darkening/tinting pulse when the projectile detonates.
+# ---------------------------------------------------------------------------------------------
+[projectile_lighting]
+
+# Myth II Dwarf molotov bottles (lit; bottle sprite stays lit normally while its fire contrail glows)
+[projectile_lighting.proj.dwbl]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+daytime_intensity = 0.35
+flicker = 0.12
+glow = "none"
+
+[projectile_lighting.proj.dwbm]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+daytime_intensity = 0.35
+flicker = 0.12
+glow = "none"
+
+[projectile_lighting.proj.dwpb]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+daytime_intensity = 0.35
+flicker = 0.12
+glow = "none"
+
+[projectile_lighting.proj.16dg]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+daytime_intensity = 0.35
+flicker = 0.12
+glow = "none"
+
+# Myth II Dwarf burning satchel charges
+[projectile_lighting.proj.dw02]
+color = [1.0, 0.52, 0.14]
+radius = 12.0
+intensity = 1.65
+daytime_intensity = 0.30
+flicker = 0.16
+glow = "none"
+
+[projectile_lighting.proj.dwst]
+color = [1.0, 0.52, 0.14]
+radius = 12.0
+intensity = 1.65
+daytime_intensity = 0.30
+flicker = 0.16
+glow = "none"
+
+# Myth II Bowman flaming arrow
+[projectile_lighting.proj.araf]
+color = [1.0, 0.52, 0.14]
+radius = 9.0
+intensity = 1.5
+flicker = 0.15
+glow = "fire"
+
+# Myth II Warlock fireballs (solo, multiplayer, and artifact)
+[projectile_lighting.proj.maeb]
+color = [1.0, 0.48, 0.12]
+radius = 14.0
+intensity = 2.5
+flicker = 0.18
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.54, 0.14]
+blast_radius = 14.0
+blast_intensity = 4.2
+blast_lifetime = 0.60
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+[projectile_lighting.proj.wafn]
+color = [1.0, 0.48, 0.12]
+radius = 14.0
+intensity = 2.5
+flicker = 0.18
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.54, 0.14]
+blast_radius = 14.0
+blast_intensity = 4.2
+blast_lifetime = 0.60
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+# Explosion debris pieces are lit by their parent blast and ground fires
+[projectile_lighting.proj.mabe]
+radius = 0.0
+intensity = 0.0
+glow = "fire"
+
+[projectile_lighting.proj.dwbp]
+enabled = false
+
+[projectile_lighting.proj.feep]
+color = [0.52, 0.82, 1.0]
+radius = 3.5
+intensity = 0.35
+flicker = 0.30
+glow = "lightning"
+
+[projectile_lighting.proj.23am]
+color = [1.0, 0.48, 0.12]
+radius = 12.0
+intensity = 2.1
+flicker = 0.18
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.54, 0.14]
+blast_radius = 12.0
+blast_intensity = 4.4
+blast_lifetime = 0.58
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+# Myth II Warlock ring of fire
+[projectile_lighting.proj.waro]
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.46, 0.10]
+blast_radius = 13.5
+blast_intensity = 4.8
+blast_lifetime = 0.65
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+# Myth II Alric Dispersal Dream (electric blue-white flash, arcane motes, shockwave & storm twilight pulse)
+[projectile_lighting.proj.alma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.proj.al2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.proj.aldm]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.proj.alec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+# Myth II Shade Dispersal Dream
+[projectile_lighting.proj.shma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.proj.sh2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.proj.shdm]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.proj.shec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+# Myth II Soulblighter defense fire & Shiver magic ring
+[projectile_lighting.proj.24sd]
+color = [1.0, 0.44, 0.10]
+radius = 12.0
+intensity = 2.0
+flicker = 0.18
+glow = "fire"
+
+[projectile_lighting.proj.shmc]
+color = [0.65, 0.55, 1.0]
+radius = 12.5
+intensity = 2.0
+flicker = 0.18
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.70, 0.60, 1.0]
+blast_radius = 13.5
+blast_intensity = 4.2
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+# Myth II lightning beams (`ligh` tags)
+[projectile_lighting.ligh.feli]
+color = [0.52, 0.82, 1.0]
+radius = 14.0
+intensity = 2.0
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.fe2l]
+color = [0.52, 0.82, 1.0]
+radius = 11.5
+intensity = 1.55
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.20dl]
+color = [0.68, 0.62, 1.0]
+radius = 14.0
+intensity = 2.0
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.13mw]
+color = [0.55, 0.84, 1.0]
+radius = 13.5
+intensity = 1.85
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.13mx]
+color = [0.55, 0.84, 1.0]
+radius = 11.0
+intensity = 1.45
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.toli]
+color = [0.55, 0.84, 1.0]
+radius = 15.0
+intensity = 2.1
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.tol2]
+color = [0.55, 0.84, 1.0]
+radius = 15.0
+intensity = 2.1
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+# TFL projectiles (`proj` tags)
+[projectile_lighting.tfl.proj.dwbo]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+daytime_intensity = 0.35
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dwbd]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+daytime_intensity = 0.35
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dw05]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+daytime_intensity = 0.35
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dwlb]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+daytime_intensity = 0.35
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dwsc]
+color = [1.0, 0.52, 0.14]
+radius = 12.0
+intensity = 1.55
+daytime_intensity = 0.30
+flicker = 0.16
+
+[projectile_lighting.tfl.proj.dwbe]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.15
+daytime_intensity = 0.65
+flicker = 0.18
+
+[projectile_lighting.tfl.proj.dwbc]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.15
+flicker = 0.18
+
+[projectile_lighting.tfl.proj.sofs]
+color = [1.0, 0.50, 0.12]
+radius = 11.0
+intensity = 1.65
+flicker = 0.15
+
+[projectile_lighting.tfl.proj."en#1"]
+color = [1.0, 0.42, 0.08]
+radius = 13.5
+intensity = 2.0
+flicker = 0.18
+
+[projectile_lighting.tfl.proj.engl]
+color = [1.0, 0.42, 0.08]
+radius = 13.5
+intensity = 2.0
+flicker = 0.18
+
+# TFL Avatara & Shade Dispersal Dream
+[projectile_lighting.tfl.proj.av2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.avma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.avdl]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.avec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.shma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.sh2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.shdm]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.shec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+# TFL lightning beams (`ligh` tags)
+[projectile_lighting.tfl.ligh.weba]
+color = [0.52, 0.82, 1.0]
+radius = 14.0
+intensity = 2.0
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.wewb]
+color = [0.52, 0.82, 1.0]
+radius = 11.5
+intensity = 1.55
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.bali]
+color = [0.78, 0.52, 1.0]
+radius = 15.0
+intensity = 2.2
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.toli]
+color = [0.55, 0.84, 1.0]
+radius = 14.5
+intensity = 2.0
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.mabl]
+color = [0.55, 0.84, 1.0]
+radius = 13.0
+intensity = 1.8
+flicker = 0.35
+
+# ---------------------------------------------------------------------------------------------
 # [water]: the enhanced water (--water enhanced), off by default (read at each map's load). An
 # unknown key or a bad value is logged and skipped.
 #
@@ -534,6 +1207,13 @@ light_intensity = 0.55
 # transparent surface at the game's water height and wobble. It is drawn from the map's own data
 # (its colours, its heights, its water's wobble, its light colour) and these settings, except for
 # the generated wave pattern (wind waves, gusts, swash, glint points).
+#
+# Per-map tables use `[water.map.<mesh tag>]` for Myth II and `[water.tfl.map.<mesh tag>]` for
+# TFL. Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+# `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can also define `[water]`,
+# `[water.map.<mesh tag>]`, and `[water.tfl.map.<mesh tag>]`, layered between these shipped
+# defaults and your `mandrake.toml`.
 # ---------------------------------------------------------------------------------------------
 [water]
 
@@ -576,6 +1256,12 @@ backscatter_ratio = 0.019
 # Tint the particles' backscatter by the water colour of color_mode (above), normalized to its
 # brightest channel, so each map keeps its own hue. false = neutral particles.
 scatter_tint = true
+# Forward subsurface scattering through sunlit shallow columns and elevated wave crests (0 = off).
+subsurface_scattering = 0.45
+# Refractive sunlight caustics focused by mid/fine waves and ripples onto shallow beds (false = off).
+caustics = true
+# Strength of shallow-water caustics when caustics = true (0 = none).
+caustics_strength = 0.5
 
 # How much the water blurs the bed seen through it (forward scattering, the surface's jitter):
 # blur radius in cells per cell of path through the water (0 = none). At the waterline there is
@@ -593,6 +1279,11 @@ shore_swash = 1.0
 # wet sand, and the shoreline is the smooth contour where the water is this deep (the swash still
 # moves it). Deep water is unchanged.
 min_depth = 0.03
+# Physical shoreline surf, emergent rock and pier collars, windward crest whitecaps, and unit wake
+# churn dissolved into stochastic bubble clusters (false = off).
+foam = true
+# Strength of surface foam when foam = true (0 = none).
+foam_strength = 1.0
 
 # --- Refraction (default on) ---
 # The bed is seen through the surface: the eye ray is refracted at the surface (Snell, water's
@@ -616,7 +1307,7 @@ ripple_damping = 0.8
 
 # --- Wind ripples (default on) ---
 # Small directional waves in the surface's normal (no geometry), Tessendorf-style: three periodic
-# tiles (31, 7.3 and 1.7 m, not commensurate) of a random spectrum (fixed seed), one band of
+# tiles (43, 9.7 and 2.1 m, not commensurate) of a random spectrum (fixed seed), one band of
 # wavelengths each, updated up to 60 times a second; irregular, no visible pattern. The spectrum
 # is Phillips-like around the wind direction between the two wavelengths below, with Cox & Munk's
 # total slope, slowed in the shallows (w^2 = g k tanh(k h)); what a pixel averages away widens the
@@ -626,10 +1317,20 @@ wind_ripples = true
 # Metres per second of ripple wind per metre per second of the game's wind.
 ripple_wind_scale = 1.5
 # Ripple wind (metres per second) with no game wind; with wind the two add.
-ripple_calm = 1.5
+ripple_calm = 2.8
 # Shortest and longest ripple wavelengths, metres (the spectrum's soft cuts).
 ripple_min_wavelength = 0.03
-ripple_max_wavelength = 6.0
+ripple_max_wavelength = 16.0
+# Horizontal choppy wave pinching (Tessendorf displacement): sharpens wave crests into trochoidal
+# ridges and broadens troughs (0 = symmetric linear waves).
+choppiness = 1.15
+# Open-water 3D Gerstner swell amplitude in deep, high-fetch lakes, metres (0 = off; streams and
+# sheltered coves stay calm via fetch and depth shoaling).
+swell_height = 0.16
+# Primary open-water 3D Gerstner swell wavelength, metres (>= 2.0).
+swell_wavelength = 11.5
+# Trochoidal 3D swell crest pinching and horizontal orbital sway, 0 to 1.
+swell_steepness = 0.45
 
 # Gusts (cat's paws): a slow, smooth patch field drifting with the wind scales the ripples
 # locally, rough patches and glassy calm between (generated too).
@@ -648,6 +1349,11 @@ gust_speed = 0.5
 # peaks at about 3 cm, a 30 m pond at 15 cm, a 200 m lake at 0.7 m. Longer waves fade out, and
 # what is shorter than a pixel only roughens the sheen. Off: every point as open water.
 shelter = true
+# Channel and obstacle flow advection: river corridors and island or pier straits advect fine
+# ripples, caustics, and surface foam downstream without UV stretching (false = off).
+flow = true
+# Downstream current speed in river and channel corridors, metres per second.
+flow_speed = 0.35
 
 # --- River bed (default on) ---
 # A stock map paints its water into the colour map, which would show under the clear water as a
@@ -714,6 +1420,11 @@ reflection_distortion = 1.0
 # How much rough water (the slope a pixel averages away) blurs a reflection, screen heights per
 # unit of slope (0 = never blurred).
 reflection_blur = 0.05
+# Hybrid screen-space and heightfield terrain reflections (physical = true): reflects lit cliffs,
+# rock islands, banks, and off-screen opposite shores alongside unit/scenery reflections.
+ssr = true
+# Strength of terrain screen-space and heightfield reflections when ssr = true (0 = off).
+ssr_strength = 1.0
 # With physical = false: share of a reflection kept looking straight down; grazing views keep
 # all of it (1 = Fresnel off).
 reflection_min = 0.55
@@ -854,11 +1565,14 @@ screenshot = ["F13", "Alt+F12"]
 toggle_fps_display = ["Forward Delete"]
 toggle_fullscreen = "Alt+F11"
 quicksave = ["F5", "F12"]
+toggle_status_bar = "F6"
 toggle_control_bar = "Shift+F6"
 show_scores = "F7"        # held
 toggle_scores = "Shift+F7"
 show_key_bindings = "F8"  # held
 toggle_replay_hud = "F10"
+darken_lighting = "Left Brace"
+brighten_lighting = "Right Brace"
 display_chat = "Up Arrow" # held: the chat back log, as Myth II's
 
 [tfl.controls.options]
@@ -867,6 +1581,7 @@ mouse_wheel = "zoom"                # ignored | move | zoom | cycle_presets | cy
 caps_lock = "selection_boxes"       # ignored | selection_boxes | health_bars | player_stats | chat_backlog
 horiz_mouse_movement = "move"       # ignored | move | rotate | orbit
 enable_mouse_movement = true        # edge scrolling, as TFL 1.5's mouse controls
+confine_cursor = true               # fullscreen: keep the mouse on the game's screen
 top_corners_rotate_camera = false
 bottom_corners_orbit_camera = false
 reverse_axis = false
@@ -878,3 +1593,4 @@ right_click_through_ui = false
 tilde_ignores_inventory = false
 system_keyboard_layout = true
 alternate_unit_selection = false
+modern_mouse_controls = false       # left click/drag selects; right click moves/attacks, right drag sets facing

@@ -158,6 +158,67 @@ impl AreaObjects {
     }
 }
 
+struct EngineAreaObjects {
+    x: (i32, i32),
+    y: (i32, i32),
+    built: bool,
+    items: Vec<EngineScanObject>,
+    offsets: Vec<u32>,
+}
+
+impl EngineAreaObjects {
+    fn new(x: (i32, i32), y: (i32, i32)) -> Self {
+        Self {
+            x,
+            y,
+            built: false,
+            items: Vec::new(),
+            offsets: Vec::new(),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.built = false;
+    }
+
+    fn cell(
+        &mut self,
+        world: &crate::engine_rng::EngineWorld,
+        x: i32,
+        y: i32,
+    ) -> &[EngineScanObject] {
+        let ((x0, x1), (y0, y1)) = (self.x, self.y);
+        let width = (x1 - x0) as usize;
+        let at = |cx: i32, cy: i32| (cy - y0) as usize * width + (cx - x0) as usize;
+        if !self.built {
+            let cell_count = width * (y1 - y0 + 1) as usize;
+            self.items.clear();
+            world.scan_objects_engine_into(
+                |cx, cy| (x0..x1).contains(&cx) && (y0..=y1).contains(&cy),
+                None,
+                &mut self.items,
+            );
+            self.items.sort_by_key(|o| {
+                (
+                    at(o.position[0] >> 9, o.position[1] >> 9),
+                    std::cmp::Reverse(o.link),
+                )
+            });
+            self.offsets.clear();
+            self.offsets.resize(cell_count + 1, 0);
+            for o in &self.items {
+                self.offsets[at(o.position[0] >> 9, o.position[1] >> 9) + 1] += 1;
+            }
+            for k in 0..cell_count {
+                self.offsets[k + 1] += self.offsets[k];
+            }
+            self.built = true;
+        }
+        let k = at(x, y);
+        &self.items[self.offsets[k] as usize..self.offsets[k + 1] as usize]
+    }
+}
+
 pub fn scan_cells(point: [i32; 3], r: i32, mesh: (i32, i32)) -> ((i32, i32), (i32, i32)) {
     let x0 = (i32::from(((point[0] - r) >> 9) as i16)).max(0);
     let y0 = (i32::from(((point[1] - r) >> 9) as i16)).max(0);
@@ -635,187 +696,26 @@ impl Simulation {
     }
 
     fn scenery_model_frame(&mut self, i: usize, destroyed: bool) -> Result<(), Unmodelled> {
-        let w = &mut self.engine;
-        let sc = &w.scenery[i];
-        let (px, py) = sc.position;
-        let Some(model) = w.model_index_of_cell(px, py) else {
-            return Ok(());
-        };
-        let animation = w
-            .models
-            .get(model as usize)
-            .ok_or_else(|| {
-                Unmodelled::new(
-                    draw_site::SCENERY_MODEL_NO_RECORD,
-                    format!("model {model} without its record"),
-                )
-            })?
-            .animation;
-        if animation == -1 {
-            return Ok(());
-        }
-        let k = animation as usize;
-        let a = w.model_animations.animations.get(k).ok_or_else(|| {
-            Unmodelled::new(
-                draw_site::SCENERY_MODEL_ANIMATION_MISSING,
-                format!("model animation {animation} not loaded"),
-            )
-        })?;
-        let last = a.definition.tag.frame_count() as i32 - 1;
-        let frame = if destroyed {
-            last
-        } else {
-            let (vitality, max) = (sc.object.vitality as i16, sc.object.max_vitality as i16);
-            let f = if max == 0 {
-                0xff
-            } else {
-                i32::from((0xff - (i32::from(vitality) << 8) / i32::from(max)) as i16)
-            };
-            last.wrapping_mul(f) >> 8
-        };
-        if a.playback.frame as i32 == i32::from(frame as i16) {
-            return Ok(());
-        }
-        if !(0..=last).contains(&frame) {
-            return Err(Unmodelled::new(
-                draw_site::SCENERY_MODEL_FRAME_OUTSIDE,
-                format!("model animation {animation}: frame {frame} of {}", last + 1),
-            ));
-        }
-        let mut animations = std::mem::take(&mut w.model_animations);
-        let r = animations.jump(k, frame as usize, w);
-        w.model_animations = animations;
-        r?;
-        let ground = i32::from(w.mesh_height(px, py, mandrake_tag::MeshHeightMode::Surface) as i16);
-        let (a, b) = ([px, py, 0x1000], [px, py, ground]);
-        let m = w.models.get(model as usize).ok_or_else(|| {
-            Unmodelled::new(
-                draw_site::SCENERY_MODEL_NO_RECORD_2,
-                format!("model {model} without its record"),
-            )
-        })?;
-        let point = mandrake_tag::model_hit::object_hit_model_index(
-            &m.placement,
-            &m.geometry,
-            a,
-            b,
-            mandrake_tag::model_hit::SurfaceTest::Gameplay,
-            0,
-        )
-        .map_or(b, |h| h.point);
-        if (point[0] >> 9, point[1] >> 9) != (px >> 9, py >> 9) {
-            return Err(Unmodelled::new(
-                draw_site::SCENERY_MODEL_OTHER_CELL,
-                format!("scenery {i} put on model {model} in another cell: {point:?}"),
-            ));
-        }
-        w.scenery_changes = w.scenery_changes.wrapping_add(1);
-        let sc = &mut w.scenery[i];
-        sc.position = (point[0], point[1]);
-        sc.object.z = point[2];
-        let index = sc.object.index;
-        for c in self
-            .combat
-            .flight
-            .scenery
-            .iter_mut()
-            .filter(|c| c.object == index)
-        {
-            (c.x, c.y, c.z) = (point[0], point[1], point[2]);
-        }
+        self.engine.scenery_model_frame_engine(i, destroyed)?;
+        self.engine.scenery_changes = self.engine.scenery_changes.wrapping_add(1);
+        self.sync_scenery_changes();
         Ok(())
     }
 
     fn scenery_model_effect(&mut self, i: usize, def: &SceneryDamage) -> Result<(), Unmodelled> {
-        let w = &mut self.engine;
-        let (px, py) = w.scenery[i].position;
-        let Some(model) = w.model_index_of_cell(px, py) else {
-            return Ok(());
-        };
-        let m = w.models.get(model as usize).ok_or_else(|| {
-            Unmodelled::new(
-                draw_site::SCENERY_MODEL_EFFECT_NO_RECORD,
-                format!("model {model} without its record"),
-            )
-        })?;
-        let permutation = scenery_effect_permutation(
-            def.model_permutation,
-            m.permutation,
-            m.shape.permutation_count,
-        );
-        let d = crate::model_effects::ModelEffectDescriptor {
-            flags: crate::model_effects::PERMUTATION_ONLY,
-            duration: 0,
-            new_permutation: -1,
-            permutation: i32::from(permutation),
-            material: 0,
-            ..Default::default()
-        };
         let mut rng = crate::engine_rng::EngineRng {
             rng: &mut self.rng,
             sites: &mut self.engine_sites,
         };
-        crate::model_effects::new_model_effect(w, model, -1, &d, &mut rng)?;
-        Ok(())
+        self.engine.scenery_model_effect_engine(&mut rng, i, def)
     }
 
     fn start_cell_model_animation(&mut self, i: usize) -> Result<(), Unmodelled> {
-        let w = &mut self.engine;
-        let (px, py) = w.scenery[i].position;
-        let Some(model) = w.model_index_of_cell(px, py) else {
-            return Ok(());
-        };
-        let animation = w
-            .models
-            .get(model as usize)
-            .ok_or_else(|| {
-                Unmodelled::new(
-                    draw_site::CELL_MODEL_ANIMATION_NO_RECORD,
-                    format!("model {model} without its record"),
-                )
-            })?
-            .animation;
-        if animation == -1 {
-            return Ok(());
-        }
-        let a = w
-            .model_animations
-            .animations
-            .get_mut(animation as usize)
-            .ok_or_else(|| {
-                Unmodelled::new(
-                    draw_site::MODEL_ANIMATION_NOT_LOADED,
-                    format!("model animation {animation} not loaded"),
-                )
-            })?;
-        a.playback.active = true;
-        Ok(())
+        self.engine.start_cell_model_animation_engine(i)
     }
 
     fn scenery_snapshot(&self, i: usize) -> Option<crate::projectile_groups::ObjectSnapshot> {
-        let w = &self.engine;
-        let sc = &w.scenery[i];
-        let o = &sc.object;
-        let (radius, bottom, top) = o.bounds(w.collections.get(&o.collection)?)?;
-        Some(crate::projectile_groups::ObjectSnapshot {
-            index: o.index,
-            position: [sc.position.0, sc.position.1, o.z],
-            velocity: o.velocity,
-            facing: sc.facing,
-            elevation: 0,
-            radius,
-            bottom,
-            top,
-            kind: o.kind,
-            owner: o.owner,
-            collection: o.collection,
-            sequence: o.sequence,
-            frame: o.frame,
-            view: o.view,
-            shading: o.permutation,
-            shading_slot: o.shading_slot,
-            core: o.core,
-        })
+        self.engine.scenery_snapshot_engine(i)
     }
 
     fn scan_objects(&self, source: Option<ExplosionSource>, scope: ScanScope) -> Vec<ScanObject> {
@@ -1184,7 +1084,7 @@ impl Simulation {
         damage: DamageDefinition,
         owner: u32,
         point: [i32; 3],
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let info = self.combat.flight.detonating.take();
         let source = info.and_then(|n| n.source);
         let mut r = i32::from(damage.radius_lower_bound as u16);
@@ -1240,7 +1140,7 @@ impl Simulation {
             Option<ExplosionInfo>,
         ),
         (radius, mask): (i32, u32),
-        started: &mut Option<FourCC>,
+        started: &mut Option<Option<FourCC>>,
         objects: &mut AreaObjects,
     ) -> Result<(), Unmodelled> {
         let damage = *damage;
@@ -1587,11 +1487,13 @@ impl Simulation {
         amount: i32,
         magnitude: i32,
         point: [i32; 3],
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let object = VictimObject::Scenery(i);
         let kind = self.engine.scenery[i].object.kind;
         match kind {
-            1 => self.accelerate_scenery(tick, i, damage, amount, magnitude, point),
+            1 => Ok(self
+                .accelerate_scenery(tick, i, damage, amount, magnitude, point)?
+                .map(Some)),
             4 => {
                 self.accelerate_projectile(tick, object, damage, info, amount, magnitude, point)?;
                 Ok(None)
@@ -1695,7 +1597,7 @@ impl Simulation {
         tick: u32,
         object: VictimObject,
         hit: &ObjectHit,
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let damage = hit.damage;
         let mut amount = i32::from(damage.damage_lower_bound as u16);
         if damage.damage_delta > 0 {
@@ -1906,6 +1808,7 @@ impl Simulation {
                     .is_some_and(|f| f.flags & 0x2_0000 != 0);
                 if indestructible {
                     if let Some(p) = self.combat.flight.flights.iter_mut().find(|p| p.id == id) {
+                        p.target_monster = -1;
                         p.target = None;
                     }
                     return Ok(false);
@@ -2294,6 +2197,1403 @@ impl Simulation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineVictim {
+    Monster(usize, u32),
+    Scenery(usize),
+    Flight(i32),
+    Dormant(i32),
+    Marker(i32),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EngineScanObject {
+    victim: EngineVictim,
+    victim_object: VictimObject,
+    index: i32,
+    identifier: i16,
+    kind: u8,
+    position: [i32; 3],
+    flags: u32,
+    undamaged: bool,
+    link: u64,
+}
+
+impl crate::engine_rng::EngineWorld {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cause_damage_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        definition: FourCC,
+        damage: &DamageDefinition,
+        owner: u32,
+        point: [i32; 3],
+        target_monster: i16,
+        scale: i16,
+        info: ExplosionInfo,
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
+        if damage.flags & mandrake_tag::projectile::DAMAGE_FLAG_AREA != 0 {
+            return self.cause_area_damage_engine(rng, definition, *damage, owner, point, info);
+        }
+        if damage.flags & mandrake_tag::projectile::DAMAGE_FLAG_DELAYED_EXPLOSION != 0 {
+            self.cause_delayed_explosion_engine(rng, definition, *damage, owner, point, info)?;
+            return Ok(None);
+        }
+        let Ok(v) = usize::try_from(target_monster) else {
+            return Ok(None);
+        };
+        let mut h =
+            crate::engine_damage::DamageInfo::new(info.unit, info.attacker, info.attacker_id);
+        h.point = point;
+        h.velocity = info.velocity;
+        h.scale = scale;
+        h.flags = info.flags;
+        h.mana = info.mana;
+        h.factor = f32::from_bits(info.factor_bits);
+        self.engine_cause_single_damage(rng, v, definition, owner, damage, h)
+    }
+
+    fn scan_objects_engine(
+        &self,
+        cell_filter: impl Fn(i32, i32) -> bool,
+        one: Option<EngineVictim>,
+    ) -> Vec<EngineScanObject> {
+        let mut out = Vec::new();
+        self.scan_objects_engine_into(cell_filter, one, &mut out);
+        out
+    }
+
+    fn scan_objects_engine_into(
+        &self,
+        cell_filter: impl Fn(i32, i32) -> bool,
+        one: Option<EngineVictim>,
+        out: &mut Vec<EngineScanObject>,
+    ) {
+        let undamaged_proj = |definition: FourCC| {
+            self.catalog
+                .projectiles
+                .get(&definition)
+                .and_then(|p| p.object)
+                .and_then(|o| self.catalog.objects.get(&o))
+                .is_some_and(|o| o.flags & 0x40 != 0)
+        };
+        let push_monster = |out: &mut Vec<EngineScanObject>, i: usize| {
+            let Some(m) = self.monsters.get(i) else {
+                return;
+            };
+            let Some(unit) = m.unit_key() else {
+                return;
+            };
+            let (x, y) = self
+                .movers
+                .get(i)
+                .and_then(|mv| mv.as_ref())
+                .map_or(m.position, |mv| (mv.x, mv.y));
+            if !cell_filter(x >> 9, y >> 9) {
+                return;
+            }
+            out.push(EngineScanObject {
+                victim: EngineVictim::Monster(i, unit),
+                victim_object: VictimObject::Unit(unit),
+                index: m.object.index,
+                identifier: m.object.identifier,
+                kind: 2,
+                position: [x, y, m.object.z],
+                flags: m.object.flags | if m.object.no_shape { 0x200 } else { 0 },
+                undamaged: false,
+                link: m.cell_link,
+            });
+        };
+        let push_scenery = |out: &mut Vec<EngineScanObject>, i: usize| {
+            let Some(sc) = self.scenery.get(i) else {
+                return;
+            };
+            let o = &sc.object;
+            if sc.deleted || !matches!(o.kind, 1 | 4 | crate::flags::OBJECT_KIND_FLAG) {
+                return;
+            }
+            if !cell_filter(sc.position.0 >> 9, sc.position.1 >> 9) {
+                return;
+            }
+            let Some(d) = self.scenery_damage.get(&o.index) else {
+                return;
+            };
+            out.push(EngineScanObject {
+                victim: EngineVictim::Scenery(i),
+                victim_object: VictimObject::Scenery(i),
+                index: o.index,
+                identifier: o.identifier,
+                kind: o.kind,
+                position: [sc.position.0, sc.position.1, o.z],
+                flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                undamaged: d.object_flags & 0x40 != 0,
+                link: sc.cell_link,
+            });
+        };
+        match one {
+            Some(EngineVictim::Monster(i, _)) => {
+                push_monster(out, i);
+                return;
+            }
+            Some(EngineVictim::Scenery(i)) => {
+                push_scenery(out, i);
+                return;
+            }
+            Some(EngineVictim::Flight(obj_idx)) => {
+                if let Some(p) = self
+                    .projectile_records
+                    .iter()
+                    .find(|p| p.shape.as_ref().is_some_and(|o| o.index == obj_idx))
+                    && let Some(o) = p.shape.as_ref()
+                {
+                    out.push(EngineScanObject {
+                        victim: EngineVictim::Flight(o.index),
+                        victim_object: VictimObject::Flight(p.id),
+                        index: o.index,
+                        identifier: o.identifier,
+                        kind: 3,
+                        position: [p.object.x, p.object.y, p.object.z],
+                        flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                        undamaged: undamaged_proj(p.definition),
+                        link: p.cell_link,
+                    });
+                }
+                return;
+            }
+            Some(EngineVictim::Dormant(obj_idx)) => {
+                if let Some(d) = self
+                    .dormant_objects
+                    .iter()
+                    .find(|d| d.object.index == obj_idx)
+                {
+                    let o = &d.object;
+                    out.push(EngineScanObject {
+                        victim: EngineVictim::Dormant(o.index),
+                        victim_object: VictimObject::Dormant(o.index),
+                        index: o.index,
+                        identifier: o.identifier,
+                        kind: o.kind,
+                        position: d.position,
+                        flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                        undamaged: undamaged_proj(d.definition),
+                        link: d.cell_link,
+                    });
+                }
+                return;
+            }
+            Some(EngineVictim::Marker(obj_idx)) => {
+                if let Some(p) = self
+                    .projectiles
+                    .iter()
+                    .find(|p| p.object.kind == 4 && p.object.index == obj_idx)
+                {
+                    let o = &p.object;
+                    out.push(EngineScanObject {
+                        victim: EngineVictim::Marker(o.index),
+                        victim_object: VictimObject::Marker(o.index),
+                        index: o.index,
+                        identifier: o.identifier,
+                        kind: 4,
+                        position: [p.position.0, p.position.1, o.z],
+                        flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                        undamaged: undamaged_proj(p.definition),
+                        link: p.cell_link,
+                    });
+                }
+                return;
+            }
+            None => {}
+        }
+        for i in 0..self.monsters.len() {
+            push_monster(out, i);
+        }
+        for i in 0..self.scenery.len() {
+            push_scenery(out, i);
+        }
+        for p in self.projectile_records.iter() {
+            let Some(o) = p.shape.as_ref() else {
+                continue;
+            };
+            if !cell_filter(p.object.x >> 9, p.object.y >> 9) {
+                continue;
+            }
+            out.push(EngineScanObject {
+                victim: EngineVictim::Flight(o.index),
+                victim_object: VictimObject::Flight(p.id),
+                index: o.index,
+                identifier: o.identifier,
+                kind: 3,
+                position: [p.object.x, p.object.y, p.object.z],
+                flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                undamaged: undamaged_proj(p.definition),
+                link: p.cell_link,
+            });
+        }
+        for d in &self.dormant_objects {
+            let o = &d.object;
+            if !cell_filter(d.position[0] >> 9, d.position[1] >> 9) {
+                continue;
+            }
+            out.push(EngineScanObject {
+                victim: EngineVictim::Dormant(o.index),
+                victim_object: VictimObject::Dormant(o.index),
+                index: o.index,
+                identifier: o.identifier,
+                kind: o.kind,
+                position: d.position,
+                flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                undamaged: undamaged_proj(d.definition),
+                link: d.cell_link,
+            });
+        }
+        for p in self.projectiles.iter().filter(|p| p.object.kind == 4) {
+            let o = &p.object;
+            if !cell_filter(p.position.0 >> 9, p.position.1 >> 9) {
+                continue;
+            }
+            out.push(EngineScanObject {
+                victim: EngineVictim::Marker(o.index),
+                victim_object: VictimObject::Marker(o.index),
+                index: o.index,
+                identifier: o.identifier,
+                kind: 4,
+                position: [p.position.0, p.position.1, o.z],
+                flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                undamaged: undamaged_proj(p.definition),
+                link: p.cell_link,
+            });
+        }
+    }
+
+    fn in_scan_engine(
+        &self,
+        o: &EngineScanObject,
+        damage: &DamageDefinition,
+        mask: u32,
+        info: &ExplosionInfo,
+    ) -> bool {
+        if o.flags & 0x10_0000 != 0 && damage.damage_type == 9 {
+            return false;
+        }
+        if o.flags & 0x8200 != 0 || mask & (1 << o.kind) == 0 {
+            return false;
+        }
+        if damage.flags & 0x2000 != 0
+            && let EngineVictim::Monster(mi, _) = o.victim
+            && info.attacker >= 0
+            && mi == info.attacker as usize
+            && self
+                .monsters
+                .get(mi)
+                .is_some_and(|m| m.identifier == info.attacker_id)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn cause_delayed_explosion_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        definition: FourCC,
+        damage: DamageDefinition,
+        owner: u32,
+        point: [i32; 3],
+        info: ExplosionInfo,
+    ) -> Result<usize, Unmodelled> {
+        if self.explosions.len() >= 0x40
+            && let Some(k) = eviction_choice(self.explosions.iter().map(|e| (e.reach, e.radius)))
+        {
+            self.explosions.remove(k);
+        }
+        let slot = (0..0x40i16)
+            .find(|s| self.explosions.iter().all(|e| e.slot != *s))
+            .unwrap_or(0);
+        let mut r = i32::from(damage.radius_lower_bound as u16);
+        if damage.radius_delta > 0 {
+            r += ((u32::from(rng.draw(draw_site::DELAYED_EXPLOSION_RADIUS))
+                * damage.radius_delta as u32)
+                >> 16) as i32;
+        }
+        let r = i32::from(r as i16);
+        let radius = r.clamp(0, 0x1000) as i16;
+        let ((x0, x1), (y0, y1)) = scan_cells(point, r, self.mesh_cells);
+        let at = self
+            .explosions
+            .iter()
+            .position(|e| e.slot > slot)
+            .unwrap_or(self.explosions.len());
+        let mut record = Explosion {
+            definition,
+            damage,
+            reach: 0,
+            radius,
+            victims: Vec::new(),
+            owner,
+            point,
+            created: self.current_time.max(0) as u32,
+            info: Some(info),
+            slot,
+            updating: false,
+        };
+        if x1 <= x0 {
+            record.radius = 0;
+            record.damage.word_0c = 0;
+            self.explosions.insert(at, record);
+            return Ok(0);
+        }
+        let mut objects = self.scan_objects_engine(
+            |cx, cy| (x0..x1).contains(&cx) && (y0..=y1).contains(&cy),
+            None,
+        );
+        objects.sort_by_key(|o| {
+            (
+                o.position[1] >> 9,
+                o.position[0] >> 9,
+                std::cmp::Reverse(o.link),
+            )
+        });
+        let mut next = 0;
+        for o in &objects {
+            if o.undamaged || !self.in_scan_engine(o, &damage, 0x5e, &info) {
+                continue;
+            }
+            let d = distance3d(point, o.position);
+            if d < i32::from(radius) {
+                push_victim(
+                    &mut record.victims,
+                    &mut next,
+                    Victim {
+                        object: o.victim_object,
+                        index: o.index,
+                        identifier: o.identifier,
+                        kind: o.kind,
+                        distance: d as i16,
+                    },
+                    o.flags,
+                    |v| {
+                        objects
+                            .iter()
+                            .rfind(|o| o.index == v.index)
+                            .map_or(0, |o| o.flags)
+                    },
+                );
+            }
+        }
+        let n = record.victims.len();
+        self.explosions.insert(at, record);
+        Ok(n)
+    }
+
+    fn cause_area_damage_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        definition: FourCC,
+        damage: DamageDefinition,
+        owner: u32,
+        point: [i32; 3],
+        info: ExplosionInfo,
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
+        let mut r = i32::from(damage.radius_lower_bound as u16);
+        if damage.radius_delta > 0 {
+            r += ((u32::from(rng.draw(draw_site::AREA_DAMAGE_RADIUS)) * damage.radius_delta as u32)
+                >> 16) as i32;
+        }
+        let r = i32::from(r as i16);
+        let radius = r.clamp(0, 0x1000);
+        let mask = if damage.damage_type == 10 { 4 } else { 0x5e };
+        let ((x0, x1), (y0, y1)) = scan_cells(point, r, self.mesh_cells);
+        if x1 <= x0 {
+            return Ok(None);
+        }
+        self.area_scans += 1;
+        let mut started = None;
+        let mut objects = EngineAreaObjects::new((x0, x1), (y0, y1));
+        let res = (|| -> Result<Option<Option<FourCC>>, Unmodelled> {
+            for y in y0..=y1 {
+                for x in x0..x1 {
+                    self.area_scan_cell_engine(
+                        rng,
+                        (x, y),
+                        (definition, &damage, owner, point, info),
+                        (radius, mask),
+                        &mut started,
+                        &mut objects,
+                    )?;
+                }
+            }
+            Ok(started)
+        })();
+        self.area_scans -= 1;
+        if self.area_scans == 0 {
+            self.relinked.clear();
+        }
+        res
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn area_scan_cell_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        (x, y): (i32, i32),
+        (definition, damage, owner, point, info): (
+            FourCC,
+            &DamageDefinition,
+            u32,
+            [i32; 3],
+            ExplosionInfo,
+        ),
+        (radius, mask): (i32, u32),
+        started: &mut Option<Option<FourCC>>,
+        objects: &mut EngineAreaObjects,
+    ) -> Result<(), Unmodelled> {
+        let read =
+            |w: &Self, objects: &mut EngineAreaObjects, below: u64| -> Vec<EngineScanObject> {
+                let slice = objects.cell(w, x, y);
+                if below == u64::MAX {
+                    slice.to_vec()
+                } else {
+                    slice.iter().filter(|o| o.link < below).copied().collect()
+                }
+            };
+        if objects.cell(self, x, y).is_empty() {
+            return Ok(());
+        }
+        let mut cell = read(self, objects, u64::MAX);
+        let mut at = 0;
+        while at < cell.len() {
+            let o = cell[at];
+            at += 1;
+            let now = self
+                .scan_objects_engine(|_, _| true, Some(o.victim))
+                .into_iter()
+                .find(|n| n.index == o.index && n.identifier == o.identifier);
+            let Some(o) = now else {
+                continue;
+            };
+            if !self.in_scan_engine(&o, damage, mask, &info) {
+                continue;
+            }
+            let d = distance3d(point, o.position);
+            if d >= radius {
+                continue;
+            }
+            if let EngineVictim::Monster(i, id) = o.victim
+                && self.monsters.get(i).is_some_and(|m| m.object.vitality <= 0)
+            {
+                return Err(Unmodelled::new(
+                    draw_site::DAMAGE_AMOUNT,
+                    format!("area damage on monster {id} while it is being killed"),
+                ));
+            }
+            let hit = ObjectHit {
+                definition,
+                damage: *damage,
+                owner,
+                point,
+                info: Some(info),
+                scale: area_scale(d, radius),
+                site: draw_site::DAMAGE_AMOUNT,
+            };
+            objects.invalidate();
+            if let Some(g) = self.object_hit_engine(rng, o.victim, &hit)? {
+                *started = Some(g);
+            }
+            if let Some(k) = self.relinked.iter().rposition(|(i, _)| *i == o.index) {
+                let (_, link) = self.relinked.remove(k);
+                cell = read(self, objects, link);
+                at = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn object_hit_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        victim: EngineVictim,
+        hit: &ObjectHit,
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
+        let damage = hit.damage;
+        let mut amount = i32::from(damage.damage_lower_bound as u16);
+        if damage.damage_delta > 0 {
+            amount += ((u32::from(rng.draw(hit.site)) * damage.damage_delta as u32) >> 16) as i32;
+        }
+        let mut amount = i32::from(amount as i16);
+        if let Some(f) = hit.info.map(|i| f32::from_bits(i.factor_bits))
+            && amount != 0
+            && f != 0.0
+            && self.formation_globals.gameplay_version > game_options::GAMEPLAY_1_3
+        {
+            let v = amount as f32 * f;
+            amount = if v.abs() < 2_147_483_648.0 {
+                i32::from(v as i32 as i16)
+            } else {
+                0
+            };
+        }
+        let mut scale = hit.scale;
+        if damage.flags & 1 != 0 {
+            let Some(info) = hit.info else {
+                return Err(Unmodelled::new(
+                    draw_site::EXPLOSION_VELOCITY_SCALE,
+                    "explosion scaled by the velocity, no info",
+                ));
+            };
+            scale = velocity_scale(info.velocity, scale);
+        }
+        let amount = i32::from(((amount * i32::from(scale)) >> 8) as i16);
+        let magnitude = if damage.flags & 0x1000 != 0 {
+            0
+        } else {
+            i32::from(((i32::from(damage.word_0e) * amount) >> 12) as i16).min(0x100)
+        };
+        let (definition, owner, point, info) = (hit.definition, hit.owner, hit.point, hit.info);
+        match victim {
+            EngineVictim::Scenery(i) => {
+                self.scenery_object_hit_engine(rng, i, &damage, info, amount, magnitude, point)
+            }
+            EngineVictim::Flight(_) | EngineVictim::Dormant(_) | EngineVictim::Marker(_) => {
+                self.accelerate_projectile_object_engine(
+                    rng, victim, &damage, info, amount, magnitude, point,
+                )?;
+                Ok(None)
+            }
+            EngineVictim::Monster(i, _) => {
+                if damage.flags & 0x100 != 0 {
+                    return Ok(None);
+                }
+                let info = info.unwrap_or(ExplosionInfo {
+                    unit: crate::statistics::UnitRef::NONE,
+                    attacker: -1,
+                    attacker_id: 0,
+                    velocity: [0; 3],
+                    flags: 0,
+                    mana: 0,
+                    factor_bits: 0,
+                    source: None,
+                });
+                let mut h = crate::engine_damage::DamageInfo::new(
+                    info.unit,
+                    info.attacker,
+                    info.attacker_id,
+                );
+                h.point = point;
+                h.velocity = info.velocity;
+                h.flags = info.flags;
+                h.mana = info.mana;
+                h.factor = f32::from_bits(info.factor_bits);
+                h.scale = scale;
+                h.amount = amount as i16;
+                h.magnitude = magnitude as i16;
+                self.engine_hit_monster(rng, i, definition, owner, &damage, h)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scenery_object_hit_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        i: usize,
+        damage: &DamageDefinition,
+        info: Option<ExplosionInfo>,
+        amount: i32,
+        magnitude: i32,
+        point: [i32; 3],
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
+        let kind = self.scenery[i].object.kind;
+        match kind {
+            1 => Ok(self
+                .accelerate_scenery_engine(rng, i, damage, amount, magnitude, point)?
+                .map(Some)),
+            4 => {
+                self.accelerate_projectile_engine(
+                    rng,
+                    EngineVictim::Scenery(i),
+                    damage,
+                    info,
+                    amount,
+                    magnitude,
+                    point,
+                )?;
+                Ok(None)
+            }
+            crate::flags::OBJECT_KIND_FLAG => {
+                let flag_kind = self
+                    .flag_data
+                    .flag(self.scenery[i].object.owner)
+                    .map_or(0, |f| f.kind);
+                if flag_kind == 1 {
+                    self.scenery[i].object.kind = 4;
+                    self.accelerate_projectile_engine(
+                        rng,
+                        EngineVictim::Scenery(i),
+                        damage,
+                        info,
+                        amount,
+                        magnitude,
+                        point,
+                    )?;
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn scenery_snapshot_engine(
+        &self,
+        i: usize,
+    ) -> Option<crate::projectile_groups::ObjectSnapshot> {
+        let sc = &self.scenery[i];
+        let o = &sc.object;
+        let (radius, bottom, top) = o.bounds(self.collections.get(&o.collection)?)?;
+        Some(crate::projectile_groups::ObjectSnapshot {
+            index: o.index,
+            position: [sc.position.0, sc.position.1, o.z],
+            velocity: o.velocity,
+            facing: sc.facing,
+            elevation: 0,
+            radius,
+            bottom,
+            top,
+            kind: o.kind,
+            owner: o.owner,
+            collection: o.collection,
+            sequence: o.sequence,
+            frame: o.frame,
+            view: o.view,
+            shading: o.permutation,
+            shading_slot: o.shading_slot,
+            core: o.core,
+        })
+    }
+
+    fn scenery_group_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        i: usize,
+        group: Option<FourCC>,
+        magnitude: i32,
+        point: [i32; 3],
+    ) -> Result<Option<FourCC>, Unmodelled> {
+        let Some(group) = group else {
+            return Ok(None);
+        };
+        let src = self.scenery_snapshot_engine(i).ok_or_else(|| {
+            Unmodelled::new(
+                draw_site::SCENERY_GROUP_NO_SHAPE,
+                "a scenery's group without its shape",
+            )
+        })?;
+        let desc = crate::projectile_groups::GroupDescriptor {
+            flags: 0,
+            group,
+            shading_object: src.index,
+            object: src.index,
+            owner: -1,
+            point,
+            magnitude,
+            velocity: [0; 3],
+        };
+        let mut w = crate::projectile_groups::EngineSpawn {
+            world: self,
+            rng,
+            source: Some(src),
+            host: None,
+        };
+        crate::projectile_groups::new_projectile_group(&mut w, &desc)?;
+        Ok(Some(group))
+    }
+
+    fn scenery_model_frame_engine(&mut self, i: usize, destroyed: bool) -> Result<(), Unmodelled> {
+        let sc = &self.scenery[i];
+        let (px, py) = sc.position;
+        let Some(model) = self.model_index_of_cell(px, py) else {
+            return Ok(());
+        };
+        let animation = self
+            .models
+            .get(model as usize)
+            .ok_or_else(|| {
+                Unmodelled::new(
+                    draw_site::SCENERY_MODEL_NO_RECORD,
+                    format!("model {model} without its record"),
+                )
+            })?
+            .animation;
+        if animation == -1 {
+            return Ok(());
+        }
+        let k = animation as usize;
+        let a = self.model_animations.animations.get(k).ok_or_else(|| {
+            Unmodelled::new(
+                draw_site::SCENERY_MODEL_ANIMATION_MISSING,
+                format!("model animation {animation} not loaded"),
+            )
+        })?;
+        let last = a.definition.tag.frame_count() as i32 - 1;
+        let frame = if destroyed {
+            last
+        } else {
+            let (vitality, max) = (sc.object.vitality as i16, sc.object.max_vitality as i16);
+            let f = if max == 0 {
+                0xff
+            } else {
+                i32::from((0xff - (i32::from(vitality) << 8) / i32::from(max)) as i16)
+            };
+            last.wrapping_mul(f) >> 8
+        };
+        if a.playback.frame as i32 == i32::from(frame as i16) {
+            return Ok(());
+        }
+        if !(0..=last).contains(&frame) {
+            return Err(Unmodelled::new(
+                draw_site::SCENERY_MODEL_FRAME_OUTSIDE,
+                format!("model animation {animation}: frame {frame} of {}", last + 1),
+            ));
+        }
+        let mut animations = std::mem::take(&mut self.model_animations);
+        let r = animations.jump(k, frame as usize, self);
+        self.model_animations = animations;
+        r?;
+        let ground =
+            i32::from(self.mesh_height(px, py, mandrake_tag::MeshHeightMode::Surface) as i16);
+        let (a, b) = ([px, py, 0x1000], [px, py, ground]);
+        let m = self.models.get(model as usize).ok_or_else(|| {
+            Unmodelled::new(
+                draw_site::SCENERY_MODEL_NO_RECORD_2,
+                format!("model {model} without its record"),
+            )
+        })?;
+        let point = mandrake_tag::model_hit::object_hit_model_index(
+            &m.placement,
+            &m.geometry,
+            a,
+            b,
+            mandrake_tag::model_hit::SurfaceTest::Gameplay,
+            0,
+        )
+        .map_or(b, |h| h.point);
+        if (point[0] >> 9, point[1] >> 9) != (px >> 9, py >> 9) {
+            return Err(Unmodelled::new(
+                draw_site::SCENERY_MODEL_OTHER_CELL,
+                format!("scenery {i} put on model {model} in another cell: {point:?}"),
+            ));
+        }
+        let sc = &mut self.scenery[i];
+        sc.position = (point[0], point[1]);
+        sc.object.z = point[2];
+        let index = sc.object.index;
+        self.scenery_moved
+            .push((index, point[0], point[1], point[2]));
+        Ok(())
+    }
+
+    fn scenery_model_effect_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        i: usize,
+        def: &SceneryDamage,
+    ) -> Result<(), Unmodelled> {
+        let (px, py) = self.scenery[i].position;
+        let Some(model) = self.model_index_of_cell(px, py) else {
+            return Ok(());
+        };
+        let m = self.models.get(model as usize).ok_or_else(|| {
+            Unmodelled::new(
+                draw_site::SCENERY_MODEL_EFFECT_NO_RECORD,
+                format!("model {model} without its record"),
+            )
+        })?;
+        let permutation = scenery_effect_permutation(
+            def.model_permutation,
+            m.permutation,
+            m.shape.permutation_count,
+        );
+        let d = crate::model_effects::ModelEffectDescriptor {
+            flags: crate::model_effects::PERMUTATION_ONLY,
+            duration: 0,
+            new_permutation: -1,
+            permutation: i32::from(permutation),
+            material: 0,
+            ..Default::default()
+        };
+        crate::model_effects::new_model_effect(self, model, -1, &d, rng)?;
+        Ok(())
+    }
+
+    fn start_cell_model_animation_engine(&mut self, i: usize) -> Result<(), Unmodelled> {
+        let (px, py) = self.scenery[i].position;
+        let Some(model) = self.model_index_of_cell(px, py) else {
+            return Ok(());
+        };
+        let animation = self
+            .models
+            .get(model as usize)
+            .ok_or_else(|| {
+                Unmodelled::new(
+                    draw_site::CELL_MODEL_ANIMATION_NO_RECORD,
+                    format!("model {model} without its record"),
+                )
+            })?
+            .animation;
+        if animation == -1 {
+            return Ok(());
+        }
+        let a = self
+            .model_animations
+            .animations
+            .get_mut(animation as usize)
+            .ok_or_else(|| {
+                Unmodelled::new(
+                    draw_site::MODEL_ANIMATION_NOT_LOADED,
+                    format!("model animation {animation} not loaded"),
+                )
+            })?;
+        a.playback.active = true;
+        Ok(())
+    }
+
+    fn accelerate_scenery_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        i: usize,
+        damage: &DamageDefinition,
+        amount: i32,
+        magnitude: i32,
+        point: [i32; 3],
+    ) -> Result<Option<FourCC>, Unmodelled> {
+        if matches!(damage.damage_type, 2 | 3 | 11) {
+            return Ok(None);
+        }
+        let sc = &self.scenery[i];
+        let index = sc.object.index;
+        let Some(def) = self.scenery_damage.get(&index).cloned() else {
+            return Err(Unmodelled::new(
+                draw_site::ACCELERATE_SCENERY_NO_DEFINITION,
+                format!("scenery object {index} without its definition"),
+            ));
+        };
+        let (vitality, max_vitality) = (sc.object.vitality, sc.object.max_vitality);
+        let hit = damage_scenery_object(&def, damage, amount, vitality, max_vitality, &mut || {
+            rng.draw(draw_site::DAMAGE_MONSTER_OBJECT_CHANCE)
+        });
+        let o = &mut self.scenery[i].object;
+        o.vitality = hit.vitality;
+        o.max_vitality = hit.max_vitality;
+        if !hit.destroyed {
+            if hit.resisted {
+                return Ok(None);
+            }
+            if def.flags & 0x100 != 0 {
+                self.scenery_model_frame_engine(i, false)?;
+            }
+            return self.scenery_group_engine(rng, i, def.damaged_group, magnitude, point);
+        }
+        if def.flags & 0x100 != 0 {
+            self.scenery_model_frame_engine(i, true)?;
+        }
+        if def.flags & 0x200 != 0 {
+            self.start_cell_model_animation_engine(i)?;
+        }
+        if let Some(c) = self.scenery_snapshot_engine(i) {
+            let to = [
+                c.position[0],
+                c.position[1],
+                c.position[2] + ((i32::from(c.bottom) + i32::from(c.top)) >> 1),
+            ];
+            let v = crate::projectile_groups::line_segment_to_vector(point, to, magnitude);
+            let o = &mut self.scenery[i].object;
+            for (a, b) in o.velocity.iter_mut().zip(v) {
+                *a = a.wrapping_add(b);
+            }
+        }
+        if def.flags & 0x20 != 0 {
+            self.scenery_model_effect_engine(rng, i, &def)?;
+        }
+        if def.destroyed_sequence != -1 {
+            let headers = self
+                .collections
+                .get(&self.scenery[i].object.collection)
+                .cloned()
+                .unwrap_or_default();
+            let o = &mut self.scenery[i].object;
+            crate::engine_rng::set_object_shape(
+                o,
+                &headers,
+                i32::from(def.destroyed_sequence),
+                0x100,
+                0xf,
+                rng,
+            )?;
+            o.flags &= !0x400;
+            o.kind = 0;
+            self.scenery_taken.push(index);
+            return self.scenery_group_engine(rng, i, def.destroyed_group, magnitude, point);
+        }
+        let group = self.scenery_group_engine(rng, i, def.destroyed_group, magnitude, point)?;
+        let radius = scenery_mark_radius(self, i, def.largest_scale);
+        let (x, y) = self.scenery[i].position;
+        self.scenery[i].deleted = true;
+        self.free_objects.insert(index);
+        self.scenery_taken.push(index);
+        if def.flags & 0x80 != 0 {
+            let ((x0, x1), (y0, y1)) = self.cells.unmark_scenery(x, y, radius);
+            let marks: Vec<(i32, i32, i16)> = (0..self.scenery.len())
+                .filter(|&j| {
+                    let sc = &self.scenery[j];
+                    let (cx, cy) = (sc.position.0 >> 9, sc.position.1 >> 9);
+                    !sc.deleted
+                        && sc.object.kind == 1
+                        && sc.scenery_flags & 0x80 != 0
+                        && (x0..=x1).contains(&cx)
+                        && (y0..=y1).contains(&cy)
+                })
+                .filter_map(|j| {
+                    let d = self.scenery_damage.get(&self.scenery[j].object.index)?;
+                    let r = scenery_mark_radius(self, j, d.largest_scale);
+                    Some((self.scenery[j].position.0, self.scenery[j].position.1, r))
+                })
+                .collect();
+            for (mx, my, mr) in marks {
+                self.cells.mark_scenery(mx, my, mr);
+            }
+            self.cells_changed = true;
+        }
+        Ok(group)
+    }
+
+    fn projectile_obje_engine(
+        &self,
+        definition: FourCC,
+    ) -> Result<mandrake_tag::object::ObjectPhysics, Unmodelled> {
+        self.catalog
+            .flights
+            .get(&definition)
+            .map(|f| f.physics)
+            .ok_or_else(|| {
+                Unmodelled::new(
+                    draw_site::PROJECTILE_OBJECT_MISSING,
+                    format!("proj {definition} (or its obje) not loaded"),
+                )
+            })
+    }
+
+    fn damage_projectile_object_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        victim: EngineVictim,
+        damage: &DamageDefinition,
+        amount: i32,
+    ) -> Result<bool, Unmodelled> {
+        let (modifiers, threshold, vitality, max_vitality) = match victim {
+            EngineVictim::Flight(obj_idx) => {
+                let Some(p) = self
+                    .projectile_records
+                    .iter()
+                    .find(|p| p.shape.as_ref().is_some_and(|o| o.index == obj_idx))
+                else {
+                    return Ok(false);
+                };
+                let s = p
+                    .shape
+                    .as_ref()
+                    .map_or((0, 0), |s| (s.vitality, s.max_vitality));
+                let d = self.projectile_obje_engine(p.definition)?;
+                (d.damage_modifiers, d.damage_threshold, s.0, s.1)
+            }
+            EngineVictim::Dormant(obj_idx) => {
+                let Some(d) = self
+                    .dormant_objects
+                    .iter()
+                    .find(|d| d.object.index == obj_idx)
+                else {
+                    return Ok(false);
+                };
+                let ob = self.projectile_obje_engine(d.definition)?;
+                (
+                    ob.damage_modifiers,
+                    ob.damage_threshold,
+                    d.object.vitality,
+                    d.object.max_vitality,
+                )
+            }
+            EngineVictim::Marker(obj_idx) => {
+                let Some(p) = self.projectiles.iter().find(|p| p.object.index == obj_idx) else {
+                    return Ok(false);
+                };
+                let ob = self.projectile_obje_engine(p.definition)?;
+                (
+                    ob.damage_modifiers,
+                    ob.damage_threshold,
+                    p.object.vitality,
+                    p.object.max_vitality,
+                )
+            }
+            EngineVictim::Scenery(i) => {
+                let o = &self.scenery[i].object;
+                let (index, vitality, max_vitality) = (o.index, o.vitality, o.max_vitality);
+                let Some(d) = self.scenery_damage.get(&index) else {
+                    return Err(Unmodelled::new(
+                        draw_site::PROJECTILE_OBJECT_MISSING,
+                        "scenery without its definition",
+                    ));
+                };
+                (d.modifiers, d.threshold, vitality, max_vitality)
+            }
+            EngineVictim::Monster(_, _) => return Ok(false),
+        };
+        let r = damage_plain_object(
+            modifiers,
+            threshold,
+            damage,
+            amount,
+            vitality,
+            max_vitality,
+            &mut || rng.draw(draw_site::DAMAGE_MONSTER_OBJECT_CHANCE),
+        );
+        match victim {
+            EngineVictim::Flight(obj_idx) => {
+                let mut definition = None;
+                if let Some(p) = self
+                    .projectile_records
+                    .iter_mut()
+                    .find(|p| p.shape.as_ref().is_some_and(|o| o.index == obj_idx))
+                {
+                    definition = Some(p.definition);
+                    if let Some(s) = p.shape.as_mut() {
+                        s.vitality = r.vitality;
+                        s.max_vitality = r.max_vitality;
+                    }
+                }
+                let indestructible = definition
+                    .and_then(|d| self.catalog.flights.get(&d))
+                    .is_some_and(|f| f.flags & 0x2_0000 != 0);
+                if indestructible {
+                    if let Some(p) = self
+                        .projectile_records
+                        .iter_mut()
+                        .find(|p| p.shape.as_ref().is_some_and(|o| o.index == obj_idx))
+                    {
+                        p.target_monster = -1;
+                        p.target = None;
+                    }
+                    return Ok(false);
+                }
+            }
+            EngineVictim::Dormant(obj_idx) => {
+                if let Some(d) = self
+                    .dormant_objects
+                    .iter_mut()
+                    .find(|d| d.object.index == obj_idx)
+                {
+                    d.object.vitality = r.vitality;
+                    d.object.max_vitality = r.max_vitality;
+                }
+            }
+            EngineVictim::Marker(obj_idx) => {
+                if let Some(p) = self
+                    .projectiles
+                    .iter_mut()
+                    .find(|p| p.object.index == obj_idx)
+                {
+                    p.object.vitality = r.vitality;
+                    p.object.max_vitality = r.max_vitality;
+                }
+            }
+            EngineVictim::Scenery(i) => {
+                self.scenery[i].object.vitality = r.vitality;
+                self.scenery[i].object.max_vitality = r.max_vitality;
+            }
+            EngineVictim::Monster(_, _) => {}
+        }
+        Ok(r.destroyed)
+    }
+
+    fn wake_object_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        victim: EngineVictim,
+        unit: crate::statistics::UnitRef,
+    ) -> Result<Option<i32>, Unmodelled> {
+        let (definition, old, position, facing, elevation, record_36, flags_3d) = match victim {
+            EngineVictim::Dormant(i) => {
+                let Some(d) = self.dormant_objects.iter().find(|d| d.object.index == i) else {
+                    return Ok(None);
+                };
+                (
+                    d.definition,
+                    d.object.clone(),
+                    d.position,
+                    d.facing,
+                    d.elevation,
+                    d.record_36,
+                    d.flags_3d,
+                )
+            }
+            EngineVictim::Scenery(i) => {
+                let sc = &self.scenery[i];
+                let Some(definition) = sc.projectile else {
+                    return Err(Unmodelled::new(
+                        draw_site::WAKE_SCENERY_NO_PROJECTILE,
+                        "scenery of kind 4 without its proj",
+                    ));
+                };
+                (
+                    definition,
+                    sc.object.clone(),
+                    [sc.position.0, sc.position.1, sc.object.z],
+                    sc.facing,
+                    0,
+                    0,
+                    0,
+                )
+            }
+            EngineVictim::Marker(i) => {
+                let Some(p) = self.projectiles.iter().find(|p| p.object.index == i) else {
+                    return Ok(None);
+                };
+                (
+                    p.definition,
+                    p.object.clone(),
+                    [p.position.0, p.position.1, p.object.z],
+                    p.facing,
+                    p.elevation,
+                    -1,
+                    0,
+                )
+            }
+            _ => return Ok(None),
+        };
+        let desc = crate::projectile_groups::ProjectileDescriptor {
+            definition,
+            flags: if old.shading_slot == 1 { 6 } else { 0 },
+            position,
+            velocity: old.velocity,
+            facing,
+            elevation,
+            word_1c: 0x100,
+            owner_monster: -1,
+            parent: -1,
+            owner_object: old.index,
+            target: -1,
+            target_point: [0; 3],
+        };
+        let source = crate::projectile_groups::ObjectSnapshot {
+            index: old.index,
+            position,
+            velocity: old.velocity,
+            facing,
+            elevation,
+            radius: 0,
+            bottom: 0,
+            top: 0,
+            kind: 4,
+            owner: old.owner,
+            collection: old.collection,
+            sequence: old.sequence,
+            frame: old.frame,
+            view: old.view,
+            shading: old.permutation,
+            shading_slot: old.shading_slot,
+            core: old.core,
+        };
+        let made = crate::projectile_groups::new_projectile(
+            &mut crate::projectile_groups::EngineSpawn {
+                world: self,
+                rng,
+                source: Some(source),
+                host: None,
+            },
+            &desc,
+        )?;
+        let Some(record) = made else {
+            return Ok(None);
+        };
+        match victim {
+            EngineVictim::Dormant(i) => self.dormant_objects.retain(|d| d.object.index != i),
+            EngineVictim::Marker(i) => self.projectiles.retain(|p| p.object.index != i),
+            EngineVictim::Scenery(i) => {
+                self.scenery[i].deleted = true;
+                self.scenery_taken.push(old.index);
+            }
+            _ => {}
+        }
+        let link = self.next_cell_link();
+        if self.area_scans > 0 {
+            self.relinked.push((old.index, link));
+        }
+        let mut freed = None;
+        if let Some(p) = self
+            .projectile_records
+            .iter_mut()
+            .find(|p| p.index == record)
+        {
+            p.record_0a = unit;
+            p.record_36 = record_36;
+            p.record_flags |= u16::from(flags_3d & 0xe0);
+            p.woken = true;
+            p.cell_link = link;
+            if let Some(s) = p.shape.as_mut() {
+                s.flags |= old.flags & 0x410_0400;
+                freed = Some(s.index);
+                s.index = old.index;
+                s.identifier = old.identifier;
+            }
+        }
+        if let Some(f) = freed {
+            self.free_objects.insert(f);
+        }
+        Ok(Some(record))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accelerate_projectile_object_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        victim: EngineVictim,
+        damage: &DamageDefinition,
+        info: Option<ExplosionInfo>,
+        amount: i32,
+        magnitude: i32,
+        point: [i32; 3],
+    ) -> Result<(), Unmodelled> {
+        if let EngineVictim::Dormant(index) = victim
+            && let Some(d) = self.dormant_objects.iter_mut().find(|d| {
+                d.object.index == index && d.object.kind == crate::flags::OBJECT_KIND_FLAG
+            })
+        {
+            let flag_kind = self.flag_data.flag(d.object.owner).map_or(0, |f| f.kind);
+            if flag_kind != 1 {
+                return Ok(());
+            }
+            d.object.kind = 4;
+        }
+        self.accelerate_projectile_engine(rng, victim, damage, info, amount, magnitude, point)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accelerate_projectile_engine(
+        &mut self,
+        rng: &mut crate::engine_rng::EngineRng,
+        victim: EngineVictim,
+        damage: &DamageDefinition,
+        info: Option<ExplosionInfo>,
+        amount: i32,
+        magnitude: i32,
+        point: [i32; 3],
+    ) -> Result<(), Unmodelled> {
+        if damage.damage_type == 3 {
+            return Ok(());
+        }
+        let unit = info.map_or(crate::statistics::UnitRef::NONE, |n| n.unit);
+        let record_of = |w: &mut Self,
+                         rng: &mut crate::engine_rng::EngineRng|
+         -> Result<Option<i32>, Unmodelled> {
+            match victim {
+                EngineVictim::Flight(obj_idx) => Ok(w
+                    .projectile_records
+                    .iter()
+                    .find(|p| p.shape.as_ref().is_some_and(|o| o.index == obj_idx))
+                    .map(|p| p.index)),
+                _ => w.wake_object_engine(rng, victim, unit),
+            }
+        };
+        let flagged = |w: &Self, r: i32| {
+            w.projectile_records
+                .iter()
+                .find(|p| p.index == r)
+                .is_none_or(|p| p.record_flags & 1 != 0)
+        };
+        if damage.flags & 0x1000 != 0 {
+            if !self.damage_projectile_object_engine(rng, victim, damage, amount)? {
+                return Ok(());
+            }
+            let Some(r) = record_of(self, rng)? else {
+                return Ok(());
+            };
+            if flagged(self, r) {
+                return Ok(());
+            }
+            return crate::projectile_groups::detonate_engine_record_at(
+                self,
+                rng,
+                r,
+                Some((point, 0)),
+            );
+        }
+        if magnitude == 0 {
+            return Ok(());
+        }
+        let Some(r) = record_of(self, rng)? else {
+            return Ok(());
+        };
+        if flagged(self, r) {
+            return Ok(());
+        }
+        let Some(p) = self.projectile_records.iter().find(|p| p.index == r) else {
+            return Ok(());
+        };
+        let (obj_idx, definition) = (p.shape.as_ref().map(|s| s.index), p.definition);
+        let obje = self.projectile_obje_engine(definition)?;
+        if obje.flags & 0x80 == 0
+            && let Some(p) = self.projectile_records.iter_mut().find(|p| p.index == r)
+        {
+            let from = [p.object.x, p.object.y, p.object.z];
+            let v = crate::projectile_groups::line_segment_to_vector(
+                from,
+                [point[0], point[1], point[2] - 0x80],
+                magnitude,
+            );
+            p.object.vx = p.object.vx.wrapping_add(v[0]);
+            p.object.vy = p.object.vy.wrapping_add(v[1]);
+            p.object.vz = p.object.vz.wrapping_add(v[2]);
+            if p.object.shape_flags & crate::projectiles::OBJECT_AT_REST != 0 && p.object.vz < 0 {
+                p.object.vz = p.object.vz.wrapping_neg();
+            }
+            p.object.shape_flags &= !0x110;
+            if let Some(s) = p.shape.as_mut() {
+                s.flags &= !0x110;
+            }
+        }
+        let destroyed = match obj_idx {
+            Some(idx) => self.damage_projectile_object_engine(
+                rng,
+                EngineVictim::Flight(idx),
+                damage,
+                amount,
+            )?,
+            None => false,
+        };
+        let shatter = self.catalog.projectiles.get(&definition).map(|d| {
+            (
+                d.raw.get(0xdf) == Some(&1),
+                d.word(0x64),
+                d.word(0x66) as u16,
+            )
+        });
+        let shatters = !destroyed
+            && shatter.is_some_and(|(flag, limit, _)| flag && magnitude > i32::from(limit))
+            && {
+                let threshold = shatter.map_or(0, |(_, _, t)| t);
+                rng.sites.add(crate::projectiles::FREQUENCY_DRAW_SITE, 1);
+                crate::engine_rng::log_draw(crate::projectiles::FREQUENCY_DRAW_SITE, rng.rng.state);
+                crate::combat::frequency_corrected(rng.rng, threshold, 0x6b8)
+            };
+        if destroyed || shatters {
+            return crate::projectile_groups::detonate_engine_record_at(
+                self,
+                rng,
+                r,
+                Some((point, magnitude)),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2528,5 +3828,155 @@ mod tests {
         ] {
             assert_eq!(sim.victim_now_fast(&v), sim.victim_now_scan(&v));
         }
+    }
+
+    #[test]
+    fn object_hit_engine_velocity_scaled_without_info_returns_unmodelled() {
+        let mut w = crate::engine_rng::EngineWorld::default();
+        let mut r = mandrake_math::BungieRng::new(7);
+        let mut sites = crate::engine_rng::SiteCounts::default();
+        let mut rng = crate::engine_rng::EngineRng {
+            rng: &mut r,
+            sites: &mut sites,
+        };
+        let hit = ObjectHit {
+            definition: FourCC::new(*b"test"),
+            damage: DamageDefinition {
+                damage_type: 1,
+                flags: 1,
+                damage_lower_bound: 10,
+                damage_delta: 0,
+                radius_lower_bound: 0,
+                radius_delta: 0,
+                word_0c: 0,
+                word_0e: 0,
+            },
+            owner: 0,
+            point: [0; 3],
+            info: None,
+            scale: 0x100,
+            site: draw_site::DAMAGE_AMOUNT,
+        };
+        let err = w
+            .object_hit_engine(&mut rng, EngineVictim::Monster(0, 1), &hit)
+            .unwrap_err();
+        assert_eq!(err.site, draw_site::EXPLOSION_VELOCITY_SCALE);
+    }
+
+    #[test]
+    fn accelerate_projectile_engine_pushes_and_wakes_when_flag_1000_clear() {
+        let mut w = crate::engine_rng::EngineWorld::default();
+        w.mesh_cells = (16, 16);
+        w.cells = crate::passability::MeshCells {
+            width: 16,
+            height: 16,
+            flags: vec![0u16; 16 * 16],
+            models: vec![-1i16; 16 * 16],
+        }
+        .into();
+        w.heights = vec![(0, -0x1000); 16 * 16].into();
+        w.formation_globals.gameplay_version = 0x73c;
+        let coll = FourCC::new(*b"coll");
+        let obje_tag = FourCC::new(*b"obje");
+        let proj_tag = FourCC::new(*b"wprj");
+        w.collections.insert(
+            coll,
+            vec![mandrake_tag::SequenceHeader {
+                flags: 0,
+                number_of_views: 1,
+                frames_per_view: 1,
+                ticks_per_frame: 1,
+                key_frame: 0,
+                loop_frame: 0,
+                field_24: 0,
+                field_26: 0,
+                world_bounds: mandrake_tag::SequenceWorldBounds {
+                    half_width: 0x80,
+                    top: 0x100,
+                    bottom: 0,
+                },
+            }],
+        );
+        let mut obje_raw = vec![0u8; 64];
+        obje_raw[0x08..0x0a].copy_from_slice(&1000i16.to_be_bytes());
+        obje_raw[0x0c..0x0e].copy_from_slice(&0x0100u16.to_be_bytes());
+        for off in (0x10..0x22).step_by(2) {
+            obje_raw[off..off + 2].copy_from_slice(&0x0100i16.to_be_bytes());
+        }
+        w.catalog.objects.insert(
+            obje_tag,
+            mandrake_tag::object::ObjectDefinition::from_bytes(obje_tag, &obje_raw).unwrap(),
+        );
+        let mut proj_raw = vec![0u8; 256];
+        proj_raw[0x04..0x08].copy_from_slice(&coll.0);
+        proj_raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+        proj_raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+        for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+            proj_raw[off..off + 4].fill(0xff);
+        }
+        proj_raw[0x1c..0x20].copy_from_slice(&obje_tag.0);
+        proj_raw[0x20..0x22].copy_from_slice(&0x0100i16.to_be_bytes());
+        proj_raw[0x50..0x52].copy_from_slice(&30i16.to_be_bytes());
+        proj_raw[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+        let def = mandrake_tag::projectile::ProjectileDefinition::from_bytes(proj_tag, &proj_raw)
+            .unwrap();
+        let flight = crate::projectiles::FlightDefinition::new(
+            &def,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        w.catalog.insert_projectile(proj_tag, def);
+        w.catalog
+            .flights
+            .insert(proj_tag, std::sync::Arc::new(flight));
+
+        let mut dorm_obj = crate::engine_rng::EngineObject::new(201, coll);
+        dorm_obj.identifier = 201;
+        dorm_obj.kind = 4;
+        dorm_obj.flags = 0x110;
+        dorm_obj.vitality = 1000;
+        dorm_obj.max_vitality = 1000;
+        w.dormant_objects.push(crate::flight::DormantObject {
+            definition: proj_tag,
+            object: dorm_obj,
+            position: [2200, 2048, 0],
+            facing: 0,
+            record_36: 0,
+            flags_3d: 0,
+            elevation: 0,
+            cell_link: 20,
+        });
+
+        let mut r = mandrake_math::BungieRng::new(11);
+        let mut sites = crate::engine_rng::SiteCounts::default();
+        let mut rng = crate::engine_rng::EngineRng {
+            rng: &mut r,
+            sites: &mut sites,
+        };
+        let hit = ObjectHit {
+            definition: FourCC::new(*b"boom"),
+            damage: DamageDefinition {
+                damage_type: 0,
+                flags: 0,
+                damage_lower_bound: 100,
+                damage_delta: 0,
+                radius_lower_bound: 0x0600,
+                radius_delta: 0,
+                word_0c: 0,
+                word_0e: 0x0400,
+            },
+            owner: 0,
+            point: [2048, 2048, 0],
+            info: None,
+            scale: 0x100,
+            site: draw_site::DAMAGE_AMOUNT,
+        };
+        w.object_hit_engine(&mut rng, EngineVictim::Dormant(201), &hit)
+            .expect("non-0x1000 object_hit_engine wakes and pushes dormant projectile");
+        assert!(w.dormant_objects.is_empty());
+        assert_eq!(w.projectile_records.len(), 1);
+        let woken = &w.projectile_records[0];
+        assert!(woken.object.vx != 0 || woken.object.vy != 0 || woken.object.vz != 0);
+        assert_eq!(woken.object.shape_flags & 0x110, 0);
     }
 }

@@ -17,6 +17,7 @@ mandrake-rec.workspace = true
 mandrake-sim.workspace = true
 mandrake-tfl-sim.workspace = true
 mandrake-m3-sim.workspace = true
+mandrake-m3-in-m2.workspace = true
 mandrake-net.workspace = true
 mandrake-session.workspace = true
 anyhow.workspace = true

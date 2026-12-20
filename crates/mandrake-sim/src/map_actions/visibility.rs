@@ -47,6 +47,9 @@ impl EngineWorld {
                     self.start_monster_ambient_local_group(i);
                 }
             }
+            if !self.movers.is_empty() {
+                self.ensure_mover(i)?;
+            }
             if mode != -1 && marker.flags & 8 == 0 {
                 match mode {
                     0 => self.visible_mode_0(i, marker, &creation, rng)?,

@@ -36,6 +36,10 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 | `mandrake_session::saves` | the saved games folder: `SaveFolder`, `SaveFile`, save naming and writing |
 | `mandrake_session::chat_commands` | the lobby's dot commands (`.version`, `.vets`, ...) |
 | `mandrake_session::net` | multiplayer screen data and rules, `NetRequest`, `NetEvent`, `NetGameStart` |
+| `mandrake_session::plugin_fetch` | missing-plugin resolution and confirmation modal state (`PluginFetchModal`, `PluginFetchSource`, `PluginFetchConfirmItem`, `PluginFetchEvent`, `MissingPluginSpec`, `format_bytes`) |
+| `mandrake_session::m3_in_m2` | Myth III multiplayer mapsets mounted inside Myth II lobbies (`M3InM2NetCatalog`, `Session::set_m3_in_m2`) |
+| `mandrake_session::metaserver` | metaserver session state machine (`MetaserverSession`, `MetaserverScreen`, `MetaserverAction`, `MetaserverRequest`, `MetaserverSessionEvent`, `MetaserverSettings`, `MetaserverConfig`, `MetaserverStartupTarget`, `MetaserverStartupAction`, `check_game_compatibility_with_tfl`) |
+| `mandrake_session::metaserver_scoring` | shared metaserver scoring and chunked recording-upload builders (`GameScoreSnapshot`, `build_game_player_teams`, `build_game_score_packet`, `MetaserverRecordingStream`) reused across Myth II, TFL, and `mandrake-server` |
 | `session::net_flow` (private, `src/net_flow.rs`) | the multiplayer state transitions, part of `Session` |
 | `mandrake_session::net_game` | `NetLoop`: one network game's loop on an endpoint, shared by client and server |
 | `mandrake_session::solo_flow` | Shared solo campaign, film, and saved-game flow helpers used across Myth II, TFL, and Myth III |
@@ -135,10 +139,14 @@ front end that does not render the original font, and `Text::from_plain_utf8` go
 | `SaveGame { name }`, `Autosave`, `Quicksave` | build the save (`mandrake_rec::writer::Recorder::saved_game`) and `saves::write_save` | `GameSaved(Option<SaveFile>)` |
 | `PlayCutscene { name }` | play the video, or skip at once if it cannot | `CutsceneOver` |
 | `Exit` | quit | |
-| `Net(NetRequest)` | forward to the `mandrake_net` endpoint | `GameEvent::Net(NetEvent)` |
+| `Net(NetRequest)` | forward to the `mandrake_net` endpoint (including `NetRequest::ReloadPlugins` after hot-mounting newly installed plugins) | `GameEvent::Net(NetEvent)` |
 | `SaveNetPlayer(NetSettings)` | store the player name, colours, last address in the settings file | |
 | `DescribeNetGame(FilmGame)` | look the lobby's map up in the tags | `NetEvent::GameDescribed` |
 | `NetChatTo(ChatTo, Text)` | chat to one player or team | |
+| `ReloadPlugins` | rescan `<game>/plugins/` (and downloads), rebuild dialog/menu catalogs, and call `Session::refresh_plugins` | |
+| `ResolveMissingPlugins { source, explicit, plugins }` | match missing plugins against the curated registry (and host/room peer transfer index where applicable) | `GameEvent::PluginFetch(PluginFetchEvent::Resolved { .. })` |
+| `StartPluginFetch { source, items }` | download, verify, stage, and hot-mount the confirmed plugins | `GameEvent::PluginFetch(PluginFetchEvent::Progress { .. })`, then `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` |
+| `CancelPluginFetch` | abort any in-flight plugin resolution or download worker | |
 
 Events the client sends without a request: `FilmsListed`, `SavesListed` and `IntroFound` whenever
 the main menu is shown (the original game rebuilds the menu each time and enables buttons from
@@ -251,8 +259,14 @@ directory, `films::FOLDER`). The file format is in [films.md](films.md).
   from the options and the recorded version id; `films::gameplay_version_to_string` formats it
   for the details pane.
 - Screen behaviour (`choose_film`): View Film works when the map is found or plugins are
-  reported missing; the button becomes Find Plugins when something is missing; Delete works with a
-  film chosen; Rename not for the last recording.
+  reported missing; the button becomes Find Plugins (`Action::FindMissingPlugins`) when something
+  is missing; Delete works with a film chosen; Rename not for the last recording. Starting a film
+  with missing plugins (via `ViewFilm` or `FindMissingPlugins`) emits
+  `Request::ResolveMissingPlugins`, opens `PluginFetchModal` (requiring explicit confirmation via
+  `Action::ConfirmPluginFetch` before downloading via `Request::StartPluginFetch`, or aborting via
+  `Action::CancelPluginFetch`), and after `Session::refresh_plugins` hot-mounts the newly installed
+  archives and `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` arrives, automatically plays
+  the film.
 - **View Film** (`play_film`) starts a `GameStart` with `film: Some(path)` and the film's own mesh,
   difficulty and plugins. The game is entirely the film's. At its end the client sends `MapOver`
   and the session shows `FilmReport`, then the menu.
@@ -321,7 +335,11 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
 - In the lobby the session holds the game description and every player's record (`net::Lobby`)
   and decides who may do what: `net::may_start` (everyone else ready), `net::may_change_options`,
   `net::may_kick`, `net::description_valid`, `net::missing_plugins` (the `MissingPlugins` screen;
-  with our own dedicated server it can download them instead, `NetRequest::DownloadPlugins`).
+  with our own dedicated server it can download them instead, `NetRequest::DownloadPlugins`). When
+  entering `MissingPlugins` with `plugin_auto_fetch` enabled (or when clicking `FIND`,
+  `Action::FindMissingPlugins`), the session emits `Request::ResolveMissingPlugins`, prompts with
+  `PluginFetchModal::Confirm` for explicit user approval, hot-mounts installed plugins via
+  `Session::refresh_plugins`, and automatically resumes joining the lobby.
 - On configuration code `net::CODE_START` (100) every peer builds the same new-game data
   (`mandrake_net::game_description::new_game_data` from the description, the sorted players with Ready
   set, and the local id) into `NetGameStart`. Both the simulation and the film start from it, so it
@@ -335,6 +353,42 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
   `DotCommand`). Their output goes only to this machine's chat list; `.savevets` / `.loadvets`
   write and read veterans tables in the `veterans` folder (`chat_commands::save_veterans`,
   `chat_commands::load_veterans`).
+
+### Metaserver session and shared scoring (`metaserver.rs`, `metaserver_scoring.rs`)
+
+`mandrake_session::metaserver::MetaserverSession` models the Myth II, TFL, and Myth III metaserver
+screens with no sockets or GPU:
+
+- **Screens (`MetaserverScreen`)**: server/plugin selector (`ServerSelect`, supporting type-7
+  metaserver plugins such as `DEFAULT_METASERVER_PLUGIN = "bagrada metaserver"` and custom host
+  overrides), connection progress (`MetaserverConnecting`, `ConnectStage`), error notice
+  (`MetaserverError`), main room lobby (`MetaserverRoom` with `RoomTab`, `RoomEntry`, `RoomPlayer`,
+  `RoomGame` including `creating_player_id`, `RoomChatLine`, and game compatibility checks via
+  `check_game_compatibility` / `check_game_compatibility_with_tfl`, refreshed cleanly on
+  `Session::refresh_plugins` — joining a `GameIncompatibility::MissingPlugins` Myth II game
+  resolves via the plugin fetch flow and resumes joining once confirmed, downloaded, and
+  hot-mounted), plus modal prompts (`GamePasswordPrompt`, `FindPlayerModal`, `PlayerInfoModal`,
+  `UrlPromptModal`).
+- **Startup targets & transient login**: `Session::set_metaserver_startup_target` arms an optional
+  `MetaserverStartupTarget` (`room_id` plus `MetaserverStartupAction`: `EnterRoomOnly`,
+  `JoinGame { host_user_id, game_name }`, or `HostGame`) that selects the requested room first
+  (falling back to an open default room with an `ErrorReturn::Room` notice if unavailable, locked,
+  or full), survives authentication retries on `NetPlayer`, launches hosting on `RoomEntered`, or
+  auto-joins a matching `GameList` entry by `creating_player_id` or normalized `game_name` (timing
+  out cleanly after `STARTUP_JOIN_WAIT_MS = 3_000` if no longer listed).
+  `MetaserverAction::ConnectTransient` logs in without mutating saved `MetaserverSettings` or
+  overwriting `last_room`.
+- **Requests & events**: the session emits `MetaserverRequest`s (connect login/room, join/host
+  game, send chat, search players, query info, refresh buddies/order every
+  `BUDDY_ORDER_REFRESH_INTERVAL_MS = 60_000`) and consumes `MetaserverSessionEvent`s produced by
+  the client's `mandrake_net::metaserver::client::MetaserverClient`.
+- **Shared scoring core (`metaserver_scoring.rs`)**: turns a game's `NewGameData` and
+  `GameScoreSnapshot` (`ScorePlayerSnapshot`, `ScoreTeamRankingSnapshot`) into wire-ready
+  `GamePlayerTeams` (`build_game_player_teams`) and `GameScorePacket` (`build_game_score_packet`),
+  resolves player metaserver IDs (`player_records_from_new_game`, `resolve_player_metaserver_id`),
+  and chunks finished film bytes (`MetaserverRecordingStream`, `RECORDING_HEADER_CHUNK_SIZE = 1024`,
+  `RECORDING_COMMAND_CHUNK_SIZE = 1024`). Reused by Myth II client, TFL client, and dedicated
+  hosts (`mandrake-server`).
 
 ### The network game loop (`net_game.rs`)
 
@@ -389,6 +443,7 @@ cargo test -p mandrake-session
 - `tests/rules.rs`: `level_list` and `postgame` tables.
 - `tests/second_front_end.rs`: a whole campaign path driven only through `FrontEnd` and `Screen`.
 - `tests/net.rs`: the multiplayer screens and their transitions, with fake `NetEvent`s.
+- `tests/plugin_fetch.rs`: missing-plugin resolution, confirmation, cancellation, hot-mount catalog refresh, and auto-resume across Saved Films, multiplayer lobbies, and Metaserver rooms.
 - `tests/cutscenes.rs`, `tests/films.rs`, `tests/save_film.rs`, `tests/save_manage.rs`,
   `tests/film_manage.rs`, `tests/quicksave.rs`, `tests/saves.rs`, `tests/save_game.rs`: the
   folder screens and file operations, on films and saves the tests write into a temporary folder.

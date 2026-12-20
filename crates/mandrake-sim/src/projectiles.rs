@@ -298,7 +298,11 @@ impl FlightDefinition {
             countdown: proj.countdown,
             countdown_delta: proj.countdown_delta,
             trail: proj.projectile_14.is_some(),
-            stain_sequence: proj.sequences[2],
+            stain_sequence: if proj.collection.is_some() {
+                proj.sequences[2]
+            } else {
+                -1
+            },
             damage_type: proj.damage.damage_type,
             byte_df: proj.byte_df,
             proj: Some(std::sync::Arc::new(proj.clone())),
@@ -316,6 +320,7 @@ pub mod kind {
 pub struct CollisionObject {
     pub object: i32,
     pub unit: Option<u32>,
+    pub monster_index: Option<i16>,
     pub kind: u8,
     pub x: i32,
     pub y: i32,
@@ -348,6 +353,8 @@ pub struct FlightObject {
     pub flag_8000: bool,
     #[serde(default)]
     pub flag_1000: bool,
+    #[serde(default)]
+    pub flag_2000: bool,
     pub ignore_object: i32,
     pub radius: i16,
     pub bottom: i16,
@@ -754,8 +761,15 @@ pub fn move_object(
             model_hit = true;
             stop = model_hit_response(m, &mut pos, &mut normal, &mut flags, &mut collided, terrain);
         }
-        let (c, s, h_obj) =
-            collide_objects(obj, &mut pos, copy, &mut normal, &mut flags, objects, false);
+        let (c, s, h_obj) = collide_objects(
+            obj,
+            &mut pos,
+            copy,
+            &mut normal,
+            &mut flags,
+            objects,
+            obj.flag_2000,
+        );
         hit = h_obj;
         collided |= c;
         stop |= s;
@@ -820,12 +834,18 @@ pub fn move_object(
     })
 }
 
+fn no_monster() -> i16 {
+    -1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FlightProjectile {
     pub id: u32,
     pub definition: FourCC,
     pub owner: u32,
     pub target: Option<u32>,
+    #[serde(default = "no_monster")]
+    pub target_monster: i16,
     pub object: FlightObject,
     pub record_flags: u16,
     pub lifetime: u16,
@@ -897,13 +917,28 @@ pub fn media_group_type(word_0e: i16, flags: u32) -> Option<usize> {
     (word_0e as u16 <= 2).then_some(word_0e as usize)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetonationHit {
+    Collision(usize),
+    Object(i16),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlightStep {
     Flying,
-    Rebounded { sound: Option<FourCC> },
-    Detonated { hit: Option<usize>, keep: bool },
-    Replaced { sound: Option<FourCC> },
-    Dormant { sound: Option<FourCC> },
+    Rebounded {
+        sound: Option<FourCC>,
+    },
+    Detonated {
+        hit: Option<DetonationHit>,
+        keep: bool,
+    },
+    Replaced {
+        sound: Option<FourCC>,
+    },
+    Dormant {
+        sound: Option<FourCC>,
+    },
 }
 
 pub trait UpdateWorld {
@@ -927,6 +962,10 @@ pub trait UpdateWorld {
     }
     fn target_monster_position(&self, target: u32) -> Option<(i32, i32)> {
         let _ = target;
+        None
+    }
+    fn target_monster_index_position(&self, index: i16) -> Option<(i32, i32)> {
+        let _ = index;
         None
     }
     fn lightning(&self, link: (i16, i16)) -> Option<LightningView> {
@@ -1033,6 +1072,7 @@ impl FlightProjectile {
             definition: def.tag,
             owner,
             target,
+            target_monster: -1,
             object: FlightObject {
                 x: desc.position[0],
                 y: desc.position[1],
@@ -1045,6 +1085,7 @@ impl FlightProjectile {
                 shape_flags: 0,
                 flag_8000: def.flags & 0x4000 != 0,
                 flag_1000: def.flags & 0x10_0000 != 0,
+                flag_2000: def.flags & 0x4_0000 != 0,
                 ignore_object: desc.owner_object,
                 radius,
                 bottom,
@@ -1138,9 +1179,14 @@ impl FlightProjectile {
         if tick & 7 == 7
             && !at_rest
             && f & 2 != 0
-            && let Some(target) = self.target
+            && (self.target_monster != -1 || self.target.is_some())
         {
-            if let Some((target_x, target_y)) = world.target_monster_position(target) {
+            let target_pos = if self.target_monster != -1 {
+                world.target_monster_index_position(self.target_monster)
+            } else {
+                self.target.and_then(|t| world.target_monster_position(t))
+            };
+            if let Some((target_x, target_y)) = target_pos {
                 let current_angle =
                     arctangent(i32::from(self.object.vx), i32::from(self.object.vy));
                 let target_angle = arctangent(target_x - self.object.x, target_y - self.object.y);
@@ -1161,11 +1207,16 @@ impl FlightProjectile {
                     self.object.vy = ((i32::from(t.sine[idx]) * self.homing_speed) >> 14) as i16;
                 }
             } else {
+                let target_desc = if self.target_monster != -1 {
+                    format!("monster {}", self.target_monster)
+                } else {
+                    format!("{}", self.target.unwrap_or(0))
+                };
                 return Err(Unmodelled::new(
                     draw_site::HOMING_TARGET_MISSING,
                     format!(
                         "proj {}: homing target {} position not found",
-                        def.tag, target
+                        def.tag, target_desc
                     ),
                 ));
             }
@@ -1334,9 +1385,11 @@ impl FlightProjectile {
                         == 0
                     && def.byte_df != 1;
                 if (!slow_type_4 || action == 1)
-                    && let Some(u) = r.hit.and_then(|i| objects[i].unit)
+                    && let Some(o) = r.hit.map(|i| &objects[i])
+                    && (o.monster_index.is_some() || o.unit.is_some())
                 {
-                    self.target = Some(u);
+                    self.target = o.unit;
+                    self.target_monster = o.monster_index.unwrap_or(-1);
                 }
                 if !slow_type_4 {
                     action = 1;
@@ -1446,16 +1499,12 @@ impl FlightProjectile {
             self.object.z = l.end[2];
             self.relinked = true;
             let hit = if l.target != -1 && l.target_alive {
-                let i = objects
-                    .iter()
-                    .position(|o| o.object == i32::from(l.target) && o.kind == 2)
-                    .ok_or_else(|| {
-                        Unmodelled::new(
-                            draw_site::LIGHTNING_TARGET_NOT_COLLIDABLE,
-                            format!("lightning target object {} not collidable", l.target),
-                        )
-                    })?;
-                Some(i)
+                Some(
+                    objects
+                        .iter()
+                        .position(|o| o.object == i32::from(l.target) && o.kind == 2)
+                        .map_or(DetonationHit::Object(l.target), DetonationHit::Collision),
+                )
             } else {
                 None
             };
@@ -1466,8 +1515,9 @@ impl FlightProjectile {
                 && objects[i].kind == 2
             {
                 self.target = objects[i].unit;
+                self.target_monster = objects[i].monster_index.unwrap_or(-1);
                 world.lightning_object_hit(link.0, objects[i].object);
-                return self.detonated(def, Some(i), r.flags);
+                return self.detonated(def, Some(DetonationHit::Collision(i)), r.flags);
             }
         } else if r.flags & moved::GROUND != 0 && l.flags & 8 == 0 {
             world.lightning_ground_hit(link.0);
@@ -1506,10 +1556,10 @@ impl FlightProjectile {
             }
         }
         if self.record_flags & 1 != 0 || f & 0x400_0000 != 0 {
-            return self.detonated(def, hit, moved);
+            return self.detonated(def, hit.map(DetonationHit::Collision), moved);
         }
         match action {
-            1 => self.detonated(def, hit, moved),
+            1 => self.detonated(def, hit.map(DetonationHit::Collision), moved),
             2 => Ok(FlightStep::Replaced {
                 sound: rebound.flatten(),
             }),
@@ -1526,7 +1576,7 @@ impl FlightProjectile {
     fn detonated(
         &self,
         def: &FlightDefinition,
-        hit: Option<usize>,
+        hit: Option<DetonationHit>,
         moved: u32,
     ) -> Result<FlightStep, Unmodelled> {
         let f = def.flags;
@@ -1923,6 +1973,7 @@ mod tests {
         let target = CollisionObject {
             object: 5,
             unit: Some(42),
+            monster_index: None,
             kind: kind::MONSTER,
             x: 10_300,
             y: 10_000,
@@ -1943,7 +1994,7 @@ mod tests {
                 break hit;
             }
         };
-        assert_eq!(hit, Some(0));
+        assert_eq!(hit, Some(DetonationHit::Collision(0)));
         assert_eq!(p.target, Some(42));
         assert_eq!(n, 9);
         assert_eq!(p.object.x, 10_300 - (40 + 10 + 0x20));
@@ -2134,6 +2185,64 @@ mod tests {
         .unwrap();
         assert_eq!(r.flags & moved::CEILING, 0);
         assert!(q.object.z > 520);
+    }
+
+    #[test]
+    fn projectile_with_flag_2000_passes_through_objects_without_push_or_rebound() {
+        let mut def = arrow_def();
+        def.flags = 0x4_0000;
+        def.physics.gravity = 2;
+        def.physics.elasticity = 128;
+        let terrain = FlightTerrain::flat(64, 64, 0);
+        let blocker = CollisionObject {
+            object: 5,
+            kind: kind::MONSTER,
+            x: 10_000,
+            y: 10_040,
+            z: 0,
+            radius: 160,
+            bottom: 0,
+            top: 500,
+            unit: None,
+            monster_index: Some(0),
+            flag_2000: false,
+        };
+        let mut p = launch(&def, [10_004, 10_000, 200], [0, 0, 0]);
+        assert!(p.object.flag_2000);
+        let r = move_object(
+            &mut p.object,
+            &def.physics,
+            def.flags,
+            &terrain,
+            CollisionObjects {
+                list: std::slice::from_ref(&blocker),
+                cells: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(r.flags & moved::OBJECT, 0);
+        assert_ne!(r.flags & moved::PASS_THROUGH, 0);
+        assert_eq!((p.object.x, p.object.y, p.object.z), (10_004, 10_000, 202));
+        assert_eq!(p.object.vz, 2);
+
+        def.flags = 0;
+        let mut q = launch(&def, [10_004, 10_000, 200], [0, 0, 0]);
+        assert!(!q.object.flag_2000);
+        let r = move_object(
+            &mut q.object,
+            &def.physics,
+            def.flags,
+            &terrain,
+            CollisionObjects {
+                list: std::slice::from_ref(&blocker),
+                cells: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(r.flags & moved::OBJECT, 0);
+        assert_eq!(r.flags & moved::PASS_THROUGH, 0);
+        assert_ne!((q.object.x, q.object.y), (10_004, 10_000));
+        assert_eq!(q.object.vz, 1);
     }
 
     #[test]
@@ -2367,5 +2476,56 @@ mod tests {
         assert!(terrain.move_may_touch_media(9 * 512 + 100, 7 * 512 + 100, 0, 0));
         assert!(terrain.move_may_touch_media(200, 200, -500, -500));
         assert!(!FlightTerrain::default().move_may_touch_media(100, 100, 10, 10));
+    }
+
+    struct LightningWorld(LightningView);
+
+    impl UpdateWorld for LightningWorld {
+        fn chance(&mut self, _: u32, _: u16) -> bool {
+            false
+        }
+        fn draw(&mut self, _: u32) -> u16 {
+            0
+        }
+        fn stain(&mut self, _: FourCC, _: i16, _: [i32; 3]) {}
+        fn trail(
+            &mut self,
+            _: &FlightProjectile,
+            _: &crate::projectile_groups::ProjectileDescriptor,
+        ) -> Result<(), Unmodelled> {
+            Ok(())
+        }
+        fn lightning(&self, _: (i16, i16)) -> Option<LightningView> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn lightning_state_1_hits_live_target_not_in_collision_objects() {
+        let terrain = FlightTerrain::flat(64, 64, 0);
+        let mut def = arrow_def();
+        def.flags |= 0x0100_0000;
+        let mut p = launch(&def, [10_000, 10_000, 200], [0, 0, 0]);
+        p.lightning = Some((0, 1));
+        let mut world = LightningWorld(LightningView {
+            head: [10_200, 10_000, 150],
+            end: [10_500, 10_100, 120],
+            target: 42,
+            target_alive: true,
+            state: 1,
+            flags: 0,
+        });
+        let step = p
+            .update(&def, &[], &terrain, CollisionObjects::NONE, 1, &mut world)
+            .unwrap();
+        assert_eq!(
+            step,
+            FlightStep::Detonated {
+                hit: Some(DetonationHit::Object(42)),
+                keep: false,
+            }
+        );
+        assert_eq!([p.object.x, p.object.y, p.object.z], [10_500, 10_100, 120]);
+        assert!(p.relinked);
     }
 }

@@ -16,10 +16,11 @@ pub mod writer;
 pub use command::{
     AllyCommand, AttackLocationCommand, ChatCommand, CommandPacket, CommandPayload, CommandType,
     DetachCommand, DropPlayerCommand, GeneralCommand, InventoryCommand, InventoryDropCommand,
-    MAX_WAYPOINTS, MOVEMENT_FLAG_MATCHED, MovementCommand, PickUpCommand, PresetSelectionCommand,
-    RawCommand, RenameCommand, RotationCommand, SketchCommand, SketchPoint, SyncCommand,
-    SyncFormationCommand, TARGET_FLAG_MATCHED, TargetCommand, TickCommands, UnitAdjustmentCommand,
-    WORLD_UNITS_PER_CELL, Waypoint, movement_formation_centre,
+    InventoryNextCommand, InventoryPrevCommand, MAX_WAYPOINTS, MOVEMENT_FLAG_MATCHED,
+    MovementCommand, PickUpCommand, PresetSelectionCommand, RawCommand, RenameCommand,
+    RotationCommand, SketchCommand, SketchPoint, SyncCommand, SyncFormationCommand,
+    TARGET_FLAG_MATCHED, TargetCommand, TickCommands, UnitAdjustmentCommand, WORLD_UNITS_PER_CELL,
+    Waypoint, movement_formation_centre,
 };
 pub use header::{MonsterInitializer, PlayerInfo, PluginInfo, RecordingHeader};
 
@@ -272,7 +273,7 @@ mod tests {
 
     #[test]
     fn test_command_type_roundtrip() {
-        for code in 0..=18 {
+        for code in 0..=20 {
             let cmd_type = CommandType::from_u8(code);
             assert_eq!(cmd_type.to_u8(), code);
             assert_ne!(cmd_type.name(), "UNKNOWN");

@@ -8,7 +8,8 @@ use crate::action::{Action, GameEvent, GameStart, LevelStart, Request};
 use crate::catalog::ENTRY_NET_MASK;
 use crate::metaserver::{
     MetaserverAction, MetaserverConfig, MetaserverEvent, MetaserverRequest, MetaserverScreen,
-    MetaserverSession, MetaserverSessionEvent, MetaserverSettings, SessionBridge,
+    MetaserverSession, MetaserverSessionEvent, MetaserverSettings, MetaserverStartupTarget,
+    SessionBridge,
 };
 use crate::net::{
     CODE_MIDGAME, CODE_START, ChatLine, ChatTo, FLAG_PASSWORD, FORCED_RESTART, GAME_OVER,
@@ -226,13 +227,42 @@ impl Session {
     pub fn set_metaserver_config(&mut self, config: MetaserverConfig) {
         if let Some(ms) = &mut self.metaserver {
             ms.update_config(config);
+            ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
+            if let Some(target) = self.pending_metaserver_startup_target.take() {
+                ms.set_startup_target(Some(target));
+            }
         } else {
-            self.metaserver = Some(MetaserverSession::new(config));
+            let mut ms = MetaserverSession::new(config);
+            ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
+            if let Some(target) = self.pending_metaserver_startup_target.take() {
+                ms.set_startup_target(Some(target));
+            }
+            self.metaserver = Some(ms);
         }
         let available = self.metaserver_available();
-        if let State::Net(NetState::Player(p)) = &mut self.state {
+        if let State::Net(NetState::Player(p) | NetState::Protocol(_, p)) = &mut self.state {
             p.metaserver = available;
         }
+    }
+
+    pub fn set_metaserver_startup_target(&mut self, target: Option<MetaserverStartupTarget>) {
+        if let Some(ms) = &mut self.metaserver {
+            ms.set_startup_target(target);
+            self.pending_metaserver_startup_target = None;
+        } else {
+            self.pending_metaserver_startup_target = target;
+        }
+    }
+
+    pub fn metaserver_startup_target(&self) -> Option<&MetaserverStartupTarget> {
+        self.metaserver
+            .as_ref()
+            .and_then(MetaserverSession::startup_target)
+            .or(self.pending_metaserver_startup_target.as_ref())
+    }
+
+    pub fn metaserver_config(&self) -> Option<&MetaserverConfig> {
+        self.metaserver.as_ref().map(MetaserverSession::config)
     }
 
     pub fn enable_metaserver(&mut self, config: MetaserverConfig) {
@@ -240,7 +270,10 @@ impl Session {
     }
 
     pub fn metaserver_available(&self) -> bool {
-        self.game_kind == GameKind::Myth2 && self.metaserver.is_some()
+        matches!(
+            self.game_kind,
+            GameKind::Myth2 | GameKind::Tfl | GameKind::Myth3
+        ) && self.metaserver.is_some()
     }
 
     pub fn metaserver_settings(&self) -> Option<&MetaserverSettings> {
@@ -305,9 +338,10 @@ impl Session {
             }
         }
         let on_net_player = matches!(self.state, State::Net(NetState::Player(_)));
+        let game_kind = self.game_kind;
         let appearance = self.net_settings().player_data().appearance;
         let bridge = match &mut self.metaserver {
-            Some(ms) => ms.handle_action(action, &appearance, on_net_player),
+            Some(ms) => ms.handle_action(action, game_kind, &appearance, on_net_player),
             None => SessionBridge::None,
         };
         self.apply_metaserver_bridge(bridge);
@@ -318,11 +352,10 @@ impl Session {
             return;
         }
         let game_kind = self.game_kind;
-        let installed = self.installed_plugins().to_vec();
-        let foundation = self
-            .networking
-            .as_ref()
-            .map_or(0, |n| n.foundation_checksum);
+        let installed = self.effective_installed_plugins();
+        let foundation = self.metaserver_foundation_checksum();
+        let tfl_data = self.tfl_data;
+        let tfl_external_plugins = self.tfl_external_plugins.clone();
         let hosted_name = self
             .net
             .as_ref()
@@ -334,6 +367,8 @@ impl Session {
                 game_kind,
                 &installed,
                 foundation,
+                tfl_data,
+                &tfl_external_plugins,
                 hosted_name.as_deref(),
             ),
             None => SessionBridge::None,
@@ -345,7 +380,7 @@ impl Session {
         self.metaserver_event(MetaserverSessionEvent::Wire(event));
     }
 
-    fn apply_metaserver_bridge(&mut self, bridge: SessionBridge) {
+    pub(super) fn apply_metaserver_bridge(&mut self, bridge: SessionBridge) {
         match bridge {
             SessionBridge::None => {}
             SessionBridge::ReturnToNetPlayer => {
@@ -353,6 +388,11 @@ impl Session {
             }
             SessionBridge::ReturnToMainMenu => {
                 self.state = State::MainMenu;
+                if self.tfl.is_some() {
+                    self.tfl_after_network();
+                } else if self.m3.is_some() {
+                    self.m3_after_network();
+                }
             }
             SessionBridge::LaunchHost {
                 name,
@@ -374,6 +414,9 @@ impl Session {
                         .chat
                         .push(ChatLine::notice(b"Connection to metaserver lost."));
                 }
+            }
+            SessionBridge::ResolveMissingPlugins { source, plugins } => {
+                self.begin_plugin_resolve(source, plugins, true);
             }
         }
     }
@@ -399,15 +442,30 @@ impl Session {
         }
     }
 
-    fn recompute_metaserver_compatibility(&mut self) {
+    fn metaserver_foundation_checksum(&self) -> u32 {
+        if self.game_kind == GameKind::Myth3 {
+            self.m3_foundation_checksum()
+        } else {
+            self.networking
+                .as_ref()
+                .map_or(0, |n| n.foundation_checksum)
+        }
+    }
+
+    pub(super) fn recompute_metaserver_compatibility(&mut self) {
         let game_kind = self.game_kind;
-        let installed = self.installed_plugins().to_vec();
-        let foundation = self
-            .networking
-            .as_ref()
-            .map_or(0, |n| n.foundation_checksum);
+        let installed = self.effective_installed_plugins();
+        let foundation = self.metaserver_foundation_checksum();
+        let tfl_data = self.tfl_data;
+        let tfl_external_plugins = self.tfl_external_plugins.clone();
         if let Some(ms) = &mut self.metaserver {
-            ms.recompute_game_compatibility(game_kind, &installed, foundation);
+            ms.recompute_game_compatibility(
+                game_kind,
+                &installed,
+                foundation,
+                tfl_data,
+                &tfl_external_plugins,
+            );
         }
     }
 
@@ -445,6 +503,7 @@ impl Session {
     }
 
     fn keep_net_player(&mut self, p: &NetPlayer) {
+        self.set_metaserver_startup_target(None);
         let settings = self.net_settings_mut();
         settings.set_name(&p.name);
         settings.set_team(&p.team);
@@ -470,9 +529,31 @@ impl Session {
         self.net = None;
         self.game.net = None;
         self.net_load = None;
-        if self.game_kind == GameKind::Tfl && self.tfl_data[1] != self.tfl_private_checksum {
-            self.switch_tfl_plugin(self.tfl_private_checksum);
+        if self.game_kind == GameKind::Tfl {
+            let target = self
+                .tfl
+                .as_deref()
+                .and_then(|t| t.default_plugin_checksum)
+                .unwrap_or(self.tfl_private_checksum);
+            if self.tfl_data[1] != target {
+                self.switch_tfl_plugin(target);
+            }
         }
+    }
+
+    pub fn select_tfl_plugin(&mut self, checksum: u32) -> bool {
+        if self.game_kind != GameKind::Tfl {
+            return false;
+        }
+        if !self.switch_tfl_plugin(checksum) {
+            return false;
+        }
+        if let Some(tfl) = self.tfl.as_mut() {
+            tfl.default_plugin_checksum = (checksum != self.tfl_private_checksum
+                && checksum != mandrake_net::tfl::NO_PLUGIN)
+                .then_some(checksum);
+        }
+        true
     }
 
     fn switch_tfl_plugin(&mut self, checksum: u32) -> bool {
@@ -494,6 +575,17 @@ impl Session {
                         );
                         self.catalog.net_mapsets = vec![net_mapset];
                         self.catalog.net_max_teams = net_max_teams;
+                        self.catalog.difficulties = tfl
+                            .difficulties()
+                            .into_iter()
+                            .map(|name| crate::screen::Difficulty {
+                                name: Text(name),
+                                description: Text::default(),
+                            })
+                            .collect();
+                        if matches!(self.state, State::MainMenu) {
+                            self.main_menu.intro = tfl.has_intro();
+                        }
                     }
                 }
                 Err(error) => {
@@ -505,19 +597,22 @@ impl Session {
         if self.tfl_data[1] != checksum {
             self.tfl_data[1] = checksum;
             self.net_push(NetRequest::SwitchTflPlugin(checksum));
+            self.recompute_metaserver_compatibility();
         }
         true
     }
 
-    fn build_options_mapsets(&self) -> (Vec<crate::net::NetMapset>, Vec<crate::net::NetMapset>) {
-        let installed = self
-            .networking
-            .as_ref()
-            .map(|n| n.plugins.as_slice())
-            .unwrap_or_default();
+    fn build_options_mapsets(
+        &self,
+    ) -> (
+        Vec<crate::net::NetMapset>,
+        Vec<crate::net::NetMapset>,
+        Vec<crate::net::NetMapset>,
+    ) {
+        let installed = self.effective_installed_plugins();
         let mut mapsets = net_mapsets(
             &self.catalog.net_mapsets,
-            installed,
+            &installed,
             ENTRY_NET_MASK,
             &self.catalog.net_max_teams,
         );
@@ -536,17 +631,24 @@ impl Session {
                 }
             }
         }
-        let cooperative_mapsets = match (self.tfl.as_deref(), self.m3.as_deref()) {
-            (Some(tfl), _) => vec![crate::tfl::coop_mapset(&tfl.archive, &tfl.prefs)],
-            (_, Some(m3)) => vec![m3.coop_mapset()],
-            (None, None) => net_mapsets(
-                &self.catalog.campaigns,
-                installed,
-                crate::rules::ENTRY_SOLO,
-                &self.catalog.net_max_teams,
-            ),
-        };
-        (mapsets, cooperative_mapsets)
+        let (cooperative_mapsets, cooperative_all_mapsets) =
+            match (self.tfl.as_deref(), self.m3.as_deref()) {
+                (Some(tfl), _) => (
+                    vec![crate::tfl::coop_mapset(&tfl.archive, &tfl.prefs, false)],
+                    vec![crate::tfl::coop_mapset(&tfl.archive, &tfl.prefs, true)],
+                ),
+                (_, Some(m3)) => (vec![m3.coop_mapset()], Vec::new()),
+                (None, None) => (
+                    net_mapsets(
+                        &self.catalog.campaigns,
+                        &installed,
+                        crate::rules::ENTRY_SOLO,
+                        &self.catalog.net_max_teams,
+                    ),
+                    Vec::new(),
+                ),
+            };
+        (mapsets, cooperative_mapsets, cooperative_all_mapsets)
     }
 
     fn net_push(&mut self, request: NetRequest) {
@@ -566,9 +668,12 @@ impl Session {
         }
         if matches!(self.state, State::MainMenu)
             && let Action::JoinByAddress { address, password } = &action
-            && let Some(server) = self.direct_server().filter(|s| s == address)
         {
-            self.join_direct(server, password.clone());
+            if let Some(server) = self.direct_server().filter(|s| s == address) {
+                self.join_direct(server, password.clone());
+            } else if !address.0.is_empty() {
+                self.join_by_address(address.clone(), password.clone());
+            }
             return None;
         }
         if self.net.is_some()
@@ -642,6 +747,17 @@ impl Session {
             (NetState::MissingPlugins(_), Action::ReloadPlugins) => {
                 self.net_push(NetRequest::ReloadPlugins);
             }
+            (NetState::MissingPlugins(missing), Action::FindMissingPlugins) => {
+                let specs: Vec<_> = missing
+                    .iter()
+                    .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
+                    .collect();
+                self.begin_plugin_resolve(
+                    crate::plugin_fetch::PluginFetchSource::NetLobby,
+                    specs,
+                    true,
+                );
+            }
             (NetState::Downloading(_), Action::Cancel) => {
                 tracing::info!("session: the download was cancelled");
                 self.net_push(NetRequest::CancelDownload);
@@ -708,7 +824,7 @@ impl Session {
         };
         match (state, action) {
             (
-                NetState::Player(p),
+                NetState::Player(p) | NetState::Protocol(_, p),
                 Action::SetNetPlayer {
                     name,
                     team,
@@ -731,7 +847,14 @@ impl Session {
                     player,
                 ));
             }
-            (NetState::Player(_), Action::Cancel) => self.state = State::MainMenu,
+            (NetState::Protocol(_, p), Action::ChooseMetaserver) if p.metaserver => {
+                let player = p.clone();
+                self.state = State::Net(NetState::Player(player));
+            }
+            (NetState::Player(_), Action::Cancel) => {
+                self.set_metaserver_startup_target(None);
+                self.state = State::MainMenu;
+            }
             (NetState::Player(p), Action::Ok) if tfl => {
                 let p = p.clone();
                 self.keep_net_player(&p);
@@ -740,7 +863,10 @@ impl Session {
                 let p = p.clone();
                 self.keep_net_player(&p);
             }
-            (NetState::Protocol(..), Action::Cancel) => self.state = State::MainMenu,
+            (NetState::Protocol(..), Action::Cancel) => {
+                self.set_metaserver_startup_target(None);
+                self.state = State::MainMenu;
+            }
             (state, action) => {
                 tracing::debug!(?action, screen = name(state), "session: ignored");
             }
@@ -767,7 +893,7 @@ impl Session {
             Action::JoinByAddress { address, password } if !address.0.is_empty() => {
                 self.join_by_address(address, password);
             }
-            Action::JoinLanGame { address } => self.join_lan_game(address),
+            Action::JoinLanGame { address, password } => self.join_lan_game(address, password),
             Action::HostGame {
                 name,
                 password,
@@ -809,10 +935,12 @@ impl Session {
             }
             Action::SelectTflPlugin(checksum) if self.game_kind == GameKind::Tfl => {
                 if self.switch_tfl_plugin(checksum) {
-                    let (mapsets, cooperative_mapsets) = self.build_options_mapsets();
+                    let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
+                        self.build_options_mapsets();
                     if let State::Net(NetState::GameOptions(o)) = &mut self.state {
                         o.mapsets = mapsets;
                         o.cooperative_mapsets = cooperative_mapsets;
+                        o.cooperative_all_mapsets = cooperative_all_mapsets;
                         o.description.field_230 = checksum;
                         let solo =
                             o.description.parameters.options & game_options::COOPERATIVE != 0;
@@ -824,9 +952,12 @@ impl Session {
                             o.mapsets.first().map_or(&[][..], |m| m.maps.as_slice())
                         };
                         let current = FourCC(o.description.parameters.mesh);
-                        if !maps.iter().any(|m| m.mesh == current)
-                            && let Some(first) = maps.first()
-                        {
+                        let valid_current = maps.iter().any(|m| m.mesh == current)
+                            || (solo
+                                && o.cooperative_all_mapsets
+                                    .first()
+                                    .is_some_and(|m| m.maps.iter().any(|map| map.mesh == current)));
+                        if !valid_current && let Some(first) = maps.first() {
                             o.description.parameters.mesh = first.mesh.0;
                             o.description.map_name = first.name.0.clone();
                         }
@@ -993,12 +1124,14 @@ impl Session {
                 let password = net.password.clone();
                 let details = lobby.details.clone();
                 let saved_game = net.saved_game.clone();
-                let (mapsets, cooperative_mapsets) = self.build_options_mapsets();
+                let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
+                    self.build_options_mapsets();
                 let options = GameOptions {
                     description,
                     password,
                     mapsets,
                     cooperative_mapsets,
+                    cooperative_all_mapsets,
                     difficulties: self.catalog.difficulties.clone(),
                     details,
                     saved_game,
@@ -1057,8 +1190,8 @@ impl Session {
         self.join(address, password);
     }
 
-    fn join_lan_game(&mut self, address: Text) {
-        self.join(address, Text::default());
+    fn join_lan_game(&mut self, address: Text, password: Text) {
+        self.join(address, password);
     }
 
     fn direct_server(&self) -> Option<Text> {
@@ -1091,7 +1224,7 @@ impl Session {
             if let Some(canonical) = ms.canonical_appearance() {
                 p.appearance = canonical;
             }
-            p.appearance.rank = ms.rank_icon() as i16;
+            p.appearance.rank = ms.rank_icon();
         }
         p
     }
@@ -1116,6 +1249,41 @@ impl Session {
         ));
     }
 
+    fn build_host_description(&self, name: &Text, password: &Text) -> GameDescription {
+        match self.game_kind {
+            GameKind::Myth2 => {
+                let foundation = self
+                    .networking
+                    .as_ref()
+                    .map_or(0, |n| n.foundation_checksum);
+                let mut description = host_description(name, password, foundation);
+                let (mapsets, _, _) = self.build_options_mapsets();
+                if let Some(map) = mapsets
+                    .iter()
+                    .flat_map(|m| &m.maps)
+                    .find(|m| m.mesh.0 == description.parameters.mesh)
+                {
+                    description.map_name = map.name.0.clone();
+                }
+                description
+            }
+            GameKind::Tfl => tfl_host_description(name, password, self.tfl_data),
+            GameKind::Myth3 => {
+                let default_map = self.default_m3_mp_map();
+                let default_ref = default_map
+                    .as_ref()
+                    .map(|(mesh, map_name)| (*mesh, map_name.as_slice()));
+                m3_host_description(
+                    name,
+                    password,
+                    self.m3_foundation_checksum(),
+                    default_ref,
+                    PluginList::default(),
+                )
+            }
+        }
+    }
+
     fn host_metaserver_game(&mut self, name: Text, password: Text, port: u16, room_id: i16) {
         let settings = self.net_settings_mut();
         if settings.port != port {
@@ -1123,11 +1291,7 @@ impl Session {
             let settings = settings.clone();
             self.requests.push(Request::SaveNetPlayer(settings));
         }
-        let foundation = self
-            .networking
-            .as_ref()
-            .map_or(0, |n| n.foundation_checksum);
-        let mut description = host_description(&name, &password, foundation);
+        let mut description = self.build_host_description(&name, &password);
         description.parameters.field_28 = room_id as u16;
         let mut me = self.our_player_data();
         me.net_id = crate::net::HOST_ID;
@@ -1203,27 +1367,7 @@ impl Session {
             let settings = settings.clone();
             self.requests.push(Request::SaveNetPlayer(settings));
         }
-        let foundation = self
-            .networking
-            .as_ref()
-            .map_or(0, |n| n.foundation_checksum);
-        let description = match self.game_kind {
-            GameKind::Myth2 => host_description(&name, &password, foundation),
-            GameKind::Tfl => tfl_host_description(&name, &password, self.tfl_data),
-            GameKind::Myth3 => {
-                let default_map = self.default_m3_mp_map();
-                let default_ref = default_map
-                    .as_ref()
-                    .map(|(mesh, map_name)| (*mesh, map_name.as_slice()));
-                m3_host_description(
-                    &name,
-                    &password,
-                    self.m3_foundation_checksum(),
-                    default_ref,
-                    PluginList::default(),
-                )
-            }
-        };
+        let description = self.build_host_description(&name, &password);
         let mut me = self.our_player_data();
         me.net_id = crate::net::HOST_ID;
         let mut lobby = Lobby {
@@ -1271,8 +1415,73 @@ impl Session {
     fn installed_plugins(&self) -> &[Plugin] {
         self.networking
             .as_ref()
-            .map(|n| n.plugins.as_slice())
-            .unwrap_or_default()
+            .map_or(&self.refreshed_installed_plugins, |n| n.plugins.as_slice())
+    }
+
+    pub(super) fn net_plugins_refreshed(&mut self, plugins: Vec<Plugin>) {
+        self.checked_missing_plugins.clear();
+        if let Some(networking) = &mut self.networking {
+            networking.plugins = plugins;
+        }
+        let installed = self.effective_installed_plugins();
+        match &mut self.state {
+            State::Net(NetState::MissingPlugins(missing)) => {
+                if let Some(net) = &self.net {
+                    *missing = missing_plugins(&net.lobby.description, &installed);
+                }
+            }
+            State::Net(NetState::GameOptions(_)) => {
+                self.refresh_open_game_options_mapsets();
+            }
+            _ => {}
+        }
+        self.recompute_metaserver_compatibility();
+    }
+
+    pub(super) fn refresh_open_game_options_mapsets(&mut self) {
+        if matches!(self.state, State::Net(NetState::GameOptions(_))) {
+            let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
+                self.build_options_mapsets();
+            if let State::Net(NetState::GameOptions(o)) = &mut self.state {
+                o.mapsets = mapsets;
+                o.cooperative_mapsets = cooperative_mapsets;
+                o.cooperative_all_mapsets = cooperative_all_mapsets;
+            }
+        }
+    }
+
+    pub(super) fn finish_net_lobby_fetch(&mut self) {
+        let installed = self.effective_installed_plugins();
+        let missing = self
+            .net
+            .as_ref()
+            .map(|n| missing_plugins(&n.lobby.description, &installed))
+            .unwrap_or_default();
+        if missing.is_empty() && matches!(self.state, State::Net(NetState::MissingPlugins(_))) {
+            self.checked_missing_plugins.clear();
+            self.resume_net_lobby_after_fetch();
+        } else if let State::Net(NetState::MissingPlugins(cur)) = &mut self.state {
+            *cur = missing;
+            self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Notice {
+                message: crate::text::Text(
+                    b"Installed plugin(s), but the lobby still requires additional missing plugins.".to_vec(),
+                ),
+            });
+        }
+    }
+
+    pub(super) fn resume_net_lobby_after_fetch(&mut self) {
+        self.state = State::Net(NetState::Lobby);
+        self.describe_net_game();
+        self.check_lobby_plugins();
+    }
+
+    pub(super) fn effective_installed_plugins(&self) -> Vec<Plugin> {
+        let mut plugins = self.installed_plugins().to_vec();
+        if self.m3_in_m2_enabled {
+            plugins.extend(self.catalog.m3_virtual_plugins.iter().cloned());
+        }
+        plugins
     }
 
     fn check_lobby_plugins(&mut self) {
@@ -1280,8 +1489,37 @@ impl Session {
         if net.lobby.host || !matches!(self.state, State::Net(NetState::Lobby)) {
             return;
         }
+        if self.game_kind == GameKind::Myth2
+            && let Err(refusal) = crate::m3_in_m2::check_m3_net_plugins(
+                &net.lobby.description.plugins.0,
+                self.m3_in_m2_enabled,
+                self.m3_in_m2_catalog.as_ref(),
+            )
+        {
+            let can_try_download = matches!(
+                refusal,
+                crate::m3_in_m2::M3VirtualRefusal::MissingPlugin { .. }
+            ) && self.networking.as_ref().is_some_and(|n| n.allow_downloads)
+                && net.download_url.is_some();
+            if can_try_download {
+                let installed = self.effective_installed_plugins();
+                let missing = missing_plugins(&net.lobby.description, &installed);
+                if !missing.is_empty() && net.download_tried != missing {
+                    self.missing_or_download(missing);
+                    return;
+                }
+            }
+            tracing::info!(?refusal, "session: Myth III mapset check failed in lobby");
+            self.state = State::Net(NetState::LobbyFailed(JoinFailed {
+                reason: JoinFailure::InvalidGame,
+                text: refusal.join_notice(),
+            }));
+            return;
+        }
+        let installed = self.effective_installed_plugins();
+        let Some(net) = &self.net else { return };
         let description = &net.lobby.description;
-        let missing = missing_plugins(description, self.installed_plugins());
+        let missing = missing_plugins(description, &installed);
         if !missing.is_empty() {
             tracing::info!(
                 count = missing.len(),
@@ -1289,7 +1527,7 @@ impl Session {
             );
             self.missing_or_download(missing);
         } else if self.game_kind == GameKind::Myth2 && !description_valid(description) {
-            let text = invalid_game_text(description, self.installed_plugins());
+            let text = invalid_game_text(description, &installed);
             tracing::info!("session: the game's version doesn't match");
             self.state = State::Net(NetState::LobbyFailed(JoinFailed {
                 reason: JoinFailure::InvalidGame,
@@ -1300,12 +1538,27 @@ impl Session {
 
     fn missing_or_download(&mut self, missing: Vec<Plugin>) {
         let allowed = self.networking.as_ref().is_some_and(|n| n.allow_downloads);
-        let url = match &mut self.net {
-            Some(net) if allowed && net.download_tried != missing => {
-                net.download_url.clone().inspect(|_| {
-                    net.download_tried = missing.clone();
+        let has_unsafe_target = missing.iter().any(|p| {
+            p.checksum == 0
+                || p.checksum == u32::MAX
+                || (!crate::m3_in_m2::is_m3_virtual_net_plugin(p) && {
+                    let decoded = mandrake_rec::mac_roman::decode(
+                        mandrake_net::player_data::until_nul(&p.name),
+                    );
+                    mandrake_common::plugin_registry::sanitize_peer_plugin_filename(&decoded)
+                        .is_err()
                 })
-            }
+        });
+        let url = match &mut self.net {
+            Some(net) if allowed && !has_unsafe_target && net.download_tried != missing => net
+                .download_url
+                .clone()
+                .filter(|u| {
+                    mandrake_common::plugin_registry::is_plausible_server_downloads_base(&u.0)
+                })
+                .inspect(|_| {
+                    net.download_tried = missing.clone();
+                }),
             _ => None,
         };
         match url {
@@ -1324,7 +1577,26 @@ impl Session {
                     progress: Default::default(),
                 }));
             }
-            None => self.state = State::Net(NetState::MissingPlugins(missing)),
+            None => {
+                let specs: Vec<_> = missing
+                    .iter()
+                    .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
+                    .collect();
+                self.state = State::Net(NetState::MissingPlugins(missing));
+                if self.plugin_auto_fetch
+                    && self.game_kind == GameKind::Myth2
+                    && self.plugin_fetch.is_none()
+                    && !specs.is_empty()
+                    && self.checked_missing_plugins != specs
+                {
+                    self.checked_missing_plugins = specs.clone();
+                    self.begin_plugin_resolve(
+                        crate::plugin_fetch::PluginFetchSource::NetLobby,
+                        specs,
+                        false,
+                    );
+                }
+            }
         }
     }
 
@@ -1369,6 +1641,23 @@ impl Session {
                         ours: self.tfl_data[1],
                     }),
                 );
+                return;
+            }
+        }
+        if self.game_kind == GameKind::Myth2
+            && let Err(refusal) = crate::m3_in_m2::check_m3_net_plugins(
+                &description.plugins.0,
+                self.m3_in_m2_enabled,
+                self.m3_in_m2_catalog.as_ref(),
+            )
+        {
+            let downloadable = matches!(
+                refusal,
+                crate::m3_in_m2::M3VirtualRefusal::MissingPlugin { .. }
+            ) && self.networking.as_ref().is_some_and(|n| n.allow_downloads)
+                && download_url.is_some();
+            if !downloadable {
+                self.join_failed(JoinFailure::InvalidGame, refusal.join_notice());
                 return;
             }
         }
@@ -2128,7 +2417,7 @@ impl Session {
                         String::from_utf8_lossy(&why.0)
                     );
                 }
-                let installed = self.installed_plugins().to_vec();
+                let installed = self.effective_installed_plugins();
                 let missing = self
                     .net
                     .as_ref()
@@ -2139,6 +2428,18 @@ impl Session {
                     self.state = State::Net(NetState::Lobby);
                     self.describe_net_game();
                     self.check_lobby_plugins();
+                } else if self.game_kind == GameKind::Myth2
+                    && let Some(net) = &self.net
+                    && let Err(refusal) = crate::m3_in_m2::check_m3_net_plugins(
+                        &net.lobby.description.plugins.0,
+                        self.m3_in_m2_enabled,
+                        self.m3_in_m2_catalog.as_ref(),
+                    )
+                {
+                    self.state = State::Net(NetState::LobbyFailed(JoinFailed {
+                        reason: JoinFailure::InvalidGame,
+                        text: refusal.join_notice(),
+                    }));
                 } else {
                     self.missing_or_download(missing);
                 }
@@ -2241,7 +2542,7 @@ impl Session {
                 if let Some(networking) = &mut self.networking {
                     networking.plugins = plugins;
                 }
-                let installed = self.installed_plugins().to_vec();
+                let installed = self.effective_installed_plugins();
                 if let (State::Net(NetState::MissingPlugins(missing)), Some(net)) =
                     (&mut self.state, &self.net)
                 {
@@ -2358,12 +2659,26 @@ impl Session {
                 if matches!(self.state, State::Net(NetState::MissingPlugins(_)))
                     && let Some(net) = &self.net
                 {
-                    let missing = missing_plugins(&net.lobby.description, self.installed_plugins());
-                    if missing.is_empty() {
+                    if self.game_kind == GameKind::Myth2
+                        && crate::m3_in_m2::check_m3_net_plugins(
+                            &net.lobby.description.plugins.0,
+                            self.m3_in_m2_enabled,
+                            self.m3_in_m2_catalog.as_ref(),
+                        )
+                        .is_err()
+                    {
                         self.state = State::Net(NetState::Lobby);
                         self.check_lobby_plugins();
                     } else {
-                        self.missing_or_download(missing);
+                        let installed = self.effective_installed_plugins();
+                        let Some(net) = &self.net else { return };
+                        let missing = missing_plugins(&net.lobby.description, &installed);
+                        if missing.is_empty() {
+                            self.state = State::Net(NetState::Lobby);
+                            self.check_lobby_plugins();
+                        } else {
+                            self.missing_or_download(missing);
+                        }
                     }
                 } else {
                     self.check_lobby_plugins();

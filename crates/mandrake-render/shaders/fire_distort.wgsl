@@ -49,15 +49,30 @@ fn vs_distort(
 
     let vp = scene.view_proj;
     let right = normalize(vec3<f32>(vp[0][0], vp[1][0], vp[2][0]));
-    let half_w = inst.pos_radius.w;
-    let h = inst.params.x;
-    let y01 = corner.y * 0.5 + 0.5;
-    let world = inst.pos_radius.xyz + right * (corner.x * half_w) + vec3<f32>(0.0, y01 * h, 0.0);
+    var world: vec3<f32>;
+    var local: vec2<f32>;
+    var out_params = inst.params;
+    if (inst.params.w > 0.0) {
+        let fwd = normalize(vec3<f32>(vp[0][3], vp[1][3], vp[2][3]));
+        let up = cross(right, fwd);
+        let radius = inst.pos_radius.w;
+        world = inst.pos_radius.xyz
+            + right * (corner.x * radius)
+            + up * (corner.y * radius);
+        local = corner;
+        out_params.x = radius;
+    } else {
+        let half_w = inst.pos_radius.w;
+        let h = inst.params.x;
+        let y01 = corner.y * 0.5 + 0.5;
+        world = inst.pos_radius.xyz + right * (corner.x * half_w) + vec3<f32>(0.0, y01 * h, 0.0);
+        local = vec2<f32>(corner.x, y01);
+    }
 
     var out: DistortOut;
     out.clip_position = vp * vec4<f32>(world, 1.0);
-    out.local = vec2<f32>(corner.x, y01);
-    out.params = inst.params;
+    out.local = local;
+    out.params = out_params;
     out.world_pos = world;
     return out;
 }
@@ -72,6 +87,43 @@ fn fs_distort(in: DistortOut) -> @location(0) vec4<f32> {
     );
     let scene_z = textureLoad(t_scene_depth, px, 0);
 
+    var fog_f = 1.0;
+    if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
+        fog_f = height_fog_factor(in.clip_position, in.world_pos);
+    }
+
+    if (in.params.w > 0.0) {
+        let r = length(in.local);
+        if (r >= 1.0 || r < 1.0e-4) {
+            discard;
+        }
+        var soft = 1.0;
+        if (scene_z < 0.99999) {
+            let scene_d = distort_linear_depth(scene_z);
+            let frag_d = distort_linear_depth(in.clip_position.z);
+            let depth_bias = max(in.params.x, 0.5);
+            let depth_diff = scene_d - (frag_d - depth_bias);
+            if (depth_diff <= 0.0) {
+                discard;
+            }
+            soft = smoothstep(0.0, 0.85, depth_diff);
+        }
+        let p = clamp(in.params.w, 0.0, 1.0);
+        let ring_width = 0.14;
+        let dist = (r - p) / ring_width;
+        let ring_env = exp(-dist * dist)
+            * smoothstep(0.0, 0.12, r)
+            * (1.0 - smoothstep(0.82, 1.0, r));
+        let env = ring_env * (1.0 - p) * soft * fog_f;
+        if (env < 0.004) {
+            discard;
+        }
+        let dir = in.local / r;
+        let uv_dir = vec2<f32>(dir.x, -dir.y);
+        let offset_px = uv_dir * in.params.y * env;
+        return vec4<f32>(offset_px, 0.0, 0.0);
+    }
+
     var soft = 1.0;
     if (scene_z < 0.99999) {
         let scene_d = distort_linear_depth(scene_z);
@@ -81,11 +133,6 @@ fn fs_distort(in: DistortOut) -> @location(0) vec4<f32> {
             discard;
         }
         soft = smoothstep(0.0, 0.55, depth_diff);
-    }
-
-    var fog_f = 1.0;
-    if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
-        fog_f = height_fog_factor(in.clip_position, in.world_pos);
     }
 
     let env_x = 1.0 - smoothstep(0.12, 1.0, abs(in.local.x));

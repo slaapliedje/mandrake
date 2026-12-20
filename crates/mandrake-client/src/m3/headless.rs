@@ -33,6 +33,7 @@ impl M3OfflineAudio {
         args: &Args,
     ) -> anyhow::Result<Self> {
         let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        audio.set_hrtf(args.hrtf_enabled());
         let player = M3AudioPlayer::new_with_config(
             Some(audio.clone()),
             &map.archive,
@@ -200,6 +201,7 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
     );
     scene.set_enhanced_fire(&device, &queue, &map.archive, args.fire_enhanced_enabled());
     scene.set_point_light_shadows_enabled(args.lighting == Some(crate::args::Lighting::On));
+    scene.set_ao_config(mandrake_render::GtaoConfig::with_quality(args.ao_quality()));
     let local_team = sim_opt.as_ref().map_or(0, M3Sim::local_player_team);
     let is_mp = sim_opt.as_ref().is_some_and(M3Sim::is_network_game);
     let alliances = sim_opt.as_ref().map_or([0; 16], |s| s.data.alliances);
@@ -406,6 +408,7 @@ fn run_m3_video_capture(
     );
     scene.set_enhanced_fire(&device, &queue, &map.archive, args.fire_enhanced_enabled());
     scene.set_point_light_shadows_enabled(args.lighting == Some(crate::args::Lighting::On));
+    scene.set_ao_config(mandrake_render::GtaoConfig::with_quality(args.ao_quality()));
     let offscreen = Offscreen::new(&device, (width, height), wgpu::TextureFormat::Rgba8Unorm);
     let mut scene_scale = None;
     let scaled = mandrake_render::SceneScaleTarget::ensure(

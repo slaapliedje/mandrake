@@ -1,3 +1,9 @@
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+pub const MAX_INPUT_PREFS_BYTES: u64 = 64 * 1024;
+
 pub use mandrake_conf::controls::{
     ActionGroup, Binding as KeyBinding, CapsLock as CapsLockOption, ControlAction, ControlOptions,
     ControlsConfig, ControlsProfile, ControlsSet, HorizMouseMovement as HorizMouseMovementOption,
@@ -6,6 +12,79 @@ pub use mandrake_conf::controls::{
     RightClick as RightClickOption, format_binding_list, read_controls_profile, read_controls_set,
     write_controls_profile, write_controls_set,
 };
+pub use mandrake_conf::myth2_input_prefs::{
+    Myth2InputPrefs, Myth2InputSet, parse_myth2_input_prefs,
+};
+
+fn find_child_case_insensitive(dir: &Path, wanted: &str, want_dir: bool) -> Option<PathBuf> {
+    let matches_kind = |path: &Path| (want_dir && path.is_dir()) || (!want_dir && path.is_file());
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut fallback = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().eq_ignore_ascii_case(wanted) {
+                let path = entry.path();
+                if matches_kind(&path) {
+                    if name == wanted {
+                        return Some(path);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(path);
+                    }
+                }
+            }
+        }
+        return fallback;
+    }
+    let direct = dir.join(wanted);
+    matches_kind(&direct).then_some(direct)
+}
+
+pub fn find_myth2_preferences_dir(myth2_dir: Option<&Path>) -> Option<PathBuf> {
+    let root = myth2_dir?;
+    find_child_case_insensitive(root, "preferences", true)
+}
+
+pub fn find_myth2_input_prefs_path(myth2_dir: Option<&Path>) -> Option<PathBuf> {
+    let prefs_dir = find_myth2_preferences_dir(myth2_dir)?;
+    find_child_case_insensitive(&prefs_dir, "input", false)
+}
+
+pub fn load_myth2_input_prefs_file(path: &Path) -> Result<Myth2InputPrefs, String> {
+    let file = File::open(path).map_err(|e| {
+        if path.is_dir() {
+            format!("{} is not a regular file", path.display())
+        } else {
+            format!("Failed to open {}: {e}", path.display())
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_INPUT_PREFS_BYTES {
+        return Err(format!(
+            "{} is too large ({} bytes; maximum is {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_INPUT_PREFS_BYTES
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_INPUT_PREFS_BYTES as usize));
+    file.take(MAX_INPUT_PREFS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_INPUT_PREFS_BYTES {
+        return Err(format!(
+            "{} exceeds the {} byte limit",
+            path.display(),
+            MAX_INPUT_PREFS_BYTES
+        ));
+    }
+    parse_myth2_input_prefs(&bytes).map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+}
 
 pub fn egui_key_to_myth_key(key: egui::Key, physical_key: Option<egui::Key>) -> Option<MythKey> {
     if physical_key == Some(egui::Key::Plus) {
@@ -138,4 +217,64 @@ pub fn binding_from_egui_key(
             alt: modifiers.alt || modifiers.mac_cmd,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-launcher-controls-{label}-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_myth2_input_prefs_file_rejects_oversized_file() {
+        let dir = temp_dir("oversized");
+        let path = dir.join("input");
+        let oversized = vec![0u8; MAX_INPUT_PREFS_BYTES as usize + 1];
+        std::fs::write(&path, &oversized).unwrap();
+
+        let err = load_myth2_input_prefs_file(&path)
+            .expect_err("oversized input prefs file must be rejected");
+        assert!(
+            err.contains("too large") || err.contains("limit"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_myth2_input_prefs_path_preserves_on_disk_casing() {
+        let dir = temp_dir("casing");
+        let prefs_dir = dir.join("Preferences");
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        let input_path = prefs_dir.join("Input");
+        std::fs::write(&input_path, b"test").unwrap();
+
+        let found = find_myth2_input_prefs_path(Some(&dir)).expect("find Preferences/Input");
+        assert_eq!(found, input_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_myth2_input_prefs_file_rejects_directory() {
+        let dir = temp_dir("dir");
+        let err = load_myth2_input_prefs_file(&dir)
+            .expect_err("directory path must be rejected as non-regular file");
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

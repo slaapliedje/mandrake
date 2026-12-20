@@ -1,6 +1,8 @@
 use crate::game_description::GameDescription;
 
 pub const TFL_GAMEPLAY_VERSION: u32 = u32::from_be_bytes(*b"TFL5");
+pub const TFL_METASERVER_VERSION_RANGE: std::ops::RangeInclusive<u32> =
+    crate::player_data::TFL_PLAYER_VERSION as u32..=0x487;
 pub const M3_GAMEPLAY_VERSION: u32 = u32::from_be_bytes(*b"M331");
 const TFL_VERSION_AT: std::ops::Range<usize> = 0x24..0x28;
 
@@ -13,12 +15,17 @@ pub enum GameKind {
 }
 
 impl GameKind {
-    pub fn of(description: &GameDescription) -> GameKind {
-        match description.parameters.version {
+    pub fn of_version(version: u32) -> GameKind {
+        match version {
             TFL_GAMEPLAY_VERSION => GameKind::Tfl,
+            v if TFL_METASERVER_VERSION_RANGE.contains(&v) => GameKind::Tfl,
             M3_GAMEPLAY_VERSION => GameKind::Myth3,
             _ => GameKind::Myth2,
         }
+    }
+
+    pub fn of(description: &GameDescription) -> GameKind {
+        Self::of_version(description.parameters.version)
     }
 
     pub const fn commands(self) -> CommandCodes {

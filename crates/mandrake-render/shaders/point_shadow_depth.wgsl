@@ -38,12 +38,14 @@ fn vs_model(in: ModelDepthInput) -> @builtin(position) vec4<f32> {
     if (model.tint.a < 0.5) {
         return vec4<f32>(0.0, 0.0, -1.0, 1.0);
     }
-    let delta = model.model_matrix[3].xyz - face.light_origin_radius.xyz;
-    let horiz_sq = delta.x * delta.x + delta.z * delta.z;
-    if (horiz_sq < MODEL_SELF_EMITTER_CULL_RADIUS * MODEL_SELF_EMITTER_CULL_RADIUS
-        && abs(delta.y) < MODEL_SELF_EMITTER_CULL_MAX_DY)
-    {
-        return vec4<f32>(0.0, 0.0, -1.0, 1.0);
+    if (face.params.w <= 0.5) {
+        let delta = model.model_matrix[3].xyz - face.light_origin_radius.xyz;
+        let horiz_sq = delta.x * delta.x + delta.z * delta.z;
+        if (horiz_sq < MODEL_SELF_EMITTER_CULL_RADIUS * MODEL_SELF_EMITTER_CULL_RADIUS
+            && abs(delta.y) < MODEL_SELF_EMITTER_CULL_MAX_DY)
+        {
+            return vec4<f32>(0.0, 0.0, -1.0, 1.0);
+        }
     }
     let world_pos = model.model_matrix * vec4<f32>(in.position, 1.0);
     return face.light_view_proj * world_pos;
@@ -108,14 +110,18 @@ fn vs_billboard(
     let light_radius = face.light_origin_radius.w;
     let min_caster_dist = face.params.z;
 
+    let directional = face.params.w > 0.5;
+
     var world_pos: vec3<f32>;
     var uv: vec2<f32>;
     if ((instance.flags & BILLBOARD_SHADOW_FLAG_CONNECTOR) != 0u) {
         let span = vec3<f32>(instance.anchor.x, instance.size.x, instance.anchor.y);
-        let mid = instance.position + span * 0.5 + vec3<f32>(0.0, instance.size.y * 0.5, 0.0);
-        let half_extent = length(span) * 0.5 + abs(instance.size.y) * 0.5;
-        if (length(mid - light_origin) > light_radius + half_extent) {
-            return culled_depth_vertex();
+        if (!directional) {
+            let mid = instance.position + span * 0.5 + vec3<f32>(0.0, instance.size.y * 0.5, 0.0);
+            let half_extent = length(span) * 0.5 + abs(instance.size.y) * 0.5;
+            if (length(mid - light_origin) > light_radius + half_extent) {
+                return culled_depth_vertex();
+            }
         }
         world_pos = instance.position + span * corner.x + vec3<f32>(0.0, instance.size.y * corner.y, 0.0);
         uv = vec2<f32>(
@@ -126,16 +132,32 @@ fn vs_billboard(
         if (abs(instance.size.x) < 1.0e-4 || abs(instance.size.y) < 1.0e-4) {
             return culled_depth_vertex();
         }
-        let to_light = light_origin - instance.position;
-        let horiz = vec2<f32>(to_light.x, to_light.z);
-        let horiz_dist = length(horiz);
-        let max_extent = max(abs(instance.size.x), abs(instance.size.y));
-        if (horiz_dist < min_caster_dist || length(to_light) > light_radius + max_extent) {
-            return culled_depth_vertex();
+        var dir_xz: vec2<f32>;
+        if (directional) {
+            let sun_xz = vec2<f32>(light_origin.x, light_origin.z);
+            let sun_xz_len = length(sun_xz);
+            dir_xz = select(vec2<f32>(1.0, 0.0), sun_xz / sun_xz_len, sun_xz_len > 1.0e-4);
+        } else {
+            let to_light = light_origin - instance.position;
+            let horiz = vec2<f32>(to_light.x, to_light.z);
+            let horiz_dist = length(horiz);
+            let max_extent = max(abs(instance.size.x), abs(instance.size.y));
+            if (horiz_dist < min_caster_dist || length(to_light) > light_radius + max_extent) {
+                return culled_depth_vertex();
+            }
+            dir_xz = horiz / horiz_dist;
         }
 
-        let dir_xz = horiz / horiz_dist;
-        let right = vec3<f32>(-dir_xz.y, 0.0, dir_xz.x);
+        // Right-handed cross(up, dir_xz) keeps sprite silhouettes un-mirrored; for
+        // back-lit directional shadows, align with the viewer's horizontal right so
+        // asymmetric sprites stay consistent with their on-screen orientation.
+        var right = vec3<f32>(dir_xz.y, 0.0, -dir_xz.x);
+        if (directional) {
+            let cam_right_xz = vec2<f32>(face.params.x, face.params.z);
+            if (dot(vec2<f32>(right.x, right.z), cam_right_xz) < 0.0) {
+                right = -right;
+            }
+        }
         let up = vec3<f32>(0.0, 1.0, 0.0);
 
         var anchor_x = instance.anchor.x;

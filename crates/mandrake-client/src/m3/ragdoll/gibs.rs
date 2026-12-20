@@ -72,6 +72,7 @@ impl M3RagdollManager {
                 key: RagdollKey,
                 monster_tag: FourCC,
                 unit_tag: Option<FourCC>,
+                team_colors: Option<([u8; 3], [u8; 3])>,
                 object_index: usize,
                 death_tick: u32,
                 root_world: [f32; 3],
@@ -93,6 +94,7 @@ impl M3RagdollManager {
                         key,
                         monster_tag: entry.monster_tag,
                         unit_tag: entry.unit_tag,
+                        team_colors: entry.team_colors,
                         object_index: entry.object_index,
                         death_tick: entry.death_tick,
                         root_world,
@@ -106,6 +108,7 @@ impl M3RagdollManager {
                     key,
                     monster_tag,
                     unit_tag,
+                    team_colors,
                     object_index: obj_idx,
                     death_tick,
                     root_world,
@@ -147,6 +150,7 @@ impl M3RagdollManager {
                             obj_idx,
                             ev.tick,
                             unit_tag,
+                            team_colors,
                             &profile,
                         );
                         gibbed = true;
@@ -185,6 +189,7 @@ impl M3RagdollManager {
         object_index: usize,
         explosion_tick: u32,
         unit_tag: Option<FourCC>,
+        team_colors: Option<([u8; 3], [u8; 3])>,
         profile: &CachedGibProfile,
     ) {
         let obj_u64 = object_index as u64;
@@ -261,6 +266,7 @@ impl M3RagdollManager {
                     skmd_id: part.skmd_tag,
                     req_part: -1,
                     unit_tag,
+                    team_colors,
                     prop,
                     contrail_lpgr: part.contrail_lpgr,
                     blood_mark: part.blood_mark,
@@ -277,6 +283,7 @@ impl M3RagdollManager {
                 facing: (h & 0xffff) as u16,
                 lpgr_tag,
                 unit_tag,
+                team_colors,
                 seed: (h >> 32) as u32,
             });
         }

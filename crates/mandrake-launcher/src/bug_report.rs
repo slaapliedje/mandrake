@@ -228,6 +228,30 @@ pub struct AbnormalExitInput<'a> {
     pub launched_at: Option<SystemTime>,
 }
 
+pub const WINDOWS_STATUS_APPLICATION_HANG: i32 = 0xCFFF_FFFF_u32 as i32;
+
+pub fn is_windows_app_hang_exit_code(code: i32) -> bool {
+    code == WINDOWS_STATUS_APPLICATION_HANG
+}
+
+pub fn format_abnormal_exit_summary(outcome: &LaunchOutcome) -> String {
+    if let Some(err) = &outcome.spawn_error {
+        err.clone()
+    } else if let Some(sig) = outcome.signal {
+        format!("Mandrake terminated unexpectedly (signal {sig}).")
+    } else if let Some(code) = outcome.exit_code {
+        if is_windows_app_hang_exit_code(code) {
+            format!(
+                "Mandrake stopped responding and was closed by Windows (STATUS_APPLICATION_HANG, exit code {code} / 0xCFFFFFFF)."
+            )
+        } else {
+            format!("Mandrake exited with non-zero status (exit code {code}).")
+        }
+    } else {
+        "Mandrake terminated unexpectedly.".to_owned()
+    }
+}
+
 pub fn synthesize_abnormal_exit_report(
     input: &AbnormalExitInput<'_>,
     ctx: &RedactionContext,
@@ -262,7 +286,13 @@ pub fn synthesize_abnormal_exit_report(
     } else if let Some(sig) = outcome.signal {
         format!("Mandrake terminated by signal {sig}.")
     } else if let Some(code) = outcome.exit_code {
-        format!("Mandrake exited unexpectedly with exit code {code}.")
+        if is_windows_app_hang_exit_code(code) {
+            format!(
+                "Mandrake stopped responding and was closed as hung by Windows (STATUS_APPLICATION_HANG, exit code {code} / 0xCFFFFFFF)."
+            )
+        } else {
+            format!("Mandrake exited unexpectedly with exit code {code}.")
+        }
     } else {
         "Mandrake terminated unexpectedly.".to_owned()
     };
@@ -1079,4 +1109,71 @@ fn file_label(path: &Path) -> String {
     path.file_name()
         .and_then(OsStr::to_str)
         .map_or_else(|| "file".to_owned(), str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_app_hang_exit_code_formats_clear_summary_and_report_message() {
+        assert_eq!(WINDOWS_STATUS_APPLICATION_HANG, -805_306_369);
+        assert!(is_windows_app_hang_exit_code(-805_306_369));
+        assert!(!is_windows_app_hang_exit_code(1));
+
+        let hang_outcome = LaunchOutcome {
+            success: false,
+            exit_code: Some(WINDOWS_STATUS_APPLICATION_HANG),
+            signal: None,
+            stderr_tail: String::new(),
+            spawn_error: None,
+        };
+        let summary = format_abnormal_exit_summary(&hang_outcome);
+        assert!(summary.contains("stopped responding"), "{summary}");
+        assert!(summary.contains("STATUS_APPLICATION_HANG"), "{summary}");
+        assert!(summary.contains("-805306369"), "{summary}");
+        assert!(summary.contains("0xCFFFFFFF"), "{summary}");
+
+        let normal_fail = LaunchOutcome {
+            success: false,
+            exit_code: Some(1),
+            signal: None,
+            stderr_tail: String::new(),
+            spawn_error: None,
+        };
+        assert_eq!(
+            format_abnormal_exit_summary(&normal_fail),
+            "Mandrake exited with non-zero status (exit code 1)."
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-launcher-win-hang-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let folders = GlobalGameFolders::load(&dir);
+        let report = synthesize_abnormal_exit_report(
+            &AbnormalExitInput {
+                config_dir: &dir,
+                game: Game::Tfl,
+                preset_label: "Custom 2",
+                active_config_toml: None,
+                cli_args: &[],
+                outcome: &hang_outcome,
+                folders: &folders,
+                launched_at: None,
+            },
+            &RedactionContext::default(),
+        );
+        let msg = report
+            .failure
+            .as_ref()
+            .and_then(|f| f.message.as_deref())
+            .unwrap();
+        assert!(msg.contains("stopped responding"), "{msg}");
+        assert!(msg.contains("STATUS_APPLICATION_HANG"), "{msg}");
+        assert!(msg.contains("-805306369"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

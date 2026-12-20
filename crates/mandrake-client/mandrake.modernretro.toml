@@ -28,12 +28,15 @@ ui_scale = 200
 # The look switches, both games.
 lighting = "on"
 fog = "on"
+ao = "off"
 detail_shadows = true
 fire = "enhanced"
 # The Tarn plugin's "Last Stand at Tarn (Water Demo)" (85tl) and the Three Causeways plugin's maps
 # (85tc, 85tk) are water demos: the enhanced water on them, the game's own on every other map.
 water = "enhanced"
 water_maps = ["85tl", "85tk", "85tc"]
+async_streaming = true
+stream_budget_mb = 4.0
 
 [display.tfl]
 # The Fallen Lords with Myth II's behaviour: smoothed between ticks, the hover frame (the shipped
@@ -58,6 +61,14 @@ selection = "myth2"
 # 3D spatial panning and Doppler across Myth II, The Fallen Lords, and Myth III (default true).
 # false uses 2D software panning and disables reverb.
 sound_3d = true
+# Binaural HRTF headphone spatialization when sound_3d is on (opt-in via --hrtf on or --3d-sound hrtf).
+hrtf = false
 # EAX reverb when sound_3d is on: "auto" (default: indoor/enclosed presets 1..=14, 21 only,
 # keeping open/outdoor maps dry), "on" (full engine EAX reverb), or "off" (dry with 3D panning).
 reverb = "auto"
+
+[plugins]
+# auto_fetch = true
+# allow_peer_uploads = false
+# registry_url = ""
+# allowed_hosts = ["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]

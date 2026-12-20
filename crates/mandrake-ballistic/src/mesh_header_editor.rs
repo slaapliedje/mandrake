@@ -146,6 +146,8 @@ pub fn render_tag_picker(
         ui.add_enabled_ui(!read_only, |ui| {
             egui::ComboBox::from_id_salt(("tag_picker_combo", id_salt))
                 .width(240.0)
+                .height(300.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .selected_text(&current_label)
                 .show_ui(ui, |ui| {
                     let candidates = collect_tag_candidates(project, catalog, groups);
@@ -157,9 +159,12 @@ pub fn render_tag_picker(
                     let needle = filter_text.trim().to_ascii_lowercase();
                     ui.separator();
                     if ui.selectable_label(value.is_none(), "(None)").clicked() {
-                        *value = None;
-                        manual_text.clear();
-                        changed = true;
+                        if value.is_some() {
+                            *value = None;
+                            manual_text.clear();
+                            changed = true;
+                        }
+                        ui.close();
                     }
                     egui::ScrollArea::vertical()
                         .max_height(220.0)
@@ -174,9 +179,12 @@ pub fn render_tag_picker(
                                 let suffix = if cand.from_project { " [Plugin]" } else { "" };
                                 let text = format!("{} — {}{}", cand.id, cand.name, suffix);
                                 if ui.selectable_label(*value == Some(cand.id), text).clicked() {
-                                    *value = Some(cand.id);
-                                    manual_text = cand.id.to_string();
-                                    changed = true;
+                                    if *value != Some(cand.id) {
+                                        *value = Some(cand.id);
+                                        manual_text = cand.id.to_string();
+                                        changed = true;
+                                    }
+                                    ui.close();
                                 }
                             }
                         });
@@ -1020,5 +1028,374 @@ mod tests {
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].id, FourCC(*b"gl01"));
         assert_eq!(cands[1].id, FourCC(*b"gl02"));
+    }
+
+    #[test]
+    fn tag_picker_filter_combobox_stays_open_filters_and_closes_on_select_none_or_outside() {
+        let mut project = PluginProject::new_empty();
+        project.tags.push(make_tag(b"glli", b"gl01", "Dawn Light"));
+        project.tags.push(make_tag(b"glli", b"gl02", "Storm Light"));
+        let groups = [FourCC(*b"glli")];
+        let mut selected: Option<FourCC> = None;
+        let mut underlying_checked = false;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(700.0, 500.0));
+        let mut t = 0.0;
+
+        let find_rect = |out: &egui::FullOutput,
+                         pred: &dyn Fn(&egui::accesskit::Node) -> bool|
+         -> Option<egui::Rect> {
+            let update = out.platform_output.accesskit_update.as_ref()?;
+            update.nodes.iter().find_map(|(_, node)| {
+                if !pred(node) {
+                    return None;
+                }
+                let b = node.bounds()?;
+                Some(egui::Rect::from_min_max(
+                    egui::Pos2::new(b.x0 as f32, b.y0 as f32),
+                    egui::Pos2::new(b.x1 as f32, b.y1 as f32),
+                ))
+            })
+        };
+
+        let run = |selected: &mut Option<FourCC>,
+                   underlying_checked: &mut bool,
+                   time: f64,
+                   events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Window::new("Mesh Header")
+                        .fixed_pos([30.0, 30.0])
+                        .fixed_size([560.0, 360.0])
+                        .show(ui.ctx(), |ui| {
+                            render_tag_picker(
+                                ui,
+                                "test_glli",
+                                "Global Lighting",
+                                selected,
+                                &groups,
+                                &project,
+                                None,
+                                false,
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(underlying_checked, "Underlying Flag");
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let click = |selected: &mut Option<FourCC>,
+                     underlying_checked: &mut bool,
+                     t: &mut f64,
+                     pos: egui::Pos2|
+         -> egui::FullOutput {
+            *t += 0.03;
+            let _ = run(
+                selected,
+                underlying_checked,
+                *t,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            *t += 0.03;
+            let _ = run(
+                selected,
+                underlying_checked,
+                *t,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            *t += 0.03;
+            run(selected, underlying_checked, *t, Vec::new())
+        };
+
+        let _ = run(&mut selected, &mut underlying_checked, t, Vec::new());
+        t += 0.03;
+        let out = run(&mut selected, &mut underlying_checked, t, Vec::new());
+
+        let combo_rect = find_rect(&out, &|n| {
+            n.role() == egui::Role::ComboBox && n.value() == Some("(None)")
+        })
+        .expect("tag picker ComboBox rect");
+        let cb_rect = find_rect(&out, &|n| {
+            n.role() == egui::Role::CheckBox && n.label() == Some("Underlying Flag")
+        })
+        .expect("underlying checkbox rect");
+
+        let out = click(
+            &mut selected,
+            &mut underlying_checked,
+            &mut t,
+            combo_rect.center(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        let filter_rect = find_rect(&out, &|n| {
+            n.role() == egui::Role::TextInput && n.placeholder() == Some("Filter by name or 4CC...")
+        })
+        .expect("tag picker filter TextEdit rect");
+
+        let overlap = filter_rect.intersect(cb_rect);
+        let click_pos = if overlap.is_positive() {
+            overlap.center()
+        } else {
+            filter_rect.center()
+        };
+        let _ = click(&mut selected, &mut underlying_checked, &mut t, click_pos);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "clicking tag picker filter must keep popup open"
+        );
+        assert!(
+            !underlying_checked,
+            "clicking tag picker filter must not toggle widget underneath"
+        );
+
+        t += 0.03;
+        let _ = run(
+            &mut selected,
+            &mut underlying_checked,
+            t,
+            vec![egui::Event::Text("storm".to_owned())],
+        );
+        t += 0.03;
+        let out = run(&mut selected, &mut underlying_checked, t, Vec::new());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let storm_rect = find_rect(&out, &|n| n.label() == Some("gl02 — Storm Light [Plugin]"))
+            .expect("filtered Storm Light item");
+        assert!(
+            find_rect(&out, &|n| n.label() == Some("gl01 — Dawn Light [Plugin]")).is_none(),
+            "non-matching tag candidates must be filtered out"
+        );
+
+        let _ = click(
+            &mut selected,
+            &mut underlying_checked,
+            &mut t,
+            storm_rect.center(),
+        );
+        assert_eq!(selected, Some(FourCC(*b"gl02")));
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "selecting a tag candidate must close the popup"
+        );
+
+        let out = click(
+            &mut selected,
+            &mut underlying_checked,
+            &mut t,
+            combo_rect.center(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let none_rect = find_rect(&out, &|n| {
+            n.role() != egui::Role::ComboBox && n.label() == Some("(None)")
+        })
+        .expect("(None) selectable item");
+        let _ = click(
+            &mut selected,
+            &mut underlying_checked,
+            &mut t,
+            none_rect.center(),
+        );
+        assert_eq!(selected, None);
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "clicking (None) must close the tag picker popup"
+        );
+
+        let _ = click(
+            &mut selected,
+            &mut underlying_checked,
+            &mut t,
+            combo_rect.center(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = click(
+            &mut selected,
+            &mut underlying_checked,
+            &mut t,
+            egui::Pos2::new(650.0, 450.0),
+        );
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn tag_picker_noop_reselection_closes_popup_without_reporting_changed() {
+        let mut project = PluginProject::new_empty();
+        project.tags.push(make_tag(b"glli", b"gl01", "Dawn Light"));
+        project.tags.push(make_tag(b"glli", b"gl02", "Storm Light"));
+        let groups = [FourCC(*b"glli")];
+        let mut selected: Option<FourCC> = None;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(700.0, 500.0));
+        let mut t = 0.0;
+
+        let find_rect = |out: &egui::FullOutput,
+                         pred: &dyn Fn(&egui::accesskit::Node) -> bool|
+         -> Option<egui::Rect> {
+            let update = out.platform_output.accesskit_update.as_ref()?;
+            update.nodes.iter().find_map(|(_, node)| {
+                if !pred(node) {
+                    return None;
+                }
+                let b = node.bounds()?;
+                Some(egui::Rect::from_min_max(
+                    egui::Pos2::new(b.x0 as f32, b.y0 as f32),
+                    egui::Pos2::new(b.x1 as f32, b.y1 as f32),
+                ))
+            })
+        };
+
+        let run = |selected: &mut Option<FourCC>,
+                   time: f64,
+                   events: Vec<egui::Event>|
+         -> (egui::FullOutput, bool) {
+            let mut changed = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Window::new("Mesh Header")
+                        .fixed_pos([30.0, 30.0])
+                        .fixed_size([560.0, 360.0])
+                        .show(ui.ctx(), |ui| {
+                            changed = render_tag_picker(
+                                ui,
+                                "noop_glli",
+                                "Global Lighting",
+                                selected,
+                                &groups,
+                                &project,
+                                None,
+                                false,
+                            );
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            (out, changed)
+        };
+
+        let click = |selected: &mut Option<FourCC>,
+                     t: &mut f64,
+                     pos: egui::Pos2|
+         -> (egui::FullOutput, bool) {
+            *t += 0.03;
+            let (_, c1) = run(
+                selected,
+                *t,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            *t += 0.03;
+            let (_, c2) = run(
+                selected,
+                *t,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            *t += 0.03;
+            let (out, c3) = run(selected, *t, Vec::new());
+            (out, c1 || c2 || c3)
+        };
+
+        let _ = run(&mut selected, t, Vec::new());
+        t += 0.03;
+        let (out, _) = run(&mut selected, t, Vec::new());
+        let combo_rect = find_rect(&out, &|n| {
+            n.role() == egui::Role::ComboBox && n.value() == Some("(None)")
+        })
+        .expect("tag picker ComboBox rect");
+
+        let (out, changed) = click(&mut selected, &mut t, combo_rect.center());
+        assert!(!changed);
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        let none_rect = find_rect(&out, &|n| {
+            n.role() != egui::Role::ComboBox && n.label() == Some("(None)")
+        })
+        .expect("(None) selectable item");
+        let (_, changed) = click(&mut selected, &mut t, none_rect.center());
+        assert!(!changed, "re-selecting (None) must not mark changed");
+        assert_eq!(selected, None);
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "re-selecting (None) must still close the popup"
+        );
+
+        let (out, _) = click(&mut selected, &mut t, combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let storm_rect = find_rect(&out, &|n| n.label() == Some("gl02 — Storm Light [Plugin]"))
+            .expect("Storm Light candidate");
+        let (_, changed) = click(&mut selected, &mut t, storm_rect.center());
+        assert!(changed, "selecting a new candidate must mark changed");
+        assert_eq!(selected, Some(FourCC(*b"gl02")));
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        let (out, _) = click(&mut selected, &mut t, combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let storm_rect = find_rect(&out, &|n| n.label() == Some("gl02 — Storm Light [Plugin]"))
+            .expect("Storm Light candidate");
+        let (_, changed) = click(&mut selected, &mut t, storm_rect.center());
+        assert!(
+            !changed,
+            "re-selecting the already-active candidate must not mark changed"
+        );
+        assert_eq!(selected, Some(FourCC(*b"gl02")));
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "re-selecting the already-active candidate must still close the popup"
+        );
+
+        let (out, _) = click(&mut selected, &mut t, combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let none_rect = find_rect(&out, &|n| {
+            n.role() != egui::Role::ComboBox && n.label() == Some("(None)")
+        })
+        .expect("(None) selectable item");
+        let (_, changed) = click(&mut selected, &mut t, none_rect.center());
+        assert!(changed, "clearing a selected candidate must mark changed");
+        assert_eq!(selected, None);
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 }

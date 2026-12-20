@@ -19,7 +19,7 @@ pub(super) struct WaterUniforms {
     pub(super) refraction: [f32; 4],
     pub(super) ripple: [f32; 4],
     pub(super) wet: [f32; 4],
-    /// `[wind_ripples_on, developed_sub_band_variance, 0, 0]`.
+    /// `[wind_ripples_on, developed_sub_band_variance, choppiness, surface_subdiv_inv]`.
     pub(super) fft: [f32; 4],
     /// Per cascade: tile scale (uv per render unit), the band's middle wavenumber (per render
     /// unit), unused x2.
@@ -34,10 +34,17 @@ pub(super) struct WaterUniforms {
     pub(super) fetch: [f32; 4],
     /// `glint_sparkle`: strength, a facet's size (render units), a point's lifetime, the clock.
     pub(super) glint: [f32; 4],
-    /// The reflections: unused, strength, distortion (render units), blur (screen heights).
+    /// `[ssr_strength_if_on, reflection_strength, distortion (render units), blur (screen heights)]`.
     pub(super) reflection: [f32; 4],
-    /// `glint_size` (pixels), `bed_blur`, unused x2.
+    /// `glint_size` (pixels), `bed_blur`, `shore_swash`, `min_depth` (render units).
     pub(super) reflection_extra: [f32; 4],
+    /// Selective downward absorption `(pure + dissolved) * per_cell` (RGB), and `turbidity`.
+    pub(super) selective_absorption: [f32; 4],
+    /// `[caustics_strength_if_on, subsurface_scattering, explicit_light_override, configured_specular]`.
+    pub(super) optics: [f32; 4],
+    /// `[flow_speed_render_if_on, flow_speed_m_s_if_on, foam_strength_if_on, 0.0]`.
+    pub(super) flow_foam: [f32; 4],
+    pub(super) swell_wave: [f32; 4],
 }
 
 /// A 16-bit phase step as the alias nearest zero, in 1/65536 turns.
@@ -49,6 +56,28 @@ pub(super) fn wrapped_step(step: i32) -> f32 {
 /// `wobble`), with the light, the map colour, the ripple field and the wind set later
 /// ([`WaterShading::set_landscape`], [`WaterShading::new`], [`WaterShading::set_wind`]).
 pub(super) fn initial(
+    mesh: &mandrake_tag::MeshTag,
+    cell_size: f32,
+    wobble: &MediaWobble,
+    settings: &WaterSettings,
+    display_format: wgpu::TextureFormat,
+) -> WaterUniforms {
+    let light = mesh
+        .landscape_shading
+        .light_color
+        .map(|c| 1.0 + (f32::from(c) / 65535.0 - 1.0) * settings.sheen_tint);
+    let uniforms = build_uniforms(mesh, cell_size, wobble, settings, display_format);
+    tracing::info!(
+        "--water enhanced: wobble amplitude {:?} frequency {:?}, phase steps {:?}, light colour {:?}",
+        wobble.amplitude,
+        wobble.frequency,
+        &uniforms.phase[1..3],
+        light
+    );
+    uniforms
+}
+
+pub(super) fn build_uniforms(
     mesh: &mandrake_tag::MeshTag,
     cell_size: f32,
     wobble: &MediaWobble,
@@ -70,7 +99,7 @@ pub(super) fn initial(
     let f = i32::from(wobble.frequency[2]);
     // Coefficients per metre to per render unit.
     let per_cell = settings.meters_per_cell / cell_size;
-    let uniforms = WaterUniforms {
+    WaterUniforms {
         grid: [
             f32::from(mesh.cell_width) * cell_size * 0.5,
             f32::from(mesh.cell_height) * cell_size * 0.5,
@@ -163,7 +192,16 @@ pub(super) fn initial(
             },
             settings.wet_distance,
         ],
-        fft: [if settings.wind_ripples { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        fft: [
+            if settings.wind_ripples { 1.0 } else { 0.0 },
+            0.0,
+            if settings.wind_ripples {
+                settings.choppiness.max(0.0)
+            } else {
+                0.0
+            },
+            1.0,
+        ],
         gust: [
             if settings.gusts && settings.wind_ripples {
                 settings.gust_strength
@@ -185,7 +223,11 @@ pub(super) fn initial(
             ]
         }),
         reflection: [
-            0.0,
+            if settings.ssr && settings.physical {
+                settings.ssr_strength.max(0.0)
+            } else {
+                0.0
+            },
             settings.reflection_strength,
             settings.reflection_distortion * cell_size,
             settings.reflection_blur,
@@ -214,13 +256,65 @@ pub(super) fn initial(
             per_cell,
             std::f32::consts::TAU / settings.ripple_max_wavelength.max(1e-3),
         ],
-    };
-    tracing::info!(
-        "--water enhanced: wobble amplitude {:?} frequency {:?}, phase steps {:?}, light colour {:?}",
-        wobble.amplitude,
-        wobble.frequency,
-        &uniforms.phase[1..3],
-        light
-    );
-    uniforms
+        selective_absorption: {
+            let a = settings.pure_absorption;
+            let d = settings.dissolved_absorption;
+            [
+                (a[0].max(0.0) + d[0].max(0.0)) * per_cell,
+                (a[1].max(0.0) + d[1].max(0.0)) * per_cell,
+                (a[2].max(0.0) + d[2].max(0.0)) * per_cell,
+                settings.turbidity.max(0.0),
+            ]
+        },
+        optics: [
+            if settings.caustics {
+                settings.caustics_strength.max(0.0)
+            } else {
+                0.0
+            },
+            settings.subsurface_scattering.max(0.0),
+            if settings.light_direction.is_some() && !settings.sun_aligned_light {
+                1.0
+            } else {
+                0.0
+            },
+            settings.specular.max(0.0),
+        ],
+        flow_foam: [
+            if settings.flow {
+                settings.flow_speed.max(0.0) / per_cell.max(1e-6)
+            } else {
+                0.0
+            },
+            if settings.flow {
+                settings.flow_speed.max(0.0)
+            } else {
+                0.0
+            },
+            if settings.foam {
+                settings.foam_strength.max(0.0)
+            } else {
+                0.0
+            },
+            0.0,
+        ],
+        swell_wave: [
+            if settings.wind_ripples && settings.swell_height.is_finite() {
+                settings.swell_height.max(0.0)
+            } else {
+                0.0
+            },
+            if settings.swell_wavelength.is_finite() {
+                settings.swell_wavelength.max(2.0)
+            } else {
+                11.5
+            },
+            if settings.swell_steepness.is_finite() {
+                settings.swell_steepness.clamp(0.0, 1.0)
+            } else {
+                0.45
+            },
+            32.0_f32.to_radians(),
+        ],
+    }
 }

@@ -4,16 +4,22 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use egui::{Color32, CornerRadius, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use mandrake_common::FourCC;
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::{M3EditableMesh, M3MeshTag, TxstTag};
 use mandrake_view::landscape::PixelRect;
 
 use crate::camera::{CameraMoveInput, EditorCamera, world_to_cell_coords};
 use crate::catalog::TagKey;
+use crate::m2_studio::catalog::{M2Catalog, M2PluginProject};
+use crate::m2_studio::preset::{M2PresetFogMode, M2PresetState};
+use crate::m2_studio::scene::{M2SceneStats, M2ViewportScene};
+use crate::m2_target::Myth2TargetContext;
 use crate::mesh_edit::{AxisMode, BrushShape};
 use crate::overlays::{
     BrushCursorOverlay, GridOverlayKind, MarkerDisplayMode, TERRAIN_TYPES, ViewportDisplayOptions,
 };
+use crate::picking::project_world_to_viewport;
 use crate::scene::{BallisticMeshScene, SceneStats, load_ballistic_helper_archive};
 use crate::theme::BallisticPalette;
 use crate::undo::MeshSyncScope;
@@ -137,7 +143,7 @@ impl OffscreenTarget {
             wgpu::TextureFormat::Rgba8UnormSrgb,
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureUsages::TEXTURE_BINDING,
-            wgpu::TextureUsages::empty(),
+            wgpu::TextureUsages::TEXTURE_BINDING,
             "Ballistic Viewport",
         );
         let color_srgb = inner.color.clone();
@@ -165,8 +171,10 @@ pub struct MeshViewport {
     target: Option<OffscreenTarget>,
     texture_id: Option<egui::TextureId>,
     scene: Option<BallisticMeshScene>,
+    m2_scene: Option<M2ViewportScene>,
     cached_helper: Option<(PathBuf, Option<TagArchive>)>,
     active_key: Option<(TagKey, u64)>,
+    m2_active_key: Option<(FourCC, u64)>,
     pub camera: EditorCamera,
     pub options: ViewportDisplayOptions,
     last_frame: Option<Instant>,
@@ -199,8 +207,10 @@ impl MeshViewport {
             target: None,
             texture_id: None,
             scene: None,
+            m2_scene: None,
             cached_helper: None,
             active_key: None,
+            m2_active_key: None,
             camera: EditorCamera {
                 target: [0.0; 3],
                 distance: 28.0,
@@ -270,15 +280,38 @@ impl MeshViewport {
         self.scene.as_mut()
     }
 
+    pub fn m2_scene(&self) -> Option<&M2ViewportScene> {
+        self.m2_scene.as_ref()
+    }
+
+    pub fn m2_scene_mut(&mut self) -> Option<&mut M2ViewportScene> {
+        self.viewport_dirty = true;
+        self.m2_scene.as_mut()
+    }
+
+    pub fn m2_stats(&self) -> Option<M2SceneStats> {
+        self.m2_scene.as_ref().map(M2ViewportScene::stats)
+    }
+
     pub fn invalidate(&mut self) {
         self.scene = None;
+        self.m2_scene = None;
         self.active_key = None;
+        self.m2_active_key = None;
         self.last_error = None;
         self.viewport_dirty = true;
         self.last_rendered_camera = None;
         self.last_rendered_options = None;
         self.last_overlay_signature = None;
         self.last_water_tick = None;
+    }
+
+    pub fn focus_world_point(&mut self, world_pos: [f32; 3], distance: Option<f32>) {
+        self.camera.target = world_pos;
+        if let Some(d) = distance {
+            self.camera.distance = d.clamp(EditorCamera::MIN_DISTANCE, EditorCamera::MAX_DISTANCE);
+        }
+        self.viewport_dirty = true;
     }
 
     fn ensure_ballistic_helper(&mut self, game_dir: Option<&Path>) {
@@ -477,6 +510,26 @@ impl MeshViewport {
         }
     }
 
+    pub fn sync_m2_unit_sprites(
+        &mut self,
+        enabled: bool,
+        m2_ctx: Option<&mut Myth2TargetContext>,
+        m3_archive: Option<&TagArchive>,
+        native_m2_units: bool,
+    ) {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_mut()) {
+            scene.sync_m2_unit_sprites(
+                &state.device,
+                &state.queue,
+                enabled,
+                m2_ctx,
+                m3_archive,
+                native_m2_units,
+            );
+            self.viewport_dirty = true;
+        }
+    }
+
     pub fn update_editor_overlays(
         &mut self,
         brush: Option<&BrushCursorOverlay>,
@@ -521,6 +574,9 @@ impl MeshViewport {
     pub fn reset_camera(&mut self) {
         if let Some(scene) = self.scene.as_ref() {
             self.camera.reset_for_mesh(&scene.mesh().mesh);
+            self.viewport_dirty = true;
+        } else if let Some(scene) = self.m2_scene.as_ref() {
+            self.camera.reset_for_mesh(scene.mesh());
             self.viewport_dirty = true;
         }
     }
@@ -584,13 +640,92 @@ impl MeshViewport {
             self.camera = EditorCamera::for_mesh(&scene.mesh().mesh);
         }
         self.scene = Some(scene);
+        self.m2_scene = None;
         self.active_key = Some((key, revision));
+        self.m2_active_key = None;
         self.last_error = None;
         self.last_overlay_signature = None;
         self.last_rendered_camera = None;
         self.last_rendered_options = None;
         self.last_water_tick = None;
         self.viewport_dirty = true;
+    }
+
+    pub fn ensure_m2_mesh_loaded(
+        &mut self,
+        catalog: Option<&M2Catalog>,
+        project: &M2PluginProject,
+        mesh_id: FourCC,
+        revision: u64,
+        preset: &M2PresetState,
+    ) {
+        if self.m2_active_key == Some((mesh_id, revision)) && self.m2_scene.is_some() {
+            self.sync_m2_preset(preset);
+            return;
+        }
+        let Some(state) = self.wgpu_state.as_ref() else {
+            self.m2_active_key = Some((mesh_id, revision));
+            self.last_error = Some("3D viewport unavailable (no wgpu render context)".to_owned());
+            return;
+        };
+        let reset_cam = self.m2_active_key.map(|(k, _)| k) != Some(mesh_id);
+        match M2ViewportScene::build(
+            &state.device,
+            &state.queue,
+            catalog,
+            project,
+            mesh_id,
+            preset,
+        ) {
+            Ok(scene) => {
+                if reset_cam {
+                    self.camera = EditorCamera::for_mesh(scene.mesh());
+                }
+                self.scene = None;
+                self.active_key = None;
+                self.m2_scene = Some(scene);
+                self.m2_active_key = Some((mesh_id, revision));
+                self.last_error = None;
+                self.last_overlay_signature = None;
+                self.last_rendered_camera = None;
+                self.last_rendered_options = None;
+                self.last_water_tick = None;
+                self.viewport_dirty = true;
+            }
+            Err(err) => {
+                self.scene = None;
+                self.m2_scene = None;
+                self.active_key = None;
+                self.m2_active_key = Some((mesh_id, revision));
+                self.last_error = Some(format!("Failed to load Myth II map {mesh_id}: {err}"));
+            }
+        }
+    }
+
+    pub fn sync_m2_preset(&mut self, preset: &M2PresetState) {
+        let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.m2_scene.as_mut()) else {
+            return;
+        };
+        if scene.preset() != preset {
+            scene.sync_preset(&state.device, &state.queue, preset);
+            self.viewport_dirty = true;
+        }
+    }
+
+    pub fn update_m2_selection_overlay(
+        &mut self,
+        selected_markers: &HashSet<usize>,
+        axis_mode: AxisMode,
+    ) {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.m2_scene.as_mut()) {
+            scene.update_selection_overlay(
+                &state.device,
+                &state.queue,
+                selected_markers,
+                axis_mode,
+            );
+            self.viewport_dirty = true;
+        }
     }
 
     fn ensure_target(&mut self, width: u32, height: u32) -> Option<egui::TextureId> {
@@ -753,9 +888,12 @@ impl MeshViewport {
         let keyboard_active = allow_keyboard && !ctx.egui_wants_keyboard_input();
         let mut keyboard_cam_moved = false;
         let mut cam_moved = false;
-        if let Some(scene) = self.scene.as_ref() {
-            let half_extents = scene.half_extents();
-            let mesh_ref = &scene.mesh().mesh;
+        let active_mesh_ref = self
+            .scene
+            .as_ref()
+            .map(|s| (&s.mesh().mesh, s.half_extents()))
+            .or_else(|| self.m2_scene.as_ref().map(|s| (s.mesh(), s.half_extents())));
+        if let Some((mesh_ref, half_extents)) = active_mesh_ref {
             let ground_h = |wx: f32, wz: f32| {
                 mesh_ref.terrain_height_at(half_extents.0 - wx, wz + half_extents.1)
             };
@@ -821,13 +959,24 @@ impl MeshViewport {
         let camera_changed = cam_moved || self.last_rendered_camera != Some(cam_key);
         let options_changed = self.last_rendered_options != Some(self.options);
         let size_changed = self.target.as_ref().is_none_or(|t| t.size != (px_w, px_h));
-        if camera_changed || options_changed || size_changed {
+        let pending_wave_flush = self
+            .m2_scene
+            .as_ref()
+            .is_some_and(M2ViewportScene::has_pending_wave_repaint);
+        if camera_changed || options_changed || size_changed || pending_wave_flush {
             self.viewport_dirty = true;
         }
 
         let has_animated_water = self.options.animate_water
-            && self.options.show_water
-            && self.scene.as_ref().is_some_and(|s| s.stats().has_water);
+            && (self
+                .scene
+                .as_ref()
+                .is_some_and(|s| self.options.show_water && s.stats().has_water)
+                || self.m2_scene.as_ref().is_some_and(|s| {
+                    (self.options.show_water && s.preset().water_enabled && s.stats().has_water)
+                        || (s.preset().fog_mode == M2PresetFogMode::HeightFog
+                            && s.preset().fog_speed.abs() > 1e-4)
+                }));
         let mut water_repaint_after: Option<Duration> = None;
         if has_animated_water {
             let due = match self.last_water_tick {
@@ -871,31 +1020,45 @@ impl MeshViewport {
             true
         };
 
-        if should_render_gpu && self.scene.is_some() && self.wgpu_state.is_some() {
+        if should_render_gpu
+            && (self.scene.is_some() || self.m2_scene.is_some())
+            && self.wgpu_state.is_some()
+        {
             let _ = self.ensure_target(px_w, px_h);
-            if let (Some(state), Some(target), Some(scene)) = (
-                self.wgpu_state.as_ref(),
-                self.target.as_ref(),
-                self.scene.as_mut(),
-            ) {
+            if let (Some(state), Some(target)) = (self.wgpu_state.as_ref(), self.target.as_ref()) {
                 let mut encoder =
                     state
                         .device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("Ballistic Viewport Encoder"),
                         });
-                scene.render_frame(
-                    &state.device,
-                    &state.queue,
-                    &mut encoder,
-                    &target.color_srgb,
-                    &target.color_unorm,
-                    &target.depth,
-                    target.size,
-                    &self.camera,
-                    &self.options,
-                    self.elapsed_sec,
-                );
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.render_frame(
+                        &state.device,
+                        &state.queue,
+                        &mut encoder,
+                        &target.color_srgb,
+                        &target.color_unorm,
+                        &target.depth,
+                        target.size,
+                        &self.camera,
+                        &self.options,
+                        self.elapsed_sec,
+                    );
+                } else if let Some(scene) = self.m2_scene.as_mut() {
+                    scene.render_frame(
+                        &state.device,
+                        &state.queue,
+                        &mut encoder,
+                        &target.color_srgb,
+                        &target.color_unorm,
+                        &target.depth,
+                        target.size,
+                        &self.camera,
+                        &self.options,
+                        self.elapsed_sec,
+                    );
+                }
                 state.queue.submit(Some(encoder.finish()));
                 let submitted_at = Instant::now();
 
@@ -914,18 +1077,66 @@ impl MeshViewport {
                 self.last_gpu_render = Some(submitted_at);
                 self.last_rendered_camera = Some(cam_key);
                 self.last_rendered_options = Some(self.options);
-                self.viewport_dirty = false;
+                let still_flushing_waves = self
+                    .m2_scene
+                    .as_ref()
+                    .is_some_and(M2ViewportScene::has_pending_wave_repaint);
+                self.viewport_dirty = still_flushing_waves;
+                if still_flushing_waves && water_repaint_after.is_none() {
+                    water_repaint_after = Some(MAX_GPU_RENDER_INTERVAL);
+                }
                 self.render_count += 1;
             }
         }
 
-        if let (Some(tex_id), true) = (self.texture_id, self.scene.is_some()) {
+        if let (Some(tex_id), true) = (
+            self.texture_id,
+            self.scene.is_some() || self.m2_scene.is_some(),
+        ) {
             ui.painter().image(
                 tex_id,
                 rect,
                 Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+            if self.options.marker_mode.shows_models()
+                && let Some(scene) = self.scene.as_ref()
+            {
+                let labels = scene.m2_fallback_labels();
+                if !labels.is_empty() {
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let font = egui::FontId::monospace(10.5);
+                    for (world_pos, text) in labels {
+                        if let Some([sx, sy]) = project_world_to_viewport(
+                            &self.camera,
+                            *world_pos,
+                            [rect.width(), rect.height()],
+                        ) {
+                            let screen_pos = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+                            if !rect.contains(screen_pos) {
+                                continue;
+                            }
+                            let galley =
+                                painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
+                            let pad = Vec2::new(4.0, 1.5);
+                            let pill =
+                                Rect::from_center_size(screen_pos, galley.size() + pad * 2.0);
+                            painter.rect_filled(
+                                pill,
+                                CornerRadius::same(3),
+                                Color32::from_rgba_unmultiplied(24, 34, 52, 215),
+                            );
+                            painter.rect_stroke(
+                                pill,
+                                CornerRadius::same(3),
+                                Stroke::new(1.0, Color32::from_rgb(130, 180, 255)),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(pill.min + pad, galley, Color32::WHITE);
+                        }
+                    }
+                }
+            }
             if let Some((a, b, color)) = marquee {
                 let mrect = Rect::from_two_pos(a, b).intersect(rect);
                 if mrect.width() > 1.0 && mrect.height() > 1.0 {
@@ -976,50 +1187,83 @@ impl MeshViewport {
     }
 
     fn render_hud_footer_with_info(&self, ui: &mut egui::Ui, hover_info: Option<&str>) {
-        let Some(scene) = self.scene.as_ref() else {
-            return;
-        };
         let palette = BallisticPalette::for_ui(ui);
-        let stats = scene.stats();
-        let (col, row) = world_to_cell_coords(&scene.mesh().mesh, self.camera.target);
+        let extra = hover_info.map(|s| format!("  |  {s}")).unwrap_or_default();
         let yaw_deg = self.camera.yaw.to_degrees().rem_euclid(360.0);
         let pitch_deg = self.camera.pitch.to_degrees();
-        let helper_text = if stats.ballistic_helpers_loaded {
-            "helpers: ballistic.tag"
-        } else {
-            "helpers: wireframe gizmos"
-        };
 
-        ui.horizontal_wrapped(|ui| {
-            let extra = hover_info
-                .map(|s| format!("  |  {s}"))
-                .unwrap_or_default();
-            ui.label(
-                RichText::new(format!(
-                    "{:.0} FPS  |  Cam ({col:.1}, {row:.1}, y={:.2})  yaw={yaw_deg:.0}°  pitch={pitch_deg:.0}°  dist={:.1}{extra}",
-                    self.smoothed_fps, self.camera.target[1], self.camera.distance
-                ))
-                .monospace()
-                .small()
-                .color(palette.secondary_text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if let Some(scene) = self.scene.as_ref() {
+            let stats = scene.stats();
+            let (col, row) = world_to_cell_coords(&scene.mesh().mesh, self.camera.target);
+            let helper_text = if stats.ballistic_helpers_loaded {
+                "helpers: ballistic.tag"
+            } else {
+                "helpers: wireframe gizmos"
+            };
+
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{}x{} cells  |  {} markers ({}U/{}S/{}O)  |  {} lights  |  {helper_text}",
-                        stats.cell_width,
-                        stats.cell_height,
-                        stats.total_markers,
-                        stats.unit_markers,
-                        stats.scenery_markers,
-                        stats.other_markers,
-                        stats.local_lights
+                        "{:.0} FPS  |  Cam ({col:.1}, {row:.1}, y={:.2})  yaw={yaw_deg:.0}°  pitch={pitch_deg:.0}°  dist={:.1}{extra}",
+                        self.smoothed_fps, self.camera.target[1], self.camera.distance
                     ))
+                    .monospace()
                     .small()
-                    .color(palette.muted_text),
+                    .color(palette.secondary_text),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}x{} cells  |  {} markers ({}U/{}S/{}O)  |  {} lights  |  {helper_text}",
+                            stats.cell_width,
+                            stats.cell_height,
+                            stats.total_markers,
+                            stats.unit_markers,
+                            stats.scenery_markers,
+                            stats.other_markers,
+                            stats.local_lights
+                        ))
+                        .small()
+                        .color(palette.muted_text),
+                    );
+                });
             });
-        });
+            return;
+        }
+
+        if let Some(scene) = self.m2_scene.as_ref() {
+            let stats = scene.stats();
+            let (col, row) = world_to_cell_coords(scene.mesh(), self.camera.target);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{:.0} FPS  |  Cam ({col:.1}, {row:.1}, y={:.2})  yaw={yaw_deg:.0}°  pitch={pitch_deg:.0}°  dist={:.1}{extra}",
+                        self.smoothed_fps, self.camera.target[1], self.camera.distance
+                    ))
+                    .monospace()
+                    .small()
+                    .color(palette.secondary_text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}x{} cells  |  {} markers ({}U/{}S/{}M/{}O)  |  {} models  |  {} lights",
+                            stats.cell_width,
+                            stats.cell_height,
+                            stats.total_markers,
+                            stats.unit_markers,
+                            stats.scenery_markers,
+                            stats.model_markers,
+                            stats.other_markers,
+                            stats.loaded_models,
+                            stats.local_lights
+                        ))
+                        .small()
+                        .color(palette.muted_text),
+                    );
+                });
+            });
+        }
     }
 }
 

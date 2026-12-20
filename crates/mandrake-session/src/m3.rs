@@ -710,6 +710,7 @@ pub fn coop_mapset(archive: &TagArchive, prefs: &M3Prefs) -> NetMapset {
                 flags: LEVEL_SOLO | rules::ENTRY_LISTED,
                 order: i as i16,
                 max_teams,
+                plugins: Vec::new(),
             }
         })
         .collect();
@@ -954,6 +955,7 @@ fn game_from_m3_header(archive: &TagArchive, header: &M3RecordingHeader) -> Film
             .iter()
             .map(|p| FilmPlugin {
                 name: p.name.clone(),
+                url: p.url.clone(),
                 checksum: p.checksum as i32,
             })
             .collect(),

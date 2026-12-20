@@ -308,6 +308,28 @@ impl Statistics {
         }
     }
 
+    pub fn use_custom_scoring(&mut self) {
+        self.custom_scoring = true;
+    }
+
+    pub fn score_points(&mut self, team: i16, delta: i16, tick: i32) {
+        if let Some(s) = slot(&mut self.team_scores, team) {
+            s.score = s.score.wrapping_add(delta);
+            if delta > 0 {
+                s.score_tick = tick;
+            }
+        }
+    }
+
+    pub fn set_points(&mut self, team: i16, points: i16, tick: i32) {
+        if let Some(s) = slot(&mut self.team_scores, team)
+            && s.score != points
+        {
+            s.score = points;
+            s.score_tick = tick;
+        }
+    }
+
     pub(crate) fn tag_row(&mut self, tag: u32, mons: Option<u32>) -> i16 {
         if let Some(i) = self.own_row(tag) {
             return i as i16;

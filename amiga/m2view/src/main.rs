@@ -1270,13 +1270,14 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             None,
             Some(&game.mesh_data),
             &game.mesh,
+            None,
             &game.sim,
             // The units' names come from the sim's random state before the map load.
             Some(game.rng_at_start),
             (w, h),
             // As the client's defaults: the control bar in a game (Shift+F6 toggles it), none
-            // and locked for a film.
-            (live, !live),
+            // and locked for a film. The status bar is shown.
+            (live, !live, true),
         );
         println!(
             "bars {} ms{}",
@@ -2359,7 +2360,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             None,
             false,
             None,
+            None,
+            None,
             0,
+            None,
             &mut billboards,
             // The objects' overlays (glows) and the monsters' shadows.
             (o.glow || o.shadows).then_some(ShadowList {

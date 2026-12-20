@@ -123,6 +123,92 @@ impl DetailMap {
             && self.height as i32 == (submesh_h as i16 as i32) << 5
     }
 
+    pub fn matches_mesh_cells(
+        &self,
+        submesh_w: u16,
+        submesh_h: u16,
+        cell_width: u16,
+        cell_height: u16,
+    ) -> bool {
+        self.matches_mesh(submesh_w, submesh_h)
+            || (cell_width > 0
+                && cell_height > 0
+                && self.width == u32::from(cell_width)
+                && self.height == u32::from(cell_height))
+    }
+
+    pub fn resampled_to_cells(
+        &self,
+        cell_width: u16,
+        cell_height: u16,
+    ) -> std::borrow::Cow<'_, DetailMap> {
+        let (cw, ch) = (u32::from(cell_width), u32::from(cell_height));
+        if (self.width, self.height) == (cw, ch) || cw == 0 || ch == 0 {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        if self.width != cw * 2 || self.height != ch * 2 {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let w = self.width as usize;
+        let expected_cells = w.saturating_mul(self.height as usize);
+        if self.cell_entries.len() < expected_cells
+            || self.triangle_entries.len() < expected_cells.saturating_mul(2)
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let dst_cells = (cw as usize) * (ch as usize);
+        let mut cell_entries = Vec::with_capacity(dst_cells);
+        let mut triangle_entries = Vec::with_capacity(dst_cells * 2);
+        for cy in 0..ch as usize {
+            for cx in 0..cw as usize {
+                let coords = [
+                    (2 * cx, 2 * cy),
+                    (2 * cx + 1, 2 * cy),
+                    (2 * cx, 2 * cy + 1),
+                    (2 * cx + 1, 2 * cy + 1),
+                ];
+                let sub_cells = coords.map(|(sx, sy)| self.cell_entries[sy * w + sx]);
+                let mut best_entry = 0u8;
+                let mut best_count = 0usize;
+                for &entry in &sub_cells {
+                    if entry == 0 {
+                        continue;
+                    }
+                    let count = sub_cells.iter().filter(|&&x| x == entry).count();
+                    if count > best_count {
+                        best_count = count;
+                        best_entry = entry;
+                    }
+                }
+                cell_entries.push(best_entry);
+
+                for slot in 0..2 {
+                    let first = self.triangle_entries[2 * (coords[0].1 * w + coords[0].0) + slot];
+                    let forced = if first != 0
+                        && coords[1..].iter().all(|&(sx, sy)| {
+                            self.triangle_entries[2 * (sy * w + sx) + slot] == first
+                        }) {
+                        first
+                    } else {
+                        0
+                    };
+                    triangle_entries.push(forced);
+                }
+            }
+        }
+        let mut header = self.header;
+        header[0] = cw as i32;
+        header[1] = ch as i32;
+        std::borrow::Cow::Owned(DetailMap {
+            width: cw,
+            height: ch,
+            header,
+            cell_entries,
+            triangle_entries,
+            entries: self.entries.clone(),
+        })
+    }
+
     pub fn textures(&self) -> Vec<FourCC> {
         let mut out: Vec<FourCC> = Vec::new();
         for t in self.entries.iter().filter_map(|e| e.texture) {
@@ -206,5 +292,60 @@ mod tests {
         assert_eq!(e.texture_scale(512, 256), [0.25, 0.5]);
         assert_eq!(m.textures(), [FourCC::new(*b"dirt")]);
         assert!(!m.matches_mesh(1, 1));
+    }
+
+    #[test]
+    fn matches_and_resamples_32_cell_dmap_to_16_cell_tfl_grid() {
+        let mut cleared = [0u8; DETAIL_MAP_ENTRY_SIZE];
+        cleared[..4].copy_from_slice(&[0xff; 4]);
+        let entries = vec![DetailMapEntry::from_bytes(&cleared); DETAIL_MAP_ENTRY_COUNT];
+
+        let mut dmap_32 = DetailMap {
+            width: 192,
+            height: 160,
+            header: [192, 160, 0, 0, 0, 0, 0x100, 0],
+            cell_entries: vec![0; 192 * 160],
+            triangle_entries: vec![0; 192 * 160 * 2],
+            entries: entries.clone(),
+        };
+        assert!(dmap_32.matches_mesh_cells(6, 5, 96, 80));
+        assert!(dmap_32.matches_mesh_cells(6, 5, 192, 160));
+        assert!(!dmap_32.matches_mesh_cells(4, 5, 64, 80));
+
+        let set_cell = |m: &mut DetailMap, x: usize, y: usize, c: u8, t0: u8, t1: u8| {
+            let idx = y * m.width as usize + x;
+            m.cell_entries[idx] = c;
+            m.triangle_entries[2 * idx] = t0;
+            m.triangle_entries[2 * idx + 1] = t1;
+        };
+
+        set_cell(&mut dmap_32, 0, 0, 2, 7, 9);
+        set_cell(&mut dmap_32, 1, 0, 5, 7, 4);
+        set_cell(&mut dmap_32, 0, 1, 5, 7, 9);
+        set_cell(&mut dmap_32, 1, 1, 3, 7, 9);
+
+        set_cell(&mut dmap_32, 2, 0, 0, 0, 0);
+        set_cell(&mut dmap_32, 3, 0, 4, 0, 0);
+        set_cell(&mut dmap_32, 2, 1, 6, 0, 0);
+        set_cell(&mut dmap_32, 3, 1, 0, 0, 0);
+
+        let resampled = dmap_32.resampled_to_cells(96, 80);
+        assert!(matches!(resampled, std::borrow::Cow::Owned(_)));
+        assert_eq!((resampled.width, resampled.height), (96, 80));
+        assert_eq!((resampled.header[0], resampled.header[1]), (96, 80));
+        assert_eq!(resampled.cell_entries.len(), 96 * 80);
+        assert_eq!(resampled.triangle_entries.len(), 96 * 80 * 2);
+        assert_eq!(resampled.cell_entries[0], 5);
+        assert_eq!(resampled.triangle_entries[0], 7);
+        assert_eq!(resampled.triangle_entries[1], 0);
+        assert_eq!(resampled.cell_entries[1], 4);
+        assert_eq!(resampled.cell_entries[2], 0);
+
+        let native_tfl = resampled.into_owned();
+        assert!(native_tfl.matches_mesh_cells(6, 5, 96, 80));
+        assert!(!native_tfl.matches_mesh(6, 5));
+        let identity = native_tfl.resampled_to_cells(96, 80);
+        assert!(matches!(identity, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(*identity, native_tfl);
     }
 }

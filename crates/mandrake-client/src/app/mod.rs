@@ -5,6 +5,7 @@ pub(crate) mod cutscene;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod cutscene_hd;
 pub(crate) mod detach;
+pub(crate) mod dev_console_host;
 pub(crate) mod fps_cap;
 pub(crate) mod frame_budget;
 pub(crate) mod game_scene;
@@ -166,10 +167,15 @@ pub(crate) struct ClientApp {
     mesh_name: String,
     terrain_texture: Option<TerrainTexture>,
     landscape_detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
+    detail_textures: bool,
+    detail_packs: Vec<std::sync::Arc<TagArchive>>,
     hd_sprites: bool,
     hd_sprite_packs: Vec<std::sync::Arc<TagArchive>>,
+    pub(crate) async_streaming: bool,
+    pub(crate) stream_budget_mb: f32,
     archive: TagArchive,
     large_archive: Option<TagArchive>,
+    pub(crate) m3_map: Option<crate::m3_in_m2_adapter::LoadedM3InM2>,
     sim: Simulation,
     replay: Option<Recording>,
     replay_path: Option<PathBuf>,
@@ -221,6 +227,7 @@ pub(crate) struct ClientApp {
     wheel_notches: input::WheelNotches,
     not_implemented: NotImplementedLog,
     observer: ObserverController,
+    freecam: camera::FreecamState,
     camera_control: camera_control::CameraControl,
     game_speed: crate::game_speed::GameSpeed,
     particle_field: Option<particles::ParticleField>,
@@ -252,11 +259,14 @@ pub(crate) struct ClientApp {
     fog: crate::fog::MapFog,
     fog_seconds: f32,
     lighting: crate::lighting::MapLighting,
+    pub(crate) night_brightness_override: Option<i16>,
     fog_reload: Option<crate::fog::FogReload>,
     lighting_reload: Option<crate::lighting::LightingReload>,
     reflection_soft_edge: bool,
     water: Option<mandrake_view::water::WaterSettings>,
+    water_explicit_light: bool,
     fire_enhanced: bool,
+    pub(crate) ao_config: mandrake_render::GtaoConfig,
     fire_state: crate::fire_fx::FireFxState,
     sprite_filter: Option<ui_scale::UiFilter>,
     resolution_scale: f32,
@@ -280,25 +290,51 @@ pub(crate) struct ClientApp {
     shell_fade: f32,
     force_end: Option<crate::args::ForceEnd>,
     sound_load: std::time::Duration,
+    pub(crate) dev_console: crate::dev_console::DevConsole,
+    pub(crate) active_plugins: Vec<crate::conf::presets::ActivePlugin>,
+    pub(crate) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
+    pub(crate) saved_sun: Option<crate::lighting::DirectionalSun>,
+    pub(crate) lighting_base_enabled: bool,
+    pub(crate) frame_timing: crate::dev_console::FrameTimingTracker,
+    pub(crate) console_view_water: Option<crate::args::Water>,
+    pub(crate) console_view_water_maps: Vec<String>,
+    pub(crate) water_preset_has_map: bool,
+    pub(crate) active_game_dir: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
+    pub(crate) winit_modifiers: winit::keyboard::ModifiersState,
 }
 
 pub(crate) struct GpuWindowState {
     pub(crate) rig: crate::myth2_rig::Myth2RenderRig,
     surface_config: wgpu::SurfaceConfiguration,
     surface_timeouts: window_surface::SurfaceTimeoutLog,
+    depth_texture: wgpu::Texture,
     depth_texture_view: wgpu::TextureView,
     overlay: OverlayRenderer,
     hud_images: hud::HudImages,
     detach_menu_images: detach::MenuImages,
     minimap_images: minimap::MinimapImages,
     replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
+    dev_console_renderer: crate::dev_console::DevConsoleRenderer,
     interface_scaler: mandrake_render::InterfaceScaler,
     dialog_scaler: mandrake_render::InterfaceScaler,
     gpu_timer: Option<frame_budget::GpuTimer>,
     screen_fade: mandrake_render::ScreenFade,
 }
 
+impl Drop for GpuWindowState {
+    fn drop(&mut self) {
+        self.depth_texture.destroy();
+    }
+}
+
 impl ClientApp {
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn sim_mut(&mut self) -> &mut Simulation {
+        &mut self.sim
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         mesh_tag: MeshTag,
@@ -327,6 +363,8 @@ impl ClientApp {
         let mut observer = ObserverController::from_camera(&camera);
         observer.constants = observer_constants;
         let right_click = right_click_mode(controls.options.right_click);
+        let mut selection_machine = selection_input::SelectionMachine::new(right_click);
+        selection_machine.modern_mouse_controls = controls.options.modern_mouse_controls;
         let mut unit_animator = UnitAnimator::with_engine_idle(engine_idle);
         unit_animator.seed_motions(unit_anim::unit_motions(&sim, None));
         let replay_theater = replay
@@ -339,6 +377,7 @@ impl ClientApp {
             terrain_texture,
             archive,
             large_archive,
+            m3_map: None,
             sim,
             replay,
             replay_path: None,
@@ -358,8 +397,12 @@ impl ClientApp {
             snapshot_taken: None,
             film_names: Vec::new(),
             landscape_detail: None,
+            detail_textures: false,
+            detail_packs: Vec::new(),
             hd_sprites: false,
             hd_sprite_packs: Vec::new(),
+            async_streaming: true,
+            stream_budget_mb: crate::args::DEFAULT_STREAM_BUDGET_MB,
             title_tick: None,
             title_updated: Instant::now(),
             sim_paused: false,
@@ -395,8 +438,9 @@ impl ClientApp {
             lightning_random: mandrake_common::LocalRandom::new(0),
             landscape_edits: Vec::new(),
             observer,
+            freecam: camera::FreecamState::default(),
             cursor_in_window: false,
-            selection_machine: selection_input::SelectionMachine::new(right_click),
+            selection_machine,
             selection_actions: selection_input::ActionBuilder::default(),
             pressed_since_poll: (false, false),
             pending_presses: Vec::new(),
@@ -426,11 +470,14 @@ impl ClientApp {
             fog: crate::fog::MapFog::default(),
             fog_seconds: 0.0,
             lighting: crate::lighting::MapLighting::default(),
+            night_brightness_override: None,
             fog_reload: None,
             lighting_reload: None,
             reflection_soft_edge: false,
             water: None,
+            water_explicit_light: false,
             fire_enhanced: false,
+            ao_config: mandrake_render::GtaoConfig::default(),
             fire_state: crate::fire_fx::FireFxState::default(),
             sprite_filter: None,
             resolution_scale: 1.0,
@@ -454,6 +501,19 @@ impl ClientApp {
             shell_fade: 0.0,
             force_end: None,
             sound_load: std::time::Duration::ZERO,
+            dev_console: crate::dev_console::DevConsole::new(),
+            active_plugins: Vec::new(),
+            fps_cap_override: None,
+            saved_sun: None,
+            lighting_base_enabled: false,
+            frame_timing: crate::dev_console::FrameTimingTracker::default(),
+            console_view_water: None,
+            console_view_water_maps: Vec::new(),
+            water_preset_has_map: false,
+            active_game_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
+            winit_modifiers: winit::keyboard::ModifiersState::empty(),
         };
         app.reseed_replay_alive_monsters();
         app

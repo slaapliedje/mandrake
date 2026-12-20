@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-use mandrake_session::{FrameInput, FrameOutput, FrontEnd, Overlay, Screen, UiEvent, UiKey};
+use mandrake_session::net::DEFAULT_PORT;
+use mandrake_session::{
+    FrameInput, FrameOutput, FrontEnd, MetaserverAction, MetaserverScreen, MetaserverSettings,
+    Overlay, Screen, Text, UiEvent, UiKey,
+};
 use mandrake_tag::font::{self, Bitmap32, RgbColor};
 use mandrake_tag::m3::M3JpegTag;
 use mandrake_tag::{Rect, TagArchive};
@@ -10,6 +14,7 @@ use mandrake_view::interface_bitmap::{InterfaceArt, StoredBitmap};
 use crate::canvas::CanvasFit;
 use crate::core::{BlitBlend, CANVAS_BLACK, Dialog, DialogCanvasHost, DialogStack, dialog_flags};
 use crate::resources::{self, Resources};
+use crate::screens::metaserver::{MetaserverFrame, MetaserverFrameOutput};
 use crate::screens::{OpenScreen, ScreenFrame, ScreenKind};
 use crate::{InterfaceFilter, InterfacePicture, Layer, MenuCanvas};
 
@@ -18,6 +23,7 @@ pub mod cutscene;
 pub mod films;
 pub mod lobby;
 pub mod main_menu;
+pub mod metaserver;
 pub mod modals;
 pub mod net;
 pub mod new_game;
@@ -45,6 +51,12 @@ pub struct M3Dialogs {
     stack: DialogStack,
     kind: Option<ScreenKind>,
     open: Option<Box<dyn OpenScreen>>,
+    metaserver: metaserver::M3MetaserverController,
+    metaserver_settings: Option<MetaserverSettings>,
+    metaserver_host_port: u16,
+    metaserver_game_name: Text,
+    pending_metaserver_actions: Vec<MetaserverAction>,
+    pending_clicked_urls: Vec<Text>,
     backdrop: Option<briefing::BackdropState>,
     fade_to_black: Option<briefing::FadeHandle>,
     last_fade_bits: u32,
@@ -70,6 +82,12 @@ impl M3Dialogs {
             stack: DialogStack::m3(),
             kind: None,
             open: None,
+            metaserver: metaserver::M3MetaserverController::new(),
+            metaserver_settings: None,
+            metaserver_host_port: DEFAULT_PORT,
+            metaserver_game_name: Text::default(),
+            pending_metaserver_actions: Vec::new(),
+            pending_clicked_urls: Vec::new(),
             backdrop: None,
             fade_to_black: None,
             last_fade_bits: 0,
@@ -78,6 +96,26 @@ impl M3Dialogs {
             prologue_scroll: None,
             menu_filter: InterfaceFilter::default(),
         }
+    }
+
+    pub fn set_metaserver_settings(&mut self, settings: Option<MetaserverSettings>) {
+        self.metaserver_settings = settings;
+    }
+
+    pub fn set_metaserver_host_port(&mut self, port: u16) {
+        self.metaserver_host_port = port;
+    }
+
+    pub fn set_metaserver_game_name(&mut self, name: Text) {
+        self.metaserver_game_name = name;
+    }
+
+    pub fn drain_metaserver_actions(&mut self) -> Vec<MetaserverAction> {
+        std::mem::take(&mut self.pending_metaserver_actions)
+    }
+
+    pub fn drain_clicked_urls(&mut self) -> Vec<Text> {
+        std::mem::take(&mut self.pending_clicked_urls)
     }
 
     #[must_use]
@@ -116,6 +154,9 @@ impl M3Dialogs {
         self.stack.clear();
         self.kind = None;
         self.open = None;
+        self.metaserver.clear();
+        self.pending_metaserver_actions.clear();
+        self.pending_clicked_urls.clear();
         self.backdrop = None;
         self.fade_to_black = None;
         self.last_fade_bits = 0;
@@ -152,7 +193,9 @@ impl M3Dialogs {
 
     pub fn picture(&mut self, size: (u32, u32)) -> InterfacePicture<'_> {
         self.host.set_window(size);
-        if self.kind.is_some_and(|k| !Self::is_compact_overlay(k)) {
+        let full_canvas =
+            self.metaserver.is_active() || self.kind.is_some_and(|k| !Self::is_compact_overlay(k));
+        if full_canvas {
             let canvas_size = self.host.canvas_size();
             if self.backdrop.is_some() {
                 self.host.compose_static_blended(
@@ -192,6 +235,13 @@ impl M3Dialogs {
     }
 
     pub fn layers(&self) -> Vec<Layer<'_>> {
+        if self.metaserver.is_active() {
+            let fit = CanvasFit::new(self.host.window(), self.host.canvas_size());
+            return vec![Layer {
+                bitmap: self.canvas(),
+                dst: [fit.origin.0, fit.origin.1, fit.size.0, fit.size.1],
+            }];
+        }
         match self.kind {
             Some(kind) if Self::is_compact_overlay(kind) => self
                 .stack
@@ -248,6 +298,99 @@ impl M3Dialogs {
         }
         bitmap
     }
+
+    pub fn frame_metaserver(
+        &mut self,
+        metaserver: &MetaserverScreen<'_>,
+        input: &FrameInput<'_>,
+    ) -> MetaserverFrameOutput {
+        let mut out = MetaserverFrameOutput::default();
+        self.host.set_window(input.size);
+        if self.open.is_some()
+            || self.kind.is_some()
+            || self.backdrop.is_some()
+            || self.fade_to_black.is_some()
+        {
+            self.open = None;
+            self.kind = None;
+            self.backdrop = None;
+            self.fade_to_black = None;
+            self.last_fade_bits = 0;
+            self.prologue_scroll = None;
+        }
+        let canvas_size = self.host.canvas_size();
+        self.stack
+            .place((canvas_size.0 as i32, canvas_size.1 as i32));
+        if self
+            .metaserver
+            .ensure_open(metaserver, &mut self.res, &mut self.stack)
+        {
+            self.host.mark_dirty(true, true);
+            self.stack
+                .place((canvas_size.0 as i32, canvas_size.1 as i32));
+        }
+        let fit = CanvasFit::new(input.size, canvas_size);
+        let mut hits = Vec::new();
+        self.stack.set_shift_held(input.shift_held);
+        for event in input.events {
+            let event = match *event {
+                UiEvent::PointerMoved { x, y } => {
+                    let (cx, cy) = fit.to_canvas(x, y);
+                    UiEvent::PointerMoved { x: cx, y: cy }
+                }
+                e => e,
+            };
+            self.stack.event(&event, &mut hits);
+        }
+        let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
+        self.stack.tick(ticks, now_tick, &mut hits);
+        self.metaserver.frame(
+            metaserver,
+            &mut MetaserverFrame {
+                stack: &mut self.stack,
+                res: &mut self.res,
+                input,
+                now_tick,
+                ticks,
+                hits: &hits,
+                host_port: self.metaserver_host_port,
+                host_game_name: &self.metaserver_game_name,
+                out: &mut out,
+            },
+        );
+        let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
+        let opacity_sig = self.stack.iter().fold(0u64, |acc, d| {
+            let tag = u64::from(u32::from_be_bytes(d.id.0));
+            acc.rotate_left(9) ^ (tag << 8) ^ u64::from(d.opacity())
+        });
+        let opacity_changed = opacity_sig != self.last_opacity_sig;
+        if opacity_changed {
+            self.last_opacity_sig = opacity_sig;
+        }
+        self.host.mark_dirty(
+            any_dirty || opacity_changed,
+            static_dirty || opacity_changed,
+        );
+        out
+    }
+
+    pub fn frame_with_metaserver(
+        &mut self,
+        screen: &Screen<'_>,
+        metaserver: Option<&MetaserverScreen<'_>>,
+        input: &FrameInput<'_>,
+    ) -> MetaserverFrameOutput {
+        if let Some(ms) = metaserver {
+            return self.frame_metaserver(ms, input);
+        }
+        let base = self.frame(screen, input);
+        MetaserverFrameOutput {
+            actions: base.actions,
+            metaserver_actions: self.drain_metaserver_actions(),
+            sounds: base.sounds,
+            clicked_urls: self.drain_clicked_urls(),
+        }
+    }
 }
 
 pub(crate) const MAX_IMAGE_DIM: usize = 4096;
@@ -256,6 +399,13 @@ impl FrontEnd for M3Dialogs {
     fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
         let mut out = FrameOutput::default();
         self.host.set_window(input.size);
+        if self.metaserver.is_active() {
+            self.metaserver.clear();
+            self.stack.clear();
+            self.kind = None;
+            self.open = None;
+            self.host.mark_dirty(true, true);
+        }
         let kind = Self::screen_group(ScreenKind::of(screen));
         let compact_overlay = Self::is_compact_overlay(kind);
         let canvas_size = self.host.canvas_size();
@@ -268,8 +418,13 @@ impl FrontEnd for M3Dialogs {
             .place((screen_size.0 as i32, screen_size.1 as i32));
         if self.kind != Some(kind) {
             self.stack.clear();
-            let (open, backdrop, fade) =
-                open_screen(screen, input.size, &mut self.res, &mut self.stack);
+            let (open, backdrop, fade) = open_screen(
+                screen,
+                input.size,
+                self.metaserver_settings.as_ref(),
+                &mut self.res,
+                &mut self.stack,
+            );
             self.open = open;
             self.backdrop = backdrop;
             self.fade_to_black = fade;
@@ -278,6 +433,13 @@ impl FrontEnd for M3Dialogs {
             self.host.mark_dirty(true, true);
             self.stack
                 .place((screen_size.0 as i32, screen_size.1 as i32));
+        }
+        if let Some(open) = &mut self.open {
+            open.sync_metaserver_settings(
+                self.metaserver_settings.as_ref(),
+                &mut self.stack,
+                &mut self.res,
+            );
         }
         let fit = CanvasFit::new(input.size, canvas_size);
         let mut hits = Vec::new();
@@ -307,6 +469,8 @@ impl FrontEnd for M3Dialogs {
                     out: &mut out,
                 },
             );
+            open.drain_metaserver_actions(&mut self.pending_metaserver_actions);
+            open.drain_clicked_urls(&mut self.pending_clicked_urls);
         }
         if let Some(backdrop) = &mut self.backdrop {
             backdrop.advance(input.now_ms);
@@ -338,6 +502,7 @@ impl FrontEnd for M3Dialogs {
 fn open_screen(
     screen: &Screen<'_>,
     window_size: (u32, u32),
+    metaserver_settings: Option<&MetaserverSettings>,
     res: &mut Resources,
     stack: &mut DialogStack,
 ) -> (
@@ -386,7 +551,7 @@ fn open_screen(
             | mandrake_session::NetScreen::JoinFailed(_)
             | mandrake_session::NetScreen::EndBarrier { .. }
             | mandrake_session::NetScreen::Notice(_)),
-        ) => (net::open(n, res, stack), None, None),
+        ) => (net::open(n, metaserver_settings, res, stack), None, None),
         Screen::Net(
             ref n @ (mandrake_session::NetScreen::Lobby(_)
             | mandrake_session::NetScreen::GameOptions(_)
@@ -707,6 +872,16 @@ pub(crate) fn set_preview_snapshot(
     } else {
         set_preview_art(dialog, fallback_art, res);
     }
+}
+
+pub(crate) const DIFFICULTY_MAX_STOP: i32 = 2;
+
+pub(crate) fn difficulty_to_stop(difficulty: i16) -> i32 {
+    i32::from(difficulty / 2).clamp(0, DIFFICULTY_MAX_STOP)
+}
+
+pub(crate) fn stop_to_difficulty(stop: i32) -> i16 {
+    (stop.clamp(0, DIFFICULTY_MAX_STOP) * 2) as i16
 }
 
 pub(crate) fn format_difficulty(difficulty: i16, res: &mut Resources) -> Vec<u8> {

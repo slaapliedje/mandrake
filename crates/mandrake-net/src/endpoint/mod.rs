@@ -15,6 +15,42 @@ use crate::transport::{
     ByteStream, CONNECT_TIMEOUT, Connection, Listener, Notify, PongTimes, Waker,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct HostPeerPlugins(Arc<crate::plugin_transfer::PeerPluginHostState>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HostPeerPlugins {
+    fn drop(&mut self) {
+        self.0.signal_shutdown();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn accept_demuxed_myth_stream(
+    entry: crate::plugin_transfer::DemuxedMythStream,
+    listener: &Listener,
+    host: &mut Host,
+    connections: &mut BTreeMap<u8, Connection>,
+    notify: &Arc<Notify>,
+) {
+    let accepted = if entry.outbound {
+        host.accept_outbound_peer().map(|id| (id, 0, false))
+    } else {
+        host.accept()
+            .map(|id| (id, listener.udp_port(), host.use_greeting()))
+    };
+    if let Some((id, udp_port, use_greeting)) = accepted {
+        match Connection::accepted_with_greeting(entry.stream, udp_port, use_greeting) {
+            Ok(mut c) => {
+                c.set_notify(notify.clone());
+                connections.insert(id, c);
+            }
+            Err(_) => host.connection_lost(id),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Endpoint {
     role: Role,
@@ -32,6 +68,10 @@ enum Role {
         listener: Listener,
         host: Box<Host>,
         connections: BTreeMap<u8, Connection>,
+        #[cfg(not(target_arch = "wasm32"))]
+        pending_accept: Vec<crate::plugin_transfer::PendingAccept>,
+        #[cfg(not(target_arch = "wasm32"))]
+        peer_plugins: HostPeerPlugins,
     },
 }
 
@@ -46,7 +86,17 @@ impl Endpoint {
         request: JoinRequest,
         now_ms: u64,
     ) -> io::Result<Endpoint> {
-        Endpoint::join_with_greeting(kind, host, request, now_ms, true)
+        Endpoint::join_as_with_greeting(kind, host, request, now_ms, true)
+    }
+
+    pub fn join_as_with_greeting(
+        kind: GameKind,
+        host: SocketAddr,
+        request: JoinRequest,
+        now_ms: u64,
+        use_greeting: bool,
+    ) -> io::Result<Endpoint> {
+        Endpoint::join_with_greeting(kind, host, request, now_ms, use_greeting)
     }
 
     pub fn join_with_greeting(
@@ -115,6 +165,43 @@ impl Endpoint {
         e
     }
 
+    pub fn join_over_metaserver(
+        stream: Box<dyn ByteStream>,
+        request: JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+        now_ms: u64,
+    ) -> Endpoint {
+        Endpoint::join_over_metaserver_as(
+            GameKind::Myth2,
+            stream,
+            request,
+            expected_foundation_checksum,
+            now_ms,
+        )
+    }
+
+    pub fn join_over_metaserver_as(
+        kind: GameKind,
+        stream: Box<dyn ByteStream>,
+        request: JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+        now_ms: u64,
+    ) -> Endpoint {
+        let connection = Connection::over(stream);
+        let mut joiner = Box::new(Joiner::new_with_greeting(kind, request, 0, now_ms, false));
+        joiner.set_expected_foundation_checksum(expected_foundation_checksum);
+        let mut e = Endpoint {
+            role: Role::Join {
+                connection,
+                joiner,
+                host_lost: false,
+            },
+            notify: Arc::new(Notify::default()),
+        };
+        e.flush();
+        e
+    }
+
     pub fn host(port: u16, options: HostOptions, now_ms: u64) -> io::Result<Endpoint> {
         Endpoint::host_with_mode(port, options, HostMode::LAN, now_ms)
     }
@@ -155,6 +242,12 @@ impl Endpoint {
                 listener,
                 host,
                 connections: BTreeMap::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_accept: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                peer_plugins: HostPeerPlugins(Arc::new(
+                    crate::plugin_transfer::PeerPluginHostState::default(),
+                )),
             },
             notify: Arc::new(Notify::default()),
         })
@@ -172,6 +265,42 @@ impl Endpoint {
         connection.set_notify(notify);
         connections.insert(id, connection);
         Some(id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn accept_outbound_stream(&mut self, stream: std::net::TcpStream) -> bool {
+        let notify = self.notify.clone();
+        let Role::Host {
+            listener,
+            host,
+            connections,
+            pending_accept,
+            ..
+        } = &mut self.role
+        else {
+            return false;
+        };
+        let _ = stream.set_nonblocking(true);
+        if pending_accept.len() >= crate::plugin_transfer::M2PT_MAX_PENDING_PEEK_CONNS {
+            let oldest = pending_accept.remove(0);
+            accept_demuxed_myth_stream(
+                crate::plugin_transfer::DemuxedMythStream {
+                    stream: oldest.stream,
+                    outbound: oldest.outbound,
+                },
+                listener,
+                host,
+                connections,
+                &notify,
+            );
+        }
+        pending_accept.push(crate::plugin_transfer::PendingAccept {
+            stream,
+            accepted_at: std::time::Instant::now(),
+            outbound: true,
+        });
+        notify.notify();
+        true
     }
 
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
@@ -219,7 +348,31 @@ impl Endpoint {
                 listener,
                 host,
                 connections,
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_accept,
+                #[cfg(not(target_arch = "wasm32"))]
+                peer_plugins,
             } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (m2pt_streams, myth_streams) =
+                        crate::plugin_transfer::partition_accepted_streams(
+                            listener.accept_all(),
+                            pending_accept,
+                            std::time::Instant::now(),
+                            crate::plugin_transfer::M2PT_PEEK_GRACE,
+                        );
+                    for stream in m2pt_streams {
+                        crate::plugin_transfer::spawn_m2pt_worker(
+                            stream,
+                            Arc::clone(&peer_plugins.0),
+                        );
+                    }
+                    for entry in myth_streams {
+                        accept_demuxed_myth_stream(entry, listener, host, connections, notify);
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
                 for stream in listener.accept_all() {
                     if let Some(id) = host.accept() {
                         match Connection::accepted_with_greeting(
@@ -340,6 +493,35 @@ impl Endpoint {
         match &self.role {
             Role::Host { listener, .. } => listener.local_addr().ok(),
             Role::Join { .. } => None,
+        }
+    }
+
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        match &self.role {
+            Role::Join { connection, .. } => connection.peer_addr(),
+            Role::Host { .. } => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn peer_plugins_state(&self) -> Option<Arc<crate::plugin_transfer::PeerPluginHostState>> {
+        match &self.role {
+            Role::Host { peer_plugins, .. } => Some(Arc::clone(&peer_plugins.0)),
+            Role::Join { .. } => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_peer_plugin_config(&self, config: crate::plugin_transfer::PeerPluginServerConfig) {
+        if let Role::Host { peer_plugins, .. } = &self.role {
+            peer_plugins.0.set_config(config);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_peer_shared_plugins(&self, plugins: Vec<crate::plugin_transfer::HostSharedPlugin>) {
+        if let Role::Host { peer_plugins, .. } = &self.role {
+            peer_plugins.0.set_active_plugins(plugins);
         }
     }
 

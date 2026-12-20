@@ -226,7 +226,9 @@ fn load_stages_with(
     *draws = MapLoadDraws::default();
     if !matches!(
         params.gameplay_version,
-        GAMEPLAY_VERSION_1_8_3 | crate::gameplay::GAMEPLAY_1_8_5
+        GAMEPLAY_VERSION_1_8_3
+            | mandrake_common::game_options::GAMEPLAY_1_8_4
+            | crate::gameplay::GAMEPLAY_1_8_5
     ) {
         return Err(Unmodelled::new(
             draw_site::GAMEPLAY_VERSION,
@@ -482,6 +484,8 @@ fn load_stages_with(
         }
         draws.map_actions = r.sites.total() - before;
     }
+    // Original 1.8.5 keeps sound muted during map load, so discard queued game sounds.
+    world.game.game_sound_requests.clear();
     if let Some(d) = tags
         .tag(*b"form", FourCC::new(*b"info"))
         .and_then(|d| crate::formations::FormationDefinition::from_tag(&d))
@@ -978,7 +982,7 @@ impl MarkerContext<'_> {
         Ok(Some(row))
     }
 
-    fn new_scenery(
+    pub(super) fn new_scenery(
         &mut self,
         world: &mut EngineWorld,
         marker: usize,
@@ -1108,6 +1112,9 @@ impl MarkerContext<'_> {
             }
         }
         world.scenery_changes = world.scenery_changes.wrapping_add(1);
+        if !deleted && let Some(d) = crate::explosions::SceneryDamage::from_tags(&scen, &obje) {
+            world.scenery_damage.insert(obj.index, d);
+        }
         world.scenery.push(EngineScenery {
             marker,
             identifier: m.marker_id,
@@ -1331,6 +1338,9 @@ impl MarkerContext<'_> {
             def.name_count = n as i16;
         }
         self.equalize_monster_collection(world, mons, &data)?;
+        if def.flags & 0x800_0000 != 0 {
+            world.game_options |= mandrake_common::game_options::LEADERS;
+        }
         world.monster_definitions.push(def);
         let i = world.monster_definitions.len() - 1;
         self.monster_def_index.insert(mons, i);
@@ -1798,6 +1808,11 @@ impl MarkerContext<'_> {
                 flags |= 0x1000_0000;
             }
         }
+        // The marker of a netgame target: a Stampede herd's animal or an Assassin target. The
+        // palette's game type mask keeps them out of other games.
+        if marker_flags & 0x10 != 0 {
+            flags_8 |= 0x800;
+        }
         if def.flags & 0x800 != 0 {
             flags_8 |= 0x10;
         }
@@ -1845,12 +1860,12 @@ impl MarkerContext<'_> {
                     home: position,
                     vitality: obj.vitality as u16,
                 }),
-                b"bear" => {
-                    return Err(Unmodelled::new(
-                        draw_site::MONSTER_BEAR_ACTION,
-                        format!("map action 'bear' for mons {mons}"),
-                    ));
-                }
+                b"bear" => Some(AmbientData::Bear {
+                    flags: 0,
+                    timer: -1,
+                    home: position,
+                    vitality: obj.vitality as u16,
+                }),
                 _ => None,
             };
         }
@@ -1955,6 +1970,9 @@ impl MarkerContext<'_> {
         };
         world.morphed_units.remove(&index);
         world.ambient_local_groups.remove(&index);
+        if let Some(slot) = world.movers.get_mut(index) {
+            *slot = None;
+        }
         match world.monsters.get_mut(index) {
             Some(slot) => *slot = monster,
             None => world.monsters.push(monster),

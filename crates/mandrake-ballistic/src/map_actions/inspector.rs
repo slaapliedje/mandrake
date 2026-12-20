@@ -122,6 +122,8 @@ impl MeshEditorSession {
                                 ))
                                 .selected_text(&current_type_str)
                                 .width(156.0)
+                                .height(280.0)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show_ui(ui, |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(
@@ -151,9 +153,12 @@ impl MeshEditorSession {
                                                     .selectable_label(act.tag == item.tag, row)
                                                     .clicked()
                                                 {
-                                                    act.tag = item.tag;
-                                                    edit_label =
-                                                        Some("Change Action Type".to_owned());
+                                                    if act.tag != item.tag {
+                                                        act.tag = item.tag;
+                                                        edit_label =
+                                                            Some("Change Action Type".to_owned());
+                                                    }
+                                                    ui.close();
                                                 }
                                             }
                                         });
@@ -200,7 +205,9 @@ impl MeshEditorSession {
                                 .width(126.0)
                                 .show_ui(ui, |ui| {
                                     for &(val, label) in DEACTIVATES_OPTIONS {
-                                        if ui.selectable_label(act.kind == val, label).clicked() {
+                                        if ui.selectable_label(act.kind == val, label).clicked()
+                                            && act.kind != val
+                                        {
                                             act.kind = val;
                                             edit_label =
                                                 Some("Change Deactivation Mode".to_owned());
@@ -807,5 +814,192 @@ impl MeshEditorSession {
                     self.validate_script();
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mandrake_common::FourCC;
+    use mandrake_tag::m3::M3EditableMesh;
+
+    use crate::catalog::TagKey;
+    use crate::mesh_editor::{MeshEditorSession, MeshUiAction};
+    use crate::project::PluginProject;
+
+    use super::super::presets::fcc_u32;
+
+    fn make_session_with_action(tag: u32, kind: i16) -> MeshEditorSession {
+        let editable = M3EditableMesh::new_flat(1, 1).expect("flat 1x1 mesh");
+        let bytes = editable.to_bytes().expect("serialize base mesh");
+        let mut session = MeshEditorSession::from_bytes(&bytes).expect("create session");
+        let mut init_actions = Vec::new();
+        session.map_actions_add_new(&mut init_actions);
+        session.editable.map_actions.actions[0].tag = tag;
+        session.editable.map_actions.actions[0].kind = kind;
+        session.map_actions_ui.bump_revision();
+        session
+    }
+
+    fn find_ak_node_rect(
+        out: &egui::FullOutput,
+        pred: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> Option<egui::Rect> {
+        let update = out.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(_, node)| {
+            if !pred(node) {
+                return None;
+            }
+            let b = node.bounds()?;
+            Some(egui::Rect::from_min_max(
+                egui::Pos2::new(b.x0 as f32, b.y0 as f32),
+                egui::Pos2::new(b.x1 as f32, b.y1 as f32),
+            ))
+        })
+    }
+
+    #[test]
+    fn action_type_and_deactivates_noop_reselection_skips_undo_commit() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 700.0));
+        let session = make_session_with_action(fcc_u32(b"atta"), 2);
+        let project = PluginProject::new_empty();
+        let mesh_key = TagKey::new(FourCC(*b"mesh"), FourCC(*b"m001"));
+        let mut state = (session, Vec::<MeshUiAction>::new());
+        let mut t = 0.0;
+
+        let run = |st: &mut (MeshEditorSession, Vec<MeshUiAction>),
+                   time: f64,
+                   events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let cache = st.0.map_actions_ui.ensure_cache(&st.0.editable.map_actions);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    st.0.render_selected_action_inspector(
+                        ui, mesh_key, 0, &cache, &project, None, false, &mut st.1,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let click = |st: &mut (MeshEditorSession, Vec<MeshUiAction>),
+                     t: &mut f64,
+                     pos: egui::Pos2|
+         -> egui::FullOutput {
+            *t += 0.03;
+            let _ = run(
+                st,
+                *t,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            *t += 0.03;
+            let _ = run(
+                st,
+                *t,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            *t += 0.03;
+            run(st, *t, Vec::new())
+        };
+
+        let _ = run(&mut state, t, Vec::new());
+        t += 0.03;
+        let out = run(&mut state, t, Vec::new());
+
+        let type_combo_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::ComboBox && n.value() == Some("atta — Attack")
+        })
+        .expect("Action Type ComboBox rect");
+        let deact_combo_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::ComboBox && n.value() == Some("On Success (2)")
+        })
+        .expect("Deactivates ComboBox rect");
+
+        state.1.clear();
+        let out = click(&mut state, &mut t, type_combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let attack_item_rect = find_ak_node_rect(&out, |n| {
+            n.role() != egui::Role::ComboBox && n.label() == Some("atta — Attack")
+        })
+        .expect("Attack option in action type dropdown");
+        let _ = click(&mut state, &mut t, attack_item_rect.center());
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "re-selecting current action type must still close popup"
+        );
+        assert!(
+            state.1.is_empty(),
+            "re-selecting current action type must not commit an undo entry"
+        );
+        assert_eq!(
+            state.0.editable.map_actions.actions[0].tag,
+            fcc_u32(b"atta")
+        );
+
+        let out = click(&mut state, &mut t, type_combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let assa_item_rect = find_ak_node_rect(&out, |n| {
+            n.role() != egui::Role::ComboBox && n.label() == Some("assa — Assassinate")
+        })
+        .expect("Assassinate option in action type dropdown");
+        let _ = click(&mut state, &mut t, assa_item_rect.center());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(
+            state.0.editable.map_actions.actions[0].tag,
+            fcc_u32(b"assa")
+        );
+        assert!(state.1.iter().any(|a| matches!(
+            a,
+            MeshUiAction::PersistAndSync { status, .. } if status == "Change Action Type"
+        )));
+
+        state.1.clear();
+        let out = click(&mut state, &mut t, deact_combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let on_success_rect = find_ak_node_rect(&out, |n| {
+            n.role() != egui::Role::ComboBox && n.label() == Some("On Success (2)")
+        })
+        .expect("On Success option in deactivates dropdown");
+        let _ = click(&mut state, &mut t, on_success_rect.center());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(
+            state.1.is_empty(),
+            "re-selecting current deactivation mode must not commit an undo entry"
+        );
+
+        let out = click(&mut state, &mut t, deact_combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let never_rect = find_ak_node_rect(&out, |n| {
+            n.role() != egui::Role::ComboBox && n.label() == Some("Never (3)")
+        })
+        .expect("Never option in deactivates dropdown");
+        let _ = click(&mut state, &mut t, never_rect.center());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(state.0.editable.map_actions.actions[0].kind, 3);
+        assert!(state.1.iter().any(|a| matches!(
+            a,
+            MeshUiAction::PersistAndSync { status, .. } if status == "Change Deactivation Mode"
+        )));
     }
 }

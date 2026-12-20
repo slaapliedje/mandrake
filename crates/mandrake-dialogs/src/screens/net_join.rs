@@ -248,6 +248,7 @@ pub fn open(
         return Some(Box::new(Open {
             address: j.address.0.clone(),
             joining_address: j.address.0.clone(),
+            joining_lan: false,
             checked: true,
             notice: None,
             joining_since: None,
@@ -289,6 +290,7 @@ pub fn open(
     Some(Box::new(Open {
         address: data.address.0,
         joining_address: Vec::new(),
+        joining_lan: false,
         checked: web,
         notice: None,
         joining_since: None,
@@ -300,6 +302,7 @@ pub fn open(
 struct Open {
     address: Vec<u8>,
     joining_address: Vec<u8>,
+    joining_lan: bool,
     checked: bool,
     notice: Option<Notice>,
     joining_since: Option<u64>,
@@ -373,13 +376,16 @@ impl Open {
                         Half::Join if !dialog.is_checked(JOIN_BY_ADDRESS) && lan.is_some() => {
                             let addr = lan.map(|a| a.to_string()).unwrap_or_default().into_bytes();
                             self.joining_address = addr.clone();
+                            self.joining_lan = true;
                             Action::JoinLanGame {
                                 address: Text(addr),
+                                password: Text::default(),
                             }
                         }
                         Half::Join => {
                             let addr = edit_text(dialog, ADDRESS);
                             self.joining_address = addr.clone();
+                            self.joining_lan = false;
                             Action::JoinByAddress {
                                 address: Text(addr),
                                 password: Text::default(),
@@ -447,7 +453,7 @@ impl OpenScreen for Open {
                     .map(|d| edit_text(d, ADDRESS))
                     .unwrap_or_default()
             };
-            join_failed::frame(notice, &address, joining_ms, frame);
+            join_failed::frame_for_join(notice, &address, self.joining_lan, joining_ms, frame);
             return;
         }
         if self.direct {
@@ -555,6 +561,7 @@ mod tests {
         let mut open = Open {
             address: Vec::new(),
             joining_address: Vec::new(),
+            joining_lan: false,
             checked: false,
             notice: None,
             joining_since: None,
@@ -602,6 +609,7 @@ mod tests {
             out.actions,
             [Action::JoinLanGame {
                 address: Text(b"192.168.1.50:3453".to_vec()),
+                password: Text::default(),
             }]
         );
         let failed = JoinFailed {
@@ -633,8 +641,146 @@ mod tests {
             out.actions,
             [
                 Action::Ok,
-                Action::JoinByAddress {
+                Action::JoinLanGame {
                     address: Text(b"192.168.1.50:3453".to_vec()),
+                    password: Text(b"hunter2".to_vec()),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn myth2_join_by_address_password_retry_uses_join_by_address() {
+        use mandrake_session::net::{JoinFailed, JoinFailure};
+        use mandrake_session::{FrameInput, FrameOutput};
+        use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+
+        let make_item = |kind: &[u8; 4], id: u32| DialogItem {
+            kind: FourCC(*kind),
+            field_04: 0,
+            id,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 0, 100, 100),
+            name: Vec::new(),
+        };
+        let inet_def = DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 400, 400),
+            items: vec![
+                make_item(b"butt", OK as u32),
+                make_item(b"butt", CANCEL as u32),
+                make_item(b"edit", NAME as u32),
+                make_item(b"list", LAN_LIST as u32),
+                make_item(b"edit", PASSWORD as u32),
+                make_item(b"edit", ADDRESS as u32),
+                make_item(b"edit", PORT as u32),
+                make_item(b"chek", JOIN_BY_ADDRESS as u32),
+                make_item(b"radi", JOIN_RADIO as u32),
+                make_item(b"radi", HOST_RADIO as u32),
+            ],
+        };
+        let gapd_def = DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 200, 200),
+            items: vec![
+                make_item(b"butt", join_failed::GAPD_OK as u32),
+                make_item(b"butt", join_failed::GAPD_CANCEL as u32),
+                make_item(b"pass", join_failed::GAPD_PASSWORD as u32),
+            ],
+        };
+        let mut res = Resources::from_source(|group, id| {
+            if group == FourCC(*b"stli") && id == join_failed::INNS {
+                let mut lines = [b"x".as_slice(); 10];
+                lines[join_failed::STRING_PASSWORD_NEEDED] = b"needs password";
+                let mut out = lines.join(&b'\r');
+                out.push(0);
+                return Some(out);
+            }
+            None
+        });
+        let mut stack = DialogStack::new();
+        let mut dialog = Dialog::new(&inet_def, INET, FLAGS, &mut res);
+        dialog.set_checked(JOIN_RADIO, true);
+        dialog.set_checked(JOIN_BY_ADDRESS, true);
+        dialog.set_edit_text(ADDRESS, b"203.0.113.10:3453");
+        dialog.set_enabled(OK, true);
+        stack.push(dialog);
+
+        let mut open = Open {
+            address: Vec::new(),
+            joining_address: Vec::new(),
+            joining_lan: false,
+            checked: true,
+            notice: None,
+            joining_since: None,
+            lan: LanList::default(),
+            direct: false,
+        };
+        let hoj = HostOrJoin::default();
+        let input = FrameInput {
+            now_ms: 0,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        };
+        let mut out = FrameOutput::default();
+        let hits = [crate::core::Hit {
+            dialog: INET,
+            item: OK,
+        }];
+        open.frame(
+            &Screen::Net(NetScreen::HostOrJoin(&hoj)),
+            &mut ScreenFrame {
+                stack: &mut stack,
+                res: &mut res,
+                input: &input,
+                now_tick: 0,
+                ticks: 0,
+                hits: &hits,
+                out: &mut out,
+            },
+        );
+        assert_eq!(
+            out.actions,
+            [Action::JoinByAddress {
+                address: Text(b"203.0.113.10:3453".to_vec()),
+                password: Text::default(),
+            }]
+        );
+
+        let failed = JoinFailed {
+            reason: JoinFailure::Denied(Text(b"needs password".to_vec())),
+            text: Text::default(),
+        };
+        let mut gapd = Dialog::new(&gapd_def, join_failed::GAPD, FLAGS, &mut res);
+        gapd.set_edit_text(join_failed::GAPD_PASSWORD, b"hunter2");
+        stack.push(gapd);
+        open.notice = Some(Notice::Password);
+        out.actions.clear();
+        let gapd_hits = [crate::core::Hit {
+            dialog: join_failed::GAPD,
+            item: join_failed::GAPD_OK,
+        }];
+        open.frame(
+            &Screen::Net(NetScreen::JoinFailed(&failed)),
+            &mut ScreenFrame {
+                stack: &mut stack,
+                res: &mut res,
+                input: &input,
+                now_tick: 1,
+                ticks: 1,
+                hits: &gapd_hits,
+                out: &mut out,
+            },
+        );
+        assert_eq!(
+            out.actions,
+            [
+                Action::Ok,
+                Action::JoinByAddress {
+                    address: Text(b"203.0.113.10:3453".to_vec()),
                     password: Text(b"hunter2".to_vec()),
                 }
             ]

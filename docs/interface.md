@@ -172,11 +172,12 @@ interface)`. Each dialog comes from these tags:
 | `unit_trading` | Modeless network unit trading (the only `modeless_rect` user) |
 | `net_player` | Network player setup |
 | `net_join` | Host, join by address, LAN list |
-| `join_failed`, `lobby_failed`, `plugins_missing`, `plugins_download` | Join and plugin notices |
+| `join_failed`, `lobby_failed`, `net_notice`, `plugins_missing`, `plugins_download`, `plugin_fetch` | Join, post-lobby notice (`HostLost`, `LoadFailed`), missing-plugin, server-download, and curated-registry/M2PT plugin-fetch confirmation & progress dialogs |
 | `lobby` | Lobby |
 | `game_options` | Host's game options |
 | `net_postgame` | Network postgame |
 | `end_barrier` | Wait-for-everyone at a network game's end |
+| `metaserver/` | Myth II metaserver screens (`server_select`, `progress` / `prdn`, `room` / `medi`, `password` / `gapd`, `find_player`, `player_info`, `url_prompt` / `meud`) |
 
 Some kinds have no dialog: `Playing` without an overlay, `Cutscene`, `Tfl` and `Quit`. For these
 `screens::open` returns `None`. `answer_to_unbuilt_screen` in the client answers
@@ -252,8 +253,16 @@ upload the bitmaps to the GPU (`HudImages`, `MinimapImages`):
   `load_minimap`, `layout_interface`). `interface_state.rs` holds the selection-box and health-bar
   inputs.
 
+- **`replay_hud/`**: opt-in **`F10` Film Theater replay HUD** shared across Myth II, TFL, and Myth
+  III (`ReplayTheater`, `ReplayHudState`, `ReplayHudLayout`, `ReplayHudAction`, `AliveUnitTracker`),
+  providing playback controls (`0.25x`–`16x`), checkpoint-backed timeline scrubbing, and a live
+  Army/Kill-Feed overlay during film replays.
+
 The Fallen Lords' status bar (`tfl_hud.rs`) reuses `mandrake_dialogs::core::Dialog`, `Resources` and
-`ThreeSlice`. Myth III's menus use `mandrake_dialogs::m3::M3Dialogs` (which implements `FrontEnd`
-on a `1600x1200` canvas, bridged by `m3_menu.rs`), and its in-game bars, overhead map, and unit
-sets live in `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`; see
-[myth3.md](myth3.md)).
+`ThreeSlice`, and TFL's multiplayer and metaserver dialogs live in `mandrake_dialogs::tfl/`
+(`net.rs` `nesp`/`Inet`, `metaserver.rs` `medi`/`prdn`/`gapd`/`meud`, `lobby.rs` `ne#1`,
+`options.rs` `nepd`, `endi.rs`, `notice.rs`). Myth III's menus use `mandrake_dialogs::m3::M3Dialogs`
+(which implements `FrontEnd` on a `1600x1200` canvas, bridged by `m3_menu.rs` and `m3_menu_net.rs`,
+covering solo, multiplayer `net`/`lobby`/`options`/`unit_trading`/`postgame`, films, and saves), and
+its in-game bars, overhead map, and unit sets live in `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`,
+`minimap.rs`, `strings.rs`; see [myth3.md](myth3.md)).

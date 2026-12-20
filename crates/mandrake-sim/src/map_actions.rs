@@ -10,14 +10,25 @@ use crate::engine_rng::{
 
 mod ambient;
 mod effects;
+mod goal;
+mod group_actions;
+mod invisible;
+mod knot;
+mod lock;
+mod math;
 mod orders;
 mod platoon;
+mod query_units;
+mod scoring;
 mod test_units;
 mod unit_control;
 mod visibility;
 
 use ambient::*;
 pub use ambient::{MeanderState, MeanderSubject, set_monster_movement_animation};
+pub use invisible::{InvisibleEntry, InvisibleState};
+pub use knot::KnotState;
+pub use lock::LockState;
 pub use test_units::{SubjectFacts, SubjectThresholds, TestUnitsState, devi_moved};
 use unit_control::*;
 
@@ -86,6 +97,12 @@ pub enum AmbientData {
     Peasant {
         timer: i32,
         home: (i32, i32),
+    },
+    Bear {
+        flags: i32,
+        timer: i32,
+        home: (i32, i32),
+        vitality: u16,
     },
 }
 
@@ -197,6 +214,9 @@ pub struct MapActions {
     pub(crate) follow_glo: ActionMap<crate::follow_action::FollowState>,
     pub(crate) assassin_glo: ActionMap<crate::assassin_action::AssassinState>,
     pub(crate) surround_cst: ActionMap<crate::surround_action::SurroundState>,
+    pub(crate) invisible_glo: ActionMap<InvisibleState>,
+    pub(crate) knot_glo: ActionMap<KnotState>,
+    pub(crate) lock_sta: ActionMap<LockState>,
     pub sniffer: Option<Sniffer>,
     pub overhead_map_state: i16,
     pub triggers: std::collections::BTreeMap<String, u64>,
@@ -457,6 +477,20 @@ impl MapActions {
         }
     }
 
+    pub(crate) fn delete_slot(&mut self, slot: usize) {
+        if let Some(action) = self.actions.get_mut(slot) {
+            action.identifier = 0;
+        }
+        self.forget_structures(slot);
+        self.forget_identifiers();
+    }
+
+    pub(crate) fn drain_pending_deletions(&mut self, pending: &mut Vec<usize>) {
+        for slot in pending.drain(..) {
+            self.delete_slot(slot);
+        }
+    }
+
     fn forget_structures(&mut self, slot: usize) {
         self.glo.remove(&slot);
         self.meander_glo.remove(&slot);
@@ -467,6 +501,9 @@ impl MapActions {
         self.follow_glo.remove(&slot);
         self.assassin_glo.remove(&slot);
         self.surround_cst.remove(&slot);
+        self.invisible_glo.remove(&slot);
+        self.knot_glo.remove(&slot);
+        self.lock_sta.remove(&slot);
     }
 
     pub fn adopt_monster_actions(&mut self, ctx: &mut MapActionContext) -> Result<(), Unmodelled> {
@@ -962,6 +999,13 @@ impl MapActions {
             b"deer" => self.ambient(i, ctx, Ambient::Deer),
             b"soar" => self.ambient(i, ctx, Ambient::Soaring),
             b"peas" => self.ambient(i, ctx, Ambient::Peasant),
+            b"bear" => self.ambient(i, ctx, Ambient::Bear),
+            b"grou" => self.group_action(i, ctx),
+            b"guar" => self.guard_group_action(i, ctx),
+            b"spup" => self.split_up_group_action(i, ctx),
+            b"invi" => self.invisible_action(i, ctx),
+            b"knot" => self.world_knot_action(i, ctx),
+            b"lock" => self.lock_action(i, ctx),
             b"acli" => self.action_list(i, ctx),
             b"wand" => self.wander(i, ctx),
             b"tuni" => self.test_units(i, ctx),
@@ -998,7 +1042,12 @@ impl MapActions {
                 Ok(2)
             }
             b"ambi" => Ok(0),
+            b"uind" => Ok(0),
             b"fade" => Ok(self.fade_action(i, ctx)),
+            b"goal" => self.goal_action(i, ctx),
+            b"scor" => self.custom_scoring_action(i, ctx),
+            b"quni" => self.query_units_action(i, ctx),
+            b"math" => self.math_action(i),
             b"ngty" => self.game_type_action(i, ctx),
             b"snif" => self.sniffer_action(i, ctx),
             b"atta" => self.attack_command(i, ctx),
@@ -1038,6 +1087,7 @@ impl MapActions {
         if ctx.time & 0x1f != 0 {
             return Ok(());
         }
+        self.drain_pending_deletions(&mut ctx.world.pending_deleted_map_actions);
         self.adopt_monster_actions(ctx)?;
         if !self.started {
             for i in 0..self.actions.len() {
@@ -1068,6 +1118,7 @@ impl MapActions {
             if let Some(f) = self.after_trigger {
                 f(i, ctx)?;
             }
+            self.drain_pending_deletions(&mut ctx.world.pending_deleted_map_actions);
             self.adopt_monster_actions(ctx)?;
             ACTION_LOG.with(|l| {
                 if let Some(v) = l.borrow_mut().as_mut() {
@@ -1117,6 +1168,7 @@ impl MapActions {
             }
             i += 1;
         }
+        self.drain_pending_deletions(&mut ctx.world.pending_deleted_map_actions);
         crate::map_attacks::update_attack_ai(ctx.world)
     }
 }
@@ -1211,30 +1263,6 @@ pub fn point_in_polygon(p: (i32, i32), v: &[(i32, i32)], closed: bool) -> bool {
     }
     true
 }
-
-const FRAMEWORK_PARAMETERS: &[&[u8; 4]] = &[
-    b"acoa", b"deoa", b"acod", b"deod", b"acos", b"deos", b"acof", b"deof", b"acer", b"deer",
-    b"inhi", b"prer", b"acin", b"acmp", b"acot", b"acoe", b"trsi",
-];
-
-fn is_framework_parameter(name: [u8; 4]) -> bool {
-    FRAMEWORK_PARAMETERS.iter().any(|n| **n == name)
-}
-
-const TEST_UNITS_PARAMETERS: &[&[u8; 4]] = &[
-    b"name", b"subj", b"enem", b"___<", b"___=", b"___>", b"poly", b"clpo", b"radi", b"crad",
-    b"clos", b"<vit", b">vit", b"devi", b"=dif", b"<dif", b">dif", b"repo", b"igin", b"_map",
-    b"team", b"insi", b"hold", b"holi", b"_all", b"sele", b"taun", b"ammo", b"mana", b"exp>",
-    b"chr>", b"hei>", b"clmp", b"near", b"obje", b"terr", b"same",
-];
-
-const UNIT_CONTROL_PARAMETERS: &[&[u8; 4]] = &[
-    b"name", b"subj", b"cnba", b"visi", b"ammo", b"user", b"rein", b"igno", b"dnat", b"invi",
-    b"ngtf", b"hdcf", b"mamb", b"moen", b"blam", b"tain", b"fade", b"dele", b"elim", b"proj",
-    b"nena", b"majk", b"hefr", b"remo", b"deta", b"plyr", b"kill", b"swit", b"expe", b"amm+",
-    b"tran", b"debg", b"_all", b"_map", b"team", b"insi", b"onii", b"unco", b"heig", b"smht",
-    b"exp+", b"lhfr", b"rhfr", b"otxt", b"otcl", b"otim", b"otsi", b"mana",
-];
 
 #[cfg(test)]
 mod action_list_tests;

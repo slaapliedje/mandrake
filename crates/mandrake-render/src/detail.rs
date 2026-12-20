@@ -197,12 +197,21 @@ impl DetailVertex {
         (col, row): (u32, u32),
         entry_layer: impl Fn(u8) -> Option<(u32, [f32; 2])>,
     ) -> Self {
+        Self::new_scaled(word, v, [col as f32, row as f32], entry_layer)
+    }
+
+    pub fn new_scaled(
+        word: u32,
+        v: usize,
+        [col, row]: [f32; 2],
+        entry_layer: impl Fn(u8) -> Option<(u32, [f32; 2])>,
+    ) -> Self {
         let mut out = Self::zeroed_vertex();
         for l in 0..layer_count(word) {
             let Some((layer, [sx, sy])) = entry_layer(layer_entry(word, l)) else {
                 continue;
             };
-            out.coords[l] = [-(col as f32) * sx, row as f32 * sy];
+            out.coords[l] = [-col * sx, row * sy];
             out.layers |= (layer & 0xff) << (8 * l);
             out.weights[l] = if layer_weight(word, l, v) { 255 } else { 0 };
         }
@@ -214,13 +223,27 @@ impl DetailVertex {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DetailGeometry {
     pub vertices: Vec<crate::vertex::TerrainVertex>,
     pub corners: Vec<DetailCorner>,
     pub words: Vec<u32>,
     pub num_media_triangles: u32,
     pub depth: Vec<Vec<DepthPoint>>,
+    pub coord_scale: [f32; 2],
+}
+
+impl Default for DetailGeometry {
+    fn default() -> Self {
+        Self {
+            vertices: Vec::new(),
+            corners: Vec::new(),
+            words: Vec::new(),
+            num_media_triangles: 0,
+            depth: Vec::new(),
+            coord_scale: [1.0, 1.0],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,7 +267,41 @@ pub fn detail_landscape_geometry(
     lod: Option<&mandrake_tag::mesh::MeshLod>,
     table: &DetailLayerTable,
 ) -> DetailGeometry {
+    detail_landscape_geometry_with_words(mesh, cell_size, mesh_flags, table, |col, row| {
+        crate::mesh::detail_block_word(mesh, lod, col, row)
+    })
+}
+
+pub fn detail_landscape_geometry_filtered(
+    mesh: &mandrake_tag::MeshTag,
+    cell_size: f32,
+    mesh_flags: u32,
+    table: &DetailLayerTable,
+    cell_filter: impl Fn(u32, u32) -> (bool, bool),
+) -> DetailGeometry {
+    detail_landscape_geometry_with_words(mesh, cell_size, mesh_flags, table, |col, row| {
+        crate::mesh::detail_block_word_filtered(col, row, &cell_filter)
+    })
+}
+
+fn detail_landscape_geometry_with_words(
+    mesh: &mandrake_tag::MeshTag,
+    cell_size: f32,
+    mesh_flags: u32,
+    table: &DetailLayerTable,
+    block_word: impl Fn(u32, u32) -> u16,
+) -> DetailGeometry {
     let (cols, rows) = (u32::from(mesh.cell_width), u32::from(mesh.cell_height));
+    let sx = if cols > 0 && mesh.submesh_w > 0 {
+        (f32::from(mesh.submesh_w) * 32.0) / cols as f32
+    } else {
+        1.0
+    };
+    let sy = if rows > 0 && mesh.submesh_h > 0 {
+        (f32::from(mesh.submesh_h) * 32.0) / rows as f32
+    } else {
+        1.0
+    };
     let vw = cols + 1;
     let mut grid = crate::mesh::grid_vertices(mesh, cell_size, mesh_flags);
     let mut averaged: Vec<Option<[(u32, u32); 2]>> = vec![None; grid.len()];
@@ -254,7 +311,7 @@ pub fn detail_landscape_geometry(
     for by in 0..rows / 2 {
         for bx in 0..cols / 2 {
             let (col, row) = (2 * bx, 2 * by);
-            let word = crate::mesh::detail_block_word(mesh, lod, col, row);
+            let word = block_word(col, row);
             let halves = crate::mesh::detail_block_halves(word);
             let read: Vec<[DepthPoint; 3]> = halves
                 .iter()
@@ -322,6 +379,7 @@ pub fn detail_landscape_geometry(
     }
     let mut out = DetailGeometry {
         num_media_triangles: media.len() as u32,
+        coord_scale: [sx, sy],
         ..Default::default()
     };
     for h in media.into_iter().chain(dry) {
@@ -440,11 +498,19 @@ impl LandscapeDetail {
 
     pub fn vertices(&self, geometry: &DetailGeometry) -> Vec<DetailVertex> {
         let layer = |e: u8| self.entry_layers.get(e as usize).copied().flatten();
+        let [kx, ky] = geometry.coord_scale;
         geometry
             .corners
             .iter()
             .enumerate()
-            .map(|(i, c)| DetailVertex::new(geometry.words[i / 3], c.v, (c.col, c.row), layer))
+            .map(|(i, c)| {
+                DetailVertex::new_scaled(
+                    geometry.words[i / 3],
+                    c.v,
+                    [c.col as f32 * kx, c.row as f32 * ky],
+                    layer,
+                )
+            })
             .collect()
     }
 
@@ -531,6 +597,12 @@ pub struct DetailTextures {
     pub bind_group: wgpu::BindGroup,
 }
 
+impl Drop for DetailTextures {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 impl DetailTextures {
     pub fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -556,17 +628,27 @@ impl DetailTextures {
         })
     }
 
-    pub fn new(
+    pub fn compute_array_layout(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
         detail: &LandscapeDetail,
-    ) -> Self {
+    ) -> (u32, u32, u32, u32) {
+        let limits = device.limits();
+        Self::compute_array_layout_for_limits(
+            limits.max_texture_dimension_2d,
+            limits.max_texture_array_layers,
+            detail,
+        )
+    }
+
+    pub fn compute_array_layout_for_limits(
+        max_texture_dimension_2d: u32,
+        max_texture_array_layers: u32,
+        detail: &LandscapeDetail,
+    ) -> (u32, u32, u32, u32) {
         let (raw_w, raw_h) = detail.array_size();
         let raw_layers = detail.textures.len().max(1) as u32;
-        let limits = device.limits();
-        let max_dim = limits.max_texture_dimension_2d.min(MAX_MIP_TEXTURE_DIM);
-        let max_layers = limits.max_texture_array_layers.max(1);
+        let max_dim = max_texture_dimension_2d.clamp(1, MAX_MIP_TEXTURE_DIM);
+        let max_layers = max_texture_array_layers.max(1);
         let layers = raw_layers.min(max_layers);
         if raw_layers > layers {
             tracing::warn!(
@@ -578,7 +660,7 @@ impl DetailTextures {
         }
         let (w, h) =
             bounded_detail_array_size(raw_w, raw_h, layers, max_dim, DETAIL_ARRAY_MAX_BYTES);
-        let (w, h, layers) = crate::gpu_buf::clamp_extent_to_limits(&limits, w, h, layers);
+        let (w, h) = (w.clamp(1, max_dim), h.clamp(1, max_dim));
         let (mips, est_bytes) = estimated_rgba8_mip_array_bytes(w, h, layers);
         if (w, h) != (raw_w, raw_h) {
             let (_, raw_bytes) = estimated_rgba8_mip_array_bytes(raw_w, raw_h, layers);
@@ -607,11 +689,22 @@ impl DetailTextures {
                 est_bytes as f64 / (1024.0 * 1024.0),
             );
         }
+        (w, h, layers, mips)
+    }
+
+    pub fn allocate_empty(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        width: u32,
+        height: u32,
+        layers: u32,
+        mips: u32,
+    ) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Detail Texture Array"),
             size: wgpu::Extent3d {
-                width: w,
-                height: h,
+                width,
+                height,
                 depth_or_array_layers: layers,
             },
             mip_level_count: mips,
@@ -621,39 +714,6 @@ impl DetailTextures {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut pending_upload_bytes = 0u64;
-        for i in 0..detail.textures.len().min(layers as usize) {
-            for (level, (lw, lh, data)) in detail.mip_chain_at(i, w, h).into_iter().enumerate() {
-                pending_upload_bytes = pending_upload_bytes.saturating_add(data.len() as u64);
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: level as u32,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: i as u32,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * lw),
-                        rows_per_image: Some(lh),
-                    },
-                    wgpu::Extent3d {
-                        width: lw,
-                        height: lh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            if pending_upload_bytes >= LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
-                queue.submit(std::iter::empty());
-                pending_upload_bytes = 0;
-            }
-        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -686,6 +746,63 @@ impl DetailTextures {
             texture,
             bind_group,
         }
+    }
+
+    pub fn upload_layer(
+        &self,
+        queue: &wgpu::Queue,
+        layer: u32,
+        mip_chain: &[(u32, u32, Vec<u8>)],
+    ) -> usize {
+        let mut uploaded = 0usize;
+        for (level, (lw, lh, data)) in mip_chain.iter().enumerate() {
+            uploaded = uploaded.saturating_add(data.len());
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * *lw),
+                    rows_per_image: Some(*lh),
+                },
+                wgpu::Extent3d {
+                    width: *lw,
+                    height: *lh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        uploaded
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        detail: &LandscapeDetail,
+    ) -> Self {
+        let (w, h, layers, mips) = Self::compute_array_layout(device, detail);
+        let out = Self::allocate_empty(device, layout, w, h, layers, mips);
+        let mut pending_upload_bytes = 0u64;
+        for i in 0..detail.textures.len().min(layers as usize) {
+            let chain = detail.mip_chain_at(i, w, h);
+            pending_upload_bytes = pending_upload_bytes
+                .saturating_add(out.upload_layer(queue, i as u32, &chain) as u64);
+            if pending_upload_bytes >= LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
+                queue.submit(std::iter::empty());
+                pending_upload_bytes = 0;
+            }
+        }
+        out
     }
 }
 
@@ -756,5 +873,104 @@ mod tests {
         let (mips, bytes) = estimated_rgba8_mip_array_bytes(4, 4, 2);
         assert_eq!(mips, 3);
         assert_eq!(bytes, ((16 + 4 + 1) * 4) * 2);
+    }
+
+    #[test]
+    fn tfl_16_cell_submesh_scales_detail_uvs_2x_and_filters_cells() {
+        let id = mandrake_common::FourCC::new(*b"dirt");
+        let mut cleared = [0u8; 64];
+        cleared[..4].copy_from_slice(&[0xff; 4]);
+        let mut entries = vec![DetailMapEntry::from_bytes(&cleared); DETAIL_MAP_ENTRY_COUNT];
+        let mut entry_raw = cleared;
+        entry_raw[..4].copy_from_slice(&id.0);
+        entry_raw[4] = 3;
+        entries[1] = DetailMapEntry::from_bytes(&entry_raw);
+
+        let make_detail = |w: u32, h: u32| {
+            let dmap = DetailMap {
+                width: w,
+                height: h,
+                header: [w as i32, h as i32, 0, 0, 0, 0, 0x100, 0],
+                cell_entries: vec![1; (w * h) as usize],
+                triangle_entries: vec![0; (w * h * 2) as usize],
+                entries: entries.clone(),
+            };
+            LandscapeDetail::new(&dmap, |_| {
+                Some(Pix0r1Image {
+                    width: 64,
+                    height: 64,
+                    primary: 0,
+                    rgb: vec![128; 64 * 64 * 3],
+                    bits_read: 0,
+                })
+            })
+            .expect("detail")
+        };
+
+        let make_mesh = |submesh_w: u16, submesh_h: u16, cell_width: u16, cell_height: u16| {
+            let total_cells = u32::from(cell_width) * u32::from(cell_height);
+            mandrake_tag::MeshTag {
+                mesh_id: id,
+                landscape_tag: id,
+                media_tag: id,
+                submesh_w,
+                submesh_h,
+                cell_width,
+                cell_height,
+                total_cells,
+                mesh_offset: 0,
+                mesh_size: 0,
+                cells: vec![mandrake_tag::mesh::Myth2Cell::default(); total_cells as usize],
+                palette_count: 0,
+                palette_offset: 0,
+                marker_count: 0,
+                marker_offset: 0,
+                palettes: Vec::new(),
+                markers: Vec::new(),
+                string_list_tag: None,
+                overhead_tag: None,
+                pregame_story_tag: None,
+                postgame_tag: None,
+                next_mesh_id: None,
+                landscape_shading: Default::default(),
+                reverb: None,
+            }
+        };
+
+        let m2_mesh = make_mesh(1, 1, 32, 32);
+        let m2_detail = make_detail(32, 32);
+        let m2_geom = detail_landscape_geometry(&m2_mesh, 1.0, 0, None, &m2_detail.table);
+        assert_eq!(m2_geom.coord_scale, [1.0, 1.0]);
+        let m2_verts = m2_detail.vertices(&m2_geom);
+        let m2_far = m2_geom
+            .corners
+            .iter()
+            .zip(&m2_verts)
+            .find(|(c, _)| (c.col, c.row) == (32, 32))
+            .expect("Myth II (32, 32) submesh corner")
+            .1;
+
+        let tfl_mesh = make_mesh(1, 1, 16, 16);
+        let tfl_detail = make_detail(16, 16);
+        let tfl_geom =
+            detail_landscape_geometry_filtered(&tfl_mesh, 2.0, 0, &tfl_detail.table, |c, r| {
+                let drawn = !(c == 0 && r == 0);
+                let first_pass = c == 1 && r == 0;
+                (drawn, first_pass)
+            });
+        assert_eq!(tfl_geom.coord_scale, [2.0, 2.0]);
+        assert_eq!(tfl_geom.num_media_triangles, 2);
+        assert_eq!(tfl_geom.vertices.len(), (16 * 16 - 1) * 2 * 3);
+
+        let tfl_verts = tfl_detail.vertices(&tfl_geom);
+        let tfl_far = tfl_geom
+            .corners
+            .iter()
+            .zip(&tfl_verts)
+            .find(|(c, _)| (c.col, c.row) == (16, 16))
+            .expect("TFL (16, 16) submesh corner")
+            .1;
+        assert_eq!(tfl_far.coords[0], m2_far.coords[0]);
+        assert_eq!(tfl_far.coords[0], [-2.0, 2.0]);
     }
 }

@@ -8,8 +8,8 @@ use mandrake_tag::font::text_flags;
 use super::modals::close_if_top;
 use super::net::style_m3_edit;
 use super::{
-    PARCHMENT_INK, PARCHMENT_SELECT_BG, TEXT_COLOR, format_difficulty, open_panel, style_button,
-    style_static,
+    DIFFICULTY_MAX_STOP, PARCHMENT_INK, PARCHMENT_SELECT_BG, TEXT_COLOR, difficulty_to_stop,
+    format_difficulty, open_panel, stop_to_difficulty, style_button, style_static,
 };
 use crate::controls::button::button_flags;
 use crate::controls::list::list_flags;
@@ -223,7 +223,8 @@ impl OptionsPanel {
             .map_or(&[][..], |m| m.maps.as_slice());
         let mesh = FourCC(p.mesh);
         let map_index = maps.iter().position(|m| m.mesh == mesh).unwrap_or(0);
-        let difficulty = p.difficulty.clamp(0, 4);
+        let difficulty_stop = difficulty_to_stop(p.difficulty);
+        let difficulty = stop_to_difficulty(difficulty_stop);
         let game_type = p.game_type;
 
         dialog.set_edit_text(NAME, &description.game_name);
@@ -273,7 +274,7 @@ impl OptionsPanel {
             .control_mut(DIFFICULTY_SLIDER)
             .and_then(|c| c.slider_mut())
         {
-            slider.set_range_and_value(item, 0, 4, i32::from(difficulty));
+            slider.set_range_and_value(item, 0, DIFFICULTY_MAX_STOP, difficulty_stop);
         }
 
         let mut panel = Self {
@@ -636,7 +637,7 @@ impl OptionsPanel {
         if let Some(dialog) = frame.stack.find(NEOP)
             && let Some(slider) = dialog.control(DIFFICULTY_SLIDER).and_then(|c| c.slider())
         {
-            let val = slider.value().clamp(0, 4) as i16;
+            let val = stop_to_difficulty(slider.value());
             if val != self.difficulty {
                 self.difficulty = val;
                 changed = true;
@@ -678,6 +679,216 @@ impl OptionsPanel {
         if pw != self.sent_password {
             actions.push(Action::SetGamePassword(Text(pw.clone())));
             self.sent_password = pw;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandrake_session::{FrameInput, FrameOutput};
+    use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+
+    fn synthetic_neop_def() -> DialogDefinition {
+        let make = |kind: &[u8; 4], id: i16, name: &[u8]| DialogItem {
+            kind: FourCC(*kind),
+            field_04: 0,
+            id: id as u32,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 0, 120, 20),
+            name: name.to_vec(),
+        };
+        DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 800, 600),
+            items: vec![
+                make(b"edit", NAME, b""),
+                make(b"chek", SINGLE_PLAYER, b""),
+                make(b"butt", MAP_BUTTON, b""),
+                make(b"butt", GAME_TYPE_BUTTON, b""),
+                make(b"slid", DIFFICULTY_SLIDER, b""),
+                make(b"chek", OBSERVER, b""),
+                make(b"chek", SHOW_ENEMY, b""),
+                make(b"chek", VETERANS, b""),
+                make(b"chek", ALLIANCES, b""),
+                make(b"chek", DEATHMATCH, b""),
+                make(b"stat", PLAYER_LIMIT_LABEL, b""),
+                make(b"stat", TIME_LIMIT_LABEL, b""),
+                make(b"chek", PLANNING, b""),
+                make(b"chek", UNIT_TRADING, b""),
+                make(b"chek", TEAMS, b""),
+                make(b"chek", TEAMS_MAXIMUM, b""),
+                make(b"stat", PASSWORD_LABEL, b""),
+                make(b"edit", PASSWORD, b""),
+                make(b"numb", PLAYER_LIMIT, b""),
+                make(b"numb", TIME_LIMIT, b""),
+                make(b"numb", PLANNING_TIME, b""),
+                make(b"numb", TEAMS_COUNT, b""),
+                make(b"stat", DIFFICULTY_LABEL, b"DIFFICULTY: "),
+                make(b"stat", NAME_LABEL, b""),
+                make(b"butt", PLUGINS, b""),
+            ],
+        }
+    }
+
+    fn encode_dialog_def(def: &DialogDefinition) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&def.version.to_be_bytes());
+        out.extend_from_slice(&(def.items.len() as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.top as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.left as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.bottom as i16).to_be_bytes());
+        out.extend_from_slice(&(def.rect.right as i16).to_be_bytes());
+        for item in &def.items {
+            out.extend_from_slice(&item.kind.0);
+            out.extend_from_slice(&item.field_04.to_be_bytes());
+            out.extend_from_slice(&(item.id as i16).to_be_bytes());
+            for f in item.fields_08 {
+                out.extend_from_slice(&f.to_be_bytes());
+            }
+            out.extend_from_slice(&(item.rect.top as i16).to_be_bytes());
+            out.extend_from_slice(&(item.rect.left as i16).to_be_bytes());
+            out.extend_from_slice(&(item.rect.bottom as i16).to_be_bytes());
+            out.extend_from_slice(&(item.rect.right as i16).to_be_bytes());
+        }
+        for item in &def.items {
+            out.extend_from_slice(&item.name);
+            out.push(0);
+        }
+        out
+    }
+
+    fn test_resources() -> Resources {
+        let neop_bytes = encode_dialog_def(&synthetic_neop_def());
+        let indl_bytes = b"Weak\rSimple\rMighty\rHeroic\rLegendary\0".to_vec();
+        let innn_bytes = b"Body Count\0".to_vec();
+        Resources::from_source(move |group, id| {
+            if group == FourCC(*b"bina") && id == NEOP {
+                Some(neop_bytes.clone())
+            } else if group == FourCC(*b"stli") && id == FourCC(*b"indl") {
+                Some(indl_bytes.clone())
+            } else if group == FourCC(*b"stli") && id == STLI_INNN {
+                Some(innn_bytes.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn sample_options(difficulty: i16) -> GameOptions {
+        let mut description = GameDescription::read(&[0u8; 0x23e]).unwrap();
+        description.game_name = b"Test Game".to_vec();
+        description.parameters.max_players = 8;
+        description.parameters.time_limit = 10 * 1800;
+        description.parameters.difficulty = difficulty;
+        description.parameters.mesh = *b"m001";
+        GameOptions {
+            description,
+            password: Text::default(),
+            mapsets: vec![NetMapset {
+                name: Text(b"Myth III".to_vec()),
+                plugin_names: Vec::new(),
+                plugins: Vec::new(),
+                maps: vec![NetMap {
+                    mesh: FourCC(*b"m001"),
+                    name: Text(b"Test Map".to_vec()),
+                    flags: 0x1,
+                    order: 0,
+                    max_teams: 8,
+                    plugins: Vec::new(),
+                }],
+            }],
+            cooperative_mapsets: Vec::new(),
+            cooperative_all_mapsets: Vec::new(),
+            difficulties: Vec::new(),
+            details: None,
+            saved_game: None,
+            picker: None,
+        }
+    }
+
+    fn difficulty_label(stack: &DialogStack) -> &[u8] {
+        stack
+            .find(NEOP)
+            .and_then(|d| d.control(DIFFICULTY_LABEL))
+            .and_then(|c| c.static_text())
+            .map_or(&[], |s| s.text())
+    }
+
+    #[test]
+    fn open_initializes_three_stop_difficulty_slider_and_normalizes_values() {
+        for (incoming, expected_stop, expected_difficulty, expected_label) in [
+            (0, 0, 0, b"DIFFICULTY: Weak".as_slice()),
+            (1, 0, 0, b"DIFFICULTY: Weak".as_slice()),
+            (2, 1, 2, b"DIFFICULTY: Mighty".as_slice()),
+            (3, 1, 2, b"DIFFICULTY: Mighty".as_slice()),
+            (4, 2, 4, b"DIFFICULTY: Legendary".as_slice()),
+        ] {
+            let mut res = test_resources();
+            let mut stack = DialogStack::m3();
+            let options = sample_options(incoming);
+            let panel = OptionsPanel::open(&options, &mut res, &mut stack).expect("neop opens");
+            let dialog = stack.find(NEOP).expect("neop on stack");
+            let slider = dialog
+                .control(DIFFICULTY_SLIDER)
+                .and_then(|c| c.slider())
+                .expect("difficulty slider");
+
+            assert_eq!(slider.min(), 0);
+            assert_eq!(slider.max(), DIFFICULTY_MAX_STOP);
+            assert_eq!(slider.value(), expected_stop);
+            assert_eq!(panel.difficulty, expected_difficulty);
+            assert_eq!(difficulty_label(&stack), expected_label);
+        }
+    }
+
+    #[test]
+    fn moving_difficulty_slider_updates_label_and_emits_game_options() {
+        let mut res = test_resources();
+        let mut stack = DialogStack::m3();
+        let options = sample_options(0);
+        let mut panel = OptionsPanel::open(&options, &mut res, &mut stack).expect("neop opens");
+
+        for (stop, expected_difficulty, expected_label) in [
+            (1, 2, b"DIFFICULTY: Mighty".as_slice()),
+            (2, 4, b"DIFFICULTY: Legendary".as_slice()),
+            (0, 0, b"DIFFICULTY: Weak".as_slice()),
+        ] {
+            if let Some(dialog) = stack.find_mut(NEOP)
+                && let Some((item, slider)) = dialog
+                    .control_mut(DIFFICULTY_SLIDER)
+                    .and_then(|c| c.slider_mut())
+            {
+                slider.set_value(item, stop);
+            }
+
+            let input = FrameInput {
+                size: (1600, 1200),
+                events: &[],
+                now_ms: 0,
+                shift_held: false,
+                ctrl_held: false,
+                sound_busy: false,
+            };
+            let mut out = FrameOutput::default();
+            let mut frame = ScreenFrame {
+                stack: &mut stack,
+                res: &mut res,
+                input: &input,
+                now_tick: 0,
+                ticks: 0,
+                hits: &[],
+                out: &mut out,
+            };
+            assert!(!panel.frame(&options, &mut frame));
+
+            assert_eq!(panel.difficulty, expected_difficulty);
+            assert_eq!(difficulty_label(&stack), expected_label);
+            let emitted = out.actions.iter().find_map(|a| match a {
+                Action::SetGameOptions(desc) => Some(desc.parameters.difficulty),
+                _ => None,
+            });
+            assert_eq!(emitted, Some(expected_difficulty));
         }
     }
 }

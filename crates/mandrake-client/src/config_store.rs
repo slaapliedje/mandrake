@@ -42,6 +42,101 @@ pub fn write_replacing(path: &Path, temp: &str, text: &str) -> io::Result<()> {
     }
 }
 
+pub fn write_replacing_private(path: &Path, temp: &str, text: &str) -> io::Result<()> {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let _ = temp;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if dir != Path::new(".") {
+            imp::create_dir_all(dir)?;
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or(std::borrow::Cow::Borrowed("profile"));
+        let pid = std::process::id();
+
+        let (temp_path, mut file) = {
+            let mut opened = None;
+            let mut last_err = None;
+            for _ in 0..1024 {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = dir.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&candidate)
+                {
+                    Ok(file) => {
+                        opened = Some((candidate, file));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match opened {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "could not allocate unique temp file",
+                        )
+                    }));
+                }
+            }
+        };
+
+        let result = (|| -> io::Result<()> {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            drop(file);
+            imp::rename(&temp_path, path)
+        })();
+
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        result
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        write_replacing(path, temp, text)
+    }
+}
+
+pub fn ensure_private_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 pub fn write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         imp::create_dir_all(dir)?;
@@ -282,6 +377,64 @@ mod tests {
         super::remove_file(&path).unwrap();
         assert!(!super::is_file(&path));
         assert!(super::list_dir(&reco).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_replacing_private_uses_unique_0600_temp_ignores_symlinks_and_cleans_up_on_error() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir =
+            std::env::temp_dir().join(format!("m2-config-store-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+
+        let target = dir.join("net_profile.toml");
+        symlink(&victim, &target).unwrap();
+        let legacy_temp = target.with_extension("toml.new");
+        symlink(&victim, &legacy_temp).unwrap();
+
+        super::write_replacing_private(&target, "toml.new", "[net]\nname = \"Safe\"\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "[net]\nname = \"Safe\"\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
+
+        let dir_target = dir.join("is_a_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(super::write_replacing_private(&dir_target, "toml.new", "data").is_err());
+        let leftovers_after_err: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers_after_err.is_empty(),
+            "leftover temps after rename failure: {leftovers_after_err:?}"
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

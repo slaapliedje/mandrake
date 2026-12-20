@@ -8,9 +8,16 @@ pub struct ReflectionEdge {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
+}
+
+impl Drop for ReflectionEdge {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 impl ReflectionEdge {
@@ -52,7 +59,7 @@ impl ReflectionEdge {
             ..Default::default()
         });
         let size = (config.width.max(1), config.height.max(1));
-        let (view, bind_group) = Self::target(device, &layout, &sampler, size.0, size.1);
+        let (texture, view, bind_group) = Self::target(device, &layout, &sampler, size.0, size.1);
         let scene_layout = crate::point_shadow::scene_uniform_bind_group_layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Reflection Edge Pipeline Layout"),
@@ -102,6 +109,7 @@ impl ReflectionEdge {
             pipeline,
             layout,
             sampler,
+            texture,
             view,
             bind_group,
             size,
@@ -110,11 +118,13 @@ impl ReflectionEdge {
 
     pub fn sharing_pipelines(&self, device: &wgpu::Device, config: &RenderPipelineConfig) -> Self {
         let size = (config.width.max(1), config.height.max(1));
-        let (view, bind_group) = Self::target(device, &self.layout, &self.sampler, size.0, size.1);
+        let (texture, view, bind_group) =
+            Self::target(device, &self.layout, &self.sampler, size.0, size.1);
         Self {
             pipeline: self.pipeline.clone(),
             layout: self.layout.clone(),
             sampler: self.sampler.clone(),
+            texture,
             view,
             bind_group,
             size,
@@ -127,7 +137,7 @@ impl ReflectionEdge {
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
-    ) -> (wgpu::TextureView, wgpu::BindGroup) {
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Reflection Edge Mask"),
             size: wgpu::Extent3d {
@@ -157,7 +167,7 @@ impl ReflectionEdge {
                 },
             ],
         });
-        (view, bind_group)
+        (texture, view, bind_group)
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -165,7 +175,8 @@ impl ReflectionEdge {
         if self.size == size {
             return;
         }
-        (self.view, self.bind_group) =
+        self.texture.destroy();
+        (self.texture, self.view, self.bind_group) =
             Self::target(device, &self.layout, &self.sampler, size.0, size.1);
         self.size = size;
     }

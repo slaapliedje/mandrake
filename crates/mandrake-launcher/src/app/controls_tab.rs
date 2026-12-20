@@ -1,6 +1,30 @@
 use super::*;
 
 impl LauncherApp {
+    pub(super) fn matches_builtin_shortcuts_query(raw_query: &str) -> bool {
+        let q = raw_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        const KEYWORDS: [&str; 12] = [
+            "console",
+            "settings",
+            "cvar",
+            "tilde",
+            "backquote",
+            "~",
+            "f8",
+            "zoom",
+            "scale",
+            "ctrl+",
+            "brightness",
+            "night",
+        ];
+        KEYWORDS
+            .iter()
+            .any(|kw| q.contains(kw) || (q.len() >= 3 && kw.contains(&q)))
+    }
+
     pub(super) fn poll_key_capture(&mut self, ctx: &egui::Context) {
         if self.modal.is_some() {
             self.key_capture = None;
@@ -152,6 +176,16 @@ impl LauncherApp {
                                 .reset_to_defaults();
                             changed = true;
                         }
+                        if ui
+                            .button("Import from Myth II…")
+                            .on_hover_text(
+                                "Import keybindings and control options from a Myth II preferences/input file",
+                            )
+                            .clicked()
+                        {
+                            self.key_capture = None;
+                            self.open_import_myth2_controls_modal();
+                        }
                     });
                 });
                 ui.add_space(4.0);
@@ -212,19 +246,43 @@ impl LauncherApp {
             Some(options_table_label),
             |ui| {
                 let opts = &mut self.controls.profile_mut(active_profile).options;
+                changed |= ui
+                    .checkbox(
+                        &mut opts.modern_mouse_controls,
+                        RichText::new("Modern mouse controls").strong(),
+                    )
+                    .on_hover_text(
+                        "modern_mouse_controls: left click/drag selects and band-selects units; \
+                         right click moves/attacks, right drag sets facing. Overrides Right Click \
+                         and Left click doesn't gesture.",
+                    )
+                    .changed();
+                ui.label(
+                    RichText::new(
+                        "Left click/drag selects; right click moves/attacks, right drag sets facing.",
+                    )
+                    .small()
+                    .color(palette.secondary_text),
+                );
+                ui.add_space(6.0);
+                let modern_mouse = opts.modern_mouse_controls;
                 egui::Grid::new(("controls_options_dropdowns", active_profile))
                     .num_columns(4)
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Right Click");
-                        changed |= enum_combo_width(
-                            ui,
-                            "ctrl_right_click",
-                            185.0,
-                            &mut opts.right_click,
-                            RightClickOption::ALL,
-                            RightClickOption::label,
-                        );
+                        ui.add_enabled_ui(!modern_mouse, |ui| {
+                            changed |= enum_combo_width(
+                                ui,
+                                "ctrl_right_click",
+                                185.0,
+                                &mut opts.right_click,
+                                RightClickOption::ALL,
+                                RightClickOption::label,
+                            );
+                        })
+                        .response
+                        .on_disabled_hover_text("Overridden by Modern mouse controls");
                         ui.label("Mouse Wheel");
                         changed |= enum_combo_width(
                             ui,
@@ -268,11 +326,15 @@ impl LauncherApp {
                             .on_hover_text("enable_mouse_movement")
                             .changed();
                         changed |= ui
-                            .checkbox(
-                                &mut opts.left_click_doesnt_gesture,
-                                "Left click doesn't gesture",
+                            .add_enabled(
+                                !modern_mouse,
+                                egui::Checkbox::new(
+                                    &mut opts.left_click_doesnt_gesture,
+                                    "Left click doesn't gesture",
+                                ),
                             )
                             .on_hover_text("left_click_doesnt_gesture")
+                            .on_disabled_hover_text("Overridden by Modern mouse controls")
                             .changed();
                         changed |= ui
                             .checkbox(&mut opts.right_click_through_ui, "Right click through UI")
@@ -333,9 +395,60 @@ impl LauncherApp {
                             .on_hover_text("alternate_unit_selection")
                             .changed();
                         ui.end_row();
+
+                        changed |= ui
+                            .checkbox(&mut opts.confine_cursor, "Keep the mouse in the game")
+                            .on_hover_text(
+                                "confine_cursor: in fullscreen, the mouse stays on the game's \
+                                 screen, so edge scrolling works next to another monitor",
+                            )
+                            .changed();
+                        ui.end_row();
                     });
             },
         );
+
+        if Self::matches_builtin_shortcuts_query(&self.controls_search) {
+            ui.add_space(8.0);
+            Self::section_frame(
+                ui,
+                "In-Game Console & Built-In Shortcuts",
+                Some("Live settings overlay and built-in hotkeys available during gameplay."),
+                |ui| {
+                    egui::Grid::new("controls_builtin_shortcuts_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 5.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for (shortcut, description) in [
+                                (
+                                    "Shift + ~ (Backquote)",
+                                    "Toggle floating In-Game Settings Console (F8 also toggles when Show Key Bindings is unbound from F8)",
+                                ),
+                                ("Ctrl + + / Ctrl + -", "Step in-game UI zoom live"),
+                                (
+                                    "[ / ] (rebindable below)",
+                                    "Step Night Brightness (-50% to +100%)",
+                                ),
+                            ] {
+                                ui.label(
+                                    RichText::new(shortcut)
+                                        .monospace()
+                                        .strong()
+                                        .color(palette.heading_text),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(description).color(palette.body_text),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
+        }
 
         ui.add_space(8.0);
         let duplicates = self.controls.profile(active_profile).duplicate_bindings();

@@ -58,6 +58,61 @@ mod tests {
     }
 
     #[test]
+    fn glli_sun_and_fill_directions_match_original_axis_mapping_and_z_sign() {
+        let fixed = |v: f32| (v * 65536.0).round() as i32;
+        let from_vecs = |sun: [f32; 3], fill: [f32; 3]| {
+            M3GlobalLight::from_glli(&GlliTag {
+                colors: [[0; 4]; 4],
+                vectors: [
+                    fixed(sun[0]),
+                    fixed(sun[1]),
+                    fixed(sun[2]),
+                    fixed(fill[0]),
+                    fixed(fill[1]),
+                    fixed(fill[2]),
+                ],
+                extension: None,
+            })
+        };
+
+        // Downward Z-up sun vectors map to (+vx, -vz, -vy) toward the sun in Y-up client space.
+        let dire = from_vecs([2.0, 2.0, -3.0], [-2.0, -2.5, 4.0]);
+        let dire_len = (2.0f32 * 2.0 + 2.0 * 2.0 + 3.0 * 3.0).sqrt();
+        assert!((dire.sun_dir[0] - 2.0 / dire_len).abs() < 1e-5);
+        assert!((dire.sun_dir[1] - 3.0 / dire_len).abs() < 1e-5);
+        assert!((dire.sun_dir[2] + 2.0 / dire_len).abs() < 1e-5);
+        let fill_len = (2.0f32 * 2.0 + 2.5 * 2.5 + 4.0 * 4.0).sqrt();
+        assert!((dire.fill_dir[0] + 2.0 / fill_len).abs() < 1e-5);
+        assert!((dire.fill_dir[1] + 4.0 / fill_len).abs() < 1e-5);
+        assert!((dire.fill_dir[2] - 2.5 / fill_len).abs() < 1e-5);
+
+        // Positive-Z sun vectors negate in Z-up so the sun still shines from above.
+        let pos_z = from_vecs([2.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        assert!((pos_z.sun_dir[0] + 2.0 / dire_len).abs() < 1e-5);
+        assert!((pos_z.sun_dir[1] - 3.0 / dire_len).abs() < 1e-5);
+        assert!((pos_z.sun_dir[2] - 2.0 / dire_len).abs() < 1e-5);
+
+        // Horizon sun (vz == 0) does not negate, matching the vz <= 0 branch.
+        let horizon = from_vecs([1.0, 1.0, 0.0], [-1.0, -1.0, 0.0]);
+        let h_inv = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((horizon.sun_dir[0] - h_inv).abs() < 1e-5);
+        assert!(horizon.sun_dir[1].abs() < 1e-5);
+        assert!((horizon.sun_dir[2] + h_inv).abs() < 1e-5);
+
+        // Verify representative map vectors keep expected quadrant and elevation.
+        for (sun, exp_sx, exp_sz) in [
+            ([4.0, 2.0, -1.0], 4.0, -2.0),
+            ([0.5, 0.5, -0.4], 1.25, -1.25),
+            ([2.0, 1.0, -2.3], 2.0 / 2.3, -1.0 / 2.3),
+            ([2.5, 2.0, -1.0], 2.5, -2.0),
+        ] {
+            let l = from_vecs(sun, [-1.0, 1.0, -0.2]);
+            assert!((l.sun_dir[0] / l.sun_dir[1] - exp_sx).abs() < 1e-4);
+            assert!((l.sun_dir[2] / l.sun_dir[1] - exp_sz).abs() < 1e-4);
+        }
+    }
+
+    #[test]
     fn loli_local_light_decodes_radius_and_color() {
         let mut words = [0u16; 22];
         words[3] = 2560;

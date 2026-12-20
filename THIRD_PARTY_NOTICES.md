@@ -30,6 +30,22 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## MIT Media Lab KEMAR HRTF Dataset
+
+`crates/mandrake-audio/data/kemar_compact.bin` packs diffuse-field equalized head-related impulse
+responses (HRIRs) and interaural time delays derived from the MIT Media Lab KEMAR HRTF
+measurements (https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin.
+
+```
+This HRTF data is Copyright 1994 by the MIT Media Lab. It is provided
+without any usage restrictions. We request that you cite the authors
+when using this data for research or commercial applications.
+
+Bill Gardner and Keith Martin, "HRTF Measurements of a KEMAR Dummy-Head
+Microphone," MIT Media Lab Perceptual Computing Technical Report #280,
+May 1994.
+```
+
 ## rav1d (dav1d)
 
 The client links the `rav1d` crate (https://github.com/memorysafety/rav1d), the Rust port of

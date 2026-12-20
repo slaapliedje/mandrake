@@ -198,11 +198,14 @@ impl EngineWorld {
             }
             self.replan(m);
             let flags = self.monsters[m].flags;
-            let (no_path, facing) = self
-                .movers
-                .get(m)
-                .and_then(|mv| mv.as_ref())
-                .map_or((false, 0), |mv| (mv.path.is_none(), mv.word_26));
+            let (no_path, facing) = if self.movers.is_empty() {
+                (!self.pending_orders.iter().any(|o| o.monster == m), 0)
+            } else {
+                self.movers
+                    .get(m)
+                    .and_then(|mv| mv.as_ref())
+                    .map_or((false, 0), |mv| (mv.path.is_none(), mv.word_26))
+            };
             if no_path && (flags as i32) >= 0 && dx.abs() <= 1 && dy.abs() <= 1 {
                 let p = self.monsters[m].position;
                 let clamp = |v: i32, cells: i32| {

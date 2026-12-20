@@ -25,7 +25,11 @@ impl UrlPromptScreen {
     ) -> Option<Self> {
         let def = res.dialog(MEUD)?;
         if stack.is_empty() {
-            main_menu::push_behind(res, stack);
+            if stack.is_tfl() {
+                crate::tfl::push_main_menu_behind(res, stack);
+            } else {
+                main_menu::push_behind(res, stack);
+            }
         }
         let mut dialog = Dialog::new(&def, MEUD, dialog_flags::MODAL, res);
         dialog.set_default_item(YES);
@@ -60,7 +64,7 @@ impl UrlPromptScreen {
     }
 }
 
-fn format_prompt(data: &UrlPromptModal) -> Vec<u8> {
+pub(crate) fn format_prompt(data: &UrlPromptModal) -> Vec<u8> {
     if data.message.0.is_empty() {
         data.url.0.clone()
     } else if data.url.0.is_empty()

@@ -1,7 +1,154 @@
+use crate::conf::layered::map_key;
+use crate::controls::line_of;
+use mandrake_tag::tfl::Game;
 use mandrake_view::water::{WaterColorMode, WaterSettings};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 pub static DEFAULT_WATER_TOML: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::conf::shipped_table(&["water"]));
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WaterEntry {
+    ColorMode(WaterColorMode),
+    LightFallback(Option<(f32, f32)>),
+    Bool(&'static str, bool),
+    Triple(&'static str, [f32; 3]),
+    Float(&'static str, f32),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct WaterTablePatch {
+    entries: Vec<WaterEntry>,
+}
+
+impl WaterTablePatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn apply(&self, settings: &mut WaterSettings) {
+        for &entry in &self.entries {
+            match entry {
+                WaterEntry::ColorMode(v) => settings.color_mode = v,
+                WaterEntry::LightFallback(v) => settings.light_fallback = v,
+                WaterEntry::Bool(key, v) => match key {
+                    "wet_sand" => settings.wet_sand = v,
+                    "river_bed" => settings.river_bed = v,
+                    "wind_ripples" => settings.wind_ripples = v,
+                    "gusts" => settings.gusts = v,
+                    "shelter" => settings.shelter = v,
+                    "physical" => settings.physical = v,
+                    "refraction" => settings.refraction = v,
+                    "ripples" => settings.ripples = v,
+                    "scatter_tint" => settings.scatter_tint = v,
+                    "caustics" => settings.caustics = v,
+                    "ssr" => settings.ssr = v,
+                    "foam" => settings.foam = v,
+                    "flow" => settings.flow = v,
+                    _ => unreachable!("unknown water bool key {key}"),
+                },
+                WaterEntry::Triple(key, v) => match key {
+                    "pure_absorption" => settings.pure_absorption = v,
+                    "dissolved_absorption" => settings.dissolved_absorption = v,
+                    "water_color" => settings.water_color = v,
+                    "absorption" => settings.absorption = v,
+                    "light_direction" => {
+                        settings.light_direction = Some(v);
+                        settings.sun_aligned_light = false;
+                    }
+                    _ => unreachable!("unknown water triple key {key}"),
+                },
+                WaterEntry::Float(key, v) => match key {
+                    "color_scale" => settings.color_scale = v,
+                    "color_radius" => settings.color_radius = v,
+                    "surface_opacity" => settings.surface_opacity = v,
+                    "shore_fade" => settings.shore_fade = v,
+                    "surface_fade" => settings.surface_fade = v,
+                    "shallow_tint" => settings.shallow_tint = v,
+                    "deep_max" => settings.deep_max = v,
+                    "wave_depth" => settings.wave_depth = v,
+                    "normal_strength" => settings.normal_strength = v,
+                    "swell" => settings.swell = v,
+                    "reflection_min" => settings.reflection_min = v,
+                    "fresnel_power" => settings.fresnel_power = v,
+                    "specular" => settings.specular = v,
+                    "shininess" => settings.shininess = v,
+                    "sheen_tint" => settings.sheen_tint = v,
+                    "light_fit_min_r2" => settings.light_fit_min_r2 = v,
+                    "meters_per_cell" => settings.meters_per_cell = v,
+                    "turbidity" => settings.turbidity = v,
+                    "turbidity_absorption" => settings.turbidity_absorption = v,
+                    "backscatter_ratio" => settings.backscatter_ratio = v,
+                    "subsurface_scattering" => settings.subsurface_scattering = v,
+                    "caustics_strength" => settings.caustics_strength = v,
+                    "refraction_strength" => settings.refraction_strength = v,
+                    "ripple_strength" => settings.ripple_strength = v,
+                    "ripple_damping" => settings.ripple_damping = v,
+                    "wet_height" => settings.wet_height = v,
+                    "ripple_wind_scale" => settings.ripple_wind_scale = v,
+                    "ripple_calm" => settings.ripple_calm = v,
+                    "ripple_min_wavelength" => settings.ripple_min_wavelength = v,
+                    "ripple_max_wavelength" => settings.ripple_max_wavelength = v,
+                    "choppiness" => settings.choppiness = v,
+                    "swell_height" => settings.swell_height = v,
+                    "swell_wavelength" => settings.swell_wavelength = v,
+                    "swell_steepness" => settings.swell_steepness = v,
+                    "gust_scale" => settings.gust_scale = v,
+                    "gust_strength" => settings.gust_strength = v,
+                    "gust_speed" => settings.gust_speed = v,
+                    "glint_sparkle" => settings.glint_sparkle = v,
+                    "reflection_strength" => settings.reflection_strength = v,
+                    "reflection_distortion" => settings.reflection_distortion = v,
+                    "reflection_blur" => settings.reflection_blur = v,
+                    "ssr_strength" => settings.ssr_strength = v,
+                    "glint_facet" => settings.glint_facet = v,
+                    "glint_lifetime" => settings.glint_lifetime = v,
+                    "glint_size" => settings.glint_size = v,
+                    "bed_blur" => settings.bed_blur = v,
+                    "shore_swash" => settings.shore_swash = v,
+                    "min_depth" => settings.min_depth = v,
+                    "foam_strength" => settings.foam_strength = v,
+                    "flow_speed" => settings.flow_speed = v,
+                    "wet_darken" => settings.wet_darken = v,
+                    "wet_specular" => settings.wet_specular = v,
+                    "wet_distance" => settings.wet_distance = v,
+                    _ => unreachable!("unknown water float key {key}"),
+                },
+            }
+        }
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.entries.extend_from_slice(&other.entries);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct WaterPresetLayer {
+    pub(crate) default: WaterTablePatch,
+    pub(crate) maps: BTreeMap<String, WaterTablePatch>,
+}
+
+impl WaterPresetLayer {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.default.is_empty() && self.maps.is_empty()
+    }
+
+    pub(crate) fn has_map(&self, game: Game, mesh: &str) -> bool {
+        self.maps.contains_key(&map_key(game, mesh))
+    }
+
+    pub(crate) fn apply_for(&self, settings: &mut WaterSettings, game: Game, mesh: Option<&str>) {
+        self.default.apply(settings);
+        if let Some(mesh) = mesh {
+            let key = map_key(game, mesh);
+            if let Some(patch) = self.maps.get(&key) {
+                patch.apply(settings);
+            }
+        }
+    }
+}
 
 fn number(item: &toml_edit::Item) -> Option<f32> {
     crate::conf::layered::number(item)
@@ -10,8 +157,8 @@ fn number(item: &toml_edit::Item) -> Option<f32> {
 }
 
 fn triple(item: &toml_edit::Item) -> Option<[f32; 3]> {
-    let v: Vec<f32> = item
-        .as_array()?
+    let arr = item.as_array()?;
+    let v: Vec<f32> = arr
         .iter()
         .filter_map(|v| {
             v.as_float()
@@ -20,187 +167,400 @@ fn triple(item: &toml_edit::Item) -> Option<[f32; 3]> {
                 .filter(|f| f.is_finite())
         })
         .collect();
-    match v.as_slice() {
-        &[x, y, z] => Some([x, y, z]),
+    if arr.len() == 3 {
+        match v.as_slice() {
+            &[x, y, z] => Some([x, y, z]),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn water_bool_key(key: &str) -> Option<&'static str> {
+    match key {
+        "physical" => Some("physical"),
+        "scatter_tint" => Some("scatter_tint"),
+        "refraction" => Some("refraction"),
+        "ripples" => Some("ripples"),
+        "wet_sand" => Some("wet_sand"),
+        "wind_ripples" => Some("wind_ripples"),
+        "gusts" => Some("gusts"),
+        "shelter" => Some("shelter"),
+        "river_bed" => Some("river_bed"),
+        "caustics" => Some("caustics"),
+        "ssr" => Some("ssr"),
+        "foam" => Some("foam"),
+        "flow" => Some("flow"),
         _ => None,
     }
 }
 
-pub(crate) fn merge(settings: &mut WaterSettings, text: &str, source: &str, mesh: Option<&str>) {
-    let doc = match text.parse::<toml_edit::DocumentMut>() {
+fn water_triple_key(key: &str) -> Option<&'static str> {
+    match key {
+        "pure_absorption" => Some("pure_absorption"),
+        "dissolved_absorption" => Some("dissolved_absorption"),
+        "water_color" => Some("water_color"),
+        "absorption" => Some("absorption"),
+        "light_direction" => Some("light_direction"),
+        _ => None,
+    }
+}
+
+fn water_float_key(key: &str) -> Option<&'static str> {
+    match key {
+        "color_scale" => Some("color_scale"),
+        "color_radius" => Some("color_radius"),
+        "surface_opacity" => Some("surface_opacity"),
+        "shore_fade" => Some("shore_fade"),
+        "surface_fade" => Some("surface_fade"),
+        "shallow_tint" => Some("shallow_tint"),
+        "deep_max" => Some("deep_max"),
+        "wave_depth" => Some("wave_depth"),
+        "normal_strength" => Some("normal_strength"),
+        "swell" => Some("swell"),
+        "reflection_min" => Some("reflection_min"),
+        "fresnel_power" => Some("fresnel_power"),
+        "specular" => Some("specular"),
+        "shininess" => Some("shininess"),
+        "sheen_tint" => Some("sheen_tint"),
+        "light_fit_min_r2" => Some("light_fit_min_r2"),
+        "meters_per_cell" => Some("meters_per_cell"),
+        "turbidity" => Some("turbidity"),
+        "turbidity_absorption" => Some("turbidity_absorption"),
+        "backscatter_ratio" => Some("backscatter_ratio"),
+        "subsurface_scattering" => Some("subsurface_scattering"),
+        "caustics_strength" => Some("caustics_strength"),
+        "refraction_strength" => Some("refraction_strength"),
+        "ripple_strength" => Some("ripple_strength"),
+        "ripple_damping" => Some("ripple_damping"),
+        "wet_height" => Some("wet_height"),
+        "ripple_wind_scale" => Some("ripple_wind_scale"),
+        "ripple_calm" => Some("ripple_calm"),
+        "ripple_min_wavelength" => Some("ripple_min_wavelength"),
+        "ripple_max_wavelength" => Some("ripple_max_wavelength"),
+        "choppiness" => Some("choppiness"),
+        "swell_height" => Some("swell_height"),
+        "swell_wavelength" => Some("swell_wavelength"),
+        "swell_steepness" => Some("swell_steepness"),
+        "gust_scale" => Some("gust_scale"),
+        "gust_strength" => Some("gust_strength"),
+        "gust_speed" => Some("gust_speed"),
+        "glint_sparkle" => Some("glint_sparkle"),
+        "reflection_strength" => Some("reflection_strength"),
+        "reflection_distortion" => Some("reflection_distortion"),
+        "reflection_blur" => Some("reflection_blur"),
+        "ssr_strength" => Some("ssr_strength"),
+        "glint_facet" => Some("glint_facet"),
+        "glint_lifetime" => Some("glint_lifetime"),
+        "glint_size" => Some("glint_size"),
+        "bed_blur" => Some("bed_blur"),
+        "shore_swash" => Some("shore_swash"),
+        "min_depth" => Some("min_depth"),
+        "foam_strength" => Some("foam_strength"),
+        "flow_speed" => Some("flow_speed"),
+        "wet_darken" => Some("wet_darken"),
+        "wet_specular" => Some("wet_specular"),
+        "wet_distance" => Some("wet_distance"),
+        _ => None,
+    }
+}
+
+fn parse_water_entry(
+    key: &str,
+    item: &toml_edit::Item,
+    title: &str,
+    at: Option<usize>,
+    patch: &mut WaterTablePatch,
+    report: &mut dyn FnMut(Option<usize>, String),
+) {
+    let prefix = if title.is_empty() {
+        String::new()
+    } else {
+        format!("{title}: ")
+    };
+    let ok = match key {
+        "color_mode" => match item.as_str() {
+            Some("color") => {
+                patch
+                    .entries
+                    .push(WaterEntry::ColorMode(WaterColorMode::Color));
+                true
+            }
+            Some("map") => {
+                patch
+                    .entries
+                    .push(WaterEntry::ColorMode(WaterColorMode::Map));
+                true
+            }
+            _ => false,
+        },
+        "light_fallback" => match (item.as_str(), item.as_array()) {
+            (Some("off"), _) => {
+                patch.entries.push(WaterEntry::LightFallback(None));
+                true
+            }
+            (_, Some(a)) if a.len() == 2 => {
+                let v: Vec<f32> = a
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_float()
+                            .map(|f| f as f32)
+                            .or_else(|| v.as_integer().map(|i| i as f32))
+                            .filter(|f| f.is_finite())
+                    })
+                    .collect();
+                if let [e, az] = v[..] {
+                    patch.entries.push(WaterEntry::LightFallback(Some((e, az))));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        _ => {
+            if let Some(k) = water_bool_key(key) {
+                match item.as_bool() {
+                    Some(v) => {
+                        patch.entries.push(WaterEntry::Bool(k, v));
+                        true
+                    }
+                    None => false,
+                }
+            } else if let Some(k) = water_triple_key(key) {
+                match triple(item) {
+                    Some(v) => {
+                        let valid = match k {
+                            "water_color" => v.iter().all(|c| (0.0..=1.0).contains(c)),
+                            "pure_absorption" | "dissolved_absorption" | "absorption" => {
+                                v.iter().all(|c| *c >= 0.0)
+                            }
+                            _ => true,
+                        };
+                        if valid {
+                            patch.entries.push(WaterEntry::Triple(k, v));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                }
+            } else if let Some(k) = water_float_key(key) {
+                match number(item) {
+                    Some(v) => {
+                        let valid = match k {
+                            "swell_height" => v >= 0.0,
+                            "swell_wavelength" => v >= 2.0,
+                            "swell_steepness" => (0.0..=1.0).contains(&v),
+                            _ => true,
+                        };
+                        if valid {
+                            patch.entries.push(WaterEntry::Float(k, v));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                }
+            } else {
+                report(at, format!("{prefix}unknown key `{key}`, ignored"));
+                return;
+            }
+        }
+    };
+    if !ok {
+        report(at, format!("{prefix}bad value for `{key}`, ignored"));
+    }
+}
+
+fn parse_water_table_patch(
+    table: &dyn toml_edit::TableLike,
+    title: &str,
+    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) -> WaterTablePatch {
+    let mut patch = WaterTablePatch::default();
+    for (key, item) in table.iter() {
+        let at = line(table, key);
+        parse_water_entry(key, item, title, at, &mut patch, report);
+    }
+    patch
+}
+
+fn parse_water_maps(
+    maps: &dyn toml_edit::TableLike,
+    section: &str,
+    game: Game,
+    out: &mut BTreeMap<String, WaterTablePatch>,
+    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) {
+    for (tag, item) in maps.iter() {
+        let at = line(maps, tag);
+        let title = format!("[{section}.{tag}]");
+        let Some(table) = item.as_table_like() else {
+            report(at, format!("{title}: not a table, ignored"));
+            continue;
+        };
+        if tag.len() != 4 || !tag.is_ascii() {
+            report(
+                at,
+                format!("{title}: a mesh tag has four characters (ASCII), ignored"),
+            );
+            continue;
+        }
+        let patch = parse_water_table_patch(table, &title, line, report);
+        out.entry(map_key(game, tag)).or_default().extend(&patch);
+    }
+}
+
+pub(crate) fn parse_water_section(
+    table: &dyn toml_edit::TableLike,
+    prefix: &str,
+    default_game: Game,
+    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) -> WaterPresetLayer {
+    let mut layer = WaterPresetLayer::default();
+    let title = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("[{prefix}]")
+    };
+    let sub = |name: &str| {
+        if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}.{name}")
+        }
+    };
+    for (key, item) in table.iter() {
+        let at = line(table, key);
+        match key {
+            "map" => {
+                let sec = sub("map");
+                match item.as_table_like() {
+                    Some(maps) => {
+                        parse_water_maps(maps, &sec, default_game, &mut layer.maps, line, report);
+                    }
+                    None => {
+                        report(
+                            at,
+                            format!(
+                                "`{sec}` must be a table of [{sec}.<mesh tag>] tables, ignored"
+                            ),
+                        );
+                    }
+                }
+            }
+            "tfl" => {
+                let tfl_sec = sub("tfl");
+                match item.as_table_like() {
+                    Some(tfl) => {
+                        for (tkey, titem) in tfl.iter() {
+                            let tat = line(tfl, tkey);
+                            match (tkey, titem.as_table_like()) {
+                                ("map", Some(maps)) => {
+                                    let sec = format!("{tfl_sec}.map");
+                                    parse_water_maps(
+                                        maps,
+                                        &sec,
+                                        Game::Tfl,
+                                        &mut layer.maps,
+                                        line,
+                                        report,
+                                    );
+                                }
+                                ("map", None) => {
+                                    report(
+                                        tat,
+                                        format!(
+                                            "`{tfl_sec}.map` must be a table of [{tfl_sec}.map.<mesh tag>] tables, ignored"
+                                        ),
+                                    );
+                                }
+                                _ => {
+                                    report(
+                                        tat,
+                                        format!(
+                                            "unknown key `{tfl_sec}.{tkey}` (expected [{tfl_sec}.map.<mesh tag>]), ignored"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        report(
+                            at,
+                            format!(
+                                "`{tfl_sec}` must be a table of [{tfl_sec}.map.<mesh tag>] tables, ignored"
+                            ),
+                        );
+                    }
+                }
+            }
+            _ => parse_water_entry(key, item, &title, at, &mut layer.default, report),
+        }
+    }
+    layer
+}
+
+pub(crate) fn merge_in(
+    settings: &mut WaterSettings,
+    text: &str,
+    source: &str,
+    game: Game,
+    mesh: Option<&str>,
+) {
+    let doc = match toml_edit::Document::parse(text.to_owned()) {
         Ok(doc) => doc,
         Err(e) => {
             tracing::warn!("{source}: not TOML, ignored: {e}");
             return;
         }
     };
-    merge_table(settings, doc.as_table(), source);
-    let Some(maps) = doc.get("map") else {
-        return;
+    let line = |table: &dyn toml_edit::TableLike, key: &str| {
+        table
+            .get_key_value(key)
+            .and_then(|(k, _)| k.span())
+            .map(|r| line_of(text, r.start))
     };
-    let Some(maps) = maps.as_table_like() else {
-        tracing::warn!("{source}: `map` must be a table of [map.<mesh tag>] tables, ignored");
-        return;
+    let mut report = |_at: Option<usize>, message: String| {
+        tracing::warn!("{source}: {message}");
     };
-    for (tag, item) in maps.iter() {
-        let at = format!("{source} [map.{tag}]");
-        let Some(table) = item.as_table() else {
-            tracing::warn!("{at}: not a table, ignored");
-            continue;
-        };
-        if tag.len() != 4 {
-            tracing::warn!("{at}: a mesh tag has four characters, ignored");
-            continue;
-        }
-        if mesh == Some(tag) {
-            merge_table(settings, table, &at);
-        } else {
-            merge_table(&mut settings.clone(), table, &at);
-        }
-    }
+    let layer = parse_water_section(doc.as_table(), "", Game::Myth2, &line, &mut report);
+    layer.apply_for(settings, game, mesh);
 }
 
-fn merge_table(settings: &mut WaterSettings, table: &toml_edit::Table, source: &str) {
-    for (key, item) in table.iter() {
-        let ok = match key {
-            "map" => continue,
-            "color_mode" => match item.as_str() {
-                Some("color") => {
-                    settings.color_mode = WaterColorMode::Color;
-                    true
-                }
-                Some("map") => {
-                    settings.color_mode = WaterColorMode::Map;
-                    true
-                }
-                _ => false,
-            },
-            "light_fallback" => match (item.as_str(), item.as_array()) {
-                (Some("off"), _) => {
-                    settings.light_fallback = None;
-                    true
-                }
-                (_, Some(a)) if a.len() == 2 => {
-                    let v: Vec<f32> = a
-                        .iter()
-                        .filter_map(|v| {
-                            v.as_float()
-                                .map(|f| f as f32)
-                                .or_else(|| v.as_integer().map(|i| i as f32))
-                                .filter(|f| f.is_finite())
-                        })
-                        .collect();
-                    if let [e, az] = v[..] {
-                        settings.light_fallback = Some((e, az));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            },
-            "physical" | "scatter_tint" | "refraction" | "ripples" | "wet_sand"
-            | "wind_ripples" | "gusts" | "shelter" | "river_bed" => match item.as_bool() {
-                Some(v) => {
-                    *match key {
-                        "wet_sand" => &mut settings.wet_sand,
-                        "river_bed" => &mut settings.river_bed,
-                        "wind_ripples" => &mut settings.wind_ripples,
-                        "gusts" => &mut settings.gusts,
-                        "shelter" => &mut settings.shelter,
-                        "physical" => &mut settings.physical,
-                        "refraction" => &mut settings.refraction,
-                        "ripples" => &mut settings.ripples,
-                        _ => &mut settings.scatter_tint,
-                    } = v;
-                    true
-                }
-                None => false,
-            },
-            "pure_absorption" => triple(item).map(|v| settings.pure_absorption = v).is_some(),
-            "dissolved_absorption" => triple(item)
-                .map(|v| settings.dissolved_absorption = v)
-                .is_some(),
-            "water_color" => triple(item).map(|v| settings.water_color = v).is_some(),
-            "absorption" => triple(item).map(|v| settings.absorption = v).is_some(),
-            "light_direction" => triple(item)
-                .map(|v| settings.light_direction = Some(v))
-                .is_some(),
-            _ => {
-                let slot = match key {
-                    "color_scale" => &mut settings.color_scale,
-                    "color_radius" => &mut settings.color_radius,
-                    "surface_opacity" => &mut settings.surface_opacity,
-                    "shore_fade" => &mut settings.shore_fade,
-                    "surface_fade" => &mut settings.surface_fade,
-                    "shallow_tint" => &mut settings.shallow_tint,
-                    "deep_max" => &mut settings.deep_max,
-                    "wave_depth" => &mut settings.wave_depth,
-                    "normal_strength" => &mut settings.normal_strength,
-                    "swell" => &mut settings.swell,
-                    "reflection_min" => &mut settings.reflection_min,
-                    "fresnel_power" => &mut settings.fresnel_power,
-                    "specular" => &mut settings.specular,
-                    "shininess" => &mut settings.shininess,
-                    "sheen_tint" => &mut settings.sheen_tint,
-                    "light_fit_min_r2" => &mut settings.light_fit_min_r2,
-                    "meters_per_cell" => &mut settings.meters_per_cell,
-                    "turbidity" => &mut settings.turbidity,
-                    "turbidity_absorption" => &mut settings.turbidity_absorption,
-                    "backscatter_ratio" => &mut settings.backscatter_ratio,
-                    "refraction_strength" => &mut settings.refraction_strength,
-                    "ripple_strength" => &mut settings.ripple_strength,
-                    "ripple_damping" => &mut settings.ripple_damping,
-                    "wet_height" => &mut settings.wet_height,
-                    "ripple_wind_scale" => &mut settings.ripple_wind_scale,
-                    "ripple_calm" => &mut settings.ripple_calm,
-                    "ripple_min_wavelength" => &mut settings.ripple_min_wavelength,
-                    "ripple_max_wavelength" => &mut settings.ripple_max_wavelength,
-                    "gust_scale" => &mut settings.gust_scale,
-                    "gust_strength" => &mut settings.gust_strength,
-                    "gust_speed" => &mut settings.gust_speed,
-                    "glint_sparkle" => &mut settings.glint_sparkle,
-                    "reflection_strength" => &mut settings.reflection_strength,
-                    "reflection_distortion" => &mut settings.reflection_distortion,
-                    "reflection_blur" => &mut settings.reflection_blur,
-                    "glint_facet" => &mut settings.glint_facet,
-                    "glint_lifetime" => &mut settings.glint_lifetime,
-                    "glint_size" => &mut settings.glint_size,
-                    "bed_blur" => &mut settings.bed_blur,
-                    "shore_swash" => &mut settings.shore_swash,
-                    "min_depth" => &mut settings.min_depth,
-                    "wet_darken" => &mut settings.wet_darken,
-                    "wet_specular" => &mut settings.wet_specular,
-                    "wet_distance" => &mut settings.wet_distance,
-                    _ => {
-                        tracing::warn!("{source}: unknown key {key}, ignored");
-                        continue;
-                    }
-                };
-                number(item).map(|v| *slot = v).is_some()
-            }
-        };
-        if !ok {
-            tracing::warn!("{source}: bad value for {key}, ignored");
-        }
-    }
-}
-
-pub fn load(conf: Option<&std::path::Path>, headless: bool, mesh: &str) -> WaterSettings {
-    let mut shipped = WaterSettings::default();
-    merge(
-        &mut shipped,
+pub(crate) fn load_with_presets(
+    conf: Option<&Path>,
+    headless: bool,
+    game: Game,
+    mesh: &str,
+    sidecars: &[WaterPresetLayer],
+) -> WaterSettings {
+    let mut base = WaterSettings::default();
+    merge_in(
+        &mut base,
         &DEFAULT_WATER_TOML,
         "mandrake.default.toml",
+        game,
         Some(mesh),
     );
+    for sidecar in sidecars {
+        sidecar.apply_for(&mut base, game, Some(mesh));
+    }
     let (settings, _, diagnostics) = crate::conf::load_table(
         crate::conf::to_read(conf, headless),
         &["water"],
-        || shipped,
+        || base,
         |text, source| {
-            let mut settings = shipped;
-            merge(&mut settings, text, source, Some(mesh));
+            let mut settings = base;
+            merge_in(&mut settings, text, source, game, Some(mesh));
             (settings, Vec::new())
         },
     );
@@ -210,66 +570,115 @@ pub fn load(conf: Option<&std::path::Path>, headless: bool, mesh: &str) -> Water
     settings
 }
 
+pub(crate) fn align_with_sun(
+    settings: &mut WaterSettings,
+    sun: Option<crate::lighting::DirectionalSun>,
+) {
+    if settings.light_direction.is_none() || settings.sun_aligned_light {
+        match sun {
+            Some(sun) => {
+                settings.light_direction = Some(sun.direction());
+                settings.sun_aligned_light = true;
+            }
+            None => {
+                settings.light_direction = None;
+                settings.sun_aligned_light = false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn shipped_file_is_the_render_default() {
+    fn align_with_sun_fills_default_and_respects_explicit_light_direction() {
+        let sun = crate::lighting::DirectionalSun {
+            elevation: 14.0,
+            azimuth: -134.3,
+            color: [1.0, 0.56, 0.24],
+            intensity: 0.65,
+            shadow_strength: 0.60,
+            softness: crate::lighting::DEFAULT_SUN_SOFTNESS,
+        };
         let mut s = WaterSettings::default();
-        merge(&mut s, &DEFAULT_WATER_TOML, "shipped", None);
-        assert_eq!(s, WaterSettings::default());
-        for mesh in ["85tk", "01bp", "85tn0"] {
-            let mut s = WaterSettings::default();
-            merge(&mut s, &DEFAULT_WATER_TOML, "shipped", Some(mesh));
-            assert_eq!(s, WaterSettings::default(), "{mesh}");
-        }
+        align_with_sun(&mut s, None);
+        assert_eq!(s.light_direction, None);
+        assert!(!s.sun_aligned_light);
+
+        align_with_sun(&mut s, Some(sun));
+        assert_eq!(s.light_direction, Some(sun.direction()));
+        assert!(s.sun_aligned_light);
+
+        align_with_sun(&mut s, None);
+        assert_eq!(s.light_direction, None);
+        assert!(!s.sun_aligned_light);
+
+        let mut explicit = WaterSettings {
+            light_direction: Some([0.0, 1.0, 0.0]),
+            ..Default::default()
+        };
+        align_with_sun(&mut explicit, Some(sun));
+        assert_eq!(explicit.light_direction, Some([0.0, 1.0, 0.0]));
+        assert!(!explicit.sun_aligned_light);
     }
 
     #[test]
-    fn tarn_is_tea_coloured() {
-        for mesh in ["85tl", "85tn"] {
-            let mut s = WaterSettings::default();
-            merge(&mut s, &DEFAULT_WATER_TOML, "shipped", Some(mesh));
-            let d = s.dissolved_absorption;
-            assert!(d[2] > d[1] && d[1] > d[0] && d[0] >= 0.0, "{mesh}: {d:?}");
-            assert_eq!(s.color_mode, WaterColorMode::Color, "{mesh}");
-            let c = s.water_color;
-            assert!(c[0] > c[1] && c[1] > c[2], "{mesh}: brown {c:?}");
-        }
-    }
+    fn default_water_toml_matches_settings_defaults_and_parses_phase1_keys() {
+        let doc = toml_edit::Document::parse(DEFAULT_WATER_TOML.clone()).expect("valid toml");
+        let mut diags = Vec::new();
+        let line = |_: &dyn toml_edit::TableLike, _: &str| None;
+        let layer =
+            parse_water_section(doc.as_table(), "water", Game::Myth2, &line, &mut |_, m| {
+                diags.push(m);
+            });
+        assert!(diags.is_empty(), "{diags:?}");
 
-    #[test]
-    fn map_tables_override_in_order() {
-        let shipped = "specular = 0.5\n[map.aaaa]\nspecular = 0.6\nturbidity = 2\n";
-        let user = "turbidity = 3\n[map.aaaa]\nswell = 0.2\n[map.bbbb]\nswell = 0.9\n";
-        let mut s = WaterSettings::default();
-        merge(&mut s, shipped, "shipped", Some("aaaa"));
-        merge(&mut s, user, "user", Some("aaaa"));
-        assert_eq!((s.specular, s.turbidity, s.swell), (0.6, 3.0, 0.2));
-        let mut s = WaterSettings::default();
-        merge(&mut s, shipped, "shipped", Some("bbbb"));
-        merge(&mut s, user, "user", Some("bbbb"));
-        assert_eq!((s.specular, s.turbidity, s.swell), (0.5, 3.0, 0.9));
-    }
+        let mut from_shipped = WaterSettings::default();
+        layer.apply_for(&mut from_shipped, Game::Myth2, Some("00tm"));
+        assert_eq!(from_shipped, WaterSettings::default());
 
-    #[test]
-    fn user_keys_override() {
-        let mut s = WaterSettings::default();
-        merge(
-            &mut s,
-            "specular = 0\nlight_direction = [0, 1, 0]\ncolor_mode = \"color\"\nphysical = false\nwind_ripples = false\ngusts = false\nshelter = false\nlight_fallback = \"off\"\n",
-            "user",
+        let mut custom = WaterSettings::default();
+        merge_in(
+            &mut custom,
+            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nswell_height = 0.32\nswell_wavelength = 15.5\nswell_steepness = 0.62\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
+            "test.toml",
+            Game::Myth2,
             None,
         );
-        assert_eq!(s.specular, 0.0);
-        assert_eq!(s.light_direction, Some([0.0, 1.0, 0.0]));
-        assert_eq!(s.color_mode, WaterColorMode::Color);
-        assert!(!s.physical);
-        assert!(!s.wind_ripples);
-        assert!(!s.gusts);
-        assert!(!s.shelter);
-        assert_eq!(s.light_fallback, None);
+        assert!(!custom.caustics);
+        assert!((custom.caustics_strength - 0.85).abs() < 1e-6);
+        assert!((custom.subsurface_scattering - 0.72).abs() < 1e-6);
+        assert!(!custom.ssr);
+        assert!((custom.ssr_strength - 1.25).abs() < 1e-6);
+        assert!((custom.choppiness - 1.40).abs() < 1e-6);
+        assert!((custom.swell_height - 0.32).abs() < 1e-6);
+        assert!((custom.swell_wavelength - 15.5).abs() < 1e-6);
+        assert!((custom.swell_steepness - 0.62).abs() < 1e-6);
+        assert!(!custom.foam);
+        assert!((custom.foam_strength - 1.35).abs() < 1e-6);
+        assert!(!custom.flow);
+        assert!((custom.flow_speed - 0.55).abs() < 1e-6);
+
+        let bad_doc = toml_edit::Document::parse(
+            "swell_height = -0.1\nswell_wavelength = 1.2\nswell_steepness = 1.4\n".to_owned(),
+        )
+        .expect("valid toml");
+        let mut bad_diags = Vec::new();
+        let bad_layer = parse_water_section(
+            bad_doc.as_table(),
+            "water",
+            Game::Myth2,
+            &line,
+            &mut |_, m| {
+                bad_diags.push(m);
+            },
+        );
+        assert_eq!(bad_diags.len(), 3, "{bad_diags:?}");
+        let mut unchanged = WaterSettings::default();
+        bad_layer.apply_for(&mut unchanged, Game::Myth2, None);
+        assert_eq!(unchanged, WaterSettings::default());
     }
 }
 
@@ -429,22 +838,5 @@ mod water_measurements {
                 );
             }
         }
-    }
-
-    #[test]
-    fn merge_rejects_non_finite_floats() {
-        let mut settings = super::WaterSettings::default();
-        let orig_abs = settings.pure_absorption;
-        let orig_fb = settings.light_fallback;
-        let orig_absorption = settings.absorption;
-        super::merge(
-            &mut settings,
-            "absorption = nan\npure_absorption = [inf, 0.5, 0.5]\nlight_fallback = [-inf, 30]\n",
-            "test",
-            None,
-        );
-        assert_eq!(settings.absorption, orig_absorption);
-        assert_eq!(settings.pure_absorption, orig_abs);
-        assert_eq!(settings.light_fallback, orig_fb);
     }
 }

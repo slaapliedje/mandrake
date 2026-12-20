@@ -51,6 +51,12 @@ impl OverlayImage {
     }
 }
 
+impl Drop for OverlayImage {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct OverlayDraw<'a> {
     pub layer: OverlayLayer,

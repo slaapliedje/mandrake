@@ -168,20 +168,6 @@ impl MapActions {
     }
 
     pub fn test_units(&mut self, i: usize, ctx: &mut MapActionContext) -> Result<u32, Unmodelled> {
-        for (a, p) in self.iterate(i, ITER_EMPTY, None, None) {
-            let name = self.actions[a].parameters[p].name;
-            if !TEST_UNITS_PARAMETERS.iter().any(|n| **n == name.0)
-                && !is_framework_parameter(name.0)
-            {
-                return Err(Unmodelled::new(
-                    draw_site::TEST_UNITS_PARAMETER_NOT_IMPLEMENTED,
-                    format!(
-                        "map action {} (#{i}, 'tuni'): parameter '{name}' not implemented",
-                        self.actions[i].identifier
-                    ),
-                ));
-            }
-        }
         let w = &*ctx.world;
         let repo = self.has(i, b"repo");
         let igin = self.has(i, b"igin");
@@ -203,17 +189,25 @@ impl MapActions {
         }
         let mut ok = true;
         let gameplay = w.formation_globals.gameplay_version;
-        if self.flag(i, b"clmp") && w.game_options & mandrake_common::game_options::ANTI_CLUMP == 0
-        {
+        if self.flag(i, b"_tfl") && w.game_options & game_options::TFL == 0 {
             ok = false;
         }
-        if self.flag(i, b"same") {
+        if self.flag(i, b"clmp") && w.game_options & game_options::ANTI_CLUMP == 0 {
+            ok = false;
+        }
+        let same = self.flag(i, b"same");
+        if self.flag(i, b"diff") || same {
             let enemies: Vec<usize> = self
                 .combined(i, b"enem", TYPE_MONSTERS, 0x190)
                 .into_iter()
                 .filter_map(|id| w.monster_index_by_identifier(id as u16))
                 .collect();
-            if subjects.len() != enemies.len() || !subjects.iter().all(|s| enemies.contains(s)) {
+            if same {
+                if subjects.len() != enemies.len() || !subjects.iter().all(|s| enemies.contains(s))
+                {
+                    ok = false;
+                }
+            } else if !subjects.iter().any(|s| enemies.contains(s)) {
                 ok = false;
             }
         }
@@ -257,6 +251,64 @@ impl MapActions {
         subjects.retain(|&m| mon(m).flags & 0x4000_0000 == 0);
         if gameplay > game_options::GAMEPLAY_1_7_1 && !self.test_units_terrain(i, &subjects, w) {
             ok = false;
+        }
+        if let Some(fwan) = self.indexed_point(i, b"fwan", 0) {
+            if subjects.is_empty() {
+                if gameplay > game_options::GAMEPLAY_1_7_1 {
+                    ok = false;
+                }
+            } else {
+                for &m in &subjects {
+                    let pos = mon(m).position;
+                    let last_wp = w
+                        .pending_orders
+                        .iter()
+                        .rev()
+                        .find(|o| {
+                            o.monster == m && !(o.waypoints.len() == 1 && o.waypoints[0] == pos)
+                        })
+                        .map(|o| o.waypoints.iter().take(4).next_back().copied())
+                        .unwrap_or_else(|| {
+                            w.movers
+                                .get(m)
+                                .and_then(Option::as_ref)
+                                .and_then(|mv| mv.waypoints.last().copied())
+                        });
+                    let near = last_wp.is_some_and(|(wx, wy)| {
+                        distance2d(fwan.0.wrapping_sub(wx), fwan.1.wrapping_sub(wy)) <= 0x600
+                    });
+                    if !near {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        let por_lt = self.indexed(i, b"por<", TYPE_FIXED, 0);
+        let por_gt = self.indexed(i, b"por>", TYPE_FIXED, 0);
+        if por_lt.is_some() || por_gt.is_some() {
+            let mut team0_power = 0i32;
+            let mut team1_power = 0i32;
+            for &m in &subjects {
+                let o = mon(m);
+                let strength =
+                    i32::from(w.monster_definitions[o.definition].spatial_group_strength);
+                match o.team as u8 {
+                    0 => team0_power = team0_power.wrapping_add(strength),
+                    1 => team1_power = team1_power.wrapping_add(strength),
+                    _ => {}
+                }
+            }
+            let ratio = if team1_power == 0 {
+                i32::MAX
+            } else {
+                team0_power.wrapping_shl(16).wrapping_div(team1_power)
+            };
+            if por_lt.is_some_and(|v| v < ratio) {
+                ok = false;
+            }
+            if por_gt.is_some_and(|v| v > ratio) {
+                ok = false;
+            }
         }
         let count = subjects.len() as i32;
         if let Some(v) = self.indexed(i, b"___>", TYPE_INTEGER, 0)
@@ -305,23 +357,32 @@ impl MapActions {
                 ok = false;
             }
         }
-        let gt = self.indexed(i, b">vit", 8, 0);
-        let lt = self.indexed(i, b"<vit", 8, 0);
-        let devi = self.indexed(i, b"devi", 8, 0);
-        if gt.is_some() || lt.is_some() || devi.is_some() {
+        let gt = self.indexed(i, b">vit", TYPE_FIXED, 0);
+        let lt = self.indexed(i, b"<vit", TYPE_FIXED, 0);
+        let devi = self.indexed(i, b"devi", TYPE_FIXED, 0);
+        let gt_pow = self.indexed(i, b">pow", TYPE_FIXED, 0);
+        let lt_pow = self.indexed(i, b"<pow", TYPE_FIXED, 0);
+        if gt.is_some() || lt.is_some() || devi.is_some() || gt_pow.is_some() || lt_pow.is_some() {
             let mut sum = 0i32;
+            let mut sum_pow = 0i32;
             for &m in &subjects {
                 let o = mon(m);
-                let max = w.monster_definitions[o.definition].object_vitality;
+                let def = &w.monster_definitions[o.definition];
+                let max = def.object_vitality;
                 if max != 0 {
                     sum = sum
                         .wrapping_add((i32::from(o.object.vitality as i16) << 16) / i32::from(max));
                 }
+                sum_pow = sum_pow.wrapping_add(i32::from(def.spatial_group_strength));
             }
-            let mean = if glo == 0 {
-                0
+            let (mean, mean_pow) = if glo == 0 {
+                (0, 0)
             } else {
-                ((sum as u32) / (glo as i32 as u32)) as i32
+                let divisor = i32::from(glo) as u32;
+                (
+                    ((sum as u32) / divisor) as i32,
+                    ((sum_pow as u32).wrapping_shl(16) / divisor) as i32,
+                )
             };
             if gt.is_some_and(|v| v >= mean) {
                 ok = false;
@@ -336,6 +397,12 @@ impl MapActions {
                 } else if !devi_moved(state.vitality_at_start, mean, threshold) {
                     ok = false;
                 }
+            }
+            if gt_pow.is_some_and(|v| v >= mean_pow) {
+                ok = false;
+            }
+            if lt_pow.is_some_and(|v| v <= mean_pow) {
+                ok = false;
             }
         }
         let hold = self.long(i, b"hold", TAG_NAME);
@@ -390,6 +457,9 @@ impl MapActions {
                 ok = false;
             }
         }
+        if self.flag(i, b"user") {
+            ok = subjects.iter().any(|&m| mon(m).flags & 0x0800_0000 != 0);
+        }
         let d = i32::from(ctx.world.difficulty);
         if self
             .indexed(i, b">dif", TYPE_INTEGER, 0)
@@ -406,6 +476,12 @@ impl MapActions {
         if self
             .indexed(i, b"=dif", TYPE_INTEGER, 0)
             .is_some_and(|v| d != v)
+        {
+            ok = false;
+        }
+        if self
+            .indexed(i, b"diff", TYPE_INTEGER, 0)
+            .is_some_and(|v| d < v)
         {
             ok = false;
         }

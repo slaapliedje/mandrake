@@ -1,16 +1,25 @@
 use std::path::Path;
 
 pub use mandrake_conf::preferences::{
-    FirePref, RESOLUTION_SCALE_DEFAULT, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref,
-    SOUND_3D_DEFAULT, compute_configured_water_maps, extract_display_water_maps,
-    extract_water_map_ids, parse_resolution_scale_item, parse_resolution_scale_str,
-    read_preferences, read_resolution_scale, shipped_base_preferences, shipped_water_map_ids,
+    ASYNC_STREAMING_DEFAULT, AoPref, FirePref, HRTF_DEFAULT, NIGHT_BRIGHTNESS_DEFAULT,
+    NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN, NIGHT_BRIGHTNESS_STEP, RESOLUTION_SCALE_DEFAULT,
+    RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref, SOUND_3D_DEFAULT,
+    STREAM_BUDGET_TENTHS_DEFAULT, STREAM_BUDGET_TENTHS_MAX, STREAM_BUDGET_TENTHS_MIN,
+    clamp_night_brightness, compute_configured_water_maps, extract_display_water_maps,
+    extract_water_map_ids, format_night_brightness_label, parse_night_brightness_item,
+    parse_night_brightness_str, parse_resolution_scale_item, parse_resolution_scale_str,
+    parse_stream_budget_tenths_item, read_preferences, read_resolution_scale,
+    shipped_base_preferences, shipped_water_map_ids, step_night_brightness,
     sync_configured_water_maps_after_per_map, write_preferences, write_resolution_scale,
 };
 pub use mandrake_conf::toml_patch::{
-    ConfiguredGamePaths, Header, NEW_FILE_HEADER, TablePath, Value, key_repr, line_number_at,
-    lines_by_header, remove_file_keys, remove_keys, set_file_values, sorted_headers, table_at,
-    toml_string, with_values, write_replacing,
+    ConfiguredGamePaths, ExperimentalConfig, Header, MetaserverHostOverrides, NET_PROFILE_HEADER,
+    NET_PROFILE_NAME, NEW_FILE_HEADER, TablePath, Value, key_repr, line_number_at, lines_by_header,
+    read_experimental_config, read_experimental_config_file, read_metaserver_host_overrides,
+    read_metaserver_host_overrides_from_dir, remove_file_keys, remove_keys, set_file_values,
+    sorted_headers, table_at, toml_string, validate_metaserver_host_override, with_values,
+    write_experimental_config, write_experimental_config_file, write_metaserver_host_overrides,
+    write_metaserver_host_overrides_file, write_replacing, write_replacing_private,
 };
 
 use crate::user_dirs::home_dir;
@@ -29,33 +38,43 @@ mod tests {
     fn sound_3d_reverb_and_fire_toml_round_trip() {
         let base = read_preferences("").expect("empty");
         assert!(base.sound_3d);
+        assert!(!base.hrtf);
         assert_eq!(base.reverb, ReverbPref::Auto);
         assert_eq!(base.fire, FirePref::Off);
+        assert_eq!(base.ao, AoPref::Off);
         assert_eq!(base.resolution_scale_pct, 100);
 
         let initial = "\
 # Player header
 [display]
 sampling = \"software\"
+ao = \"low\" # inline ao note
 fire = \"off\" # inline fire note
 
 [sound]
 # Keep volume comment
 volume = 0.85 # inline volume note
 sound_3d = true # inline 3d note
+hrtf = false # inline hrtf note
 reverb = \"auto\" # inline reverb note
 ";
 
-        for (sound_3d, reverb, fire) in [
-            (true, ReverbPref::Auto, FirePref::Off),
-            (true, ReverbPref::On, FirePref::Enhanced),
-            (true, ReverbPref::Off, FirePref::Off),
-            (false, ReverbPref::On, FirePref::Enhanced),
-            (false, ReverbPref::Off, FirePref::Off),
+        for (sound_3d, hrtf, reverb, fire) in [
+            (true, false, ReverbPref::Auto, FirePref::Off),
+            (true, true, ReverbPref::On, FirePref::Enhanced),
+            (true, false, ReverbPref::Off, FirePref::Off),
+            (false, true, ReverbPref::On, FirePref::Enhanced),
+            (false, false, ReverbPref::Off, FirePref::Off),
         ] {
             let mut prefs = read_preferences(initial).expect("read initial");
             prefs.sound_3d = sound_3d;
+            prefs.hrtf = hrtf;
             prefs.reverb = reverb;
+            prefs.ao = if fire == FirePref::Enhanced {
+                AoPref::High
+            } else {
+                AoPref::Off
+            };
             prefs.fire = fire;
             prefs.resolution_scale_pct = 125;
 
@@ -64,7 +83,9 @@ reverb = \"auto\" # inline reverb note
             assert!(patched.contains("# Keep volume comment"));
             assert!(patched.contains("# inline volume note"));
             assert!(patched.contains("# inline 3d note"));
+            assert!(patched.contains("# inline hrtf note"));
             assert!(patched.contains("# inline reverb note"));
+            assert!(patched.contains("# inline ao note"));
             assert!(patched.contains("# inline fire note"));
             let reloaded = read_preferences(&patched).expect("read back");
             assert_eq!(reloaded, prefs);

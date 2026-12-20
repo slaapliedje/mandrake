@@ -452,7 +452,10 @@ pub fn colors_replace_core(core: &[u8], hue_flags: &[u16], colors: &[PlayerColor
                 used && !off(permuted)
             })
     });
-    replaceable && core.get(0x153).is_some_and(|f| f & 1 == 0)
+    let flags = core
+        .get(0x150..0x152)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]));
+    replaceable && flags.is_some_and(|f| f & 1 == 0)
 }
 
 pub fn collection_hue_flags(collection: &[u8]) -> Vec<u16> {

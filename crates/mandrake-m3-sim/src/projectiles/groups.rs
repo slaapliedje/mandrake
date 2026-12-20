@@ -294,16 +294,19 @@ pub(crate) fn emit_immediate_proj_lpgr(
         return;
     };
     let po = &objects[proj.object_index];
-    let unit_tag = proj.visual_owner.map(|(_, ut)| ut).or_else(|| {
+    let (team_index, unit_tag) = if let Some((t, ut)) = proj.visual_owner {
+        (Some(t), Some(ut))
+    } else {
         proj.owner_monster
             .and_then(|mi| monsters.get(mi))
-            .map(|m| m.unit_tag)
-    });
+            .map_or((None, None), |m| (Some(m.team), Some(m.unit_tag)))
+    };
     events.emit_lpgr_spawn_with_fade_out(
         tick,
         [po.x, po.y, po.z],
         po.facing,
         lpgr_tag,
+        team_index,
         unit_tag,
         true,
         Some(M3LpgrTargetBounds {
@@ -452,16 +455,21 @@ pub(super) fn spawn_projectile_group_depth(
             } else {
                 i32::from(obj.min_z) + dz_abs + 25
             };
-            let unit_tag = params
-                .owner_monster
-                .or_else(|| (obj.owner_type == 2).then_some(obj.owner_index).flatten())
-                .and_then(|mi| ctx.monsters.get(mi))
-                .map(|m| m.unit_tag);
+            let (team_index, unit_tag) = if let Some((t, ut)) = params.visual_owner {
+                (Some(t), Some(ut))
+            } else {
+                params
+                    .owner_monster
+                    .or_else(|| (obj.owner_type == 2).then_some(obj.owner_index).flatten())
+                    .and_then(|mi| ctx.monsters.get(mi))
+                    .map_or((None, None), |m| (Some(m.team), Some(m.unit_tag)))
+            };
             events.emit_lpgr_spawn(
                 ctx.tick,
                 [obj.x, obj.y, obj.z.wrapping_add(z_adj)],
                 obj.facing,
                 lpgr_tag,
+                team_index,
                 unit_tag,
                 Some(M3LpgrTargetBounds {
                     origin: [obj.x, obj.y, obj.z],

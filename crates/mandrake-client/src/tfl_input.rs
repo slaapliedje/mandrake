@@ -774,12 +774,20 @@ impl<'a> TflPicks<'a> {
     }
 }
 
-fn input_action(a: &MouseAction, attack_ground_was: bool, modifiers: bool) -> InputAction {
+fn input_action(
+    a: &MouseAction,
+    attack_ground_was: bool,
+    modifiers: bool,
+    modern_mouse: bool,
+) -> InputAction {
     let mut flags = ActionFlags::default();
     for (on, flag) in [
         (modifiers && a.option, si::OPTION),
         (modifiers && a.control, si::CONTROL),
-        (modifiers && a.right_double, si::RIGHT_DOUBLE),
+        (
+            (modifiers || modern_mouse) && a.right_double,
+            si::RIGHT_DOUBLE,
+        ),
         (a.left_held, si::LEFT_HELD),
         (a.left_pressed, si::LEFT_PRESSED),
         (a.double, si::LEFT_DOUBLE),
@@ -1224,6 +1232,7 @@ impl TflSelection {
             &a,
             self.attack_ground_was,
             self.machine.rules.modifier_flags,
+            self.machine.modern_mouse_controls,
         );
         let double = self.machine.double_click(&action);
         let right = if double {
@@ -1656,7 +1665,12 @@ impl TflSelection {
     }
 
     fn attack_mode(&mut self, a: &MouseAction) {
-        let action = input_action(a, self.attack_ground_was, self.machine.rules.modifier_flags);
+        let action = input_action(
+            a,
+            self.attack_ground_was,
+            self.machine.rules.modifier_flags,
+            self.machine.modern_mouse_controls,
+        );
         if self.mode == Mode::Attack
             && self.machine.attack_ground_countdown(&action) == AttackGroundStep::Exit
         {

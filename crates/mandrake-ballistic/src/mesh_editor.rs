@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const MESH_LINT_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -8,6 +8,7 @@ use egui::{
     Color32, CornerRadius, Margin, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 use mandrake_common::FourCC;
+use mandrake_m3_in_m2::{TeamPointBudget, TeamPointImbalance};
 use mandrake_tag::m3::M3EditableMesh;
 
 use crate::camera::EditorCamera;
@@ -140,12 +141,30 @@ pub enum MeshUiAction {
     OpenEditMarkerDialog,
     OpenNewPaletteDialog,
     OpenEditPaletteDialog(usize),
+    ConvertMeshToNativeM2,
     ImportMapActions,
     ExportMapActions,
     Undo,
     Redo,
     StatusMessage(String),
     ReadOnlyBlocked,
+}
+
+#[derive(Clone, Debug)]
+pub struct M2PaletteRowInfo {
+    pub original_tag: FourCC,
+    pub resolved_m2_tag: FourCC,
+    pub unit_name: String,
+    pub point_cost: i16,
+    pub is_missing: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct M2PaletteSidebarView {
+    pub budgets: Vec<TeamPointBudget>,
+    pub imbalance: Option<TeamPointImbalance>,
+    pub native_m2_units: bool,
+    pub unit_rows: HashMap<usize, M2PaletteRowInfo>,
 }
 
 pub struct MeshEditorSession {
@@ -1988,6 +2007,7 @@ impl MeshEditorSession {
         ui: &mut egui::Ui,
         is_read_only: bool,
         tag_name_lookup: impl Fn(FourCC, FourCC) -> Option<String>,
+        m2_view: Option<&M2PaletteSidebarView>,
         actions: &mut Vec<MeshUiAction>,
     ) {
         ui.horizontal(|ui| {
@@ -1998,6 +2018,111 @@ impl MeshEditorSession {
                 }
             });
         });
+
+        let palette = BallisticPalette::for_ui(ui);
+        if let Some(m2) = m2_view {
+            egui::Frame::new()
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(
+                    1.0,
+                    if m2.imbalance.is_some() {
+                        palette.warn_banner_border
+                    } else {
+                        palette.card_border
+                    },
+                ))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Myth II Team Budgets")
+                                .small()
+                                .strong()
+                                .color(palette.heading_text),
+                        );
+                        let mode_lbl = if m2.native_m2_units {
+                            "Native M2"
+                        } else {
+                            "M3->M2 Map"
+                        };
+                        let mode_col = if m2.native_m2_units {
+                            palette.status_ok_text
+                        } else {
+                            palette.accent_text
+                        };
+                        ui.label(RichText::new(mode_lbl).small().color(mode_col));
+                    });
+
+                    if m2.budgets.is_empty() {
+                        ui.label(
+                            RichText::new("No unit markers placed.")
+                                .small()
+                                .color(palette.muted_text),
+                        );
+                    } else {
+                        for b in &m2.budgets {
+                            let team_lbl = if b.team_index < 0 {
+                                "Neutral".to_owned()
+                            } else {
+                                format!("Team {}", b.team_index)
+                            };
+                            let text_color = match &m2.imbalance {
+                                Some(imb)
+                                    if b.team_index == imb.min_team
+                                        || b.team_index == imb.max_team =>
+                                {
+                                    palette.status_warn_text
+                                }
+                                _ => palette.body_text,
+                            };
+                            let inv_suffix = if b.invisible_unit_count > 0 {
+                                format!(" +{} inv", b.invisible_unit_count)
+                            } else {
+                                String::new()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{team_lbl}: {} pts ({}u{inv_suffix})",
+                                    b.total_points, b.visible_unit_count
+                                ))
+                                .small()
+                                .color(text_color),
+                            );
+                        }
+                    }
+
+                    if let Some(imb) = &m2.imbalance {
+                        ui.label(
+                            RichText::new(format!(
+                                "Imbalance: T{} ({}) vs T{} ({}) [diff {} pts]",
+                                imb.max_team,
+                                imb.max_points,
+                                imb.min_team,
+                                imb.min_points,
+                                imb.difference
+                            ))
+                            .small()
+                            .strong()
+                            .color(palette.status_warn_text),
+                        );
+                    }
+
+                    if !m2.native_m2_units && !is_read_only {
+                        ui.add_space(2.0);
+                        if ui
+                            .small_button("Convert Units to Native M2")
+                            .on_hover_text(
+                                "Rewrite unit palettes to resolved Myth II unit FourCCs and mark native_m2_units = true",
+                            )
+                            .clicked()
+                        {
+                            actions.push(MeshUiAction::ConvertMeshToNativeM2);
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+        }
 
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -2062,7 +2187,6 @@ impl MeshEditorSession {
         });
         ui.separator();
 
-        let palette = BallisticPalette::for_ui(ui);
         let counts = palette_marker_counts(&self.editable);
         egui::ScrollArea::vertical()
             .id_salt("marker_palette_scroll")
@@ -2084,21 +2208,54 @@ impl MeshEditorSession {
                     }
                     let (vis, inv) = counts.get(gi).copied().unwrap_or((0, 0));
                     let type_label = palette_type_label(pal.marker_type);
-                    let tag_desc = palette_type_tag_group(pal.marker_type)
-                        .and_then(|grp| tag_name_lookup(grp, pal.tag_id))
-                        .unwrap_or_else(|| {
-                            if u32::from_be_bytes(pal.tag_id.0) == u32::MAX {
-                                "(observer)".to_owned()
-                            } else {
-                                pal.tag_id.to_string()
-                            }
-                        });
-                    let row = format!(
-                        "[{type_label}] {tag_desc}  T:{}  ({vis}/{inv})",
-                        pal.team_index()
-                    );
+                    let mut text_color = None;
+                    let row = if let Some(m2_row) = m2_view.and_then(|v| v.unit_rows.get(&gi)) {
+                        if m2_row.is_missing {
+                            text_color = Some(palette.status_error_text);
+                            format!(
+                                "[{type_label}] {} (MISSING M2)  T:{}  ({vis}/{inv})",
+                                m2_row.original_tag,
+                                pal.team_index()
+                            )
+                        } else if m2_row.original_tag != m2_row.resolved_m2_tag {
+                            format!(
+                                "[{type_label}] {}->{} {} ({}pt)  T:{}  ({vis}/{inv})",
+                                m2_row.original_tag,
+                                m2_row.resolved_m2_tag,
+                                m2_row.unit_name,
+                                m2_row.point_cost,
+                                pal.team_index()
+                            )
+                        } else {
+                            format!(
+                                "[{type_label}] {} {} ({}pt)  T:{}  ({vis}/{inv})",
+                                m2_row.resolved_m2_tag,
+                                m2_row.unit_name,
+                                m2_row.point_cost,
+                                pal.team_index()
+                            )
+                        }
+                    } else {
+                        let tag_desc = palette_type_tag_group(pal.marker_type)
+                            .and_then(|grp| tag_name_lookup(grp, pal.tag_id))
+                            .unwrap_or_else(|| {
+                                if u32::from_be_bytes(pal.tag_id.0) == u32::MAX {
+                                    "(observer)".to_owned()
+                                } else {
+                                    pal.tag_id.to_string()
+                                }
+                            });
+                        format!(
+                            "[{type_label}] {tag_desc}  T:{}  ({vis}/{inv})",
+                            pal.team_index()
+                        )
+                    };
                     let selected = self.selected_palette == Some(gi);
-                    let resp = ui.selectable_label(selected, RichText::new(row).small());
+                    let mut rich = RichText::new(row).small();
+                    if let Some(col) = text_color {
+                        rich = rich.color(col);
+                    }
+                    let resp = ui.selectable_label(selected, rich);
                     if resp.clicked() {
                         self.selected_palette = Some(gi);
                     }

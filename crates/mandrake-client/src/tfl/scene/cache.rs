@@ -206,10 +206,124 @@ pub(super) struct DynamicTickEntry {
 }
 
 #[derive(Default)]
+pub(super) struct TflStaticCasterGrid {
+    rows: i32,
+    row_offsets: Vec<u32>,
+    entries: Vec<(i16, u32)>,
+    out_of_bounds: Vec<(i32, i32, u32)>,
+}
+
+impl TflStaticCasterGrid {
+    pub(super) fn build(static_objects: &[StaticTickObject], cells: (u32, u32)) -> Self {
+        let cell_size = crate::tfl_objects::TFL_CELL_SIZE;
+        let half_w = cells.0 as f32 * cell_size * 0.5;
+        let half_d = cells.1 as f32 * cell_size * 0.5;
+        let rows = cells.1 as i32;
+        if rows <= 0 || static_objects.is_empty() {
+            return Self::default();
+        }
+        let mut counts = vec![0u32; rows as usize];
+        let mut out_of_bounds = Vec::new();
+        let mut in_bounds_count = 0usize;
+
+        for (idx, s) in static_objects.iter().enumerate() {
+            if !s.rule.own || s.rule.half {
+                continue;
+            }
+            let col = ((half_w - s.drawn.position[0]) / cell_size).floor() as i32;
+            let row = ((s.drawn.position[2] + half_d) / cell_size).floor() as i32;
+            if row >= 0 && row < rows && i16::try_from(col).is_ok() {
+                counts[row as usize] += 1;
+                in_bounds_count += 1;
+            } else {
+                out_of_bounds.push((col, row, idx as u32));
+            }
+        }
+
+        let mut row_offsets = Vec::with_capacity(rows as usize + 1);
+        let mut running = 0u32;
+        for &c in &counts {
+            row_offsets.push(running);
+            running += c;
+        }
+        row_offsets.push(running);
+
+        let mut cursor = row_offsets[..rows as usize].to_vec();
+        let mut entries = vec![(0i16, 0u32); in_bounds_count];
+        for (idx, s) in static_objects.iter().enumerate() {
+            if !s.rule.own || s.rule.half {
+                continue;
+            }
+            let col = ((half_w - s.drawn.position[0]) / cell_size).floor() as i32;
+            let row = ((s.drawn.position[2] + half_d) / cell_size).floor() as i32;
+            if row >= 0
+                && row < rows
+                && let Ok(col16) = i16::try_from(col)
+            {
+                let pos = cursor[row as usize] as usize;
+                entries[pos] = (col16, idx as u32);
+                cursor[row as usize] += 1;
+            }
+        }
+
+        Self {
+            rows,
+            row_offsets,
+            entries,
+            out_of_bounds,
+        }
+    }
+
+    pub(super) fn collect_xz_indices(
+        &self,
+        cells: (u32, u32),
+        cmin: [f32; 2],
+        cmax: [f32; 2],
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        if self.entries.is_empty() && self.out_of_bounds.is_empty() {
+            return;
+        }
+        let cell_size = crate::tfl_objects::TFL_CELL_SIZE;
+        let half_w = cells.0 as f32 * cell_size * 0.5;
+        let half_d = cells.1 as f32 * cell_size * 0.5;
+        let min_col = ((half_w - cmax[0]) / cell_size).floor() as i32 - 1;
+        let max_col = ((half_w - cmin[0]) / cell_size).floor() as i32 + 1;
+        let min_row = ((cmin[1] + half_d) / cell_size).floor() as i32 - 1;
+        let max_row = ((cmax[1] + half_d) / cell_size).floor() as i32 + 1;
+        if min_col > max_col || min_row > max_row {
+            return;
+        }
+        if self.rows > 0 && !self.row_offsets.is_empty() {
+            let r0 = min_row.max(0);
+            let r1 = (max_row + 1).min(self.rows);
+            for row in r0..r1 {
+                let start = self.row_offsets[row as usize] as usize;
+                let end = self.row_offsets[row as usize + 1] as usize;
+                for &(col, idx) in &self.entries[start..end] {
+                    let c = i32::from(col);
+                    if c >= min_col && c <= max_col {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        for &(col, row, idx) in &self.out_of_bounds {
+            if col >= min_col && col <= max_col && row >= min_row && row <= max_row {
+                out.push(idx);
+            }
+        }
+        out.sort_unstable();
+    }
+}
+
+#[derive(Default)]
 pub(super) struct TflTickCache {
     pub(super) key: Option<TflTickCacheKey>,
     pub(super) version: u64,
     pub(super) static_objects: Vec<StaticTickObject>,
+    pub(super) static_caster_grid: TflStaticCasterGrid,
     pub(super) static_scenery_shadows: Vec<(i32, ObjectShadow)>,
     pub(super) static_unit_shadows: Vec<(i32, ObjectShadow)>,
     pub(super) dynamic_entries: Vec<DynamicTickEntry>,
@@ -221,6 +335,10 @@ pub(super) struct TflTickCache {
         ObjectRule,
     )>,
     pub(super) rippling_static_indices: Vec<usize>,
+    pub(super) offscreen_sun_rect_key: Option<(u64, [i32; 4])>,
+    pub(super) offscreen_sun_rect_indices: Vec<u32>,
+    pub(super) offscreen_sun_static_key: Option<(u64, u64, usize, [i32; 4])>,
+    pub(super) offscreen_sun_static_drawn: Vec<BillboardInstance>,
 }
 
 #[derive(Default)]
@@ -254,8 +372,8 @@ pub(super) struct TflSceneCaches {
     pub(super) glow_version: u64,
     pub(super) glow_scratch: Vec<ObjectShadow>,
     pub(super) sight_cache: Option<(u32, bool, Option<crate::world_view::ViewSight>)>,
-    pub(super) lit_projectiles: std::collections::HashSet<usize>,
-    pub(super) lit_projectiles_version: Option<u64>,
+    pub(super) lit_projectiles: Vec<(usize, mandrake_common::FourCC)>,
+    pub(super) lit_projectiles_version: Option<(Option<u64>, u64)>,
     pub(super) view_region: TflViewRegionCache,
     pub(super) live: crate::world_view::tfl::TflLiveCache,
     pub(super) tick: TflTickCache,
@@ -301,8 +419,9 @@ impl TflSceneCaches {
         self.applied_dynamic_version = Some((1, 2, 3));
         self.pending_static_shadows = Some(Vec::new());
         self.pending_dynamic_shadows = Some(Vec::new());
-        self.lit_projectiles_version = Some(9);
-        self.lit_projectiles.insert(42);
+        self.lit_projectiles_version = Some((Some(9), 0));
+        self.lit_projectiles
+            .push((42, mandrake_common::FourCC(*b"dwbo")));
         self.sight_cache = Some((7, false, None));
         self.tick.version = 5;
         self.shadow.static_version = 3;

@@ -48,6 +48,7 @@ fn pack_instanced_batches_sorts_opaque_by_alpha_and_merges_identical_meshes() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: true,
             uniforms: m(1.0),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 1,
@@ -55,6 +56,7 @@ fn pack_instanced_batches_sorts_opaque_by_alpha_and_merges_identical_meshes() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: false,
             uniforms: m(2.0),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 2,
@@ -62,6 +64,7 @@ fn pack_instanced_batches_sorts_opaque_by_alpha_and_merges_identical_meshes() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: true,
             uniforms: m(3.0),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 1,
@@ -69,6 +72,7 @@ fn pack_instanced_batches_sorts_opaque_by_alpha_and_merges_identical_meshes() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: false,
             uniforms: m(4.0),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 1,
@@ -76,6 +80,7 @@ fn pack_instanced_batches_sorts_opaque_by_alpha_and_merges_identical_meshes() {
             pose_ref: PoseBufferRef::Cached(k1),
             alpha_tested: false,
             uniforms: m(5.0),
+            shadow_anchor: None,
         },
     ];
 
@@ -144,6 +149,7 @@ fn pack_instanced_batches_preserves_translucent_order_and_merges_adjacent() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: false,
             uniforms: m(0.8),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 5,
@@ -151,6 +157,7 @@ fn pack_instanced_batches_preserves_translucent_order_and_merges_adjacent() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: false,
             uniforms: m(0.6),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 3,
@@ -158,6 +165,7 @@ fn pack_instanced_batches_preserves_translucent_order_and_merges_adjacent() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: false,
             uniforms: m(0.4),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 5,
@@ -165,6 +173,7 @@ fn pack_instanced_batches_preserves_translucent_order_and_merges_adjacent() {
             pose_ref: PoseBufferRef::Cached(k0),
             alpha_tested: false,
             uniforms: m(0.2),
+            shadow_anchor: None,
         },
     ];
     let mut batches = Vec::new();
@@ -237,6 +246,7 @@ fn pack_instanced_batches_merges_shared_dynamic_arena_slices() {
             pose_ref: PoseBufferRef::DynamicArena(720),
             alpha_tested: false,
             uniforms: m(1.0),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 3,
@@ -244,6 +254,7 @@ fn pack_instanced_batches_merges_shared_dynamic_arena_slices() {
             pose_ref: PoseBufferRef::DynamicArena(0),
             alpha_tested: false,
             uniforms: m(2.0),
+            shadow_anchor: None,
         },
         VisibleModelEntry {
             skmd_idx: 3,
@@ -251,6 +262,7 @@ fn pack_instanced_batches_merges_shared_dynamic_arena_slices() {
             pose_ref: PoseBufferRef::DynamicArena(720),
             alpha_tested: false,
             uniforms: m(3.0),
+            shadow_anchor: None,
         },
     ];
     let mut uniforms = Vec::new();
@@ -401,6 +413,7 @@ fn projectile_casts_shadow_skips_tiny_resting_debris_and_keeps_flying_or_large()
         attached_skmds: Default::default(),
         team_index: None,
         unit_tag: None,
+        team_colors: None,
         spri_tag: None,
         scale: 256,
         fade_counter: -1,

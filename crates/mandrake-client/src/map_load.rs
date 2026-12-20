@@ -143,12 +143,17 @@ pub(crate) fn open_archive_role_with_metaserver(
     archive_path: &Path,
     plugins: &[&str],
     metaserver: Option<&str>,
+    include_local: bool,
 ) -> anyhow::Result<(TagArchive, Vec<String>)> {
     let vfs = mandrake_common::game_vfs();
     let base = TagArchive::open(vfs, &path.to_string_lossy())
         .map_err(|e| anyhow::anyhow!("Failed to open tag archive '{:?}': {}", path, e))?;
-    let (files, missing) =
-        scenery::open_override_tag_files_with_metaserver(archive_path, plugins, metaserver);
+    let (files, missing) = scenery::open_override_tag_files_with_metaserver(
+        archive_path,
+        plugins,
+        metaserver,
+        include_local,
+    );
     Ok((base.with_overrides(files), missing))
 }
 
@@ -159,7 +164,14 @@ pub(crate) fn load_mesh_and_texture(
     query: &MeshQuery,
     plugins: &[&str],
 ) -> anyhow::Result<LoadedMap> {
-    load_mesh_and_texture_with_metaserver(archive_path, textures_archive_path, query, plugins, None)
+    load_mesh_and_texture_with_metaserver(
+        archive_path,
+        textures_archive_path,
+        query,
+        plugins,
+        None,
+        false,
+    )
 }
 
 pub(crate) fn load_mesh_and_texture_with_metaserver(
@@ -168,9 +180,15 @@ pub(crate) fn load_mesh_and_texture_with_metaserver(
     query: &MeshQuery,
     plugins: &[&str],
     metaserver: Option<&str>,
+    include_local: bool,
 ) -> anyhow::Result<LoadedMap> {
-    let (archive, missing_plugins) =
-        open_archive_role_with_metaserver(archive_path, archive_path, plugins, metaserver)?;
+    let (archive, missing_plugins) = open_archive_role_with_metaserver(
+        archive_path,
+        archive_path,
+        plugins,
+        metaserver,
+        include_local,
+    )?;
     if !missing_plugins.is_empty() {
         warn!(
             "The game names plugins that are not installed: {}",
@@ -185,7 +203,7 @@ pub(crate) fn load_mesh_and_texture_with_metaserver(
             .filter(|p| crate::game_files::exists(p))
     });
     let large_archive = candidate_path.as_deref().and_then(|p| {
-        open_archive_role_with_metaserver(p, archive_path, plugins, metaserver)
+        open_archive_role_with_metaserver(p, archive_path, plugins, metaserver, include_local)
             .ok()
             .map(|(a, _)| a)
     });
@@ -519,17 +537,30 @@ pub(crate) fn load_landscape_detail(
                 continue;
             }
         };
-        if !map.matches_mesh(mesh.submesh_w, mesh.submesh_h) {
+        if !map.matches_mesh_cells(
+            mesh.submesh_w,
+            mesh.submesh_h,
+            mesh.cell_width,
+            mesh.cell_height,
+        ) {
+            let expected_w = if mesh.cell_width > 0 {
+                u32::from(mesh.cell_width)
+            } else {
+                u32::from(mesh.submesh_w) * 32
+            };
+            let expected_h = if mesh.cell_height > 0 {
+                u32::from(mesh.cell_height)
+            } else {
+                u32::from(mesh.submesh_h) * 32
+            };
             warnings.push(format!(
                 "Warning: Detail map not applied because its dimensions do not match mesh \
-                 (dmap {id} {}x{}, mesh {}x{} cells)",
-                map.width,
-                map.height,
-                mesh.submesh_w as u32 * 32,
-                mesh.submesh_h as u32 * 32
+                 (dmap {id} {}x{}, mesh {expected_w}x{expected_h} cells)",
+                map.width, map.height
             ));
             continue;
         }
+        let map = map.resampled_to_cells(mesh.cell_width, mesh.cell_height);
         let mut dtex_errors = Vec::new();
         let detail = mandrake_render::detail::LandscapeDetail::new(&map, |tex| {
             let data = read_tag(archive, dtex_group, tex).or_else(|| {
@@ -568,6 +599,63 @@ pub(crate) fn load_landscape_detail(
         }
     }
     None
+}
+
+pub(crate) fn prepare_landscape_detail_job(
+    batch_id: u64,
+    priority: mandrake_render::upload_budget::UploadPriority,
+    detail_packs: &[std::sync::Arc<TagArchive>],
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    mesh: &MeshTag,
+    detail_limits: (u32, u32),
+) -> Option<crate::asset_stream::LandscapeDetailJob> {
+    let id = mesh.landscape_tag;
+    let dmap_group = FourCC::new(*b"dmap");
+    let dtex_group = FourCC::new(*b"dtex");
+    let has_pack_dmap = detail_packs
+        .iter()
+        .any(|a| a.find_tag_by_id(dmap_group, id).is_some());
+    let mut fallback_dmap_blobs = Vec::new();
+    let mut fallback_dtex_blobs = std::collections::HashMap::new();
+    for fallback in std::iter::once(small_archive).chain(large_archive) {
+        if let Some(entry) = fallback.find_tag_by_id(dmap_group, id)
+            && let Ok(bytes) = fallback.get_tag_data(entry)
+        {
+            if let Ok(map) = mandrake_tag::DetailMap::from_bytes(&bytes) {
+                for e in &map.entries {
+                    let Some(tex_id) = e.texture else {
+                        continue;
+                    };
+                    if !fallback_dtex_blobs.contains_key(&tex_id)
+                        && let Some(te) = fallback.find_tag_by_id(dtex_group, tex_id)
+                        && let Ok(tbytes) = fallback.get_tag_data(te)
+                    {
+                        fallback_dtex_blobs.insert(tex_id, tbytes);
+                    }
+                }
+            }
+            fallback_dmap_blobs.push(bytes);
+        }
+    }
+    if !has_pack_dmap && fallback_dmap_blobs.is_empty() {
+        info!("Detail textures: no dmap {id} for this landscape; drawing without detail");
+        return None;
+    }
+    Some(crate::asset_stream::LandscapeDetailJob {
+        batch_id,
+        priority,
+        landscape_tag: id,
+        submesh_w: mesh.submesh_w,
+        submesh_h: mesh.submesh_h,
+        cell_width: mesh.cell_width,
+        cell_height: mesh.cell_height,
+        pack_archives: detail_packs.to_vec(),
+        fallback_dmap_blobs,
+        fallback_dtex_blobs: std::sync::Arc::new(fallback_dtex_blobs),
+        max_texture_dimension_2d: detail_limits.0,
+        max_texture_array_layers: detail_limits.1,
+    })
 }
 
 pub(crate) fn build_terrain_mesh(
@@ -812,6 +900,42 @@ mod tests {
         assert!(
             load_landscape_detail(&[&corrupt, &wrong_size, &missing_tex], &mesh).is_none(),
             "returns None when every candidate dmap fails"
+        );
+    }
+
+    #[test]
+    fn load_landscape_detail_resamples_32_cell_dmap_for_16_cell_tfl_mesh() {
+        let landscape = FourCC::new(*b"01tf");
+        let dirt = FourCC::new(*b"dirt");
+        let mut tfl_mesh = test_mesh(landscape, 2, 1);
+        tfl_mesh.cell_width = 32;
+        tfl_mesh.cell_height = 16;
+        tfl_mesh.total_cells = 32 * 16;
+
+        let megapack = make_archive(
+            "megapack-tfl",
+            vec![
+                (*b"dmap", landscape, make_dmap_bytes(64, 32, &[dirt])),
+                (*b"dtex", dirt, make_dtex_bytes(4, 4)),
+            ],
+        );
+        let detail = load_landscape_detail(&[&megapack], &tfl_mesh)
+            .expect("64x32 dmap should fit 32x16 TFL mesh");
+        assert_eq!((detail.table.width, detail.table.height), (32, 16));
+        assert_eq!(detail.textures.len(), 1);
+
+        let native_tfl_pack = make_archive(
+            "native-tfl",
+            vec![
+                (*b"dmap", landscape, make_dmap_bytes(32, 16, &[dirt])),
+                (*b"dtex", dirt, make_dtex_bytes(4, 4)),
+            ],
+        );
+        let native_detail = load_landscape_detail(&[&native_tfl_pack], &tfl_mesh)
+            .expect("native 32x16 dmap should also load on 32x16 TFL mesh");
+        assert_eq!(
+            (native_detail.table.width, native_detail.table.height),
+            (32, 16)
         );
     }
 

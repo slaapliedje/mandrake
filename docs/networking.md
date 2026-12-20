@@ -5,8 +5,10 @@ for byte so that our client and our dedicated server can join and host games wit
 original game. This file covers the transport, the wire format with its byte layouts, the net
 layer (ids and the player list), the pregame lobby, the in-game lockstep (stamped orders, the
 heartbeat, pings, barriers, drops, the forced end, pause and speed, veterans), our own extension
-messages, the LAN game list, and how a TFL game differs. The crate depends only on `std` and
-`mandrake-rec` (for the new-game data and the film writer); it never reaches the sim.
+messages, direct `M2PT` peer plugin transfer, the LAN game list, metaserver wire framing, and how
+TFL and Myth III games differ. The crate depends only on `std`, `mandrake-common` (for game-option
+constants, plugin filename/registry validators, and SHA-256), and `mandrake-rec` (for the new-game
+data and the film writer); it never reaches the sim.
 
 How a client's session uses it is in [session.md](session.md); how the sim runs the stamped
 commands is in [simulation.md](simulation.md); the film format the peers record is in
@@ -20,21 +22,28 @@ game is in [tfl.md](tfl.md).
 | `mandrake_net::wire` | the 8-byte header, every message type, the stream splitter, the greeting | no |
 | `mandrake_net::player_data` | the 0x7c-byte player record, the join request, the player sort | no |
 | `mandrake_net::game_description` | the game description (type 6), the plugin list, the new-game data | no |
+| `mandrake_net::gameplay` | gameplay-version negotiation (`compute_gameplay_version`, `gameplay_version_from_version_id`, `gameplay_version_to_string`) | no |
 | `mandrake_net::topology` | the net layer: `Topology` (joiner) and `HostTopology` (host) | no |
 | `mandrake_net::lobby` | the pregame: `Lobby` (joiner), `HostLobby` (host), teams, chat, barriers' host side | no |
 | `mandrake_net::client` | each peer's game side: horizon, pong, barrier answers, the network film | no |
 | `mandrake_net::server` | the host's game server: clock, stamping, heartbeat, history, ping | no |
-| `mandrake_net::endpoint` | `Joiner`, `Host` (the above combined) and `Endpoint` (them on sockets) | `Endpoint` only |
+| `mandrake_net::midgame` | Myth II 1.8.2+ mid-game join checks, `BEGIN_GAME_MIDGAME` (`0xa`), `ADD_PLAYER` (`0x16`), and `0x1000`-byte command catch-up batching | no |
+| `mandrake_net::netsave` | cooperative network saved-game headers (`SAVED_GAME_HEADER` `0xc`) and peer replay progress (`SAVED_GAME_PROGRESS` `0xd`) | no |
+| `mandrake_net::endpoint` | `endpoint::{joiner::Joiner, host::Host}` (the above combined) and `Endpoint` (them on sockets) | `Endpoint` only |
 | `mandrake_net::transport` | `Connection`, `Listener`, `ByteStream`, `Notify` | yes |
-| `mandrake_net::ours` | our extension messages between our client and our server | no |
+| `mandrake_net::ours` | our extension messages between our client and our server (`0x40..=0x48`) | no |
+| `mandrake_net::plugin_transfer` | opt-in direct host-to-joiner peer plugin transfer (`M2PT`: `{wire, demux, host, client}`) | yes (native TCP + `m2pt-worker` threads) |
 | `mandrake_net::lan` | LAN browse queries and answers, `LanList`, `Browser` | `Browser` only |
-| `mandrake_net::game_kind` | `GameKind` (Myth II or TFL) and each kind's command codes | no |
-| `mandrake_net::tfl` | what a TFL game changes on the same wire | no |
+| `mandrake_net::game_kind` | `GameKind` (Myth II, TFL, or Myth III) and each kind's command codes | no |
+| `mandrake_net::tfl` | what a TFL game changes on the same wire (`TflWireMode::Mandrake` / `Stock15`) | no |
+| `mandrake_net::m3` | Myth III game descriptions, data checksums, and new-game headers on the wire | no |
+| `mandrake_net::metaserver` | Myth II 1.8.5, TFL, and Myth III metaserver wire protocol (`wire`, `crypto`, `client`), plus shared SSRF guard `is_private_or_special_ip` | no |
 
 ### The sans-IO design
 
-Everything except `mandrake_net::transport` (and the thin `Endpoint` and `lan::Browser` wrappers over
-it) is a state machine with no socket and no clock: bytes in, a caller-supplied time in
+Everything except `mandrake_net::transport` (with the thin `Endpoint` and `lan::Browser` wrappers
+over it) and the native TCP side of `mandrake_net::plugin_transfer` (`demux`, `host`, `client`) is a
+state machine with no socket and no clock: bytes in, a caller-supplied time in
 milliseconds, bytes and events out. `Joiner::receive(bytes)` / `Joiner::poll(now_ms)` /
 `Joiner::take_outgoing()`, and the same per connection id on `Host` (`Host::receive`,
 `Host::poll`, `Host::take_outgoing`, `Host::connection_lost`). Nothing in those types reads a
@@ -47,7 +56,8 @@ loopback buffer, exactly as the original host is a player of its own game.
 
 ## Transport
 
-`mandrake_net::transport` is the only module with sockets.
+`mandrake_net::transport` owns the lockstep game sockets (with `plugin_transfer` handling separate
+short-lived `M2PT` TCP transfers on native targets).
 
 - **TCP carries everything.** The default port is `mandrake_net::wire::DEFAULT_PORT` (3453). Each
   stream has `TCP_NODELAY`.
@@ -86,7 +96,7 @@ Every message starts with 8 bytes (`wire::Header`, `wire::HEADER_SIZE`):
 
 | Offset | Size | Field | Meaning |
 |-|-|-|-|
-| 0 | u16 | `kind` | message type; bit 15 set = net layer (`0x8000 + n`), else game (`0..=0xd`), or ours (`0x40..=0x47`) |
+| 0 | u16 | `kind` | message type; bit 15 set = net layer (`0x8000 + n`), else game (`0..=0xd`), or ours (`0x40..=0x48`) |
 | 2 | u16 | `length` | the whole message's length, header included, 8..=0x1000 |
 | 4 | u8 | `to` | destination: a player's net id, `TO_HOST` (0xfe) or `TO_ALL` (0xff) |
 | 5 | u8 | `from` | sender's net id; the host rewrites it on relay; 0xfe for the host's net layer |
@@ -134,11 +144,11 @@ Game messages:
 | 8 | `VETS` | raw: the last game's monster initializers |
 | 9 | `PING` | server to player: u32 ticks, then one s16 latency per listed player |
 | 9 | (pong) | player to 0xfe: the u32 ticks echoed; told from a ping by length (4 bytes) |
-| 0xa | `BEGIN_GAME_MIDGAME` | raw (mid-game join; not supported) |
-| 0xb | `REQUEST_MORE_COMMANDS` | empty (mid-game join; not supported) |
-| 0xc | `SAVED_GAME_HEADER` | raw (network saves; not supported) |
-| 0xd | `SAVED_GAME_PROGRESS` | u32 tick |
-| 0x40..0x47 | ours | see [Our extensions](#our-extensions-m2_netours) |
+| 0xa | `BEGIN_GAME_MIDGAME` | host to mid-game joiner: u16 start player count + initial `PlayerData` records (`midgame::begin_midgame`) |
+| 0xb | `REQUEST_MORE_COMMANDS` | empty: mid-game joiner asks host for the next `0x1000`-byte batch of stamped command history (`midgame::batch`) |
+| 0xc | `SAVED_GAME_HEADER` | host to all (`0xa00`-byte body): `0x9fc`-byte network-save `NewGameData` + u32 target tick (`netsave::SavedGame`) |
+| 0xd | `SAVED_GAME_PROGRESS` | u32 tick: joiner's replay progress while fast-forwarding a hosted network save (`netsave::Progress`) |
+| 0x40..=0x48 | ours | see [Our extensions](#our-extensions-mandrake_netours) |
 
 `wire::Body` has one variant per type; bodies a later layer types (the player record, the
 description, the vets, the saved-game header) stay raw bytes in `Body`, so every message
@@ -227,7 +237,7 @@ message):
 | 0x22c | u32 | `foundation_checksum` (0 in a LAN game; only the metaserver path writes or checks it) |
 | 0x230 | u32 | `field_230` |
 | 0x234 | u32 | 0, not read back |
-| 0x238 | u16 | `flags` (`FLAG_PASSWORD`, bit 1: the game has a password) |
+| 0x238 | u16 | `flags`: in progress `FLAG_IN_PROGRESS` 1, has a password `FLAG_PASSWORD` 2, locked `FLAG_CLOSED` 0x10, can be joined in progress `FLAG_MIDGAME_ALLOWED` 0x20 |
 | 0x23a | u8 | `player_count` |
 | 0x23b | u8 | 0 |
 | 0x23c | | game name\0 (at most `GAME_NAME_MAX` 0x20 with NUL), map name\0 (at most `MAP_NAME_MAX` 0x40) |
@@ -313,8 +323,8 @@ description (type 6) to all. Players change their records (Ready, team, colours)
 host relists them. A player's requests to the host go as configuration `{flags 1, code, value}` to
 net id 0 (`lobby::configuration_request`); the host broadcasts `{flags 0, code, value}`
 (`lobby::configuration_broadcast`). Codes (`lobby::code`): `CANCEL` 4, `SEAT` 0xb (team request:
-the value is a leader's net id to join, or -1 to leave), `START` 100, `BEGIN_MIDGAME` 0x65 (not
-supported).
+the value is a leader's net id to join, or -1 to leave), `START` 100, `BEGIN_MIDGAME` 0x65
+(mid-game join catch-up start in Myth II 1.8.2+, `mandrake_net::midgame`).
 
 **Joiner side** (`Lobby`): keeps the last description, the vets if sent, and whether code 100 has
 come. `lobby::check` (and `lobby::check_as` for a `GameKind`) refuses a description whose gameplay
@@ -496,13 +506,18 @@ description to all, then every Ready cleared), `Host::configure`, `Host::set_pas
 as the autohost's), `Host::restart_game`, `Host::set_vets`, `Host::start_preview` (the new-game
 data a start would give, with nothing sent; our server loads its map from it first).
 
-**`Endpoint`** puts either on sockets: `Endpoint::join` / `Endpoint::join_as` (TCP),
-`Endpoint::join_over` (any `ByteStream`), `Endpoint::host` / `Endpoint::host_at` (listens; port 0
-picks one). `Endpoint::poll(now_ms)` reads every socket, accepts connections, answers LAN queries
-while advertising, and polls the state machine; `Endpoint::flush` sends; `Endpoint::wait(timeout)`
-sleeps until something arrives; `Endpoint::leave` closes. `Endpoint::joiner` / `joiner_mut` give
-our own player (for a host, its local `Joiner`); `Endpoint::as_host` / `as_host_mut` give the
-`Host`.
+**`Endpoint`** puts either on sockets: `Endpoint::join` / `Endpoint::join_as` /
+`Endpoint::join_metaserver` (TCP), `Endpoint::join_over` / `Endpoint::join_over_as` /
+`Endpoint::join_over_metaserver` / `Endpoint::join_over_metaserver_as` (any `ByteStream`, with or
+without the 2-byte UDP greeting and optional metaserver foundation-checksum check),
+`Endpoint::host` / `Endpoint::host_at` / `Endpoint::host_with_mode` / `Endpoint::host_at_with_mode`
+(listens; port 0 picks one). `Endpoint::accept_outbound_peer` attaches an already-connected
+outbound TCP-only `Connection` (opened by a host in answer to a metaserver reverse-connect
+`HostProxyConnect` request) directly into the host's peer table without a UDP greeting.
+`Endpoint::poll(now_ms)` reads every socket, accepts connections, answers LAN queries while
+advertising, and polls the state machine; `Endpoint::flush` sends; `Endpoint::wait(timeout)` sleeps
+until something arrives; `Endpoint::leave` closes. `Endpoint::joiner` / `joiner_mut` give our own
+player (for a host, its local `Joiner`); `Endpoint::as_host` / `as_host_mut` give the `Host`.
 
 ## How the session and the sim drive it
 
@@ -558,7 +573,7 @@ with, or when a tick body would run at or past the horizon. Things that cause it
 ## Our extensions (`mandrake_net::ours`)
 
 Messages between our client and our dedicated server only; a copy of the original game never
-receives one. Types `0x40..=0x47` (`ours::kind`, `ours::is_ours`):
+receives one. Types `0x40..=0x48` (`ours::kind`, `ours::is_ours`):
 
 | Type | Variant | Direction | Body |
 |-|-|-|-|
@@ -570,11 +585,13 @@ receives one. Types `0x40..=0x47` (`ours::kind`, `ours::is_ours`):
 | 0x45 | `Ours::Password` | owner to 0xfe | password\0 (empty: none) |
 | 0x46 | `Ours::ForceEnd` | owner to 0xfe | s16 forced-end kind (2 Rehost, 3 Restart) |
 | 0x47 | `Ours::Downloads` | server to each Hello | base URL\0 (at most `DOWNLOADS_URL_MAX`) |
+| 0x48 | `Ours::Game` | our joiner to 0xfe | u16 `GameKind` (`0` Myth II, `1` TFL, `2` Myth III) |
 
 The handshake: the server marks its own record's `field_22` with `ours::SERVER_MARK`
 (`"m2sv\0\x01"`); to the original game that record is an ordinary observer's. A joiner that sees
-the mark on player 0 (`Joiner::server_is_ours`) sends Hello once it has an id. The server makes the
-first one in the lobby the owner (`Event::Owner`, `Joiner::is_owner`); only the owner may send the
+the mark on player 0 (`Joiner::server_is_ours`) sends `Ours::Game { kind }` followed by `Ours::Hello`
+once it has an id. The server checks that `kind` matches its hosted `GameKind` and makes the
+first matching client in the lobby the owner (`Event::Owner`, `Joiner::is_owner`); only the owner may send the
 rest (`Joiner::send_ours`) and configuration code 100 to 0xfe (`Joiner::owner_configure`: Start in
 the lobby, Restart Game in the postgame). `Ours::Downloads` gives the base URL for plugin downloads:
 each plugin at `<base><checksum as 8 lowercase hex digits>`, `{host}` standing for the host name
@@ -586,6 +603,37 @@ the client joined by.
 barrier entry to anyone but net id 0, or non-request configuration is not relayed
 (`HostEvent::NotRelayed`). A client that hosts keeps the original host's behaviour and relays
 everything.
+
+### Direct host-to-joiner plugin side-channel (`mandrake_net::plugin_transfer`, `M2PT`)
+
+Mandrake hosts and servers can optionally share custom plugins directly with connecting joiners on
+the **same listening TCP port** without altering a single byte of Myth II 1.8.5's TCP handshake or
+lobby packets. The implementation lives under `plugin_transfer::{wire, demux, host, client}`:
+
+- **Demultiplexing on accept (`demux::partition_accepted_streams`):** Incoming TCP connections are
+  briefly peeked (`MSG_PEEK`) before entering Myth II's `Joiner` / `Host` lobby splitter. Connections
+  whose leading bytes do not match the 4-byte ASCII magic `M2PT` (or that do not complete it
+  within `M2PT_PEEK_GRACE = 80 ms`) pass immediately into the untouched Myth II greeting/lobby
+  stream. Original 1.8.5 clients never start with `M2PT` and see zero protocol difference; when a
+  joiner queries an original 1.8.5 host with `M2PT`, the non-`M2PT` reply or close is handled
+  gracefully (`PeerTransferError::UnsupportedHost`) without disturbing the lobby.
+- **Protocol v1 framing (`wire`):** `M2PT` connections carry a 1-byte version (`M2PT_VERSION = 1`)
+  and 1-byte opcode/status (`Query { checksums }` -> `Offer { plugins }`, `Fetch { checksum }` ->
+  `FileData` followed by raw bytes, or structured `Error`).
+- **Timeouts & cancellation (`client::fetch_peer_plugin_to_writer`):** Fetch connections enforce
+  the caller's header timeout (`M2PT_HEADER_TIMEOUT = 5 s` by default) while reading the response
+  header, then switch to `500 ms` socket read polling (`M2PT_BODY_POLL_TIMEOUT`) bounded by a
+  `30 s` zero-progress deadline (`M2PT_TRANSFER_IDLE_TIMEOUT`) so user cancellation exits within
+  `<= 500 ms`.
+- **Opt-in & security guards (`host`):** Peer uploads default to **off** (`PeerPluginServerConfig`:
+  `allow_peer_uploads = false`) and disabled hosts reject `M2PT` connections immediately before
+  blocking on request header reads. Enabled hosts advertise only active third-party `TYPE_PLUGIN`
+  files in the current lobby (never stock foundations, patch archives, interfaces, or unlisted
+  and `client::query_peer_plugins` / `fetch_peer_plugin_to_writer` open short-lived native
+  `TcpStream` connections while `host::spawn_m2pt_worker` services accepted `M2PT` streams on
+  bounded `m2pt-worker` threads (`M2PT_MAX_CONCURRENT_HANDLERS = 8`, default 2 concurrent uploads),
+  enforcing rate/size caps, caching SHA-256 entries (`HostPluginHashCache`, capped at
+  `M2PT_MAX_HASH_CACHE_ENTRIES = 512`), and verifying SHA-256 + monolith header checksums end-to-end.
 
 ## LAN game list (`mandrake_net::lan`)
 
@@ -607,26 +655,72 @@ UDP broadcast, as the original game:
   `PENDING_MAX` (10) new answers a poll; a known address refreshes its entry; a game silent for more
   than `FORGET_MS` (2 s) goes. `LanList::update` returns `LanEvent`s and whether to send the query.
 
-## TFL games (`mandrake_net::game_kind`, `mandrake_net::tfl`)
+## Metaserver wire protocol (`mandrake_net::metaserver`)
 
-The same wire carries a Myth: The Fallen Lords game; see [tfl.md](tfl.md). `GameKind::of` tells
-the kind from the description alone: a TFL description's parameters `version` (offset 0x24) is
-`game_kind::TFL_GAMEPLAY_VERSION` (the bytes `"TFL5"`), outside the 1.8.5 range, so an original
-1.8.5 joiner refuses it and our Myth II client refuses it with `InvalidGame::OtherGame` (and the
-reverse). The original TFL engine writes 0 there and a TFL film never keeps those bytes, so the
-marker never reaches a film. What changes for TFL:
+`mandrake-net` implements the Myth II 1.8.5, TFL, and Myth III metaserver protocol (Bagrada, Gate
+of Storms, and standalone `mandrake-metaserver`) as socket-free state machines:
+
+- **`metaserver::wire`**: big-endian 8-byte header (`PacketHeader`, magic `PACKET_MAGIC = 0xDEAD`,
+  `HEADER_SIZE = 8`, `MAX_PACKET_SIZE = 65536`, `DEFAULT_LOGIN_PORT = 6321`,
+  `PROTOCOL_VERSION = 300`), streaming `FrameSplitter` (capped at `MAX_BUFFER_SIZE`), and typed
+  `MetaserverPacket` variants covering login (`LoginPacket`, `RoomInfo`), room/player/game lists
+  (`PlayerListEntry`, `GameListEntry`, `MetaserverPlayerData`, `MetaserverGameBlob`), chat
+  (`ChatPacket`), buddy and order lists (`BuddyEntry`, `OrderMember`), player search & info
+  (`PlayerSearchEntry`, `PlayerInfoReply`, `PlayerScoreDatum`, `PlayerRankDatum`), reverse-connect
+  proxy requests (`HostProxyConnect`), game team registration (`GamePlayerTeams`), game score
+  reports (`GameScorePacket`), and chunked recording uploads.
+- **`metaserver::crypto`**: Diffie-Hellman key exchange (`DhKeyPair`, `dh_derive_session_key`),
+  payload encryption/decryption (`encode_payload`, `decode_payload`), MD5 password challenge
+  responses (`md5_digest`, `password_challenge_response`), and saved-password encoding
+  (`encode_saved_password`, `decode_saved_password`).
+- **`metaserver::client`**: sans-IO `MetaserverClient` (`ClientPhase`, `LoginConfig`, `RoomTarget`,
+  `MetaserverEvent`, `KEEPALIVE_INTERVAL_MS = 180_000`) handling login, room transitions,
+  keep-alives, chat, hosting/updating/closing games, scoring, and reverse-connect dispatch for
+  Myth II (`MYTH2`), TFL (`MYTH1`), and Myth III (`MYTH3`, version `0x8c8` / build `4`, `M331` game
+  blobs).
+- **SSRF / private-IP guard (`metaserver::is_private_or_special_ip`)**: shared validator classifying
+  loopback, RFC 1918, link-local, CGNAT, documentation, multicast, unspecified, and IPv4-mapped
+  IPv6 addresses so metaserver hosts and clients reject untrusted private/special reverse-connect
+  targets unless explicitly allowed.
+- **No-greeting metaserver game joins**: metaserver games connect without the 2-byte LAN UDP
+  greeting (`Splitter::without_greeting`), using `Endpoint::join_metaserver` (native TCP) or
+  `Endpoint::join_over_metaserver_as` (browser `ByteStream` / WebSocket bridge), and hosts accept
+  reverse-connected peers through `Endpoint::accept_outbound_peer`.
+- **On-demand room invites (`mandrake://` and `/join/<room>`)**: clients share either an HTTPS
+  landing page link (`https://<host>/join/<room>`) or a deep link (`mandrake://join/<host>[:<port>]/<room>`
+  or `mandrake://tcp/<host>:<port>`). Native `mandrake --open-url` strictly parses the link
+  (`mandrake_conf::InviteTarget`), requires explicit user confirmation before making any network
+  request, resolves the room port over HTTPS (rejecting private/special DNS targets via
+  `validate_resolved_addrs`, with zero redirects), and joins the assigned TCP/IP game port. Browser
+  clients connect over `/myth2-ws?room=<room>` or `/?room=<room>`, which `mandrake-ws-proxy` resolves
+  through the loopback control API to the room listener's loopback address (`127.0.0.1:<port>` or
+  `[::1]:<port>`) with zero arbitrary outbound proxying.
+
+## TFL and Myth III games (`mandrake_net::game_kind`, `mandrake_net::tfl`, `mandrake_net::m3`)
+
+The same wire carries Myth: The Fallen Lords and Myth III games; see [tfl.md](tfl.md) and
+[myth3.md](myth3.md). `GameKind::of` tells the kind from the description alone: a TFL description's
+parameters `version` (offset 0x24) is `game_kind::TFL_GAMEPLAY_VERSION` (the bytes `"TFL5"`) in
+default `TflWireMode::Mandrake` mode, or `0` in `TflWireMode::Stock15` (`--tfl-15-wire`) for strict
+wire compatibility with original TFL 1.5 peers. The original TFL engine writes 0 there and a TFL
+film never keeps those bytes, so the marker never reaches a film. What changes for TFL:
 
 - command codes (`game_kind::TFL_COMMANDS` versus `MYTH2_COMMANDS`): DROP_PLAYER 8, CHAT 9,
   UNIT_ADJUSTMENT 11, nothing above 13 (no forced end, pause or speed);
 - the heartbeat: a NULL once the server's tick is more than `server::TFL_HEARTBEAT_TICKS` (3) past
   the last command sent; TFL had no ping, ours still goes (lobby latency only);
 - the description: TFL's parameters, no plugin list, and at body 0x22c the inverted tag-archive
-  checksum and at 0x230 the active plugin's checksum (`tfl::description`, `tfl::check_data`,
-  `tfl::DataChecksums`, `tfl::NO_PLUGIN`);
+  checksum and at 0x230 the active plugin's checksum (`tfl::description`,
+  `tfl::description_with_mode`, `tfl::check_data`, `tfl::DataChecksums`, `tfl::NO_PLUGIN`);
 - the new-game data in TFL's film form (`tfl::new_game`, `Joiner::tfl_new_game`);
 - a received command's player byte mapped from net id to the player's index
   (`tfl::player_order`, `tfl::player_index`) before it is queued and recorded;
 - no VETS message.
+
+Myth III (`mandrake_net::m3`) carries `M3_HOST_OBSERVER` (`0x10000`), archive/plugin checksums
+(`m3::description`, `m3::check_data`), Myth III new-game headers (`m3::new_game`,
+`Joiner::m3_new_game`, `Host::m3_start_preview`), and player-index mapping (`m3::player_order`,
+`m3::player_index`).
 
 ## Test binaries
 
@@ -646,6 +740,7 @@ cargo test -p mandrake-net --test wire         # greeting, chat +13, ping/pong b
 cargo test -p mandrake-net --test host         # Host state machines (stamping, heartbeat, ping, barriers,
                                          # drops, teams, chat, owner and hardening, LAN on loopback)
 cargo test -p mandrake-net --test joiner       # Joiner rules (5 s timeout, denial, pong, horizon, barriers)
+cargo test -p mandrake-net --test plugin_transfer # M2PT same-port demux, opt-in guards, timeouts, hash cache cap
 cargo test -p mandrake-net --test tfl          # TFL marker, codes, heartbeat, player-byte mapping
 cargo clippy -p mandrake-net --all-targets -- -D warnings
 ```

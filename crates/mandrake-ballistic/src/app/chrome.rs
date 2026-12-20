@@ -2,6 +2,10 @@ use super::*;
 
 impl BallisticApp {
     pub(super) fn render_menu_bar(&mut self, ui: &mut egui::Ui) {
+        if self.editor_game == crate::theme::EditorGame::Myth2 {
+            self.render_m2_menu_bar(ui);
+            return;
+        }
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -44,6 +48,47 @@ impl BallisticApp {
                     ui.close();
                     self.trigger_pick_folder(&ctx);
                 }
+                if ui.button("Select Myth II Folder...").clicked() {
+                    ui.close();
+                    self.trigger_pick_myth2_folder(&ctx);
+                }
+                ui.separator();
+                ui.menu_button("Export for Myth II", |ui| {
+                    let has_tags = !self.project.tags.is_empty();
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("M3-Dependent Plugin (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_dependent_plugin(&ctx);
+                    }
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("Self-Contained Pack (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_self_contained_pack(&ctx);
+                    }
+                    let active_mesh = self.active_mesh_tab_info().map(|(k, _)| k);
+                    if ui
+                        .add_enabled(
+                            active_mesh.is_some() && self.m2_context.is_some(),
+                            egui::Button::new("Balance Overlay (.m3m2.toml)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(key) = active_mesh {
+                            self.trigger_export_m2_balance_overlay(&ctx, key);
+                        }
+                    }
+                });
                 if ui.button("Reload Catalog  (Ctrl+R)").clicked() {
                     ui.close();
                     self.reload_catalog(&ctx);
@@ -576,12 +621,66 @@ impl BallisticApp {
                     ui.close();
                     self.launch_test_in_mandrake(&ctx, mesh_id);
                 }
+                ui.separator();
+                let can_run_m2 = self.running.is_none()
+                    && mesh_id.is_some()
+                    && self.m2_context.is_some();
+                let m2_label = match mesh_id {
+                    Some(id) => format!("Test '{id}' in Myth II"),
+                    None => "Test in Myth II".to_owned(),
+                };
+                if ui
+                    .add_enabled(can_run_m2, egui::Button::new(m2_label))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(id) = mesh_id {
+                        self.launch_test_in_myth2(&ctx, id, false);
+                    }
+                }
+                let active_mesh = self.active_mesh_tab_info().map(|(k, _)| k);
+                if ui
+                    .add_enabled(
+                        can_run_m2 && active_mesh.is_some() && self.catalog.is_some(),
+                        egui::Button::new("Test Balance Overlay in Myth II"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(id) = mesh_id {
+                        self.launch_test_in_myth2(&ctx, id, true);
+                    }
+                }
             });
 
             ui.menu_button("View", |ui| {
                 let palette = BallisticPalette::for_ui(ui);
                 ui.checkbox(&mut self.show_all_tags_panel, "All Tags Panel");
                 ui.checkbox(&mut self.show_active_plugin_panel, "Active Plugin Panel");
+                let mut m2_mode = self.m2_target_mode;
+                if ui
+                    .checkbox(&mut m2_mode, "Myth II Target Mode")
+                    .on_hover_text(
+                        "Preview Myth II 2D unit sprites, Myth II unit trading point budgets, M3-in-M2 linter rules, and Myth II pack/balance export",
+                    )
+                    .changed()
+                {
+                    self.set_m2_target_mode(m2_mode);
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new("Game Mode")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+                for game in crate::theme::EditorGame::ALL {
+                    let selected = self.editor_game == game;
+                    if ui.selectable_label(selected, game.full_name()).clicked() && !selected {
+                        self.set_editor_game(game);
+                        ui.close();
+                    }
+                }
                 ui.separator();
                 ui.label(
                     RichText::new("Theme")
@@ -611,32 +710,242 @@ impl BallisticApp {
                 }
             });
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let palette = BallisticPalette::for_ui(ui);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-                let mut picked_theme = None;
-                for theme in BallisticTheme::ALL.into_iter().rev() {
-                    let selected = self.active_theme == theme;
-                    if ui
-                        .selectable_label(selected, RichText::new(theme.label()).small())
-                        .clicked()
-                        && (!selected || self.saved_theme != theme)
-                    {
-                        picked_theme = Some(theme);
+            self.render_menu_theme_switcher(ui, &ctx);
+        });
+    }
+
+    fn render_m2_menu_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New Plugin  (Ctrl+N)").clicked() {
+                    ui.close();
+                    self.request_guarded_action(PendingAction::M2NewPlugin, &ctx);
+                }
+                if ui.button("Open Plugin...  (Ctrl+O)").clicked() {
+                    ui.close();
+                    self.request_guarded_action(PendingAction::M2OpenPlugin, &ctx);
+                }
+                ui.separator();
+                if ui.button("Save  (Ctrl+S)").clicked() {
+                    ui.close();
+                    self.trigger_save_m2_plugin(&ctx, false);
+                }
+                if ui.button("Save As...  (Ctrl+Shift+S)").clicked() {
+                    ui.close();
+                    self.trigger_save_m2_plugin(&ctx, true);
+                }
+                ui.separator();
+                if ui.button("Load Preset...").clicked() {
+                    ui.close();
+                    self.trigger_open_m2_preset(&ctx);
+                }
+                if ui.button("Export Preset...").clicked() {
+                    ui.close();
+                    self.trigger_save_m2_preset(&ctx);
+                }
+                ui.separator();
+                if ui.button("Select Myth II Folder...").clicked() {
+                    ui.close();
+                    self.trigger_pick_myth2_folder(&ctx);
+                }
+                if ui.button("Select Myth III Folder...").clicked() {
+                    ui.close();
+                    self.trigger_pick_folder(&ctx);
+                }
+                if ui.button("Reload Catalog  (Ctrl+R)").clicked() {
+                    ui.close();
+                    if let Some(dir) = self.myth2_dir.clone() {
+                        self.reload_m2_catalog(&dir);
+                    } else {
+                        self.error_banner = Some("Select a Myth II folder first".to_owned());
                     }
                 }
-                ui.add_space(2.0);
+                ui.separator();
+                if ui.button("Quit  (Ctrl+Q)").clicked() {
+                    ui.close();
+                    self.request_guarded_action(PendingAction::Quit, &ctx);
+                }
+            });
+
+            ui.menu_button("Edit", |ui| {
+                let active_tag = self.active_m2_tag_editor_info();
+                let (can_undo, can_redo) = match active_tag {
+                    Some((key, false)) => self
+                        .m2_studio
+                        .tag_editors
+                        .get(&key)
+                        .map_or((false, false), |e| (e.can_undo(), e.can_redo())),
+                    _ => (false, false),
+                };
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("Undo  (Ctrl+Z)"))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.m2_studio.tag_editors.get_mut(&tag_key)
+                        && editor.undo()
+                    {
+                        self.status_message = format!("Undid edit to {tag_key}");
+                        ctx.request_repaint();
+                    }
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("Redo  (Ctrl+Y)"))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.m2_studio.tag_editors.get_mut(&tag_key)
+                        && editor.redo()
+                    {
+                        self.status_message = format!("Redid edit to {tag_key}");
+                        ctx.request_repaint();
+                    }
+                }
+            });
+
+            ui.menu_button("Tag", |ui| {
+                let selected_any = self.m2_studio.selected_catalog_tag;
+                if ui
+                    .add_enabled(
+                        selected_any.is_some() && self.m2_studio.catalog.is_some(),
+                        egui::Button::new("Copy Selected to Plugin"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(key) = selected_any {
+                        self.copy_m2_tag_to_project(key);
+                    }
+                }
+                ui.separator();
+                if ui.button("Find Tag  (Ctrl+F)").clicked() {
+                    ui.close();
+                    self.show_all_tags_panel = true;
+                    self.m2_studio.focus_search = true;
+                }
+            });
+
+            ui.menu_button("Run", |ui| {
+                let can_run = self.myth2_dir.is_some()
+                    && self.m2_studio.selected_map.is_some()
+                    && self.running.is_none();
+                let label = match self.m2_studio.selected_map {
+                    Some(id) => format!(
+                        "Test '{}' in Mandrake",
+                        crate::m2_studio::tag_editor::decode_fourcc_mac_roman(id)
+                    ),
+                    None => "Test in Mandrake".to_owned(),
+                };
+                if ui.add_enabled(can_run, egui::Button::new(label)).clicked() {
+                    ui.close();
+                    self.launch_m2_test_in_mandrake(&ctx);
+                }
+            });
+
+            ui.menu_button("View", |ui| {
+                let palette = BallisticPalette::for_ui(ui);
+                ui.checkbox(&mut self.show_all_tags_panel, "Tag Browser");
+                ui.checkbox(&mut self.m2_studio.show_preset_studio, "Preset Studio");
+                ui.checkbox(&mut self.m2_studio.show_linter_drawer, "Map Linter");
+                ui.separator();
+                ui.checkbox(&mut self.viewport.options.show_colormap, "Show Colormap");
+                ui.checkbox(
+                    &mut self.viewport.options.show_terrain_type,
+                    "Show Terrain Type",
+                );
+                ui.checkbox(
+                    &mut self.viewport.options.show_render_grid,
+                    "Show Render Grid",
+                );
+                ui.checkbox(
+                    &mut self.viewport.options.show_physics_grid,
+                    "Show Physics Grid",
+                );
+                ui.checkbox(
+                    &mut self.viewport.options.show_media_grid,
+                    "Show Media Grid",
+                );
+                ui.checkbox(&mut self.viewport.options.show_water, "Show Water");
+                ui.add_enabled(
+                    self.viewport.options.show_water,
+                    egui::Checkbox::new(&mut self.viewport.options.animate_water, "Animate Water"),
+                );
+                ui.separator();
                 ui.label(
-                    RichText::new("Theme:")
+                    RichText::new("Game Mode")
                         .small()
                         .strong()
                         .color(palette.secondary_text),
                 );
+                for game in crate::theme::EditorGame::ALL {
+                    let selected = self.editor_game == game;
+                    if ui.selectable_label(selected, game.full_name()).clicked() && !selected {
+                        self.set_editor_game(game);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new("Theme")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+                let mut picked_theme = None;
+                for theme in BallisticTheme::ALL {
+                    let selected = self.active_theme == theme;
+                    if ui.selectable_label(selected, theme.label()).clicked()
+                        && (!selected || self.saved_theme != theme)
+                    {
+                        picked_theme = Some(theme);
+                        ui.close();
+                    }
+                }
                 if let Some(theme) = picked_theme {
                     self.select_theme(&ctx, theme);
                 }
             });
+
+            ui.menu_button("Help", |ui| {
+                if ui.button("About Mandrake Ballistic").clicked() {
+                    ui.close();
+                    self.modal = Some(ModalDialog::About);
+                }
+            });
+
+            self.render_menu_theme_switcher(ui, &ctx);
+        });
+    }
+
+    fn render_menu_theme_switcher(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let palette = BallisticPalette::for_ui(ui);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+            let mut picked_theme = None;
+            for theme in BallisticTheme::ALL.into_iter().rev() {
+                let selected = self.active_theme == theme;
+                if ui
+                    .selectable_label(selected, RichText::new(theme.label()).small())
+                    .clicked()
+                    && (!selected || self.saved_theme != theme)
+                {
+                    picked_theme = Some(theme);
+                }
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Theme:")
+                    .small()
+                    .strong()
+                    .color(palette.secondary_text),
+            );
+            if let Some(theme) = picked_theme {
+                self.select_theme(ctx, theme);
+            }
         });
     }
 
@@ -644,6 +953,8 @@ impl BallisticApp {
         let ctx = ui.ctx().clone();
         let palette = BallisticPalette::for_ui(ui);
         ui.horizontal_wrapped(|ui| {
+            self.render_game_switcher(ui);
+            ui.separator();
             if ui.button("New").clicked() {
                 self.request_guarded_action(PendingAction::NewPlugin, &ctx);
             }
@@ -717,9 +1028,118 @@ impl BallisticApp {
             ui.toggle_value(&mut self.show_all_tags_panel, "All Tags");
             ui.toggle_value(&mut self.show_active_plugin_panel, "Active Plugin");
 
+            ui.separator();
+            let mut m2_toggle = self.m2_target_mode;
+            let m2_btn = if m2_toggle {
+                egui::Button::new(
+                    RichText::new("Myth II Target")
+                        .strong()
+                        .color(palette.primary_btn_text),
+                )
+                .fill(palette.primary_btn_bg)
+            } else {
+                egui::Button::new("Myth II Target")
+            };
+            if ui
+                .add(m2_btn)
+                .on_hover_text(
+                    "Toggle Myth II Target Mode (Myth II unit picker, team point budgets, 2D sprites on 3D terrain, M3-in-M2 linter & export)",
+                )
+                .clicked()
+            {
+                m2_toggle = !m2_toggle;
+                self.set_m2_target_mode(m2_toggle);
+            }
+
+            if self.m2_target_mode {
+                let can_test_m2 = self.running.is_none()
+                    && mesh_id.is_some()
+                    && self.m2_context.is_some();
+                let m2_test_lbl = match mesh_id {
+                    Some(id) => format!("Test '{id}' in Myth II"),
+                    None => "Test in Myth II".to_owned(),
+                };
+                let (m2_fill, m2_fg) = if can_test_m2 {
+                    (palette.run_btn_bg, palette.run_btn_text)
+                } else {
+                    (palette.run_btn_disabled_bg, palette.run_btn_disabled_text)
+                };
+                if ui
+                    .add_enabled(
+                        can_test_m2,
+                        egui::Button::new(RichText::new(m2_test_lbl).strong().color(m2_fg))
+                            .fill(m2_fill),
+                    )
+                    .on_hover_text(
+                        "Stage pack/overlay into <mandrake_dir>/m3_maps/ and launch mandrake --m3-map",
+                    )
+                    .clicked()
+                    && let Some(id) = mesh_id
+                {
+                    self.launch_test_in_myth2(&ctx, id, false);
+                }
+
+                ui.menu_button("Export M2", |ui| {
+                    let has_tags = !self.project.tags.is_empty();
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("M3-Dependent Plugin (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_dependent_plugin(&ctx);
+                    }
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("Self-Contained Pack (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_self_contained_pack(&ctx);
+                    }
+                    let active_mesh = self.active_mesh_tab_info().map(|(k, _)| k);
+                    if ui
+                        .add_enabled(
+                            active_mesh.is_some() && self.m2_context.is_some(),
+                            egui::Button::new("Balance Overlay (.m3m2.toml)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(key) = active_mesh {
+                            self.trigger_export_m2_balance_overlay(&ctx, key);
+                        }
+                    }
+                });
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Browse Folder...").clicked() {
                     self.trigger_pick_folder(&ctx);
+                }
+                if self.m2_target_mode {
+                    if let Some(m2_ctx) = &self.m2_context {
+                        badge(
+                            ui,
+                            &format!("Myth II ({} units)", m2_ctx.units().len()),
+                            palette.badge_valid_bg,
+                            palette.badge_text,
+                        );
+                    } else {
+                        if ui.small_button("Myth II Folder...").clicked() {
+                            self.trigger_pick_myth2_folder(&ctx);
+                        }
+                        badge(
+                            ui,
+                            "No Myth II Folder",
+                            palette.badge_unconfigured_bg,
+                            palette.badge_text,
+                        );
+                    }
                 }
                 match &self.validation {
                     DataDirValidation::Valid {
@@ -1197,15 +1617,36 @@ impl BallisticApp {
                     .color(palette.secondary_text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let catalog_count = self.catalog.as_ref().map_or(0, TagCatalog::total_tags);
-                ui.label(
-                    RichText::new(format!(
-                        "Catalog: {catalog_count} tags  |  Plugin: {} tags",
-                        self.project.tags.len()
-                    ))
-                    .small()
-                    .color(palette.muted_text),
-                );
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    let cat_count = self
+                        .m2_studio
+                        .catalog
+                        .as_ref()
+                        .map_or(0, |c| c.entries().len());
+                    let map_count = self
+                        .m2_studio
+                        .catalog
+                        .as_ref()
+                        .map_or(0, |c| c.maps().len());
+                    ui.label(
+                        RichText::new(format!(
+                            "Myth II Catalog: {cat_count} tags ({map_count} maps)  |  Plugin: {} tags",
+                            self.m2_studio.plugin_project.tags.len()
+                        ))
+                        .small()
+                        .color(palette.muted_text),
+                    );
+                } else {
+                    let catalog_count = self.catalog.as_ref().map_or(0, TagCatalog::total_tags);
+                    ui.label(
+                        RichText::new(format!(
+                            "Catalog: {catalog_count} tags  |  Plugin: {} tags",
+                            self.project.tags.len()
+                        ))
+                        .small()
+                        .color(palette.muted_text),
+                    );
+                }
             });
         });
     }

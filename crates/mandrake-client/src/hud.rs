@@ -174,7 +174,9 @@ impl HudImages {
             (BarId::Status, &mut self.status),
             (BarId::Control, &mut self.control),
         ] {
-            if id == BarId::Control && !hud.control_bar_shown {
+            if (id == BarId::Status && !hud.status_bar_shown)
+                || (id == BarId::Control && !hud.control_bar_shown)
+            {
                 slot.clear();
                 continue;
             }

@@ -119,7 +119,8 @@ pub fn push(notice: &Notice, res: &mut Resources, stack: &mut DialogStack) {
     match notice {
         Notice::Error(text) => {
             dialog.set_static_text(PRDN_TEXT, text);
-            dialog.set_button_caption(PRDN_OK, res.string_line(INMN, STRING_OK));
+            let ok = res.string_line(INMN, STRING_OK);
+            dialog.set_button_caption(PRDN_OK, if ok.is_empty() { b"OK" } else { ok });
             dialog.set_default_item(PRDN_OK);
         }
         Notice::Password => {
@@ -150,6 +151,16 @@ pub fn joining_fraction(joining_ms: u64) -> i16 {
 }
 
 pub fn frame(notice: &Notice, address: &[u8], joining_ms: u64, frame: &mut ScreenFrame<'_>) {
+    frame_for_join(notice, address, false, joining_ms, frame);
+}
+
+pub fn frame_for_join(
+    notice: &Notice,
+    address: &[u8],
+    joining_lan: bool,
+    joining_ms: u64,
+    frame: &mut ScreenFrame<'_>,
+) {
     let id = match notice {
         Notice::Error(_) => PRDN,
         Notice::Password => GAPD,
@@ -184,9 +195,16 @@ pub fn frame(notice: &Notice, address: &[u8], joining_ms: u64, frame: &mut Scree
                     .unwrap_or_default();
                 password.truncate(PASSWORD_LENGTH);
                 frame.out.actions.push(Action::Ok);
-                frame.out.actions.push(Action::JoinByAddress {
-                    address: Text(address.to_vec()),
-                    password: Text(password),
+                frame.out.actions.push(if joining_lan {
+                    Action::JoinLanGame {
+                        address: Text(address.to_vec()),
+                        password: Text(password),
+                    }
+                } else {
+                    Action::JoinByAddress {
+                        address: Text(address.to_vec()),
+                        password: Text(password),
+                    }
                 });
             }
             (Notice::Password, GAPD_CANCEL) => frame.out.actions.push(Action::Ok),

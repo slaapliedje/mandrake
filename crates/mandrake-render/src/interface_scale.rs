@@ -134,9 +134,16 @@ const FSR_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8U
 struct FsrTarget {
     size: (u32, u32),
     layer_generation: u64,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     easu_bind_group: wgpu::BindGroup,
     rcas_bind_group: wgpu::BindGroup,
+}
+
+impl Drop for FsrTarget {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 impl FsrPipelines {
@@ -262,10 +269,17 @@ struct LayerCache {
 }
 
 struct Layer {
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
     generation: u64,
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 struct ScalerPipelines {
@@ -519,6 +533,7 @@ impl InterfaceScaler {
             self.layers_made += 1;
             self.layer_cache = None;
             self.layer = Some(Layer {
+                texture,
                 view,
                 bind_group,
                 size,
@@ -864,6 +879,7 @@ impl InterfaceScaler {
         FsrTarget {
             size,
             layer_generation: layer.generation,
+            texture,
             easu_bind_group: bind_group("FSR1 EASU Bind Group", &self.easu_params, &layer.view),
             rcas_bind_group: bind_group("FSR1 RCAS Bind Group", &self.rcas_params, &view),
             view,
@@ -947,6 +963,7 @@ impl InterfaceScaler {
             ],
         });
         self.scroll_layer = Some(Layer {
+            texture,
             view,
             bind_group,
             size,
@@ -1108,6 +1125,12 @@ pub struct OffscreenTarget {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub size: (u32, u32),
+}
+
+impl Drop for OffscreenTarget {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 impl OffscreenTarget {

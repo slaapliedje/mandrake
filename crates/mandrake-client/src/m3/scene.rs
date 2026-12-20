@@ -10,8 +10,8 @@ use mandrake_m3_render::{
     M3ShadowMapRenderer, M3StainDirtyCoalescer, M3TerrainStainSurface, M3WaterRenderer,
 };
 use mandrake_render::{
-    BillboardRenderer, LandscapeTexture, MAX_SHADOWED_POINT_LIGHTS, PointLight,
-    PointLightShadowAtlas, RenderPipelineConfig, SelectedPointShadows, TerrainMesh,
+    BillboardRenderer, GtaoConfig, GtaoPass, LandscapeTexture, MAX_SHADOWED_POINT_LIGHTS,
+    PointLight, PointLightShadowAtlas, RenderPipelineConfig, SelectedPointShadows, TerrainMesh,
     TerrainRenderer, select_shadowed_lights,
 };
 use mandrake_tag::TagArchive;
@@ -195,9 +195,19 @@ pub(super) struct M3GpuScene {
     pub(super) contrail_scratch: ContrailScratch,
     pub(super) scene_format: wgpu::TextureFormat,
     pub(super) scene_size: (u32, u32),
+    pub(super) ao_config: GtaoConfig,
+    pub(super) gtao: Option<GtaoPass>,
     pub(super) hud: M3HudGpu,
     pub(super) fog: MeshFog,
     pub(super) clear_color: wgpu::Color,
+    pub(crate) streamer: crate::asset_stream::AssetStreamer,
+    pending_m3_detail: Option<PendingM3Detail>,
+}
+
+struct PendingM3Detail {
+    batch_id: u64,
+    final_uniforms: mandrake_m3_render::M3DetailUniforms,
+    remaining_layers: usize,
 }
 
 impl M3GpuScene {
@@ -209,6 +219,31 @@ impl M3GpuScene {
         interface_format: wgpu::TextureFormat,
         size: (u32, u32),
         live_sim: bool,
+    ) -> Self {
+        Self::new_with_streaming(
+            device,
+            queue,
+            map,
+            scene_format,
+            interface_format,
+            size,
+            live_sim,
+            false,
+            crate::args::DEFAULT_STREAM_BUDGET_MB,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_streaming(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &M3Map,
+        scene_format: wgpu::TextureFormat,
+        interface_format: wgpu::TextureFormat,
+        size: (u32, u32),
+        live_sim: bool,
+        async_streaming: bool,
+        stream_budget_mb: f32,
     ) -> Self {
         let config = RenderPipelineConfig {
             width: size.0,
@@ -305,13 +340,16 @@ impl M3GpuScene {
                 None
             };
 
+        let mut streamer =
+            crate::asset_stream::AssetStreamer::new(async_streaming, stream_budget_mb);
         let terrain_txst = map
             .mesh
             .terrain_txst
             .and_then(|id| tag_data(&map.archive, b"txst", id))
-            .and_then(|d| TxstTag::from_bytes(&d).ok());
+            .and_then(|d| TxstTag::from_bytes(&d).ok())
+            .map(std::sync::Arc::new);
         let landscape_rgba = terrain_txst
-            .as_ref()
+            .as_deref()
             .and_then(|txst| build_m3_landscape_rgba(&map.mesh.mesh, txst, None));
         let landscape_tex = landscape_rgba.as_ref().map(|(w, h, rgba)| {
             terrain_renderer.create_landscape_texture(device, queue, *w, *h, rgba)
@@ -334,13 +372,38 @@ impl M3GpuScene {
             interface_format,
         );
 
-        let m3_detail = terrain_txst.as_ref().and_then(|t_txst| {
-            let detail_id = map.mesh.detail_txst?;
-            let d_bytes = tag_data(&map.archive, b"txst", detail_id)?;
-            let d_txst = TxstTag::from_bytes(&d_bytes).ok()?;
-            build_m3_detail_map(&map.mesh.mesh, t_txst, &d_txst)
-        });
-        if let Some(detail) = m3_detail.as_ref() {
+        let sync_detail = if !async_streaming {
+            terrain_txst.as_deref().and_then(|t_txst| {
+                let detail_id = map.mesh.detail_txst?;
+                let d_bytes = tag_data(&map.archive, b"txst", detail_id)?;
+                let d_txst = TxstTag::from_bytes(&d_bytes).ok()?;
+                build_m3_detail_map(&map.mesh.mesh, t_txst, &d_txst)
+            })
+        } else {
+            if let (Some(t_txst), Some(detail_id)) = (terrain_txst.as_ref(), map.mesh.detail_txst)
+                && let Some(d_bytes) = tag_data(&map.archive, b"txst", detail_id)
+            {
+                let (max_dim, max_array_layers) = mandrake_m3_render::detail_array_limits(device);
+                let batch_id = streamer.next_batch_id();
+                streamer.submit(
+                    mandrake_render::upload_budget::UploadPriority::High,
+                    crate::asset_stream::StreamDecodeJob::M3DetailMap(Box::new(
+                        crate::asset_stream::M3DetailDecodeJob {
+                            batch_id,
+                            priority: mandrake_render::upload_budget::UploadPriority::High,
+                            cell_width: map.mesh.mesh.cell_width,
+                            cell_height: map.mesh.mesh.cell_height,
+                            terrain_txst: std::sync::Arc::clone(t_txst),
+                            detail_txst_bytes: d_bytes,
+                            max_dim,
+                            max_array_layers,
+                        },
+                    )),
+                );
+            }
+            None
+        };
+        if let Some(detail) = sync_detail.as_ref() {
             info!(
                 "Myth III: {} detail layers ({}x{} masks) from txst {:?}",
                 detail.layers.len(),
@@ -354,7 +417,7 @@ impl M3GpuScene {
             device,
             queue,
             &terrain_renderer,
-            m3_detail.as_ref(),
+            sync_detail.as_ref(),
             (lm_w, lm_h, &lm_rgba),
         ));
 
@@ -600,10 +663,122 @@ impl M3GpuScene {
             contrail_scratch: ContrailScratch::default(),
             scene_format,
             scene_size: size,
+            ao_config: GtaoConfig::default(),
+            gtao: None,
             hud,
             // The original Myth III renderer does not apply the legacy mesh header fog fields.
             fog: MeshFog::default(),
             clear_color,
+            streamer,
+            pending_m3_detail: None,
+        }
+    }
+
+    pub(in crate::m3) fn pump_streaming(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.streamer.is_idle() {
+            return;
+        }
+        self.run_streaming_step(device, queue, false);
+    }
+
+    pub(in crate::m3) fn drain_streaming_sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if self.streamer.is_idle() {
+            return;
+        }
+        self.run_streaming_step(device, queue, true);
+    }
+
+    fn run_streaming_step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocking: bool) {
+        use crate::asset_stream::{StreamUploadOutcome, StreamUploadPayload};
+
+        let streamer = &mut self.streamer;
+        let m3_detail = &mut self.m3_detail;
+        let pending_detail = &mut self.pending_m3_detail;
+        let txst_cache = &mut self.txst_bind_group_cache;
+        let skmd_cache = &mut self.skmd_cache;
+        let static_bundle_epoch = &mut self.static_bundle_epoch;
+        let model_renderer = &self.m3_model_renderer;
+
+        let mut handle_payload = |payload: StreamUploadPayload| -> StreamUploadOutcome {
+            match payload {
+                StreamUploadPayload::M3DetailStart(start) => {
+                    if let Some(detail_renderer) = m3_detail.as_mut() {
+                        detail_renderer
+                            .textures
+                            .stage_detail_spec(device, queue, &start.spec);
+                        if start.total_layers == 0 {
+                            detail_renderer
+                                .textures
+                                .activate_detail_layers(queue, &start.final_uniforms);
+                            *pending_detail = None;
+                        } else {
+                            *pending_detail = Some(PendingM3Detail {
+                                batch_id: start.batch_id,
+                                final_uniforms: start.final_uniforms,
+                                remaining_layers: start.total_layers,
+                            });
+                        }
+                    }
+                    StreamUploadOutcome::NONE
+                }
+                StreamUploadPayload::M3DetailLayer { batch_id, layer } => {
+                    let mut bytes = 0usize;
+                    let mut completed = false;
+                    if let (Some(detail_renderer), Some(pending)) =
+                        (m3_detail.as_mut(), pending_detail.as_mut())
+                        && pending.batch_id == batch_id
+                    {
+                        bytes = detail_renderer
+                            .textures
+                            .upload_prepared_layer(queue, &layer);
+                        pending.remaining_layers = pending.remaining_layers.saturating_sub(1);
+                        if pending.remaining_layers == 0 {
+                            detail_renderer
+                                .textures
+                                .activate_detail_layers(queue, &pending.final_uniforms);
+                            completed = true;
+                        }
+                    }
+                    if completed {
+                        *pending_detail = None;
+                    }
+                    StreamUploadOutcome::detail_layer(bytes)
+                }
+                StreamUploadPayload::M3TxstReady { key, decoded } => {
+                    let bytes =
+                        txst_cache.insert_decoded(key, decoded, device, queue, model_renderer);
+                    let resolved = txst_cache.get(&key).cloned();
+                    let mut rebound = false;
+                    for cached in skmd_cache.iter_mut() {
+                        for part in &mut cached.parts {
+                            if part.pending_txst_key == Some(key) {
+                                if let Some((ref bg, alpha_tested)) = resolved {
+                                    part.gpu.texture_bind_group = bg.clone();
+                                    part.gpu.alpha_tested = alpha_tested;
+                                    rebound = true;
+                                }
+                                part.pending_txst_key = None;
+                            }
+                        }
+                    }
+                    if rebound {
+                        let next_epoch = static_bundle_epoch.wrapping_add(1);
+                        *static_bundle_epoch = if next_epoch == 0 { 1 } else { next_epoch };
+                    }
+                    StreamUploadOutcome::bytes_only(bytes)
+                }
+                _ => StreamUploadOutcome::NONE,
+            }
+        };
+
+        if blocking || !streamer.is_enabled() {
+            streamer.drain_all_blocking(&mut handle_payload);
+        } else {
+            streamer.pump_uploads(&mut handle_payload);
         }
     }
 
@@ -636,6 +811,15 @@ impl M3GpuScene {
 
     pub(in crate::m3) fn set_point_light_shadows_enabled(&mut self, enabled: bool) {
         self.point_light_shadows_enabled = enabled;
+    }
+
+    pub(in crate::m3) fn set_ao_config(&mut self, config: GtaoConfig) {
+        self.ao_config = config;
+        if !config.is_enabled()
+            && let Some(gtao) = self.gtao.as_mut()
+        {
+            gtao.release_targets();
+        }
     }
 
     #[cfg(all(test, feature = "slow-tests"))]

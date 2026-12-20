@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 pub(crate) fn chosen_game(args: &Args) -> (Game, Option<PathBuf>) {
+    if args.m3_map.is_some() || args.m3_balance.is_some() {
+        return (Game::Myth2, None);
+    }
     let tfl_dir = args.tfl_data.clone().unwrap_or_else(default_tfl_dir);
     let m3_dir = args
         .m3_data
@@ -170,10 +173,12 @@ impl FrameTime {
 }
 
 impl TflReplay {
+    #[allow(dead_code)]
     pub(crate) fn new(game_dir: &Path, map: &TflMap) -> Option<Self> {
         Self::new_as(game_dir, map, 0)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn new_as(game_dir: &Path, map: &TflMap, game_mode: i16) -> Option<Self> {
         Self::new_as_with_plugin(game_dir, map, game_mode, None)
     }

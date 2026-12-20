@@ -59,7 +59,7 @@
             pkg-config
             cmake
             nasm
-            wasm-bindgen-cli_0_2_129
+            wasm-bindgen-cli_0_2_130
             binaryen
             cargo-deny
             vulkan-tools

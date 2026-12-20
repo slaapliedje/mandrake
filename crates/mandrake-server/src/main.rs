@@ -1,10 +1,12 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use mandrake_server::config::Config;
 use mandrake_server::game::Server;
+use mandrake_server::rooms::{RoomManager, ServerRoomBackend, run_control_server};
 use tracing::{info, warn};
 
 const USAGE: &str = "usage: mandrake-server CONFIG.toml [--games N] [--lobby-timeout SECONDS]";
@@ -46,21 +48,55 @@ fn main() -> anyhow::Result<()> {
     }
     let path = config.ok_or_else(|| anyhow!("{USAGE}"))?;
     let config = Config::load(&path)?;
+    let stop_at_tick = std::env::var("M2_TEST_STOP_AT_TICK")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    if let Some(tick) = stop_at_tick {
+        warn!("mandrake-server: M2_TEST_STOP_AT_TICK: every game stops at tick {tick}");
+    }
+    if config.rooms.enabled {
+        let rooms_cfg = config.rooms.clone();
+        info!(
+            "mandrake-server: multi-room mode enabled (max_rooms={}, ports={}..={}, control={}, films={})",
+            rooms_cfg.max_rooms,
+            rooms_cfg.port_start,
+            rooms_cfg.port_end,
+            rooms_cfg.control_bind,
+            config.films_dir.display()
+        );
+        let backend = Arc::new(ServerRoomBackend::new(config, stop_at_tick)?);
+        let plugins_cfg = backend.room_plugins_config();
+        let manager = RoomManager::new_with_plugins(rooms_cfg.clone(), backend, plugins_cfg)?;
+        let listener = TcpListener::bind(&rooms_cfg.control_bind)
+            .with_context(|| format!("control_bind {}", rooms_cfg.control_bind))?;
+        info!(
+            "mandrake-server: rooms control listening on http://{}",
+            listener.local_addr()?
+        );
+        return run_control_server(manager, listener);
+    }
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.port));
     let mut server = Server::new(config)?;
     server.max_games = games;
-    if let Some(tick) = std::env::var("M2_TEST_STOP_AT_TICK")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
-        warn!("mandrake-server: M2_TEST_STOP_AT_TICK: every game stops at tick {tick}");
-        server.stop_at_tick = Some(tick);
-    }
+    server.stop_at_tick = stop_at_tick;
     info!(
         "mandrake-server: game folder {}, films in {}",
         server.game_dir.display(),
         server.config.films_dir.display()
     );
+    if let Some(meta) = &server.config.metaserver {
+        info!(
+            "mandrake-server: metaserver {}:{} room {} (login: {})",
+            meta.host,
+            meta.port,
+            meta.room_id,
+            if meta.login.is_empty() {
+                "<guest>"
+            } else {
+                &meta.login
+            }
+        );
+    }
     let mut hosted = 0;
     let mut out_of_sync = 0;
     let mut stopped = 0;

@@ -22,6 +22,7 @@ mod map_inventory;
 mod media_report;
 mod movemark_report;
 mod projfx_report;
+mod tfl_authoring;
 mod unitanim_report;
 
 #[derive(Parser, Debug)]
@@ -266,6 +267,93 @@ enum Commands {
         out: Option<String>,
         #[arg(long, default_value_t = 8)]
         zoom: u32,
+    },
+    ExportTflLandscape {
+        archive: String,
+        tag_id: String,
+        out_dir: Option<String>,
+        #[arg(long)]
+        submesh_w: Option<u32>,
+        #[arg(long)]
+        submesh_h: Option<u32>,
+        #[arg(long)]
+        mesh: Option<String>,
+        #[arg(long)]
+        mesh_archive: Option<String>,
+    },
+    ImportTflLandscape {
+        template_archive: String,
+        tag_id: String,
+        #[arg(long)]
+        albedo: String,
+        #[arg(long)]
+        shadow: String,
+        #[arg(short = 'o', long = "output")]
+        output: String,
+        #[arg(long, default_value_t = 256)]
+        max_colors: usize,
+        #[arg(long)]
+        submesh_w: Option<u32>,
+        #[arg(long)]
+        submesh_h: Option<u32>,
+        #[arg(long = "donor-archive")]
+        donor_archive: Vec<String>,
+        #[arg(long = "donor-tag")]
+        donor_tag: Vec<String>,
+    },
+    ExportTflOverhead {
+        archive: String,
+        tag_id: String,
+        #[arg(short = 'o', long = "output")]
+        output: String,
+    },
+    ImportTflOverhead {
+        template_archive: String,
+        tag_id: String,
+        #[arg(long)]
+        png: String,
+        #[arg(short = 'o', long = "output")]
+        output: String,
+    },
+    PatchTflMesh {
+        archive: String,
+        mesh_id: String,
+        #[arg(short = 'o', long = "output")]
+        output: String,
+        #[arg(long)]
+        heights_raw: Option<String>,
+        #[arg(long)]
+        heights_be: bool,
+        #[arg(long)]
+        heights_json: Option<String>,
+        #[arg(long)]
+        recompute_normals: bool,
+        #[arg(long)]
+        water_mask: Option<String>,
+        #[arg(long)]
+        water_terrain: Option<u8>,
+        #[arg(long)]
+        narration_tag: Option<String>,
+        #[arg(long = "add-ambient-marker")]
+        add_ambient_marker: Vec<String>,
+    },
+    PackGor {
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long = "set")]
+        set: Vec<String>,
+        #[arg(long = "set-text")]
+        set_text: Vec<String>,
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+        #[arg(long)]
+        flags: Option<u16>,
+        #[arg(long)]
+        checksum: Option<String>,
+        #[arg(short = 'o', long = "output")]
+        output: String,
     },
 }
 
@@ -707,6 +795,118 @@ fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("No mesh '{}'", mesh_id))?;
                 return media_report::media_objects(&arc, entry);
             }
+            Commands::ExportTflLandscape {
+                archive,
+                tag_id,
+                out_dir,
+                submesh_w,
+                submesh_h,
+                mesh,
+                mesh_archive,
+            } => {
+                return tfl_authoring::export_tfl_landscape(
+                    &archive,
+                    &tag_id,
+                    out_dir.as_deref(),
+                    submesh_w,
+                    submesh_h,
+                    mesh.as_deref(),
+                    mesh_archive.as_deref(),
+                );
+            }
+            Commands::ImportTflLandscape {
+                template_archive,
+                tag_id,
+                albedo,
+                shadow,
+                output,
+                max_colors,
+                submesh_w,
+                submesh_h,
+                donor_archive,
+                donor_tag,
+            } => {
+                return tfl_authoring::import_tfl_landscape(
+                    &template_archive,
+                    &tag_id,
+                    &albedo,
+                    &shadow,
+                    &output,
+                    max_colors,
+                    submesh_w,
+                    submesh_h,
+                    &donor_archive,
+                    &donor_tag,
+                );
+            }
+            Commands::ExportTflOverhead {
+                archive,
+                tag_id,
+                output,
+            } => {
+                return tfl_authoring::export_tfl_overhead(&archive, &tag_id, &output);
+            }
+            Commands::ImportTflOverhead {
+                template_archive,
+                tag_id,
+                png,
+                output,
+            } => {
+                return tfl_authoring::import_tfl_overhead(
+                    &template_archive,
+                    &tag_id,
+                    &png,
+                    &output,
+                );
+            }
+            Commands::PatchTflMesh {
+                archive,
+                mesh_id,
+                output,
+                heights_raw,
+                heights_be,
+                heights_json,
+                recompute_normals,
+                water_mask,
+                water_terrain,
+                narration_tag,
+                add_ambient_marker,
+            } => {
+                return tfl_authoring::patch_tfl_mesh_cmd(
+                    &archive,
+                    &mesh_id,
+                    &output,
+                    heights_raw.as_deref(),
+                    heights_be,
+                    heights_json.as_deref(),
+                    recompute_normals,
+                    water_mask.as_deref(),
+                    water_terrain,
+                    narration_tag.as_deref(),
+                    &add_ambient_marker,
+                );
+            }
+            Commands::PackGor {
+                base,
+                name,
+                set,
+                set_text,
+                remove,
+                flags,
+                checksum,
+                output,
+            } => {
+                return tfl_authoring::pack_gor_cmd(
+                    base.as_deref(),
+                    name.as_deref(),
+                    &set,
+                    &set_text,
+                    &remove,
+                    flags,
+                    checksum.as_deref(),
+                    &output,
+                );
+            }
         }
     }
 
@@ -858,7 +1058,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_archive(path_str: &str) -> anyhow::Result<TagArchive> {
+pub(crate) fn open_archive(path_str: &str) -> anyhow::Result<TagArchive> {
     let p = Path::new(path_str);
     if !p.exists() {
         anyhow::bail!("Archive file not found: {}", path_str);
@@ -868,7 +1068,7 @@ fn open_archive(path_str: &str) -> anyhow::Result<TagArchive> {
         .map_err(|e| anyhow::anyhow!("Failed to open archive '{}': {}", path_str, e))
 }
 
-fn find_tag_any<'a>(
+pub(crate) fn find_tag_any<'a>(
     archive: &'a TagArchive,
     tag_type: &str,
     id_or_name: &str,
@@ -902,6 +1102,9 @@ fn inspect_mesh(archive: &TagArchive, mesh_id: &str) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Mesh tag '{}' not found in archive", mesh_id))?;
 
     let bytes = archive.get_tag_data(entry)?;
+    if entry.header.version as u16 == mandrake_tag::tfl::TFL_MESH_VERSION {
+        return tfl_authoring::inspect_tfl_mesh(entry, &bytes);
+    }
     let mesh = MeshTag::from_bytes(&bytes)?;
 
     println!("================================================================================");

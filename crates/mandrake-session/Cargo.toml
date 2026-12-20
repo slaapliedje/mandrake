@@ -8,6 +8,7 @@ license.workspace = true
 # `scripts/check-deps.toml` enforces the crates this crate must never reach.
 [dependencies]
 mandrake-common.workspace = true
+mandrake-m3-in-m2.workspace = true
 mandrake-tag.workspace = true
 mandrake-rec.workspace = true
 # The multiplayer data types only: appearance, description, events. Never its sockets.

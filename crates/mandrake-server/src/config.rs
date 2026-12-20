@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -6,9 +8,20 @@ use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER};
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, PluginList};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::m3::M3_HOST_OBSERVER;
+use mandrake_net::metaserver::wire::DEFAULT_LOGIN_PORT;
 use mandrake_net::tfl::{DataChecksums, TflWireMode};
 
 pub const DEFAULT_PORT: u16 = 3453;
+pub const DEFAULT_ROOMS_CONTROL_BIND: &str = "127.0.0.1:3452";
+pub const DEFAULT_MAX_ROOMS: usize = 8;
+pub const MAX_ALLOWED_ROOMS: usize = 64;
+pub const DEFAULT_ROOM_PORT_START: u16 = 3453;
+pub const DEFAULT_ROOM_PORT_END: u16 = 3460;
+pub const DEFAULT_ROOM_IDLE_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_ROOM_EMPTY_REAP_SECS: u64 = 30;
+pub const DEFAULT_ROOM_CREATE_RATE_LIMIT: u32 = 5;
+pub const DEFAULT_SERVER_MAX_DOWNLOAD_MB: u64 = 512;
+pub const MAX_SERVER_DOWNLOAD_MB: u64 = 4096;
 const TICKS_A_MINUTE: i32 = 1800;
 pub const DEFAULT_TFL_DATA_WORDS: DataChecksums = [0x1841_8fcf, 0x22cb_50e1];
 
@@ -59,7 +72,323 @@ pub struct Config {
     pub films_dir: PathBuf,
     pub work_dir: PathBuf,
     pub download_url: Option<String>,
+    download_url_explicit: bool,
+    pub experimental_m3_maps: bool,
+    pub myth3_data: Option<PathBuf>,
+    pub m3_maps_dir: PathBuf,
+    pub m3_assets_dir: PathBuf,
     pub game: GameConfig,
+    pub metaserver: Option<MetaserverHostConfig>,
+    pub rooms: RoomsConfig,
+    pub plugins: ServerPluginsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerPluginsConfig {
+    pub allow_downloads: bool,
+    pub allow_peer_uploads: bool,
+    pub max_download_mb: u64,
+    pub offered_plugins: Option<Vec<String>>,
+}
+
+impl Default for ServerPluginsConfig {
+    fn default() -> Self {
+        Self {
+            allow_downloads: false,
+            allow_peer_uploads: false,
+            max_download_mb: DEFAULT_SERVER_MAX_DOWNLOAD_MB,
+            offered_plugins: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedPluginsTable {
+    pub allow_downloads: Option<bool>,
+    pub allow_peer_uploads: Option<bool>,
+    pub max_download_mb: Option<u64>,
+    pub offered_plugins: Option<Vec<String>>,
+}
+
+pub(crate) fn parse_plugins_table(
+    t: &dyn toml_edit::TableLike,
+    allow_peer_uploads_key: bool,
+) -> anyhow::Result<ParsedPluginsTable> {
+    let mut keys = TableKeys::new(t);
+    let allow_downloads = match keys.get("allow_downloads") {
+        None => None,
+        Some(item) => Some(
+            item.as_bool()
+                .ok_or_else(|| anyhow!("[plugins] allow_downloads: not true or false"))?,
+        ),
+    };
+    let allow_peer_uploads = if allow_peer_uploads_key {
+        match keys.get("allow_peer_uploads") {
+            None => None,
+            Some(item) => Some(
+                item.as_bool()
+                    .ok_or_else(|| anyhow!("[plugins] allow_peer_uploads: not true or false"))?,
+            ),
+        }
+    } else {
+        None
+    };
+    let max_download_mb = match integer(keys.get("max_download_mb"), "[plugins] max_download_mb")? {
+        None => None,
+        Some(mb) => {
+            ensure!(
+                (1..=MAX_SERVER_DOWNLOAD_MB as i64).contains(&mb),
+                "[plugins] max_download_mb {mb}: must be 1..={MAX_SERVER_DOWNLOAD_MB}"
+            );
+            Some(mb as u64)
+        }
+    };
+    let offered_plugins = match keys.get("offered_plugins") {
+        None => None,
+        Some(item) => {
+            let arr = item
+                .as_array()
+                .ok_or_else(|| anyhow!("[plugins] offered_plugins: not an array"))?;
+            let mut names = Vec::with_capacity(arr.len());
+            for v in arr.iter() {
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| anyhow!("[plugins] offered_plugins: not a string"))?;
+                ensure!(
+                    !raw.bytes().any(|b| b < 0x20 || b == 0x7f),
+                    "[plugins] offered_plugins {raw:?}: contains control characters"
+                );
+                let clean = mandrake_common::plugin_registry::sanitize_peer_plugin_filename(raw)
+                    .map_err(|e| anyhow!("[plugins] offered_plugins {raw:?}: {e}"))?;
+                names.push(clean);
+            }
+            Some(names)
+        }
+    };
+    keys.finish("[plugins]")?;
+    Ok(ParsedPluginsTable {
+        allow_downloads,
+        allow_peer_uploads,
+        max_download_mb,
+        offered_plugins,
+    })
+}
+
+impl ServerPluginsConfig {
+    pub fn max_download_bytes(&self) -> u64 {
+        self.max_download_mb << 20
+    }
+
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
+        let parsed = parse_plugins_table(t, true)?;
+        Ok(Self {
+            allow_downloads: parsed.allow_downloads.unwrap_or(false),
+            allow_peer_uploads: parsed.allow_peer_uploads.unwrap_or(false),
+            max_download_mb: parsed
+                .max_download_mb
+                .unwrap_or(DEFAULT_SERVER_MAX_DOWNLOAD_MB),
+            offered_plugins: parsed.offered_plugins,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomsConfig {
+    pub enabled: bool,
+    pub max_rooms: usize,
+    pub port_start: u16,
+    pub port_end: u16,
+    pub bind_addr: IpAddr,
+    pub control_bind: String,
+    pub allow_non_loopback_control: bool,
+    pub idle_timeout_secs: u64,
+    pub empty_reap_secs: u64,
+    pub create_rate_limit_per_ip: u32,
+    pub public_host: Option<String>,
+}
+
+impl Default for RoomsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_rooms: DEFAULT_MAX_ROOMS,
+            port_start: DEFAULT_ROOM_PORT_START,
+            port_end: DEFAULT_ROOM_PORT_END,
+            bind_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            control_bind: DEFAULT_ROOMS_CONTROL_BIND.to_owned(),
+            allow_non_loopback_control: false,
+            idle_timeout_secs: DEFAULT_ROOM_IDLE_TIMEOUT_SECS,
+            empty_reap_secs: DEFAULT_ROOM_EMPTY_REAP_SECS,
+            create_rate_limit_per_ip: DEFAULT_ROOM_CREATE_RATE_LIMIT,
+            public_host: None,
+        }
+    }
+}
+
+impl RoomsConfig {
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
+        let mut keys = TableKeys::new(t);
+        let enabled = match keys.get("enabled") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[rooms] enabled: not true or false"))?,
+        };
+        let max_rooms = match integer(keys.get("max_rooms"), "[rooms] max_rooms")? {
+            None => DEFAULT_MAX_ROOMS,
+            Some(n) => {
+                ensure!(n >= 1, "[rooms] max_rooms {n}: must be at least 1");
+                let clamped = (n as usize).clamp(1, MAX_ALLOWED_ROOMS);
+                if n as usize > MAX_ALLOWED_ROOMS {
+                    tracing::warn!(
+                        "[rooms] max_rooms {n} exceeds {MAX_ALLOWED_ROOMS}; clamping to {clamped}"
+                    );
+                }
+                clamped
+            }
+        };
+        let port_start = match integer(keys.get("port_start"), "[rooms] port_start")? {
+            None => DEFAULT_ROOM_PORT_START,
+            Some(p) => {
+                let port = u16::try_from(p).map_err(|_| anyhow!("[rooms] port_start {p}"))?;
+                ensure!(port > 0, "[rooms] port_start must be non-zero");
+                port
+            }
+        };
+        let port_end = match integer(keys.get("port_end"), "[rooms] port_end")? {
+            None => DEFAULT_ROOM_PORT_END,
+            Some(p) => {
+                let port = u16::try_from(p).map_err(|_| anyhow!("[rooms] port_end {p}"))?;
+                ensure!(port > 0, "[rooms] port_end must be non-zero");
+                port
+            }
+        };
+        let bind_addr = match string(keys.get("bind_addr"), "[rooms] bind_addr")? {
+            None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Some(raw) => raw
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|e| anyhow!("[rooms] bind_addr {raw:?}: {e}"))?,
+        };
+        let allow_non_loopback_control = match keys.get("allow_non_loopback_control") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[rooms] allow_non_loopback_control: not true or false"))?,
+        };
+        let control_bind = string(keys.get("control_bind"), "[rooms] control_bind")?
+            .unwrap_or_else(|| DEFAULT_ROOMS_CONTROL_BIND.to_owned());
+        let idle_timeout_secs =
+            match integer(keys.get("idle_timeout_secs"), "[rooms] idle_timeout_secs")? {
+                None => DEFAULT_ROOM_IDLE_TIMEOUT_SECS,
+                Some(s) => u64::try_from(s)
+                    .map_err(|_| anyhow!("[rooms] idle_timeout_secs {s}: must be non-negative"))?,
+            };
+        let empty_reap_secs = match integer(keys.get("empty_reap_secs"), "[rooms] empty_reap_secs")?
+        {
+            None => DEFAULT_ROOM_EMPTY_REAP_SECS,
+            Some(s) => u64::try_from(s)
+                .map_err(|_| anyhow!("[rooms] empty_reap_secs {s}: must be non-negative"))?,
+        };
+        let create_rate_limit_per_ip = match integer(
+            keys.get("create_rate_limit_per_ip"),
+            "[rooms] create_rate_limit_per_ip",
+        )? {
+            None => DEFAULT_ROOM_CREATE_RATE_LIMIT,
+            Some(limit) => {
+                let v = u32::try_from(limit)
+                    .map_err(|_| anyhow!("[rooms] create_rate_limit_per_ip {limit}"))?;
+                ensure!(
+                    v >= 1,
+                    "[rooms] create_rate_limit_per_ip must be at least 1"
+                );
+                v
+            }
+        };
+        let public_host = match string(keys.get("public_host"), "[rooms] public_host")? {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let (host, port) =
+                        mandrake_common::invite_url::parse_host_and_optional_port(trimmed)
+                            .map_err(|e| anyhow!("[rooms] public_host {raw:?}: {e}"))?;
+                    Some(mandrake_common::invite_url::format_authority(&host, port))
+                }
+            }
+        };
+        keys.finish("[rooms]")?;
+        if enabled {
+            ensure!(
+                port_end >= port_start,
+                "[rooms] port_end ({port_end}) must be >= port_start ({port_start})"
+            );
+            let pool_size = usize::from(port_end - port_start) + 1;
+            ensure!(
+                pool_size >= max_rooms,
+                "[rooms] port range {port_start}..={port_end} ({pool_size} ports) is smaller than max_rooms ({max_rooms})"
+            );
+            let control_addr: SocketAddr = control_bind
+                .parse()
+                .map_err(|e| anyhow!("[rooms] control_bind {control_bind:?}: {e}"))?;
+            ensure!(
+                control_addr.ip().is_loopback() || allow_non_loopback_control,
+                "[rooms] control_bind {control_bind:?} must be loopback (set allow_non_loopback_control = true only if explicitly required)"
+            );
+            if !control_addr.ip().is_loopback() {
+                tracing::warn!(
+                    "[rooms] control_bind {control_bind:?} is non-loopback; keep it unreachable from the public internet"
+                );
+            }
+        }
+        Ok(Self {
+            enabled,
+            max_rooms,
+            port_start,
+            port_end,
+            bind_addr,
+            control_bind,
+            allow_non_loopback_control,
+            idle_timeout_secs,
+            empty_reap_secs,
+            create_rate_limit_per_ip,
+            public_host,
+        })
+    }
+
+    pub fn pool_ports(&self) -> impl Iterator<Item = u16> {
+        self.port_start..=self.port_end
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct MetaserverHostConfig {
+    pub host: String,
+    pub port: u16,
+    pub login: String,
+    pub password: String,
+    pub room_id: i16,
+    pub advertised_port: Option<u16>,
+    pub allow_private_proxy_connect: bool,
+}
+
+impl fmt::Debug for MetaserverHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetaserverHostConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("login", &self.login)
+            .field("password", &"<redacted>")
+            .field("room_id", &self.room_id)
+            .field("advertised_port", &self.advertised_port)
+            .field(
+                "allow_private_proxy_connect",
+                &self.allow_private_proxy_connect,
+            )
+            .finish()
+    }
 }
 
 pub const DEFAULT_DOWNLOAD_URL: &str = "http://{host}:8080/plugins/";
@@ -169,7 +498,9 @@ impl Config {
             None => DEFAULT_PORT,
             Some(p) => u16::try_from(p).map_err(|_| anyhow!("port {p}"))?,
         };
-        let download_url = match string(root.get("download_url"), "download_url")? {
+        let raw_download_url = string(root.get("download_url"), "download_url")?;
+        let download_url_explicit = raw_download_url.is_some();
+        let download_url = match raw_download_url {
             None => Some(DEFAULT_DOWNLOAD_URL.to_string()),
             Some(u) if u.is_empty() => None,
             Some(u) => {
@@ -186,6 +517,41 @@ impl Config {
         let download_url =
             download_url.filter(|_| matches!(kind, GameKind::Myth2 | GameKind::Myth3));
         let plugins_dir = string(root.get("plugins_dir"), "plugins_dir")?.map(|s| base.join(s));
+        let experimental_m3_maps = match root.get("experimental_m3_maps") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("experimental_m3_maps: not true or false"))?,
+        };
+        ensure!(
+            kind == GameKind::Myth2 || !experimental_m3_maps,
+            "experimental_m3_maps is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let myth3_data = string(root.get("myth3_data"), "myth3_data")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        ensure!(
+            kind == GameKind::Myth2 || myth3_data.is_none(),
+            "myth3_data is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let explicit_m3_maps_dir = string(root.get("m3_maps_dir"), "m3_maps_dir")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        ensure!(
+            kind == GameKind::Myth2 || explicit_m3_maps_dir.is_none(),
+            "m3_maps_dir is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let m3_maps_dir =
+            explicit_m3_maps_dir.unwrap_or_else(|| base.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR));
+        let explicit_m3_assets_dir = string(root.get("m3_assets_dir"), "m3_assets_dir")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        ensure!(
+            kind == GameKind::Myth2 || explicit_m3_assets_dir.is_none(),
+            "m3_assets_dir is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let m3_assets_dir = explicit_m3_assets_dir
+            .unwrap_or_else(|| base.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR));
         let name = string(root.get("name"), "name")?.unwrap_or_else(|| match kind {
             GameKind::Myth3 => "Myth III Server".into(),
             GameKind::Myth2 | GameKind::Tfl => "Myth II Server".into(),
@@ -196,6 +562,41 @@ impl Config {
         let work_dir = string(root.get("work_dir"), "work_dir")?
             .map(|s| base.join(s))
             .unwrap_or_else(|| base.join("work"));
+        let metaserver = match root.get("metaserver") {
+            None => None,
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[metaserver] is not a table"))?;
+                Some(MetaserverHostConfig::parse(t)?)
+            }
+        };
+        ensure!(
+            matches!(kind, GameKind::Myth2 | GameKind::Myth3) || metaserver.is_none(),
+            "[metaserver] is only supported for Myth II (game_kind = \"myth2\") and Myth III (game_kind = \"myth3\")"
+        );
+        let rooms = match root.get("rooms") {
+            None => RoomsConfig::default(),
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[rooms] is not a table"))?;
+                RoomsConfig::parse(t)?
+            }
+        };
+        ensure!(
+            !(rooms.enabled && metaserver.is_some()),
+            "[rooms] and [metaserver] cannot both be enabled"
+        );
+        let plugins = match root.get("plugins") {
+            None => ServerPluginsConfig::default(),
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[plugins] is not a table"))?;
+                ServerPluginsConfig::parse(t)?
+            }
+        };
         root.finish("")?;
         Ok(Config {
             kind,
@@ -205,13 +606,44 @@ impl Config {
             tfl_data_words_explicit: has_tfl_words,
             data_dir,
             download_url,
+            download_url_explicit,
+            experimental_m3_maps,
+            myth3_data,
+            m3_maps_dir,
+            m3_assets_dir,
             plugins_dir,
             port,
             name,
             films_dir,
             work_dir,
             game,
+            metaserver,
+            rooms,
+            plugins,
         })
+    }
+
+    pub fn effective_download_url(&self) -> Option<&str> {
+        let url = self.download_url.as_deref()?;
+        if self.plugins.allow_downloads
+            || (self.download_url_explicit
+                && url != DEFAULT_DOWNLOAD_URL
+                && !self.is_own_public_plugins_url(url))
+        {
+            Some(url)
+        } else {
+            None
+        }
+    }
+
+    fn is_own_public_plugins_url(&self, url: &str) -> bool {
+        let Some(host) = self.rooms.public_host.as_deref() else {
+            return false;
+        };
+        url.eq_ignore_ascii_case(&format!("https://{host}/plugins/"))
+            || url.eq_ignore_ascii_case(&format!("http://{host}/plugins/"))
+            || url.eq_ignore_ascii_case(&format!("https://{host}/api/plugins/"))
+            || url.eq_ignore_ascii_case(&format!("http://{host}/api/plugins/"))
     }
 
     pub fn resolve_tfl_plugin(
@@ -313,6 +745,33 @@ impl Config {
         d.game_name = self.name.as_bytes().to_vec();
         if let Some(mesh) = g.map {
             d.parameters.mesh = mesh;
+            if g.description_file.is_none()
+                && self.kind == GameKind::Myth2
+                && self.experimental_m3_maps
+            {
+                let sources = mandrake_m3_in_m2::discover_m3_assets_with_dirs(
+                    Some(&self.m3_assets_dir),
+                    Some(&self.m3_maps_dir),
+                    self.myth3_data.as_deref(),
+                );
+                if let Ok(catalog) = mandrake_m3_in_m2::M3MapsetCatalog::build(sources) {
+                    let target = mandrake_common::FourCC::new(mesh);
+                    if let Some((mapset, map_entry)) = catalog
+                        .mapsets
+                        .iter()
+                        .find_map(|ms| ms.maps.iter().find(|m| m.id == target).map(|m| (ms, m)))
+                    {
+                        d.map_name = mandrake_rec::mac_roman::encode(&map_entry.name);
+                        let virtual_plugin =
+                            mandrake_session::m3_in_m2::virtual_plugin_for_mapset(mapset);
+                        d.plugins = PluginList::for_entry_point(
+                            Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16),
+                            &[virtual_plugin],
+                        );
+                        d.parameters.plugin_count = d.plugins.0.len() as u16;
+                    }
+                }
+            }
         }
         if let Some(t) = g.game_type {
             d.parameters.game_type = t;
@@ -345,6 +804,58 @@ impl Config {
         }
         ensure!(d.parameters.mesh != [0; 4], "[game]: no map");
         Ok(d)
+    }
+}
+
+impl MetaserverHostConfig {
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
+        let mut keys = TableKeys::new(t);
+        let raw_host = string(keys.get("host"), "[metaserver] host")?
+            .ok_or_else(|| anyhow!("[metaserver] host is required"))?;
+        let explicit_port = match integer(keys.get("port"), "[metaserver] port")? {
+            None => None,
+            Some(p) => {
+                let port = u16::try_from(p).map_err(|_| anyhow!("[metaserver] port {p}"))?;
+                ensure!(port > 0, "[metaserver] port must be non-zero");
+                Some(port)
+            }
+        };
+        let default_port = explicit_port.unwrap_or(DEFAULT_LOGIN_PORT);
+        let (host, port) = mandrake_session::metaserver::parse_host_port(&raw_host, default_port);
+        ensure!(!host.trim().is_empty(), "[metaserver] host cannot be empty");
+        ensure!(port > 0, "[metaserver] port must be non-zero");
+        let login = string(keys.get("login"), "[metaserver] login")?.unwrap_or_default();
+        let password = string(keys.get("password"), "[metaserver] password")?.unwrap_or_default();
+        let room_id = match integer(keys.get("room_id"), "[metaserver] room_id")? {
+            None => 0,
+            Some(r) => i16::try_from(r).map_err(|_| anyhow!("[metaserver] room_id {r}"))?,
+        };
+        let advertised_port =
+            match integer(keys.get("advertised_port"), "[metaserver] advertised_port")? {
+                None => None,
+                Some(p) => {
+                    let port = u16::try_from(p)
+                        .map_err(|_| anyhow!("[metaserver] advertised_port {p}"))?;
+                    ensure!(port > 0, "[metaserver] advertised_port must be non-zero");
+                    Some(port)
+                }
+            };
+        let allow_private_proxy_connect = match keys.get("allow_private_proxy_connect") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[metaserver] allow_private_proxy_connect: not a bool"))?,
+        };
+        keys.finish("[metaserver]")?;
+        Ok(Self {
+            host,
+            port,
+            login,
+            password,
+            room_id,
+            advertised_port,
+            allow_private_proxy_connect,
+        })
     }
 }
 
@@ -490,6 +1001,8 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from("/data/myth2"));
         assert_eq!(c.port, DEFAULT_PORT);
         assert_eq!(c.films_dir, PathBuf::from("/etc/m2/films"));
+        assert_eq!(c.m3_maps_dir, PathBuf::from("/etc/m2/m3_maps"));
+        assert_eq!(c.m3_assets_dir, PathBuf::from("/etc/m2/m3_assets"));
         assert_eq!(c.download_url.as_deref(), Some(DEFAULT_DOWNLOAD_URL));
         let d = c.description().unwrap();
         assert_eq!(&d.parameters.mesh, b"wabe");
@@ -796,6 +1309,146 @@ mod tests {
                 Path::new("."),
             )
             .is_err()
+        );
+        let with_meta = Config::parse(
+            "game_kind = \"myth3\"\ndata_dir = \"/data/myth3\"\nname = \"M3 Meta\"\n\
+             [metaserver]\nhost = \"127.0.0.1:6321\"\nlogin = \"m3host\"\n\
+             password = \"secret\"\nroom_id = 2\nadvertised_port = 3555\n\
+             allow_private_proxy_connect = true\n",
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(with_meta.kind, GameKind::Myth3);
+        let meta = with_meta.metaserver.as_ref().unwrap();
+        assert_eq!(meta.host, "127.0.0.1");
+        assert_eq!(meta.port, 6321);
+        assert_eq!(meta.login, "m3host");
+        assert_eq!(meta.password, "secret");
+        assert_eq!(meta.room_id, 2);
+        assert_eq!(meta.advertised_port, Some(3555));
+        assert!(meta.allow_private_proxy_connect);
+    }
+
+    #[test]
+    fn rooms_table_defaults_validation_and_limits() {
+        let base = Path::new(".");
+        let single = Config::parse("data_dir = \"d\"\n", base).unwrap();
+        assert!(!single.rooms.enabled);
+        assert_eq!(single.rooms.max_rooms, DEFAULT_MAX_ROOMS);
+        assert_eq!(single.rooms.port_start, DEFAULT_ROOM_PORT_START);
+        assert_eq!(single.rooms.port_end, DEFAULT_ROOM_PORT_END);
+        assert_eq!(single.rooms.control_bind, DEFAULT_ROOMS_CONTROL_BIND);
+
+        let multi = Config::parse(
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 4\nport_start = 4000\n\
+             port_end = 4003\ncontrol_bind = \"127.0.0.1:4100\"\nidle_timeout_secs = 90\n\
+             empty_reap_secs = 15\ncreate_rate_limit_per_ip = 3\npublic_host = \"play.example.com\"\n",
+            base,
+        )
+        .unwrap();
+        assert!(multi.rooms.enabled);
+        assert_eq!(multi.rooms.max_rooms, 4);
+        assert_eq!(multi.rooms.port_start, 4000);
+        assert_eq!(multi.rooms.port_end, 4003);
+        assert_eq!(multi.rooms.control_bind, "127.0.0.1:4100");
+        assert_eq!(multi.rooms.idle_timeout_secs, 90);
+        assert_eq!(multi.rooms.empty_reap_secs, 15);
+        assert_eq!(multi.rooms.create_rate_limit_per_ip, 3);
+        assert_eq!(multi.rooms.public_host.as_deref(), Some("play.example.com"));
+
+        let clamped = Config::parse(
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 999\n\
+             port_start = 5000\nport_end = 5100\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(clamped.rooms.max_rooms, MAX_ALLOWED_ROOMS);
+
+        for bad in [
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 0\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 4\nport_start = 4000\nport_end = 4001\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nport_start = 4010\nport_end = 4000\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\ncontrol_bind = \"0.0.0.0:3452\"\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\npublic_host = \"https://bad/host\"\n",
+            "data_dir = \"d\"\n[rooms]\nunknown = 1\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\n[metaserver]\nhost = \"127.0.0.1\"\nlogin = \"a\"\npassword = \"b\"\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plugins_table_parses_opt_in_and_rejects_stock_and_invalid_values() {
+        let base = Path::new(".");
+        let def = Config::parse("data_dir = \"d\"\n", base).unwrap();
+        assert!(!def.plugins.allow_downloads);
+        assert!(!def.plugins.allow_peer_uploads);
+        assert_eq!(def.plugins.max_download_mb, DEFAULT_SERVER_MAX_DOWNLOAD_MB);
+        assert!(def.plugins.offered_plugins.is_none());
+
+        let enabled = Config::parse(
+            "data_dir = \"d\"\n[plugins]\nallow_downloads = true\nallow_peer_uploads = true\nmax_download_mb = 128\noffered_plugins = [\"Desert Arena\"]\n",
+            base,
+        )
+        .unwrap();
+        assert!(enabled.plugins.allow_downloads);
+        assert!(enabled.plugins.allow_peer_uploads);
+        assert_eq!(enabled.plugins.max_download_mb, 128);
+        assert_eq!(
+            enabled.plugins.offered_plugins.as_deref(),
+            Some(&["Desert Arena".to_owned()][..])
+        );
+
+        for bad in [
+            "data_dir = \"d\"\n[plugins]\nallow_downloads = 1\n",
+            "data_dir = \"d\"\n[plugins]\nmax_download_mb = 0\n",
+            "data_dir = \"d\"\n[plugins]\noffered_plugins = [\"Patch 1.5\"]\n",
+            "data_dir = \"d\"\n[plugins]\noffered_plugins = [\"../secret\"]\n",
+            "data_dir = \"d\"\n[plugins]\nunknown = true\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn effective_download_url_requires_allow_downloads_or_custom_external_url() {
+        let base = Path::new(".");
+        let default_off = Config::parse("data_dir = \"d\"\n", base).unwrap();
+        assert_eq!(default_off.effective_download_url(), None);
+
+        let explicit_default_off = Config::parse(
+            "data_dir = \"d\"\ndownload_url = \"http://{host}:8080/plugins/\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(explicit_default_off.effective_download_url(), None);
+
+        let self_public_host_off = Config::parse(
+            "data_dir = \"d\"\ndownload_url = \"https://play.example.com/plugins/\"\n\
+             [rooms]\nenabled = true\npublic_host = \"play.example.com\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(self_public_host_off.effective_download_url(), None);
+
+        let default_on = Config::parse(
+            "data_dir = \"d\"\n[plugins]\nallow_downloads = true\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            default_on.effective_download_url(),
+            Some(DEFAULT_DOWNLOAD_URL)
+        );
+
+        let external_cdn = Config::parse(
+            "data_dir = \"d\"\ndownload_url = \"https://cdn.example.com/myth-plugins/\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            external_cdn.effective_download_url(),
+            Some("https://cdn.example.com/myth-plugins/")
         );
     }
 }

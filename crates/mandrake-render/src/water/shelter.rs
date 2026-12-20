@@ -263,7 +263,8 @@ impl ShelterMap {
         let wind = windiness as f32;
         let mut out = vec![0u8; self.width * self.height * 4];
         for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            px[3] = 255;
+            px[2] = 128;
+            px[3] = 128;
             if !self.wet[i] {
                 continue;
             }
@@ -328,18 +329,25 @@ pub(super) struct Shelter {
     pub(super) shown: u64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) worker: Option<ShelterWorker>,
-    /// The map and coverage, when computed on this thread.
-    pub(super) inline: Option<Box<(ShelterMap, Vec<u8>)>>,
+    /// The map, coverage, and flow bytes, when computed on this thread.
+    pub(super) inline: Option<Box<(ShelterMap, Vec<[u8; 3]>)>>,
 }
 
-/// [`ShelterMap::fetch`] with the coverage in `g`; the first one's histogram in the log.
-pub(super) fn shelter_texels(map: &ShelterMap, coverage: &[u8], job: ShelterJob) -> Vec<u8> {
+impl Drop for Shelter {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
+pub(super) fn shelter_texels(map: &ShelterMap, static_gba: &[[u8; 3]], job: ShelterJob) -> Vec<u8> {
     let (n, direction, windiness) = job;
     #[cfg(not(target_arch = "wasm32"))]
     let started = std::time::Instant::now();
     let mut texels = map.fetch(direction, windiness);
-    for (px, &g) in texels.chunks_mut(4).zip(coverage) {
+    for (px, &[g, b, a]) in texels.chunks_mut(4).zip(static_gba) {
         px[1] = g;
+        px[2] = b;
+        px[3] = a;
     }
     #[cfg(not(target_arch = "wasm32"))]
     tracing::debug!(
@@ -353,7 +361,7 @@ pub(super) fn shelter_texels(map: &ShelterMap, coverage: &[u8], job: ShelterJob)
 }
 
 impl Shelter {
-    pub(super) fn new(texture: wgpu::Texture, map: ShelterMap, coverage: Vec<u8>) -> Self {
+    pub(super) fn new(texture: wgpu::Texture, map: ShelterMap, static_gba: Vec<[u8; 3]>) -> Self {
         let size = (map.width as u32, map.height as u32);
         let mut shelter = Self {
             texture,
@@ -369,7 +377,7 @@ impl Shelter {
         {
             let (job_tx, job_rx) = std::sync::mpsc::channel::<ShelterJob>();
             let (out_tx, out_rx) = std::sync::mpsc::channel();
-            let (worker_map, worker_coverage) = (map.clone(), coverage.clone());
+            let (worker_map, worker_gba) = (map.clone(), static_gba.clone());
             let spawned = std::thread::Builder::new()
                 .name("water-shelter".into())
                 .spawn(move || {
@@ -378,7 +386,7 @@ impl Shelter {
                         while let Ok(newer) = job_rx.try_recv() {
                             job = newer;
                         }
-                        let texels = shelter_texels(&worker_map, &worker_coverage, job);
+                        let texels = shelter_texels(&worker_map, &worker_gba, job);
                         if out_tx.send((job.0, texels)).is_err() {
                             break;
                         }
@@ -389,7 +397,7 @@ impl Shelter {
                 return shelter;
             }
         }
-        shelter.inline = Some(Box::new((map, coverage)));
+        shelter.inline = Some(Box::new((map, static_gba)));
         shelter
     }
 
@@ -413,8 +421,8 @@ impl Shelter {
             let _ = tx.send(job);
             return;
         }
-        if let Some((map, coverage)) = self.inline.as_deref() {
-            let texels = shelter_texels(map, coverage, job);
+        if let Some((map, static_gba)) = self.inline.as_deref() {
+            let texels = shelter_texels(map, static_gba, job);
             self.upload(queue, &texels);
             self.shown = job.0;
         }

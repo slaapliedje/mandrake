@@ -13,6 +13,8 @@ pub struct RippleWind {
     meters_per_cell: f32,
     calm: f32,
     wind_scale: f32,
+    calm_directionality: f32,
+    calm_direction_rad: f64,
     wind: Option<[i32; 3]>,
     logged: bool,
     /// The line [`Self::update`] made for the caller to log, and whether it was the first.
@@ -23,14 +25,42 @@ impl RippleWind {
     /// `calm`: the ripple wind with no game wind (m/s); `wind_scale`: m/s of ripple wind per
     /// m/s of the game's.
     pub fn new(meters_per_cell: f32, calm: f32, wind_scale: f32) -> Self {
+        Self::with_calm_breeze(meters_per_cell, calm, wind_scale, 0.0, 0.0)
+    }
+
+    pub fn with_calm_breeze(
+        meters_per_cell: f32,
+        calm: f32,
+        wind_scale: f32,
+        calm_directionality: f32,
+        calm_direction_rad: f64,
+    ) -> Self {
+        let calm_directionality = if calm_directionality.is_finite() {
+            calm_directionality.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let calm_direction_rad = if calm_direction_rad.is_finite() {
+            calm_direction_rad
+        } else {
+            0.0
+        };
         Self {
             meters_per_cell,
             calm,
             wind_scale,
+            calm_directionality,
+            calm_direction_rad,
             wind: None,
             logged: false,
             log: None,
         }
+    }
+
+    pub fn set_params(&mut self, meters_per_cell: f32, calm: f32, wind_scale: f32) {
+        self.meters_per_cell = meters_per_cell;
+        self.calm = calm;
+        self.wind_scale = wind_scale;
     }
 
     /// The game's wind (16.16 world units per tick) as metres per second, and its direction in
@@ -50,12 +80,28 @@ impl RippleWind {
     /// and direction (radians, render x/z). The first one and every change leave a line for
     /// [`Self::take_log`].
     pub fn update(&mut self, wind: Option<[i32; 3]>) -> (f64, f64, f64) {
-        let (game, direction) = self.game_wind(wind);
+        let (game, game_direction) = self.game_wind(wind);
         let u = f64::from(self.calm.max(0.0)) + f64::from(self.wind_scale.max(0.0)) * game;
-        // Any game wind sets the direction (0.5 m/s and more: all of it).
-        let windiness = {
-            let t = (game / 0.5).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
+        let t = {
+            let x = (game / 0.5).clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let calm_dir = f64::from(self.calm_directionality);
+        let windiness = calm_dir + (1.0 - calm_dir) * t;
+        let direction = if t <= 0.0 {
+            self.calm_direction_rad
+        } else if t >= 1.0 || (calm_dir <= 0.0 && self.calm_direction_rad == 0.0) {
+            game_direction
+        } else {
+            let bx = (1.0 - t) * self.calm_direction_rad.cos() + t * game_direction.cos();
+            let bz = (1.0 - t) * self.calm_direction_rad.sin() + t * game_direction.sin();
+            if bx * bx + bz * bz > 1.0e-12 {
+                bz.atan2(bx)
+            } else if t >= 0.5 {
+                game_direction
+            } else {
+                self.calm_direction_rad
+            }
         };
         if !self.logged || wind != self.wind {
             let first = !self.logged;
@@ -96,5 +142,36 @@ mod tests {
         // World +y: render +z, 90 deg.
         let (_, _, direction) = w.update(Some([0, 20 * 65536, 0]));
         assert!((direction - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calm_breeze_sets_prevailing_travel_and_blends_smoothly_to_game_wind() {
+        let calm_rad = 32.0_f64.to_radians();
+        let mut w = RippleWind::with_calm_breeze(1.589, 2.8, 1.5, 0.68, calm_rad);
+        let (u0, w0, dir0) = w.update(None);
+        assert!((u0 - 2.8).abs() < 1e-6);
+        assert!((w0 - 0.68).abs() < 1e-6);
+        assert!((dir0 - calm_rad).abs() < 1e-12);
+
+        let v_for_half =
+            ((0.25 * 512.0 / (TICKS_PER_SECOND * f64::from(1.589f32))) * 65536.0).round() as i32;
+        let (u_mid, w_mid, dir_mid) = w.update(Some([0, v_for_half, 0]));
+        assert!(u_mid > 2.8 && u_mid < 2.8 + 1.5 * 0.5);
+        assert!((w_mid - (0.68 + 0.32 * 0.5)).abs() < 0.01, "{w_mid}");
+        let expected_mid =
+            (0.5 * calm_rad.sin() + 0.5 * 1.0).atan2(0.5 * calm_rad.cos() + 0.5 * 0.0);
+        assert!(
+            (dir_mid - expected_mid).abs() < 0.01,
+            "{dir_mid} vs {expected_mid}"
+        );
+
+        let (_, w_strong, dir_strong) = w.update(Some([20 * 65536, 0, 0]));
+        assert_eq!(w_strong, 1.0);
+        assert!((dir_strong.abs() - std::f64::consts::PI).abs() < 1e-9);
+
+        let mut clamped = RippleWind::with_calm_breeze(1.589, 2.8, 1.5, 1.8, calm_rad);
+        assert_eq!(clamped.update(None).1, 1.0);
+        let mut neg = RippleWind::with_calm_breeze(1.589, 2.8, 1.5, -0.4, calm_rad);
+        assert_eq!(neg.update(None).1, 0.0);
     }
 }

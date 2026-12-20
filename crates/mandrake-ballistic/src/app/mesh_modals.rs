@@ -642,15 +642,74 @@ impl BallisticApp {
             "New Marker Palette"
         };
         let needed_group = palette_type_tag_group(*marker_type);
-        let tag_options = needed_group
-            .map(|g| self.list_tags_for_group(g, tag_filter))
-            .unwrap_or_default();
+        let use_m2_unit_picker = self.m2_target_mode
+            && *marker_type == mandrake_tag::mesh::MarkerPaletteEntry::TYPE_UNIT
+            && self.m2_context.is_some();
+        let m2_unit_options: Vec<(FourCC, String, i16)> = if use_m2_unit_picker {
+            self.m2_context
+                .as_ref()
+                .map(|m2| {
+                    m2.filter_units(tag_filter)
+                        .into_iter()
+                        .map(|u| (u.id, u.name.clone(), u.point_cost))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let m2_mapping_preview: Option<String> = if use_m2_unit_picker
+            && !project_uses_native_m2_units(&self.project, mesh_key.id)
+            && let Ok(current_fcc) = validate_fourcc_input(tag_id_input)
+            && let Some(m2) = self.m2_context.as_ref()
+        {
+            let m3_arch = self.project.effective_archive(self.catalog.as_ref()).ok();
+            let mapping = mandrake_m3_in_m2::map_m3_unit_to_m2_optional(
+                current_fcc,
+                m2.archive(),
+                m3_arch.as_ref(),
+                false,
+            );
+            let cost = m2.unit_info(mapping.m2_tag).map_or(0, |u| u.point_cost);
+            let name = m2
+                .unit_info(mapping.m2_tag)
+                .map_or_else(|| mapping.m2_tag.to_string(), |u| u.name.clone());
+            Some(format!(
+                "Stock M3 '{}' -> Myth II '{}' ({name}, {cost} pts)",
+                current_fcc, mapping.m2_tag
+            ))
+        } else {
+            None
+        };
+        let tag_options = if use_m2_unit_picker {
+            Vec::new()
+        } else {
+            needed_group
+                .map(|g| self.list_tags_for_group(g, tag_filter))
+                .unwrap_or_default()
+        };
 
         egui::Window::new(title)
             .collapsible(false)
-            .default_width(420.0)
+            .default_width(if use_m2_unit_picker { 460.0 } else { 420.0 })
             .open(&mut open)
             .show(ctx, |ui| {
+                let palette = BallisticPalette::for_ui(ui);
+                if let Some(preview) = &m2_mapping_preview {
+                    egui::Frame::new()
+                        .fill(palette.info_banner_bg)
+                        .stroke(Stroke::new(1.0, palette.info_banner_border))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(preview)
+                                    .small()
+                                    .color(palette.info_banner_text),
+                            );
+                        });
+                    ui.add_space(4.0);
+                }
                 egui::Grid::new("edit_palette_grid")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
@@ -673,7 +732,11 @@ impl BallisticApp {
                         ui.end_row();
 
                         if let Some(grp) = needed_group {
-                            ui.label(format!("Tag ({grp})"));
+                            if use_m2_unit_picker {
+                                ui.label("Myth II Unit");
+                            } else {
+                                ui.label(format!("Tag ({grp})"));
+                            }
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.add(
@@ -683,25 +746,56 @@ impl BallisticApp {
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(tag_filter)
-                                            .hint_text("Filter tags...")
-                                            .desired_width(160.0),
+                                            .hint_text(if use_m2_unit_picker {
+                                                "Filter Myth II units..."
+                                            } else {
+                                                "Filter tags..."
+                                            })
+                                            .desired_width(180.0),
                                     );
                                 });
+                                if use_m2_unit_picker {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Myth II archive units ({} matches) with mons trading costs",
+                                            m2_unit_options.len()
+                                        ))
+                                        .small()
+                                        .color(palette.muted_text),
+                                    );
+                                }
                                 egui::ScrollArea::vertical()
                                     .id_salt("palette_tag_picker_scroll")
-                                    .max_height(110.0)
+                                    .max_height(if use_m2_unit_picker { 150.0 } else { 110.0 })
                                     .show(ui, |ui| {
-                                        for (id, name) in tag_options.iter().take(120) {
-                                            let id_str = id.to_string();
-                                            let selected = *tag_id_input == id_str;
-                                            if ui
-                                                .selectable_label(
-                                                    selected,
-                                                    format!("[{id_str}] {name}"),
-                                                )
-                                                .clicked()
+                                        if use_m2_unit_picker {
+                                            for (id, name, cost) in m2_unit_options.iter().take(200)
                                             {
-                                                *tag_id_input = id_str;
+                                                let id_str = id.to_string();
+                                                let selected = *tag_id_input == id_str;
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        format!("[{id_str}] {name}  —  {cost} pts"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *tag_id_input = id_str;
+                                                }
+                                            }
+                                        } else {
+                                            for (id, name) in tag_options.iter().take(120) {
+                                                let id_str = id.to_string();
+                                                let selected = *tag_id_input == id_str;
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        format!("[{id_str}] {name}"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *tag_id_input = id_str;
+                                                }
                                             }
                                         }
                                     });

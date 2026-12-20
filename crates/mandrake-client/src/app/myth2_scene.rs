@@ -52,6 +52,13 @@ pub(crate) struct Myth2Scene {
     pub(super) dialog_ui: Option<(u32, u32)>,
     pub(super) modeless_press: bool,
     pub(super) budget_dialog: Option<Menu>,
+    pub(super) plugin_fetch: crate::plugin_fetch::PluginFetchController,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_invite_join: Option<crate::invite::PendingInviteJoin>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_invite_address: Option<String>,
 }
 
 impl Myth2Scene {
@@ -87,6 +94,13 @@ impl Myth2Scene {
             dialog_ui: None,
             modeless_press: false,
             budget_dialog: None,
+            plugin_fetch: crate::plugin_fetch::PluginFetchController::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_invite_join: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_invite_address: None,
         }
     }
 
@@ -113,9 +127,15 @@ impl Myth2Scene {
 
     pub(crate) fn start_menu(&mut self, host: &mut ShellHost) -> anyhow::Result<()> {
         let link = host.audio.as_ref().map(AudioOutput::link);
-        self.disk_host_override = crate::settings::user_settings_path()
-            .and_then(|p| crate::settings::load_metaserver_settings(&p).ok())
-            .and_then(|s| s.host_override);
+        let game_dir = host.args.archive.parent().and_then(std::path::Path::parent);
+        let persist = crate::conf::persist_imported_profile(
+            host.args.conf.as_deref(),
+            host.args.is_headless(),
+        );
+        self.disk_host_override =
+            crate::settings::load_user_metaserver_settings_with_persist(game_dir, persist)
+                .ok()
+                .and_then(|s| s.host_override);
         let menu = Menu::new(&host.args, link)?;
         if host.args.metaserver_plugin.is_none()
             && let Some(plugin) = menu.metaserver_plugin()
@@ -126,6 +146,12 @@ impl Myth2Scene {
             host.fullscreen_setting = menu.config.fullscreen;
         }
         self.menu = Some(menu);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.sync_menu_console_initial(host);
+            if host.args.console_open {
+                menu.menu_console.open();
+            }
+        }
         crate::crash_report::enter_menu("myth2");
         Ok(())
     }
@@ -147,6 +173,14 @@ impl Myth2Scene {
             return;
         };
         host.ui_mode = app.ui_mode;
+        if let Some(pct) = app.night_brightness_override.take() {
+            host.args.night_brightness = Some(pct);
+        }
+        if let Some(cap) = app.fps_cap_override.take() {
+            host.set_fps_cap_override(cap);
+        }
+        host.view.water = app.console_view_water;
+        host.view.water_maps = app.console_view_water_maps.clone();
         let granted = app.granted_window_size.take();
         let quit = std::mem::take(&mut app.quit_requested);
         let map_over = app.map_over.take();
@@ -158,6 +192,9 @@ impl Myth2Scene {
         } else if let Some(report) = map_over {
             if self.menu.is_some() {
                 self.map_over(host, report, event_loop);
+                if let Some(window) = host.window() {
+                    window.request_redraw();
+                }
             } else {
                 host.quit(self, event_loop);
             }
@@ -188,14 +225,61 @@ impl Myth2Scene {
         host.apply_pending_size(self);
         host.frame_drawn();
         if self.menu.is_some() {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Render);
             self.session_frame(host, event_loop, true);
         } else if let Some(app) = self.app.as_mut() {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Render);
             let dialog = frame_budget::overlay_frame(&mut self.budget_dialog, &host.args, app);
             app.redraw(host.gpu().map(|gpu| gpu.frame_surface()), dialog);
         }
     }
 
     fn input(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if self.app.is_none()
+            && let Some(menu) = self.menu.as_mut()
+        {
+            match &event {
+                WindowEvent::KeyboardInput { event: key, .. } => {
+                    let mods = crate::controls::Modifiers {
+                        ctrl: host.modifiers.control_key(),
+                        shift: host.modifiers.shift_key(),
+                        alt: host.modifiers.alt_key() || host.modifiers.super_key(),
+                    };
+                    let ev = crate::dev_console::DevConsoleKeyEvent::from_winit(key, mods);
+                    let text_active = menu.has_active_text_input();
+                    match menu
+                        .menu_console
+                        .handle_key_with_context(ev, text_active, true)
+                    {
+                        crate::dev_console::DevConsoleAction::Ignored => {}
+                        crate::dev_console::DevConsoleAction::Opened => {
+                            menu.cancel_pointer_tracking();
+                            return;
+                        }
+                        crate::dev_console::DevConsoleAction::Closed
+                        | crate::dev_console::DevConsoleAction::Consumed => {
+                            return;
+                        }
+                        crate::dev_console::DevConsoleAction::Submit(line) => {
+                            self.execute_menu_console_line(host, event_loop, &line);
+                            return;
+                        }
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } if menu.handle_console_wheel(*delta) => {
+                    return;
+                }
+                WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorEntered { .. }
+                | WindowEvent::CursorLeft { .. }
+                    if menu.menu_console.is_open() =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(rect) = self.menu.as_ref().and_then(|menu| menu.modeless_rect()) {
             self.modeless_event(host, event, rect);
             self.after_map_event(host, event_loop);
@@ -230,6 +314,16 @@ impl GameScene for Myth2Scene {
             Some(app) => Some(app.title()),
             None if self.menu.is_some() || self.rebuilds.is_some() => Some(MENU_TITLE.to_owned()),
             None => None,
+        }
+    }
+
+    fn dev_console_open(&self) -> bool {
+        if let Some(app) = self.app.as_ref() {
+            app.dev_console.is_open()
+        } else {
+            self.menu
+                .as_ref()
+                .is_some_and(|menu| menu.menu_console.is_open())
         }
     }
 
@@ -277,6 +371,15 @@ impl GameScene for Myth2Scene {
         }
     }
 
+    fn on_device_event(&mut self, _host: &mut ShellHost, event: winit::event::DeviceEvent) {
+        if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && (self.menu.is_none() || !self.front_end_had_input)
+            && let Some(app) = self.app.as_mut()
+        {
+            app.on_mouse_motion(dx as f32, dy as f32);
+        }
+    }
+
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop) {
         self.wire_net_waker(host);
         if self.rebuilds.is_some() {
@@ -287,11 +390,10 @@ impl GameScene for Myth2Scene {
         }
         let map_drives = self.app.is_some()
             && !matches!(self.load, LoadFlow::AttachGpu | LoadFlow::Loading { .. });
-        let map_frame = self
-            .app
-            .as_mut()
-            .filter(|_| map_drives)
-            .is_some_and(|app| app.about_to_wait(event_loop));
+        let map_frame = self.app.as_mut().filter(|_| map_drives).is_some_and(|app| {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Tick);
+            app.about_to_wait(event_loop)
+        });
         if map_frame {
             host.pace_frame(event_loop);
         }
@@ -310,6 +412,7 @@ impl GameScene for Myth2Scene {
                     };
                     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wake));
                 }
+                let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Tick);
                 self.session_frame(host, event_loop, false);
             } else if !map_drives {
                 host.pace_frame(event_loop);

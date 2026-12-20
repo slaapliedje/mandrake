@@ -481,7 +481,7 @@ impl EngineWorld {
         let mut effects = std::mem::take(&mut self.model_effects);
         let mut actions = self.map_actions.take();
         let r = effects.update(self, actions.as_mut(), rng, time);
-        self.map_actions = actions;
+        self.restore_map_actions(actions);
         self.model_effects = effects;
         r
     }

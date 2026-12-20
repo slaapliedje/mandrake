@@ -158,6 +158,7 @@ pub struct MapMedia {
     pub cells: Vec<Myth2Cell>,
     pub min_cell_height: i32,
     pub reflection_slot: ShadingSlot,
+    pub untinted_reflection_shader: [u8; 8],
     pub ripple_amplitude: i16,
     pub ripple_frequency: i16,
     pub global_tint: CoreTint,
@@ -367,6 +368,8 @@ impl MapMedia {
             wobble,
             mesh_flags
         );
+        let untinted_reflection_shader =
+            media::build_tinting_shader(reflection_slot, 0, [0; 3], reflection_slot);
         Self {
             coverage,
             cell_width: mesh.cell_width,
@@ -374,6 +377,7 @@ impl MapMedia {
             cells: mesh.cells.clone(),
             min_cell_height: min_cell_height(&mesh.cells),
             reflection_slot,
+            untinted_reflection_shader,
             ripple_amplitude,
             ripple_frequency,
             global_tint,
@@ -496,6 +500,9 @@ impl MapMedia {
 
     pub fn reflection_tint(&self, core: CoreRef) -> [u8; 8] {
         let core = core.resolve(self.global_tint);
+        if core.fraction == 0 {
+            return self.untinted_reflection_shader;
+        }
         media::build_tinting_shader(
             self.reflection_slot,
             core.fraction,
@@ -790,5 +797,78 @@ mod tests {
     fn local_time_leads_the_tick() {
         assert_eq!(local_time(0), 1);
         assert_eq!(local_time(30), 31);
+    }
+
+    #[test]
+    fn map_media_caches_zero_fraction_reflection_shader() {
+        let tag = FourCC::new(*b"test");
+        let mesh = MeshTag {
+            mesh_id: tag,
+            landscape_tag: tag,
+            media_tag: FourCC::new(*b"none"),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width: 2,
+            cell_height: 2,
+            total_cells: 4,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: vec![Myth2Cell::default(); 4],
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: mandrake_tag::LandscapeShading::default(),
+            reverb: None,
+        };
+        let mut map = MapMedia::load(&[], &mesh, &[]);
+        let slot = ShadingSlot {
+            kind: 1,
+            value: 0xa8,
+            data: [0x2200, 0x5500, 0x9900, 0],
+        };
+        map.reflection_slot = slot;
+        map.untinted_reflection_shader = media::build_tinting_shader(slot, 0, [0; 3], slot);
+        map.global_tint = CoreTint {
+            fraction: 0x60,
+            color: [0x3000, 0x4000, 0x5000],
+        };
+
+        let untinted_with_color = CoreRef {
+            tint: CoreTint {
+                fraction: 0,
+                color: [0xffff, 0x8000, 0x1234],
+            },
+            global: false,
+        };
+        assert_eq!(
+            map.reflection_tint(untinted_with_color),
+            map.untinted_reflection_shader
+        );
+        assert_eq!(
+            map.reflection_tint(untinted_with_color),
+            media::build_tinting_shader(slot, 0, untinted_with_color.tint.color, slot)
+        );
+
+        let global_core = CoreRef {
+            tint: CoreTint::default(),
+            global: true,
+        };
+        assert_eq!(
+            map.reflection_tint(global_core),
+            media::build_tinting_shader(
+                slot,
+                map.global_tint.fraction,
+                map.global_tint.color,
+                slot,
+            )
+        );
     }
 }

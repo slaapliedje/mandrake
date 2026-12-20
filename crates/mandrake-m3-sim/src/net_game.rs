@@ -363,6 +363,17 @@ impl NetGame {
         paused: bool,
         poll: impl FnOnce(&mut NetGame),
     ) -> Result<Option<GateStep>, Stop> {
+        self.frame_with_before_body(sim, polls, paused, poll, |_, _, _| {})
+    }
+
+    pub fn frame_with_before_body(
+        &mut self,
+        sim: &mut M3Sim,
+        polls: i16,
+        paused: bool,
+        poll: impl FnOnce(&mut NetGame),
+        mut before_body: impl FnMut(&M3Sim, usize, usize),
+    ) -> Result<Option<GateStep>, Stop> {
         let Some(step) = self.gate.frame(polls, sim.tick, self.horizon, paused) else {
             return Ok(None);
         };
@@ -374,10 +385,12 @@ impl NetGame {
         {
             self.game_is_out_of_sync(SOURCE_MYTH, 0x333, sim.tick);
         }
-        for _ in 0..step.bodies.max(0) {
+        let total_bodies = step.bodies.max(0) as usize;
+        for body_index in 0..total_bodies {
             if sim.game_over() {
                 break;
             }
+            before_body(sim, body_index, total_bodies);
             self.body(sim)?;
         }
         Ok(Some(step))
@@ -505,5 +518,102 @@ mod queue_tests {
         assert_eq!(q.pop(10).unwrap().tick, 2);
         assert_eq!(q.pop(10).unwrap().tick, 3);
         assert!(q.pop(10).is_none());
+    }
+
+    fn minimal_network_sim() -> M3Sim {
+        use mandrake_common::FourCC;
+        use mandrake_tag::m3::M3MeshTag;
+        use mandrake_tag::tfl::GorTagHeader;
+
+        let mesh_id = FourCC(*b"01yu");
+        let cell_bytes = 1024 * 32;
+        let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + cell_bytes];
+        raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+        raw[0x1c..0x20].copy_from_slice(&(cell_bytes as u32).to_be_bytes());
+
+        let header_tag = GorTagHeader {
+            name: "test".to_owned(),
+            name_bytes: [0u8; 32],
+            group: FourCC(*b"mesh"),
+            id: mesh_id,
+            reserved: 0,
+            version: 1,
+            unknown_2c: 0,
+            flags: 0,
+            offset: 0,
+            size: raw.len() as u32,
+            user_data: 0,
+        };
+        let archive = TagArchive::from_tfl_tags("test", vec![(header_tag, raw)]);
+        let header = M3RecordingHeader {
+            name: String::new(),
+            tag_type: M3RecordingHeader::TAG_TYPE,
+            tag_id: mesh_id,
+            version: 3,
+            sub_version: 0,
+            commands_offset: 0,
+            end_tick: 0,
+            mode: 1,
+            game_type: 0,
+            game_options_flags: 0,
+            time_limit: 0,
+            mesh_tag_id: mesh_id,
+            difficulty: 2,
+            max_players: 2,
+            team_size: 1,
+            initial_seed: 1,
+            planning_time: 0,
+            local_player: 0,
+            timestamp: String::new(),
+            active_plugins: Vec::new(),
+            players: Vec::new(),
+            thumbnail: None,
+            monster_initializers: Vec::new(),
+        };
+        M3Sim::new_network(&archive, header).expect("synthetic network sim")
+    }
+
+    #[test]
+    fn frame_with_before_body_reports_index_total_and_sim_tick() {
+        let mut sim = minimal_network_sim();
+        let mut net = NetGame::new(0, 0);
+
+        net.horizon = 5;
+        let mut seen = Vec::new();
+        let step = net
+            .frame_with_before_body(
+                &mut sim,
+                1,
+                false,
+                |_| {},
+                |s, body_index, total_bodies| {
+                    seen.push((s.tick, body_index, total_bodies));
+                },
+            )
+            .expect("single-body frame")
+            .expect("gate step");
+        assert_eq!(step.bodies, 1);
+        assert_eq!(seen, vec![(0, 0, 1)]);
+        assert_eq!(sim.tick, 1);
+
+        net.horizon = 9;
+        seen.clear();
+        let step = net
+            .frame_with_before_body(
+                &mut sim,
+                1,
+                false,
+                |_| {},
+                |s, body_index, total_bodies| {
+                    seen.push((s.tick, body_index, total_bodies));
+                },
+            )
+            .expect("multi-body frame")
+            .expect("gate step");
+        assert_eq!(step.bodies, 3);
+        assert_eq!(seen, vec![(1, 0, 3), (2, 1, 3), (3, 2, 3)]);
+        assert_eq!(sim.tick, 4);
     }
 }

@@ -492,7 +492,13 @@ fn tfl_ground_static_dynamic_and_stain_upload_matches_whole_reference() {
         &mut diff_scratch,
         &mut dirty,
     );
-    static_grid.ensure(&static_shadows, tex_w, tex_h, true);
+    static_grid.ensure(
+        &static_shadows,
+        tex_w,
+        tex_h,
+        crate::scenery_billboards::DEFAULT_BAKED_SHADOW_SCALE_256,
+        true,
+    );
     upload.clear();
     texels.rebuild_regions_with_static(
         &mut dirty,
@@ -642,4 +648,548 @@ fn tfl_look_point_shadows_toggle_policy() {
     ));
     assert!(tfl_point_shadows_enabled(&args_on, view_on.extras, true));
     assert!(!tfl_point_shadows_enabled(&args_off, view_off.extras, true));
+}
+
+#[test]
+fn tfl_daytime_bounce_upload_sets_light_params_y_and_preserves_off_zero_lights() {
+    let camera = Camera::default();
+    let blue_bolt = mandrake_render::PointLight {
+        pos: [10.0, 2.0, 10.0, 14.0],
+        color: [0.52, 0.82, 1.0, 1.1],
+    };
+
+    let off = TflLook::tfl_1_5();
+    assert!(!off.daytime_bounce_enabled());
+    let u_off =
+        crate::render_passes::world_uniforms(&camera, (1024, 768), &off.world_look(&[blue_bolt]));
+    assert_eq!(u_off.ambient_tint[3], 0.0);
+    assert_eq!(u_off.light_params, [0, 0, 0, 0]);
+
+    let mut day_on = TflLook::tfl_1_5();
+    day_on.view.extras.lighting = true;
+    assert!(day_on.daytime_bounce_enabled());
+    let u_day_empty =
+        crate::render_passes::world_uniforms(&camera, (1024, 768), &day_on.world_look(&[]));
+    assert_eq!(u_day_empty.ambient_tint[3], 0.0);
+    assert_eq!(u_day_empty.light_params, [0, 0, 0, 0]);
+
+    let u_day_bolt = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &day_on.world_look(&[blue_bolt]),
+    );
+    assert_eq!(u_day_bolt.ambient_tint[3], 0.0);
+    assert_eq!(u_day_bolt.light_params, [1, 1, 0, 0]);
+    assert_eq!(u_day_bolt.lights[0], blue_bolt);
+
+    let mut day_fire_only = TflLook::tfl_1_5();
+    day_fire_only.view.fire = crate::args::Fire::Enhanced;
+    assert!(day_fire_only.daytime_bounce_enabled());
+    let u_day_fire = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &day_fire_only.world_look(&[blue_bolt]),
+    );
+    assert_eq!(u_day_fire.ambient_tint[3], 0.0);
+    assert_eq!(u_day_fire.light_params, [1, 1, 0, 0]);
+
+    let mut night = TflLook::tfl_1_5();
+    night.view.extras.lighting = true;
+    night.lighting = Some(crate::lighting::MapLighting {
+        enabled: true,
+        ambient_tint: [0.46, 0.55, 0.72],
+        base_ambient_tint: [0.46, 0.55, 0.72],
+        ..Default::default()
+    });
+    assert!(!night.daytime_bounce_enabled());
+    let u_night =
+        crate::render_passes::world_uniforms(&camera, (1024, 768), &night.world_look(&[blue_bolt]));
+    assert_eq!(u_night.ambient_tint[3], 1.0);
+    assert_eq!(u_night.light_params, [1, 0, 0, 0]);
+}
+
+#[test]
+fn tfl_ambient_pulse_blends_daytime_deepens_night_and_ignores_lighting_off() {
+    let camera = Camera::default();
+    let blast_light = mandrake_render::PointLight {
+        pos: [10.0, 1.0, 10.0, 15.0],
+        color: [0.48, 0.82, 1.0, 3.8],
+    };
+    let avma = [(0usize, 7i16, Some(mandrake_common::FourCC(*b"avma")), 0u16)];
+
+    let mut day_look = TflLook::tfl_1_5();
+    day_look.view.extras.lighting = true;
+    day_look.ambient_pulse.update_from_projectiles(
+        avma.into_iter(),
+        10,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    assert!(day_look.active_ambient_pulse().is_none());
+
+    day_look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        11,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    day_look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        15,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    let pulse = day_look
+        .active_ambient_pulse()
+        .expect("TFL avma detonation must trigger ambient pulse");
+    assert!(pulse.darkness > 0.5);
+
+    let u_day_pulse = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &day_look.world_look(&[blast_light]),
+    );
+    assert!(u_day_pulse.ambient_tint[3] > 0.5 && u_day_pulse.ambient_tint[3] < 1.0);
+    assert_eq!(u_day_pulse.light_params, [1, 1, 0, 0]);
+
+    let mut off_look = TflLook::tfl_1_5();
+    off_look.ambient_pulse = day_look.ambient_pulse.clone();
+    let u_off = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &off_look.world_look(&[blast_light]),
+    );
+    assert_eq!(u_off.ambient_tint[3], 0.0);
+    assert_eq!(u_off.light_params, [0, 0, 0, 0]);
+
+    let mut night_look = TflLook::tfl_1_5();
+    night_look.view.extras.lighting = true;
+    let base_night = [0.46, 0.55, 0.72];
+    night_look.lighting = Some(crate::lighting::MapLighting {
+        enabled: true,
+        ambient_tint: base_night,
+        base_ambient_tint: base_night,
+        ..Default::default()
+    });
+    night_look.ambient_pulse = day_look.ambient_pulse.clone();
+    let u_night = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &night_look.world_look(&[blast_light]),
+    );
+    assert_eq!(u_night.ambient_tint[3], 1.0);
+    for c in 0..3 {
+        assert!(u_night.ambient_tint[c] <= base_night[c]);
+    }
+
+    day_look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        5,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    assert!(
+        day_look.active_ambient_pulse().is_none(),
+        "rewind must reset TFL ambient pulse"
+    );
+}
+
+#[test]
+fn tfl_ambient_pulse_ignores_forward_seek_disappearance_and_clears_on_jump() {
+    let avma = [(0usize, 7i16, Some(mandrake_common::FourCC(*b"avma")), 0u16)];
+    let mut look = TflLook::tfl_1_5();
+    look.view.extras.lighting = true;
+
+    look.ambient_pulse.update_from_projectiles(
+        avma.into_iter(),
+        10,
+        65536,
+        &look.projectile_lighting,
+    );
+    assert!(look.active_ambient_pulse().is_none());
+
+    look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        35,
+        65536,
+        &look.projectile_lighting,
+    );
+    assert!(
+        look.active_ambient_pulse().is_none(),
+        "non-contiguous forward seek must not spawn a phantom ambient pulse"
+    );
+
+    look.ambient_pulse.update_from_projectiles(
+        avma.into_iter(),
+        40,
+        65536,
+        &look.projectile_lighting,
+    );
+    look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        41,
+        65536,
+        &look.projectile_lighting,
+    );
+    look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        45,
+        65536,
+        &look.projectile_lighting,
+    );
+    assert!(look.active_ambient_pulse().is_some());
+
+    look.ambient_pulse.clear();
+    assert!(look.active_ambient_pulse().is_none());
+}
+
+#[test]
+fn tfl_static_caster_grid_queries_only_eligible_casters_in_xz_rect() {
+    use super::cache::{StaticTickObject, TflStaticCasterGrid};
+    use crate::object_sprites::DrawnObject;
+    use crate::tfl_objects::world_render_position;
+    use crate::world_assembly::ObjectRule;
+
+    let cells = (64, 64);
+    let make = |id: i32, cell_col: i32, cell_row: i32, rule: ObjectRule| {
+        let world = [cell_col * 1024 + 512, cell_row * 1024 + 512, 0];
+        let drawn = DrawnObject {
+            kind: crate::object_sprites::ObjectKind::Dormant,
+            object: id,
+            world,
+            position: world_render_position(world, cells),
+            velocity: [0; 3],
+            facing: 0,
+            collection: mandrake_common::FourCC(*b"test"),
+            sequence: 0,
+            frame: 0,
+            view: 0,
+            scale: 256,
+            flags: 0,
+            hidden: false,
+            mirror_x: false,
+            mirror_y: false,
+            permutation: 0,
+            player: -1,
+            shading_slot: 0,
+            core: None,
+            transfer: (0, 0, 0),
+            monster: None,
+        };
+        StaticTickObject {
+            drawn,
+            rule,
+            still: true,
+        }
+    };
+
+    let own_rule = ObjectRule::PLAIN;
+    let half_rule = ObjectRule {
+        half: true,
+        ..ObjectRule::PLAIN
+    };
+    let no_own_rule = ObjectRule {
+        own: false,
+        ..ObjectRule::PLAIN
+    };
+
+    let objects = vec![
+        make(1, 20, 20, own_rule),
+        make(2, 21, 20, half_rule),
+        make(3, 20, 21, no_own_rule),
+        make(4, 55, 55, own_rule),
+    ];
+
+    let grid = TflStaticCasterGrid::build(&objects, cells);
+    let p = objects[0].drawn.position;
+    let mut out = Vec::new();
+    grid.collect_xz_indices(
+        cells,
+        [p[0] - 4.0, p[2] - 4.0],
+        [p[0] + 4.0, p[2] + 4.0],
+        &mut out,
+    );
+    assert_eq!(out, vec![0]);
+}
+
+#[test]
+fn tfl_poll_reloads_aligns_water_sun_unless_explicit() {
+    let root = std::env::temp_dir().join(format!(
+        "m2-tfl-sun-water-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let conf_path = root.join("mandrake.toml");
+    std::fs::write(
+        &conf_path,
+        "[lighting.tfl.map.00tm]\ndarkness = 0.0\nsun_elevation = 20.0\nsun_azimuth = -120.0\nsun_intensity = 0.5\nsun_shadow_strength = 0.4\n",
+    )
+    .unwrap();
+    let args = crate::args::Args::parse_from([
+        "mandrake",
+        "--conf",
+        conf_path.to_str().unwrap(),
+        "--lighting",
+        "on",
+    ]);
+
+    let mut look = TflLook::tfl_1_5();
+    look.lighting = Some(crate::lighting::MapLighting::default());
+    look.lighting_reload = crate::lighting::LightingReload::for_tfl_with_active_plugins(
+        &args,
+        "00tm",
+        root.clone(),
+        Vec::new(),
+    );
+    look.water = Some(mandrake_view::water::WaterSettings::default());
+    look.water_explicit_light = false;
+
+    std::fs::write(
+        &conf_path,
+        "[lighting.tfl.map.00tm]\ndarkness = 0.0\nsun_elevation = 35.0\nsun_azimuth = -45.0\nsun_intensity = 0.6\nsun_shadow_strength = 0.5\n",
+    )
+    .unwrap();
+    let mut last_res = Default::default();
+    for _ in 0..3 {
+        std::thread::sleep(crate::config_watch::INTERVAL);
+        let res = look.poll_reloads();
+        if res.any_changed {
+            last_res = res;
+        }
+    }
+    let expected = mandrake_view::water::light_from_angles(35.0, -45.0);
+    assert!(last_res.any_changed);
+    assert_eq!(last_res.water_light_changed, Some(Some(expected)));
+    assert_eq!(look.water.unwrap().light_direction, Some(expected));
+
+    let explicit_dir = [0.0, 1.0, 0.0];
+    look.water = Some(mandrake_view::water::WaterSettings {
+        light_direction: Some(explicit_dir),
+        ..Default::default()
+    });
+    look.water_explicit_light = true;
+    std::fs::write(
+        &conf_path,
+        "[lighting.tfl.map.00tm]\ndarkness = 0.0\nsun_elevation = 50.0\nsun_azimuth = 10.0\nsun_intensity = 0.6\nsun_shadow_strength = 0.5\n",
+    )
+    .unwrap();
+    let mut explicit_res = Default::default();
+    for _ in 0..3 {
+        std::thread::sleep(crate::config_watch::INTERVAL);
+        let res = look.poll_reloads();
+        if res.any_changed {
+            explicit_res = res;
+        }
+    }
+    assert!(explicit_res.any_changed);
+    assert_eq!(explicit_res.water_light_changed, None);
+    assert_eq!(look.water.unwrap().light_direction, Some(explicit_dir));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tfl_headless_look_disables_async_streaming_and_spawns_zero_workers() {
+    let archive = mandrake_tag::TagArchive::from_tfl_tags("test", Vec::new());
+    let tfl_mesh = mandrake_tag::tfl::TflMesh {
+        landscape_tag: mandrake_common::FourCC(*b"00tm"),
+        media_tag: None,
+        submesh_w: 4,
+        submesh_h: 4,
+        cell_width: 64,
+        cell_height: 64,
+        cells: Vec::new(),
+        palettes: Vec::new(),
+        markers: Vec::new(),
+        ambient_sound_tag: None,
+        map_action_count: 0,
+        string_list_tag: None,
+        postgame_tag: None,
+        pregame_tag: None,
+        overhead_tag: None,
+        next_mesh_tag: None,
+    };
+    let mesh = mandrake_tag::MeshTag {
+        mesh_id: mandrake_common::FourCC(*b"00tm"),
+        landscape_tag: mandrake_common::FourCC(*b"00tm"),
+        media_tag: mandrake_common::FourCC(*b"00tm"),
+        submesh_w: 4,
+        submesh_h: 4,
+        cell_width: 64,
+        cell_height: 64,
+        total_cells: 0,
+        mesh_offset: 0,
+        mesh_size: 0,
+        cells: Vec::new(),
+        palette_count: 0,
+        palette_offset: 0,
+        marker_count: 0,
+        marker_offset: 0,
+        palettes: Vec::new(),
+        markers: Vec::new(),
+        string_list_tag: None,
+        overhead_tag: None,
+        pregame_story_tag: None,
+        postgame_tag: None,
+        next_mesh_id: None,
+        landscape_shading: Default::default(),
+        reverb: None,
+    };
+    let map = crate::tfl_map::TflMap {
+        tfl_mesh,
+        mesh,
+        mesh_name: "test".to_owned(),
+        texture: None,
+        archive,
+        film: None,
+        film_bytes: None,
+        active_plugin: None,
+    };
+
+    let args =
+        crate::args::Args::parse_from(["mandrake", "--game", "tfl", "--async-streaming", "on"]);
+    let view = crate::app::view_settings::ViewSettings::of(&args);
+    assert!(view.async_streaming);
+
+    let headless_look = TflLook::new(&args, &map, &view, true);
+    assert!(!headless_look.view.async_streaming);
+
+    let streamer = crate::asset_stream::AssetStreamer::new(
+        headless_look.view.async_streaming,
+        headless_look.view.stream_budget_mb,
+    );
+    assert!(!streamer.is_enabled());
+    assert_eq!(streamer.spawned_worker_count(), 0);
+}
+
+#[test]
+fn tfl_baked_shadow_attenuation_scales_darken_and_preserves_lighten_across_live_toggles() {
+    let (tex_w, tex_h) = (128u32, 128u32);
+    let mut palette16 = [[0u16; 3]; 256];
+    for (i, c) in palette16.iter_mut().take(64).enumerate() {
+        let v = (i as u16 + 1) * 900;
+        *c = [v, v, v];
+    }
+    let tex = mandrake_tag::collection::TerrainTexture {
+        width: tex_w,
+        height: tex_h,
+        color_count: 64,
+        palette16,
+        color_index: vec![24u8; (tex_w * tex_h) as usize],
+        shadow_map: vec![160u8; (tex_w * tex_h) as usize],
+        blood_remap: None,
+    };
+    let mut texels = super::tfl_landscape_texels(&tex);
+    texels.prepare_stains();
+    let mut framebuffer = texels.rgba_tracking(&[]);
+
+    let make_shadow = |wx: i32, wy: i32, val: u8, lighten: bool| {
+        let sprite = crate::unit_anim::ShadowSprite {
+            width: 8,
+            height: 8,
+            offset_x: 0,
+            offset_y: 0,
+            flags: u32::from(lighten),
+            pixels: vec![val; 64].into(),
+        };
+        ObjectShadow::at((wx, wy), 0x8000, &sprite)
+    };
+    let static_shadows = [
+        make_shadow(24 * 64, 24 * 64, 180, false),
+        make_shadow(64 * 64, 24 * 64, 150, true),
+    ];
+    let dynamic_shadows = [make_shadow(24 * 64, 64 * 64, 160, false)];
+
+    let mut static_grid = crate::myth2_rig::StaticShadowGridCache::default();
+    let mut diff_scratch = mandrake_view::landscape::OverlayDiffScratch::default();
+    let mut upload = crate::myth2_rig::LandscapeUpload::default();
+
+    let mut apply_scale = |prev_scale: Option<u16>, next_scale: u16| -> Vec<u8> {
+        let mut dirty = Vec::new();
+        let old_s: Vec<ShadeOverlay<'_>> = match prev_scale {
+            Some(ps) => static_shadows
+                .iter()
+                .map(|s| s.overlay_scaled(ps))
+                .collect(),
+            None => Vec::new(),
+        };
+        let new_s: Vec<ShadeOverlay<'_>> = static_shadows
+            .iter()
+            .map(|s| s.overlay_scaled(next_scale))
+            .collect();
+        mandrake_view::landscape::changed_overlay_rects_into(
+            &old_s,
+            &new_s,
+            tex_w,
+            tex_h,
+            &mut diff_scratch,
+            &mut dirty,
+        );
+        let old_d: Vec<ShadeOverlay<'_>> = match prev_scale {
+            Some(ps) => dynamic_shadows
+                .iter()
+                .map(|s| s.overlay_scaled(ps))
+                .collect(),
+            None => Vec::new(),
+        };
+        let new_d: Vec<ShadeOverlay<'_>> = dynamic_shadows
+            .iter()
+            .map(|s| s.overlay_scaled(next_scale))
+            .collect();
+        mandrake_view::landscape::changed_overlay_rects_into(
+            &old_d,
+            &new_d,
+            tex_w,
+            tex_h,
+            &mut diff_scratch,
+            &mut dirty,
+        );
+        static_grid.ensure(&static_shadows, tex_w, tex_h, next_scale, false);
+        upload.clear();
+        texels.rebuild_regions_with_static(
+            &mut dirty,
+            &static_grid.grid,
+            |i| static_shadows[i].overlay_scaled(next_scale),
+            &new_d,
+            |rect, write_rgba| upload.add_with(rect, |dst, padded| write_rgba(dst, padded)),
+        );
+        upload.apply_to_rgba(&mut framebuffer, tex_w);
+
+        let all: Vec<ShadeOverlay<'_>> = new_s.into_iter().chain(new_d).collect();
+        assert_eq!(framebuffer, texels.rgba(&all));
+        framebuffer.clone()
+    };
+
+    let full_scale = crate::scenery_billboards::DEFAULT_BAKED_SHADOW_SCALE_256;
+    let sun_scale = crate::scenery_billboards::baked_shadow_scale_for_sun(Some(0.32));
+    assert_eq!(sun_scale, 41);
+    assert!(sun_scale < full_scale);
+
+    let full_fb = apply_scale(None, full_scale);
+    let sun_fb = apply_scale(Some(full_scale), sun_scale);
+
+    let px_luma = |rgba: &[u8], x: u32, y: u32| -> u32 {
+        let i = ((y * tex_w + x) * 4) as usize;
+        u32::from(rgba[i]) + u32::from(rgba[i + 1]) + u32::from(rgba[i + 2])
+    };
+    assert!(
+        px_luma(&sun_fb, 24, 24) > px_luma(&full_fb, 24, 24),
+        "static Darken drop-shadow must be lighter when sun shadows are active"
+    );
+    assert!(
+        px_luma(&sun_fb, 24, 64) > px_luma(&full_fb, 24, 64),
+        "dynamic Darken drop-shadow must be lighter when sun shadows are active"
+    );
+    assert_eq!(
+        px_luma(&sun_fb, 64, 24),
+        px_luma(&full_fb, 64, 24),
+        "Lighten glow overlay must stay unattenuated"
+    );
+
+    let restored_fb = apply_scale(Some(sun_scale), full_scale);
+    assert_eq!(restored_fb, full_fb);
 }

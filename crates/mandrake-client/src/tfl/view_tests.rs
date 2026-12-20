@@ -43,15 +43,14 @@ mod tests {
 
     #[test]
     fn objects_show_by_the_local_team_s_sight() {
-        let sight_rule = |f, b, e| crate::world_view::ClientRules::TFL.sight.rule(f, b, e);
-        assert_eq!(sight_rule(0, 0, true), None);
-        assert_eq!(sight_rule(0, 1, true), Some(false));
-        assert_eq!(sight_rule(0, 3, true), Some(true));
-        assert_eq!(sight_rule(0x1000_0000, 3, true), Some(false));
-        assert_eq!(sight_rule(0x100, 0, true), Some(true));
-        assert_eq!(sight_rule(0x400_0100, 0, true), None);
-        assert_eq!(sight_rule(0x200, 3, true), None);
-        assert_eq!(sight_rule(0, 3, false), None);
+        let sight_rule = |f, b| crate::world_view::ClientRules::TFL.sight.rule(f, b);
+        assert_eq!(sight_rule(0, 0), None);
+        assert_eq!(sight_rule(0, 1), Some(false));
+        assert_eq!(sight_rule(0, 3), Some(true));
+        assert_eq!(sight_rule(0x1000_0000, 3), Some(false));
+        assert_eq!(sight_rule(0x100, 0), Some(true));
+        assert_eq!(sight_rule(0x400_0100, 0), None);
+        assert_eq!(sight_rule(0x200, 3), None);
     }
 
     #[test]

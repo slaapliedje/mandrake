@@ -370,6 +370,18 @@ mod tests {
     }
 
     #[test]
+    fn ground_marker_wgsl_uniform_texture_sampling() {
+        let src = M3GroundMarkerRenderer::shader_src();
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("M3 ground marker WGSL parse failed: {e:?}"));
+        crate::shader_uniformity_tests::assert_fragment_entry_uniform_sampling(
+            &module,
+            "m3_ground_marker.wgsl",
+            "fs_main",
+        );
+    }
+
+    #[test]
     fn ground_marker_vertices_conform_to_terrain_cells_with_exact_uv_span() {
         let mesh = test_mesh(8, 8, 512);
         let center_x = 4 * 512 + 256;

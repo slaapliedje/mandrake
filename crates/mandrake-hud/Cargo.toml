@@ -23,3 +23,6 @@ anyhow.workspace = true
 
 [features]
 slow-tests = ["mandrake-sprites/slow-tests"]
+
+[dev-dependencies]
+mandrake-m3-in-m2.workspace = true

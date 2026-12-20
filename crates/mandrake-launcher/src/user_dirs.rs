@@ -29,3 +29,36 @@ pub fn resolve_config_dir() -> Option<PathBuf> {
 pub fn expand_game_folder(value: &str, base_dir: Option<&Path>, home: Option<&Path>) -> PathBuf {
     mandrake_common::user_dirs::expand_path_value(value, base_dir, home)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_dir_wins_over_os_config_dir_when_writable() {
+        let root = std::env::temp_dir().join(format!(
+            "mandrake-launcher-portable-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let portable = root.join("portable");
+        let os_dir = root.join("os_config").join(APP_DIR);
+        std::fs::create_dir_all(&portable).unwrap();
+        std::fs::create_dir_all(&os_dir).unwrap();
+
+        let resolved = mandrake_common::user_dirs::resolve_portable_or_os_config_dir_with(
+            Some(portable.clone()),
+            Some(os_dir.clone()),
+            true,
+        );
+        assert_eq!(resolved, Some(portable.clone()));
+
+        let client_shipped_conf = portable.join("shipped").join("mandrake.modernretro.toml");
+        assert_eq!(
+            mandrake_common::user_dirs::config_dir_from_conf_path(&client_shipped_conf),
+            Some(portable)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

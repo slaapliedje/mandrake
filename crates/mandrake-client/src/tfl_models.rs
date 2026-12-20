@@ -11,12 +11,15 @@ use mandrake_tag::model::{
     GEOMETRY_SURFACE_CATEGORY_2, GEOMETRY_SURFACE_DEPTH_FARTHER, GEOMETRY_SURFACE_DEPTH_NEAREST,
     GEOMETRY_SURFACE_TWO_SIDED,
 };
-use mandrake_tag::{GeometryTag, ModelPermutation};
+use mandrake_tag::{
+    BoundDetailCollection, DetailCollection, GeometryTag, ModelPermutation, TagArchive,
+};
 use mandrake_view::{
     camera::Camera,
     model::{ModelVertex, TranslucentDrawList, TranslucentRun},
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use tracing::{info, warn};
 
 const MARKER_MODEL: i16 = 6;
@@ -63,6 +66,7 @@ struct Kind {
     geom: GeometryTag,
     collection: FourCC,
     palette: usize,
+    core_tint: Option<(i32, [u16; 3])>,
     permutation: Option<ModelPermutation>,
     materials: Vec<Option<usize>>,
     vertices: Vec<ModelVertex>,
@@ -77,6 +81,11 @@ pub(crate) struct TflModels {
     kinds: Vec<Kind>,
     placed: Vec<Placed>,
     collections: BTreeMap<FourCC, Option<CollectionTag>>,
+    collection_bytes: BTreeMap<FourCC, Vec<u8>>,
+    map_details: BTreeMap<FourCC, Vec<DetailCollection>>,
+    details: BTreeMap<FourCC, Option<BoundDetailCollection>>,
+    hd_sprites: bool,
+    hd_sprite_packs: Vec<Arc<TagArchive>>,
     palettes: Vec<Vec<[u8; 4]>>,
     textures: BTreeMap<(FourCC, usize, usize), wgpu::BindGroup>,
     waves: Option<Waves>,
@@ -137,6 +146,7 @@ impl Kind {
         geom: GeometryTag,
         collection: FourCC,
         palette: usize,
+        core_tint: Option<(i32, [u16; 3])>,
         permutation: Option<ModelPermutation>,
     ) -> Self {
         let (vertices, indices, submeshes, engine) = ModelMesh::build_geometry_buffers_grouped(
@@ -163,6 +173,7 @@ impl Kind {
             geom,
             collection,
             palette,
+            core_tint,
             permutation,
             materials: submeshes.iter().map(|m| m.material).collect(),
             vertices,
@@ -190,6 +201,55 @@ impl Kind {
     }
 }
 
+pub(crate) fn bind_tfl_detail_collection(
+    hd_sprite_packs: &[Arc<TagArchive>],
+    map_details: &[DetailCollection],
+    coll_id: FourCC,
+    coll: &CollectionTag,
+    coll_bytes: &[u8],
+) -> Option<BoundDetailCollection> {
+    let d256 = FourCC::new(*b"d256");
+    let mut candidates = Vec::new();
+    for archive in hd_sprite_packs {
+        for entry in archive.find_tags_by_subgroup(d256, coll_id) {
+            if let Ok(bytes) = archive.get_tag_data(entry)
+                && let Ok(detail) = DetailCollection::from_bytes(&bytes)
+            {
+                candidates.push(detail);
+            }
+        }
+    }
+    candidates.extend(map_details.iter().cloned());
+    if candidates.is_empty() {
+        return None;
+    }
+    BoundDetailCollection::bind_many(&candidates, coll, coll_bytes)
+}
+
+pub(crate) fn decode_tfl_model_bitmap(
+    coll: &CollectionTag,
+    detail: Option<&BoundDetailCollection>,
+    palette: &[[u8; 4]],
+    core_tint: Option<(i32, [u16; 3])>,
+    bitmap: usize,
+) -> Option<image::RgbaImage> {
+    if let Some(bound) = detail
+        && let Some(mut db) = bound.decode_for_bitmap(bitmap, &coll.hue_changes, None)
+    {
+        if let Some(tint) = core_tint {
+            let (pixels, _) = db.rgba.as_chunks_mut::<4>();
+            crate::tfl_objects::tint_palette(pixels, tint);
+        }
+        if let Some(img) =
+            image::RgbaImage::from_raw(u32::from(db.width), u32::from(db.height), db.rgba)
+        {
+            return Some(img);
+        }
+    }
+    let frame = coll.frame(bitmap)?;
+    Some(mandrake_render::frame_to_rgba_image(frame, palette))
+}
+
 impl TflModels {
     pub(crate) fn load(
         device: &wgpu::Device,
@@ -197,8 +257,21 @@ impl TflModels {
         map: &TflMap,
         reflection_tint: [u8; 8],
     ) -> Self {
+        Self::load_with_hd_sprites(device, renderer, map, reflection_tint, false, &[])
+    }
+
+    pub(crate) fn load_with_hd_sprites(
+        device: &wgpu::Device,
+        renderer: &ModelRenderer,
+        map: &TflMap,
+        reflection_tint: [u8; 8],
+        hd_sprites: bool,
+        hd_sprite_packs: &[Arc<TagArchive>],
+    ) -> Self {
         let mut out = Self {
             reflection_tint,
+            hd_sprites,
+            hd_sprite_packs: hd_sprite_packs.to_vec(),
             ..Self::default()
         };
         let cells = (map.tfl_mesh.cell_width, map.tfl_mesh.cell_height);
@@ -220,6 +293,42 @@ impl TflModels {
             out.kinds.len()
         );
         out
+    }
+
+    pub(crate) fn set_hd_sprites(&mut self, enabled: bool, packs: &[Arc<TagArchive>]) {
+        self.hd_sprites = enabled;
+        self.hd_sprite_packs = packs.to_vec();
+        self.details.clear();
+        if enabled {
+            for (&coll_id, coll_opt) in &self.collections {
+                if let (Some(coll), Some(coll_bytes)) =
+                    (coll_opt.as_ref(), self.collection_bytes.get(&coll_id))
+                {
+                    let map_details = self
+                        .map_details
+                        .get(&coll_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let bound = bind_tfl_detail_collection(
+                        &self.hd_sprite_packs,
+                        map_details,
+                        coll_id,
+                        coll,
+                        coll_bytes,
+                    );
+                    self.details.insert(coll_id, bound);
+                }
+            }
+        }
+        self.textures.clear();
+        for p in &mut self.placed {
+            for layer in &mut p.layers {
+                layer.shown.fill(None);
+                for sub in &mut layer.mesh.submeshes {
+                    sub.texture_bind_group = None;
+                }
+            }
+        }
     }
 
     pub(crate) fn pick(&self) -> &ModelPick {
@@ -271,13 +380,43 @@ impl TflModels {
             let core = CorePermutations::from_bytes(&core_bytes).map_err(|e| e.to_string())?;
             let permutation = model.model.permutation(perm).cloned();
             let coll_id = core.collection_tag;
+            if !self.collections.contains_key(&coll_id) {
+                let loaded = tag(b".256", coll_id).and_then(|(d, _)| {
+                    let parsed = CollectionTag::from_bytes_tfl(&d).ok()?;
+                    Some((parsed, d))
+                });
+                let d256 = FourCC::new(*b"d256");
+                let map_d256: Vec<DetailCollection> = map
+                    .archive
+                    .find_tags_by_subgroup(d256, coll_id)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let bytes = map.archive.get_tag_data(e).ok()?;
+                        DetailCollection::from_bytes(&bytes).ok()
+                    })
+                    .collect();
+                if let Some((parsed, bytes)) = loaded {
+                    if self.hd_sprites {
+                        let bound = bind_tfl_detail_collection(
+                            &self.hd_sprite_packs,
+                            &map_d256,
+                            coll_id,
+                            &parsed,
+                            &bytes,
+                        );
+                        self.details.insert(coll_id, bound);
+                    }
+                    self.collection_bytes.insert(coll_id, bytes);
+                    self.map_details.insert(coll_id, map_d256);
+                    self.collections.insert(coll_id, Some(parsed));
+                } else {
+                    self.collections.insert(coll_id, None);
+                }
+            }
             let coll = self
                 .collections
-                .entry(coll_id)
-                .or_insert_with(|| {
-                    tag(b".256", coll_id).and_then(|(d, _)| CollectionTag::from_bytes_tfl(&d).ok())
-                })
-                .as_ref()
+                .get(&coll_id)
+                .and_then(Option::as_ref)
                 .ok_or(format!("collection {coll_id} not read"))?;
             let colour_table = permutation.as_ref().map_or(0, |p| p.color_table);
             let p = if core.count > 0 {
@@ -286,11 +425,19 @@ impl TflModels {
                 0
             };
             let mut palette = coll.permutation_palette(&core, p);
-            if let Some(tint) = crate::tfl_objects::core_tint(&core_bytes) {
+            let core_tint = crate::tfl_objects::core_tint(&core_bytes);
+            if let Some(tint) = core_tint {
                 crate::tfl_objects::tint_palette(&mut palette, tint);
             }
             self.palettes.push(palette);
-            let mut kind = Kind::build(id, geom, coll_id, self.palettes.len() - 1, permutation);
+            let mut kind = Kind::build(
+                id,
+                geom,
+                coll_id,
+                self.palettes.len() - 1,
+                core_tint,
+                permutation,
+            );
             kind.footprint = model.cells.iter().map(|c| (c.x, c.y)).collect();
             Ok(kind)
         };
@@ -594,9 +741,14 @@ impl TflModels {
                     if let Some(bg) = self.textures.get(&key) {
                         return Some(bg.clone());
                     }
-                    let frame = coll.frame(b)?;
-                    let img =
-                        mandrake_render::frame_to_rgba_image(frame, &self.palettes[k.palette]);
+                    let detail = self.details.get(&k.collection).and_then(Option::as_ref);
+                    let img = decode_tfl_model_bitmap(
+                        coll,
+                        detail,
+                        &self.palettes[k.palette],
+                        k.core_tint,
+                        b,
+                    )?;
                     let bg = renderer.create_texture_bind_group(
                         device,
                         queue,
@@ -1121,5 +1273,100 @@ mod tests {
         for (x, w) in r.iter().zip(want) {
             assert!((x - w).abs() < 1e-5, "{r:?} {want:?}");
         }
+    }
+
+    fn synthetic_tfl_collection_256(bitmaps: &[(i16, i16, &[u8])]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x140];
+        let bcount = bitmaps.len() as i32;
+        let refs_size = (bitmaps.len() * 0x80) as i32;
+        buf[0x60..0x64].copy_from_slice(&bcount.to_be_bytes());
+        buf[0x64..0x68].copy_from_slice(&0i32.to_be_bytes());
+        buf[0x68..0x6c].copy_from_slice(&refs_size.to_be_bytes());
+
+        let mut data_block = Vec::new();
+        let base_data_off = bitmaps.len() * 0x80;
+        for &(w, h, pixels) in bitmaps {
+            let boff = (base_data_off + data_block.len()) as i32;
+            let bsize = (0x34 + pixels.len()) as i32;
+            let orig_dims = ((w as u32) << 16) | (h as u32);
+
+            let mut bref = vec![0u8; 0x80];
+            bref[0x40..0x44].copy_from_slice(&boff.to_be_bytes());
+            bref[0x44..0x48].copy_from_slice(&bsize.to_be_bytes());
+            bref[0x4c..0x50].copy_from_slice(&orig_dims.to_be_bytes());
+            buf.extend_from_slice(&bref);
+
+            let mut bm = vec![0u8; 0x34];
+            bm[0x00..0x02].copy_from_slice(&w.to_be_bytes());
+            bm[0x02..0x04].copy_from_slice(&h.to_be_bytes());
+            bm[0x06..0x08].copy_from_slice(&0x0020u16.to_be_bytes());
+            data_block.extend_from_slice(&bm);
+            data_block.extend_from_slice(pixels);
+        }
+        buf.extend_from_slice(&data_block);
+        buf
+    }
+
+    fn synthetic_d256(orig_crc: u32, orig_dims: u32, w: i16, h: i16, rgb: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x40];
+        buf[0x08..0x0c].copy_from_slice(&1i32.to_be_bytes());
+        buf[0x0c..0x10].copy_from_slice(&0i32.to_be_bytes());
+        buf[0x10..0x14].copy_from_slice(&0x80i32.to_be_bytes());
+
+        let bmp_off = 0x80u32;
+        let bmp_size = (0x34 + rgb.len()) as u32;
+        let mut bref = vec![0u8; 0x80];
+        bref[0x40..0x44].copy_from_slice(&bmp_off.to_be_bytes());
+        bref[0x44..0x48].copy_from_slice(&bmp_size.to_be_bytes());
+        bref[0x54..0x58].copy_from_slice(&orig_crc.to_be_bytes());
+        bref[0x64..0x68].copy_from_slice(&orig_dims.to_be_bytes());
+        buf.extend_from_slice(&bref);
+
+        let mut bm = vec![0u8; 0x34];
+        bm[0x00..0x02].copy_from_slice(&w.to_be_bytes());
+        bm[0x02..0x04].copy_from_slice(&h.to_be_bytes());
+        bm[0x06..0x08].copy_from_slice(&0x4020u16.to_be_bytes());
+        bm[0x10..0x12].copy_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(&bm);
+        buf.extend_from_slice(rgb);
+        buf
+    }
+
+    #[test]
+    fn decode_tfl_model_bitmap_uses_d256_applies_core_tint_and_falls_back() {
+        let coll_bytes = synthetic_tfl_collection_256(&[(1, 1, &[1]), (1, 1, &[2])]);
+        let coll = CollectionTag::from_bytes_tfl(&coll_bytes).unwrap();
+        let ids = mandrake_tag::detail_collection::collection_bitmap_identities(&coll_bytes);
+        let (orig_crc, orig_dims) = ids[0];
+
+        let hd_rgb = [200, 100, 50, 120, 80, 40, 60, 40, 20, 240, 200, 160];
+        let d256_bytes = synthetic_d256(orig_crc, orig_dims, 2, 2, &hd_rgb);
+        let detail = DetailCollection::from_bytes(&d256_bytes).unwrap();
+        let bound =
+            bind_tfl_detail_collection(&[], &[detail], FourCC::new(*b"test"), &coll, &coll_bytes)
+                .unwrap();
+
+        let mut palette = vec![[0u8; 4]; 256];
+        palette[1] = [11, 22, 33, 255];
+        palette[2] = [44, 55, 66, 255];
+
+        let base = decode_tfl_model_bitmap(&coll, None, &palette, None, 0).unwrap();
+        assert_eq!(base.dimensions(), (1, 1));
+        assert_eq!(base.get_pixel(0, 0).0, [11, 22, 33, 255]);
+
+        let hd = decode_tfl_model_bitmap(&coll, Some(&bound), &palette, None, 0).unwrap();
+        assert_eq!(hd.dimensions(), (2, 2));
+        assert_eq!(hd.get_pixel(0, 0).0, [200, 100, 50, 255]);
+
+        let tint = (0x80, [0x8000, 0x4000, 0xffff]);
+        let hd_tinted =
+            decode_tfl_model_bitmap(&coll, Some(&bound), &palette, Some(tint), 0).unwrap();
+        let mut expected = [[200, 100, 50, 255]];
+        crate::tfl_objects::tint_palette(&mut expected, tint);
+        assert_eq!(hd_tinted.get_pixel(0, 0).0, expected[0]);
+
+        let fallback = decode_tfl_model_bitmap(&coll, Some(&bound), &palette, None, 1).unwrap();
+        assert_eq!(fallback.dimensions(), (1, 1));
+        assert_eq!(fallback.get_pixel(0, 0).0, [44, 55, 66, 255]);
     }
 }

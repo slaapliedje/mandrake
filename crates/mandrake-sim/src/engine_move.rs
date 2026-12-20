@@ -239,6 +239,7 @@ pub enum MoveMode {
     LowVitality = 13,
     Paralyzed = 14,
     Flinching = 15,
+    Knockback = 16,
 }
 
 impl MoveMode {
@@ -263,6 +264,7 @@ impl MoveMode {
             13 => Self::LowVitality,
             14 => Self::Paralyzed,
             15 => Self::Flinching,
+            16 => Self::Knockback,
             _ => return None,
         })
     }
@@ -405,6 +407,14 @@ pub trait ModeHooks {
     fn react(&mut self, _mover: &mut EngineMover, _r: u32) -> Result<(), Unmodelled> {
         Ok(())
     }
+
+    fn afterimage_if_needed(&mut self, _mover: &EngineMover) -> Result<(), Unmodelled> {
+        Ok(())
+    }
+
+    fn skip_self_facing(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -443,6 +453,12 @@ pub struct EngineMover {
     pub pose_timer: i16,
     #[serde(default)]
     pub step_terrain: usize,
+    #[serde(default)]
+    pub knockback_angle: u16,
+    #[serde(default)]
+    pub knockback_timer: i16,
+    #[serde(default)]
+    pub knockback_speed: i16,
 }
 
 impl EngineMover {
@@ -502,6 +518,9 @@ impl EngineMover {
             bump_count: 0,
             step_terrain: 0,
             pose_timer: 0,
+            knockback_angle: 0,
+            knockback_timer: 0,
+            knockback_speed: 0,
         }
     }
 
@@ -855,6 +874,9 @@ impl EngineMover {
             }
             self.aim_countdown = 15;
         }
+        if (dx | dy) == 0 && hooks.skip_self_facing() {
+            self.desired_facing = self.facing;
+        }
         let diff = signed_angular_difference(self.facing, self.desired_facing);
         let turn = i32::from(self.definition.turn_rate);
         let budget = if per_tick {
@@ -905,6 +927,7 @@ impl EngineMover {
             && (!hooks.running() || self.animation_state == 0x13)
         {
             self.velocity = [0; 3];
+            hooks.afterimage_if_needed(self)?;
             return Ok(());
         }
         let t = terrain.map(|t| t.terrain_type(self.x, self.y)).unwrap_or(4);

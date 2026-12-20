@@ -1,9 +1,7 @@
 use crate::clock::Instant;
 
-use mandrake_net::endpoint::{Endpoint, HostMode};
-use mandrake_net::metaserver::client::MetaserverEvent;
 #[cfg(not(target_arch = "wasm32"))]
-use mandrake_net::player_data::until_nul;
+use mandrake_net::endpoint::{Endpoint, HostMode};
 use mandrake_session::metaserver::{MetaserverRequest, MetaserverSessionEvent};
 use mandrake_session::net::{NetEvent, NetRequest, Networking, Plugin};
 use mandrake_session::{GameEvent, Request, Text};
@@ -15,7 +13,7 @@ use crate::app::shell::ShellHost;
 use crate::app::shell_game::LoadFlow;
 use crate::net_game::NetPlay;
 
-fn installed_plugins(game_dir: &std::path::Path) -> Vec<Plugin> {
+pub(super) fn installed_plugins(game_dir: &std::path::Path) -> Vec<Plugin> {
     let mut names: Vec<String> = crate::game_files::list_dir(&game_dir.join("plugins"))
         .iter()
         .filter_map(|p| mandrake_tag::tag_files::plugin_name(p))
@@ -32,10 +30,131 @@ fn installed_plugins(game_dir: &std::path::Path) -> Vec<Plugin> {
         .into_iter()
         .map(|p| Plugin {
             checksum: p.checksum,
-            name: p.name.into_bytes(),
-            url: p.url.into_bytes(),
+            name: mandrake_common::mac_roman::encode(&p.name),
+            url: mandrake_common::mac_roman::encode(&p.url),
         })
         .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sync_host_peer_plugins_with(
+    args: &crate::args::Args,
+    game_dir: &std::path::Path,
+    peer_hash_cache: &mandrake_net::plugin_transfer::HostPluginHashCache,
+    endpoint: &Endpoint,
+    description: Option<&mandrake_net::game_description::GameDescription>,
+) {
+    sync_host_peer_plugins_for_allow_flag(
+        args.plugins_settings.allow_peer_uploads,
+        game_dir,
+        peer_hash_cache,
+        endpoint,
+        description,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sync_host_peer_plugins_for_allow_flag(
+    allow_peer_uploads: bool,
+    game_dir: &std::path::Path,
+    peer_hash_cache: &mandrake_net::plugin_transfer::HostPluginHashCache,
+    endpoint: &Endpoint,
+    description: Option<&mandrake_net::game_description::GameDescription>,
+) {
+    let max_bytes = crate::settings::download_settings().max_bytes.clamp(
+        1024 * 1024,
+        mandrake_common::plugin_registry::DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES,
+    );
+    endpoint.set_peer_plugin_config(mandrake_net::plugin_transfer::PeerPluginServerConfig {
+        allow_peer_uploads,
+        max_plugin_bytes: max_bytes,
+        ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
+    });
+    if !allow_peer_uploads {
+        endpoint.set_peer_shared_plugins(Vec::new());
+        return;
+    }
+    let desc = match description {
+        Some(d) => d,
+        None => match endpoint.as_host() {
+            Some(host) => host.lobby().description(),
+            None => return,
+        },
+    };
+    let mut shared = Vec::new();
+    let mut active_list = desc.plugins.clone();
+    active_list.remove_gameplay_versions();
+    for p in &active_list.0 {
+        if p.checksum == 0
+            || p.checksum == u32::MAX
+            || mandrake_session::net::is_built_in_plugin_name(p.checksum, &p.name)
+            || mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p)
+        {
+            continue;
+        }
+        let raw_name =
+            mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name));
+        let Ok(clean_name) =
+            mandrake_common::plugin_registry::sanitize_peer_plugin_filename(&raw_name)
+        else {
+            tracing::debug!("peer-plugins: skipping unsafe plugin name `{raw_name}`");
+            continue;
+        };
+        let files = mandrake_tag::tag_files::engine_tag_files(game_dir, &[clean_name.as_str()]);
+        if !files.missing_plugins.is_empty() {
+            warn!("peer-plugins: active plugin `{clean_name}` not found on disk for sharing");
+            continue;
+        }
+        let Some(path) = files.paths.last() else {
+            continue;
+        };
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(err) => {
+                warn!("peer-plugins: failed to open `{clean_name}` for sharing: {err}");
+                continue;
+            }
+        };
+        match mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
+            Box::new(file),
+            &clean_name,
+            Some(p.checksum),
+            max_bytes,
+        ) {
+            Ok(v) if v.header_type == mandrake_tag::tag_files::TYPE_PLUGIN => {}
+            Ok(v) => {
+                tracing::debug!(
+                    "peer-plugins: skipping `{clean_name}` with non-plugin header type 0x{:08x}",
+                    v.header_type
+                );
+                continue;
+            }
+            Err(err) => {
+                warn!(
+                    "peer-plugins: active plugin `{clean_name}` (0x{:08x}) failed verification for sharing: {err}",
+                    p.checksum
+                );
+                continue;
+            }
+        }
+        match peer_hash_cache.load_shared_plugin(
+            clean_name.clone(),
+            p.checksum,
+            path.clone(),
+            max_bytes,
+        ) {
+            Ok(entry) => shared.push(entry),
+            Err(err) => {
+                warn!("peer-plugins: failed to load `{clean_name}` for sharing: {err}");
+            }
+        }
+    }
+    info!(
+        "peer-plugins: sharing {} active plugin(s) (max {} bytes)",
+        shared.len(),
+        max_bytes
+    );
+    endpoint.set_peer_shared_plugins(shared);
 }
 
 impl Myth2Scene {
@@ -115,12 +234,13 @@ impl Myth2Scene {
                 self.last_net_settings = Some(settings.clone());
                 if let Some(menu) = self.menu.as_mut() {
                     menu.set_metaserver_host_port(settings.port);
+                    menu.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(
+                        &settings,
+                    ));
                 }
-                let Some(path) = crate::settings::user_settings_path() else {
-                    return;
-                };
-                if let Err(e) = crate::settings::save_net_settings(&path, &settings) {
-                    warn!("settings: {}: the player wasn't saved: {e}", path.display());
+                let game_dir = self.menu.as_ref().map(|m| m.game_dir());
+                if let Err(e) = crate::settings::save_user_net_settings(&settings, game_dir) {
+                    warn!("settings: the player wasn't saved: {e}");
                 }
             }
             Request::Net(NetRequest::Join { address, request }) => {
@@ -142,8 +262,29 @@ impl Myth2Scene {
                     }
                 };
                 #[cfg(target_arch = "wasm32")]
-                let connecting = crate::web::Connecting::start(&text, *request)
-                    .map_err(|e| anyhow::anyhow!("{text}: {e}"));
+                let connecting = {
+                    let on_metaserver = self
+                        .menu
+                        .as_ref()
+                        .is_some_and(|m| m.active_game_is_metaserver());
+                    if on_metaserver {
+                        let origin = crate::web::site_origin();
+                        let base = self
+                            .metaserver
+                            .bridge_base()
+                            .or(shell.args.metaserver_host.as_deref())
+                            .unwrap_or(crate::metaserver::DEFAULT_WEB_METASERVER_PATH);
+                        crate::metaserver::web_bridge_game_url(base, origin.as_ref(), &text)
+                            .map_err(anyhow::Error::msg)
+                            .and_then(|url| {
+                                crate::web::Connecting::start_metaserver(&url, *request, None)
+                                    .map_err(|e| anyhow::anyhow!("{url}: {e}"))
+                            })
+                    } else {
+                        crate::web::Connecting::start(&text, *request)
+                            .map_err(|e| anyhow::anyhow!("{text}: {e}"))
+                    }
+                };
                 match connecting {
                     Ok(c) => {
                         self.net_clock = Instant::now();
@@ -203,6 +344,9 @@ impl Myth2Scene {
                 self.pending_proxy_peers.clear();
                 self.recording_stream.set_active(false);
                 self.active_metaserver_game_id = 0;
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.score_reported_for_match = false;
+                }
                 let net = match self.app.as_mut().and_then(|app| app.net.take()) {
                     Some(net) => Some(net),
                     None => self.pending_net.take(),
@@ -212,6 +356,19 @@ impl Myth2Scene {
                     net.leave();
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            Request::Net(NetRequest::Host { .. }) => {
+                self.connecting = None;
+                if let Some(old) = self.pending_net.take() {
+                    old.leave();
+                }
+                let reason = Text(
+                    b"Hosting directly is not supported in the browser; join a dedicated server."
+                        .to_vec(),
+                );
+                self.net_events(shell, vec![NetEvent::HostFailed(reason)], event_loop);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Request::Net(NetRequest::Host {
                 port,
                 password,
@@ -219,7 +376,6 @@ impl Myth2Scene {
                 description,
             }) => {
                 self.connecting = None;
-                #[cfg(not(target_arch = "wasm32"))]
                 self.pending_proxy_peers.clear();
                 if let Some(old) = self.pending_net.take() {
                     old.leave();
@@ -236,9 +392,18 @@ impl Myth2Scene {
                 let options =
                     crate::net_menu_common::build_host_options(*player, password.0, *description);
                 self.net_clock = Instant::now();
-                match Endpoint::host_with_mode(port, options, mode, 0) {
+                match Endpoint::host_with_mode(port, options.clone(), mode, 0) {
                     Ok(endpoint) => {
                         info!("net: hosting on {:?}", endpoint.listen_addr());
+                        if let Some(menu) = self.menu.as_ref() {
+                            sync_host_peer_plugins_with(
+                                &shell.args,
+                                menu.game_dir(),
+                                &self.peer_hash_cache,
+                                &endpoint,
+                                Some(&options.description),
+                            );
+                        }
                         let mut net = NetPlay::new(endpoint, self.net_clock, true);
                         net.set_internal_messages(self.internal_messages());
                         self.pending_net = Some(net);
@@ -252,14 +417,54 @@ impl Myth2Scene {
                 }
             }
             Request::Net(NetRequest::Description(description)) => {
+                let desc = *description;
                 if let Some(host) = self.net_play().and_then(NetPlay::host_mut) {
-                    host.set_description(*description);
+                    host.set_description(desc.clone());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(menu) = self.menu.as_ref() {
+                    let game_dir = menu.game_dir().to_path_buf();
+                    let cache = &self.peer_hash_cache;
+                    if let Some(net) = self
+                        .app
+                        .as_ref()
+                        .and_then(|app| app.net.as_ref())
+                        .or(self.pending_net.as_ref())
+                    {
+                        sync_host_peer_plugins_with(
+                            &shell.args,
+                            &game_dir,
+                            cache,
+                            &net.endpoint,
+                            Some(&desc),
+                        );
+                    }
                 }
             }
             Request::Net(NetRequest::Options(description)) => {
+                let desc = *description;
                 if let Some(host) = self.net_play().and_then(NetPlay::host_mut) {
                     info!("net: host: the new game options; every Ready cleared");
-                    host.set_options(*description);
+                    host.set_options(desc.clone());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(menu) = self.menu.as_ref() {
+                    let game_dir = menu.game_dir().to_path_buf();
+                    let cache = &self.peer_hash_cache;
+                    if let Some(net) = self
+                        .app
+                        .as_ref()
+                        .and_then(|app| app.net.as_ref())
+                        .or(self.pending_net.as_ref())
+                    {
+                        sync_host_peer_plugins_with(
+                            &shell.args,
+                            &game_dir,
+                            cache,
+                            &net.endpoint,
+                            Some(&desc),
+                        );
+                    }
                 }
             }
             Request::Net(NetRequest::NetSave(path)) => {
@@ -362,7 +567,21 @@ impl Myth2Scene {
             }
             Request::Net(NetRequest::DownloadPlugins { url, plugins }) => {
                 let settings = crate::settings::download_settings();
-                let dir = mandrake_tag::tag_files::downloads_dir();
+                let m3_ctx = self.menu.as_ref().and_then(|m| m.m3_download_context());
+                #[cfg(target_arch = "wasm32")]
+                let dir = self.menu.as_ref().map(|m| m.game_dir().join("plugins"));
+                #[cfg(not(target_arch = "wasm32"))]
+                let dir = {
+                    let all_m3 = !plugins.is_empty()
+                        && plugins
+                            .iter()
+                            .all(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin);
+                    mandrake_tag::tag_files::downloads_dir().or_else(|| {
+                        all_m3
+                            .then(|| m3_ctx.as_ref().map(|c| c.m3_maps_dir.clone()))
+                            .flatten()
+                    })
+                };
                 match (self.pending_net.as_mut(), dir) {
                     (Some(net), Some(dir)) => {
                         let base = String::from_utf8_lossy(&url.0).into_owned();
@@ -372,13 +591,20 @@ impl Myth2Scene {
                             net.joined_host,
                             dir.display()
                         );
-                        net.download = Some(crate::net_game::download::Download::start(
-                            &base,
-                            &net.joined_host,
-                            plugins,
-                            dir,
-                            settings.max_bytes,
-                        ));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let peer_addr = net.peer_addr;
+                        #[cfg(target_arch = "wasm32")]
+                        let peer_addr = None;
+                        net.download =
+                            Some(crate::net_game::download::Download::start_with_m3_and_peer(
+                                &base,
+                                &net.joined_host,
+                                peer_addr,
+                                plugins,
+                                dir,
+                                settings.max_bytes,
+                                m3_ctx,
+                            ));
                     }
                     _ => {
                         warn!("download: no game or no downloads folder");
@@ -397,11 +623,80 @@ impl Myth2Scene {
                 }
             }
             Request::Net(NetRequest::ReloadPlugins) => {
-                if let Some(menu) = self.menu.as_ref() {
+                if let Some(menu) = self.menu.as_mut() {
                     info!("Reloading plugins from disk...");
-                    let plugins = installed_plugins(menu.game_dir());
+                    let plugins = menu.refresh_plugins(&shell.args);
                     self.net_events(shell, vec![NetEvent::Plugins(plugins)], event_loop);
                 }
+            }
+            Request::ResolveMissingPlugins {
+                source,
+                explicit,
+                plugins,
+            } => {
+                let peer_target = match &source {
+                    mandrake_session::plugin_fetch::PluginFetchSource::NetLobby => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            self.pending_net
+                                .as_ref()
+                                .and_then(|n| n.peer_addr)
+                                .map(crate::plugin_fetch::PeerQueryTarget::Socket)
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            None
+                        }
+                    }
+                    mandrake_session::plugin_fetch::PluginFetchSource::MetaserverRoom {
+                        game_id,
+                    } => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let allow_private = self.metaserver.allows_private_proxy_connect();
+                            self.menu
+                                .as_ref()
+                                .and_then(|m| m.metaserver_game_host_port(*game_id))
+                                .filter(|(host, _)| {
+                                    host.trim()
+                                        .parse::<std::net::IpAddr>()
+                                        .ok()
+                                        .is_none_or(|ip| {
+                                            crate::net_game::proxy_target_allowed(ip, allow_private)
+                                        })
+                                })
+                                .map(|(host, port)| {
+                                    crate::plugin_fetch::PeerQueryTarget::HostPort {
+                                        host,
+                                        port,
+                                        allow_private,
+                                    }
+                                })
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let _ = game_id;
+                            None
+                        }
+                    }
+                    mandrake_session::plugin_fetch::PluginFetchSource::Film { .. } => None,
+                };
+                self.plugin_fetch.start_resolve(
+                    &shell.args,
+                    source,
+                    explicit,
+                    plugins,
+                    peer_target,
+                );
+            }
+            Request::StartPluginFetch { source, items } => {
+                if let Some(menu) = self.menu.as_ref() {
+                    self.plugin_fetch
+                        .start_download(&shell.args, menu.game_dir(), source, items);
+                }
+            }
+            Request::CancelPluginFetch => {
+                self.plugin_fetch.cancel();
             }
             Request::Net(NetRequest::SaveVeterans { name, table }) => {
                 if let Some(menu) = self.menu.as_ref() {
@@ -480,18 +775,26 @@ impl Myth2Scene {
             let game_dir = menu.game_dir().to_path_buf();
             let active_ms_plugin = menu.metaserver_plugin().map(str::to_owned);
             let downloads = crate::settings::download_settings();
+            #[cfg(not(target_arch = "wasm32"))]
             if downloads.allow {
                 mandrake_tag::tag_files::set_downloads_dir(crate::settings::downloads_dir());
             }
             #[allow(unused_mut)]
-            let mut settings = crate::settings::user_settings_path()
-                .and_then(|p| crate::settings::load_net_settings(&p).ok())
-                .unwrap_or_else(crate::settings::net_defaults);
+            let mut settings = crate::settings::load_user_net_settings(Some(&game_dir))
+                .unwrap_or_else(|e| {
+                    warn!("settings: net profile was not loaded: {e}");
+                    crate::settings::net_defaults()
+                });
             #[cfg(target_arch = "wasm32")]
-            if settings.address.0.is_empty() {
+            if let Some(room) = shell.args.room.as_deref() {
+                settings.address = Text(format!("/?room={room}").into_bytes());
+            } else if settings.address.0.is_empty() {
                 settings.address = Text(crate::web::site_address().into_bytes());
             }
             menu.set_metaserver_host_port(settings.port);
+            menu.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(
+                &settings,
+            ));
             self.last_net_settings = Some(settings.clone());
             self.foundation_checksum = crate::metaserver::compute_foundation_checksum(
                 &game_dir,
@@ -503,7 +806,15 @@ impl Myth2Scene {
                 foundation_checksum: self.foundation_checksum,
                 allow_downloads: downloads.allow,
                 #[cfg(target_arch = "wasm32")]
-                server: Some(Text(crate::web::site_address().into_bytes())),
+                server: if shell.args.metaserver_startup_requested() {
+                    None
+                } else {
+                    crate::metaserver::web_direct_server_for_room(
+                        shell.args.metaserver_host.as_deref(),
+                        &crate::web::site_address(),
+                        shell.args.room.as_deref(),
+                    )
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 server: None,
             };
@@ -512,6 +823,54 @@ impl Myth2Scene {
                 vec![NetEvent::Available(Box::new(available))],
                 event_loop,
             );
+            if shell.args.room.is_some()
+                && cfg!(target_arch = "wasm32")
+                && let Some(menu) = self.menu.as_mut()
+            {
+                let reqs = menu.act(mandrake_session::Action::Multiplayer);
+                self.perform(shell, reqs, event_loop);
+            } else if let Some(addr) = shell.args.resolved_invite_address.clone()
+                && let Some(menu) = self.menu.as_mut()
+            {
+                let reqs = menu.act(mandrake_session::Action::JoinByAddress {
+                    address: Text(addr.into_bytes()),
+                    password: Text::default(),
+                });
+                self.perform(shell, reqs, event_loop);
+            } else if shell.args.metaserver_startup_requested() {
+                let default_net = self
+                    .last_net_settings
+                    .clone()
+                    .unwrap_or_else(crate::settings::net_defaults);
+                let default_name = crate::metaserver::default_metaserver_game_name(&default_net);
+                let default_port = default_net.port;
+                let target = crate::metaserver::build_metaserver_startup_target(
+                    &shell.args,
+                    default_name,
+                    default_port,
+                );
+                let connect_action = self.menu.as_mut().and_then(|menu| {
+                    menu.set_metaserver_startup_target(target);
+                    let active_ms = menu.metaserver_settings().cloned().unwrap_or_default();
+                    let active_host = menu.metaserver_active_host();
+                    crate::metaserver::resolve_startup_connect_action(
+                        &shell.args,
+                        &active_ms,
+                        &active_host,
+                        None,
+                    )
+                });
+                if let Some(menu) = self.menu.as_mut() {
+                    let reqs = menu.act(mandrake_session::Action::Multiplayer);
+                    self.perform(shell, reqs, event_loop);
+                }
+                if let Some(action) = connect_action
+                    && let Some(menu) = self.menu.as_mut()
+                {
+                    let reqs = menu.metaserver_action(action);
+                    self.perform(shell, reqs, event_loop);
+                }
+            }
         }
         if let Some(answer) = self.connecting.as_mut().and_then(|c| c.poll()) {
             #[cfg(not(target_arch = "wasm32"))]
@@ -551,10 +910,13 @@ impl Myth2Scene {
             .net_play()
             .map(NetPlay::take_session_events)
             .unwrap_or_default();
-        events.extend(self.download_step());
+        events.extend(self.download_step(&shell.args));
         if !events.is_empty() {
             self.net_events(shell, events, event_loop);
         }
+        self.plugin_fetch_step(shell, event_loop);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.invite_join_step(shell, event_loop);
         self.metaserver_step(shell, event_loop);
         self.trade_step(shell, event_loop);
     }
@@ -562,15 +924,7 @@ impl Myth2Scene {
     pub(super) fn metaserver_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
         let incoming = self.metaserver.poll();
         for event in incoming {
-            match &event {
-                MetaserverSessionEvent::Wire(
-                    MetaserverEvent::LoggedIn { user_id, .. }
-                    | MetaserverEvent::RoomEntered { user_id, .. },
-                ) if *user_id != 0 => {
-                    self.metaserver_user_id = *user_id;
-                }
-                _ => {}
-            }
+            crate::metaserver::update_metaserver_user_id(&mut self.metaserver_user_id, &event);
             if let Some(menu) = self.menu.as_mut() {
                 let requests = menu.metaserver_event(event);
                 self.perform(shell, requests, event_loop);
@@ -611,6 +965,10 @@ impl Myth2Scene {
         shell: &mut ShellHost,
         event_loop: &ActiveEventLoop,
     ) {
+        use crate::metaserver::{
+            MetaserverDrainState, ShellMetaserverRequest, dispatch_common_metaserver_request,
+            normalize_cli_host_override, resolve_metaserver_settings_for_disk_save,
+        };
         for _ in 0..8 {
             let Some(requests) = self.menu.as_mut().map(|m| m.drain_metaserver_requests()) else {
                 break;
@@ -619,93 +977,69 @@ impl Myth2Scene {
                 break;
             }
             for req in requests {
-                match req {
-                    MetaserverRequest::SwitchPlugin(chosen) => {
+                let mut fallback_reported = false;
+                let score_reported = match self.menu.as_mut() {
+                    Some(menu) => &mut menu.score_reported_for_match,
+                    None => &mut fallback_reported,
+                };
+                let special = dispatch_common_metaserver_request(
+                    MetaserverDrainState {
+                        conn: &mut self.metaserver,
+                        active_game_id: &mut self.active_metaserver_game_id,
+                        user_id: &mut self.metaserver_user_id,
+                        score_reported_for_match: score_reported,
+                        recording_stream: Some(&mut self.recording_stream),
+                        log_prefix: "metaserver",
+                    },
+                    req,
+                );
+                match special {
+                    None => {}
+                    Some(ShellMetaserverRequest::SwitchPlugin(chosen)) => {
                         self.handle_metaserver_switch_plugin(shell, chosen, event_loop);
                     }
-                    MetaserverRequest::SaveSettings(mut ms) => {
-                        if shell.args.metaserver_host.is_some() {
-                            ms.host_override = self.disk_host_override.clone();
-                        } else {
-                            self.disk_host_override = ms.host_override.clone();
-                        }
-                        if let Some(path) = crate::settings::user_settings_path()
-                            && let Err(err) = crate::settings::save_metaserver_settings(&path, &ms)
+                    Some(ShellMetaserverRequest::SaveSettings(ms)) => {
+                        let mut fallback_cli =
+                            normalize_cli_host_override(shell.args.metaserver_host.as_deref());
+                        let cli_slot = match self.menu.as_mut() {
+                            Some(menu) => &mut menu.cli_metaserver_host,
+                            None => &mut fallback_cli,
+                        };
+                        let to_save = resolve_metaserver_settings_for_disk_save(
+                            ms,
+                            &mut self.disk_host_override,
+                            cli_slot,
+                        );
+                        let game_dir = self.menu.as_ref().map(|m| m.game_dir());
+                        if let Err(err) =
+                            crate::settings::save_user_metaserver_settings(&to_save, game_dir)
                         {
+                            warn!("settings: metaserver settings were not saved: {err}");
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(ShellMetaserverRequest::ProxyConnect {
+                        host,
+                        port,
+                        allow_private,
+                    }) => {
+                        if !self.can_accept_proxy_peer() {
                             warn!(
-                                "settings: {}: metaserver settings were not saved: {err}",
-                                path.display()
+                                "net: ignoring reverse-connect to {host}:{port}: host lobby not accepting"
                             );
-                        }
-                    }
-                    MetaserverRequest::OpenUrl(url) => {
-                        if let Err(err) = crate::metaserver::open_url(&url) {
-                            warn!("metaserver: {err}");
-                        }
-                    }
-                    MetaserverRequest::HostProxyConnect(proxy) => {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let host = String::from_utf8_lossy(until_nul(&proxy.host))
-                                .trim()
-                                .to_owned();
-                            if !host.is_empty() && proxy.port != 0 {
-                                self.pending_proxy_peers.push(
-                                    crate::net_game::PendingProxyPeer::start(
-                                        host,
-                                        proxy.port,
-                                        shell.net_waker.clone(),
-                                    ),
-                                );
+                        } else if !host.is_empty() && port != 0 {
+                            match crate::net_game::PendingProxyPeer::start(
+                                host,
+                                port,
+                                allow_private,
+                                self.metaserver.proxy_dial_counter(),
+                                crate::net_game::MAX_PENDING_PROXY_PEERS,
+                                shell.net_waker.clone(),
+                            ) {
+                                Ok(peer) => self.pending_proxy_peers.push(peer),
+                                Err(err) => warn!("net: reverse-connect rejected: {err}"),
                             }
                         }
-                        #[cfg(target_arch = "wasm32")]
-                        let _ = proxy;
-                    }
-                    MetaserverRequest::ConfigureGameTransport { .. } => {}
-                    MetaserverRequest::SetRecordingStream(enabled) => {
-                        self.recording_stream.set_active(enabled);
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SetRecordingStream(enabled));
-                    }
-                    MetaserverRequest::SendStartGame { game_id } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SendStartGame { game_id });
-                    }
-                    MetaserverRequest::SendGamePlayerList {
-                        game_id,
-                        player_ids,
-                    } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ =
-                            self.metaserver
-                                .send_request(MetaserverRequest::SendGamePlayerList {
-                                    game_id,
-                                    player_ids,
-                                });
-                    }
-                    MetaserverRequest::SyncGameRemove => {
-                        self.active_metaserver_game_id = 0;
-                        self.recording_stream.set_active(false);
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SyncGameRemove);
-                    }
-                    MetaserverRequest::Disconnect => {
-                        self.active_metaserver_game_id = 0;
-                        self.metaserver_user_id = 0;
-                        self.recording_stream.set_active(false);
-                        let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
-                    }
-                    other => {
-                        let _ = self.metaserver.send_request(other);
                     }
                 }
             }
@@ -731,17 +1065,26 @@ impl Myth2Scene {
             crate::metaserver::compute_foundation_checksum(&game_dir, chosen.as_deref());
         let downloads = crate::settings::download_settings();
         let settings = self.last_net_settings.clone().unwrap_or_else(|| {
-            crate::settings::user_settings_path()
-                .and_then(|p| crate::settings::load_net_settings(&p).ok())
-                .unwrap_or_else(crate::settings::net_defaults)
+            crate::settings::load_user_net_settings(Some(&game_dir))
+                .unwrap_or_else(|_| crate::settings::net_defaults())
         });
+        if let Some(menu) = self.menu.as_mut() {
+            menu.set_metaserver_host_port(settings.port);
+            menu.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(
+                &settings,
+            ));
+        }
         let available = Networking {
             settings,
             plugins: installed_plugins(&game_dir),
             foundation_checksum: self.foundation_checksum,
             allow_downloads: downloads.allow,
             #[cfg(target_arch = "wasm32")]
-            server: Some(Text(crate::web::site_address().into_bytes())),
+            server: crate::metaserver::web_direct_server_for_room(
+                shell.args.metaserver_host.as_deref(),
+                &crate::web::site_address(),
+                shell.args.room.as_deref(),
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             server: None,
         };
@@ -763,9 +1106,22 @@ impl Myth2Scene {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_accept_proxy_peer(&self) -> bool {
+        self.app.is_none()
+            && self
+                .pending_net
+                .as_ref()
+                .is_some_and(NetPlay::is_host_accepting)
+    }
+
     fn poll_proxy_peers(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if !self.can_accept_proxy_peer() {
+                self.pending_proxy_peers.clear();
+                return;
+            }
             if self.pending_proxy_peers.is_empty() {
                 return;
             }
@@ -773,7 +1129,7 @@ impl Myth2Scene {
             let mut ready = Vec::new();
             for peer in self.pending_proxy_peers.drain(..) {
                 match peer.poll() {
-                    Some(Ok(conn)) => ready.push((peer.target, conn)),
+                    Some(Ok(stream)) => ready.push((peer.target, stream)),
                     Some(Err(err)) => {
                         warn!("net: reverse-connect to {} failed: {err}", peer.target);
                     }
@@ -781,10 +1137,13 @@ impl Myth2Scene {
                 }
             }
             self.pending_proxy_peers = still_pending;
-            for (target, conn) in ready {
-                if let Some(net) = self.net_play() {
-                    if let Some(id) = net.accept_outbound_peer(conn) {
-                        info!("net: accepted reverse-connect peer {target} as id {id}");
+            for (target, stream) in ready {
+                if self.app.is_none()
+                    && let Some(net) = self.pending_net.as_mut()
+                    && net.is_host_accepting()
+                {
+                    if net.accept_outbound_stream(stream) {
+                        info!("net: accepted reverse-connect peer {target}");
                     } else {
                         warn!("net: host rejected reverse-connect peer {target}");
                     }
@@ -798,6 +1157,9 @@ impl Myth2Scene {
         shell: &mut ShellHost,
         event_loop: &ActiveEventLoop,
     ) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.score_reported_for_match = false;
+        }
         let is_meta_host = self
             .menu
             .as_ref()
@@ -845,58 +1207,54 @@ impl Myth2Scene {
         self.drain_metaserver_requests(shell, event_loop);
     }
 
+    pub(super) fn queue_metaserver_map_over_events(
+        menu: &mut crate::app::shell_menu::Menu,
+        app: Option<&crate::app::ClientApp>,
+        recording_stream: &mut crate::metaserver::MetaserverRecordingStream,
+        game_id: u32,
+        user_id: u32,
+    ) -> bool {
+        let Some(app) = app else {
+            return false;
+        };
+        let is_host = app.net.as_ref().is_some_and(|n| n.is_host());
+        let game = app.net.as_ref().and_then(|n| n.game.as_ref());
+        let (session, score_reported) = menu.session_and_score_flag_mut();
+        let reported = crate::metaserver::report_myth2_metaserver_map_over(
+            session,
+            score_reported,
+            recording_stream,
+            is_host,
+            game_id,
+            user_id,
+            &app.sim,
+            game,
+        );
+        if reported {
+            menu.mark_front_end_dirty();
+        }
+        reported
+    }
+
     pub(super) fn on_metaserver_map_over(
         &mut self,
         shell: &mut ShellHost,
         event_loop: &ActiveEventLoop,
     ) {
-        let is_meta_host = self
-            .menu
-            .as_ref()
-            .is_some_and(|m| m.active_game_is_metaserver())
-            && self
-                .app
-                .as_ref()
-                .and_then(|a| a.net.as_ref())
-                .is_some_and(|n| n.is_host());
-        if !is_meta_host {
-            return;
-        }
-        let Some(app) = self.app.as_ref() else {
-            return;
-        };
-        let game = app.net.as_ref().and_then(|n| n.game.as_ref());
-        let score = crate::metaserver::metaserver_game_score_from_sim(
-            self.active_metaserver_game_id,
-            &app.sim,
-            game,
-            self.metaserver_user_id,
-        );
-        let (final_chunks, ended_tick) = if self.recording_stream.is_active() {
-            let cmds = app.sim.recorded_commands.as_deref().unwrap_or_default();
-            self.recording_stream.finish(cmds, app.sim.current_tick)
+        let reported = if let Some(menu) = self.menu.as_mut() {
+            Self::queue_metaserver_map_over_events(
+                menu,
+                self.app.as_ref(),
+                &mut self.recording_stream,
+                self.active_metaserver_game_id,
+                self.metaserver_user_id,
+            )
         } else {
-            (Vec::new(), None)
+            false
         };
-        if let Some(menu) = self.menu.as_mut() {
-            let reqs =
-                menu.metaserver_event(MetaserverSessionEvent::GameScoringReport(Box::new(score)));
-            self.perform(shell, reqs, event_loop);
+        if reported {
+            self.drain_metaserver_requests(shell, event_loop);
         }
-        for chunk in final_chunks {
-            if let Some(menu) = self.menu.as_mut() {
-                let reqs =
-                    menu.metaserver_event(MetaserverSessionEvent::RecordingCommandChunk(chunk));
-                self.perform(shell, reqs, event_loop);
-            }
-        }
-        if let Some(final_tick) = ended_tick
-            && let Some(menu) = self.menu.as_mut()
-        {
-            let reqs = menu.metaserver_event(MetaserverSessionEvent::RecordingEnded { final_tick });
-            self.perform(shell, reqs, event_loop);
-        }
-        self.drain_metaserver_requests(shell, event_loop);
     }
 
     pub(super) fn finish_metaserver_recording_on_drop(&mut self, app: &crate::app::ClientApp) {
@@ -920,7 +1278,7 @@ impl Myth2Scene {
         }
     }
 
-    fn download_step(&mut self) -> Vec<NetEvent> {
+    fn download_step(&mut self, args: &crate::args::Args) -> Vec<NetEvent> {
         let Some(polled) = self
             .pending_net
             .as_mut()
@@ -942,14 +1300,99 @@ impl Myth2Scene {
                 Ok(()) => info!("download: done; reloading plugins from disk..."),
                 Err(e) => warn!("download: failed: {e}"),
             }
-            if let Some(menu) = self.menu.as_ref() {
-                events.push(NetEvent::Plugins(installed_plugins(menu.game_dir())));
+            if let Some(menu) = self.menu.as_mut() {
+                let plugins = menu.refresh_plugins(args);
+                events.push(NetEvent::Plugins(plugins));
             }
             events.push(NetEvent::DownloadDone(
-                done.err().map(|e| Text(e.into_bytes())),
+                done.err()
+                    .map(|e| Text(mandrake_common::mac_roman::encode(&e))),
             ));
         }
         events
+    }
+
+    fn plugin_fetch_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
+        if let Some(res) = self.plugin_fetch.poll_registry_refresh()
+            && let Some(menu) = self.menu.as_mut()
+        {
+            match res {
+                Ok(msg) => menu
+                    .menu_console
+                    .log(crate::dev_console::ConsoleSeverity::Success, msg),
+                Err(err) => menu
+                    .menu_console
+                    .log(crate::dev_console::ConsoleSeverity::Error, err),
+            }
+        }
+        let events = self.plugin_fetch.poll();
+        for ev in events {
+            if let mandrake_session::plugin_fetch::PluginFetchEvent::Done {
+                ref installed_plugins,
+                ..
+            } = ev
+                && !installed_plugins.is_empty()
+                && let Some(menu) = self.menu.as_mut()
+            {
+                menu.refresh_plugins(&shell.args);
+            }
+            if let Some(menu) = self.menu.as_mut() {
+                let requests = menu.game_event(GameEvent::PluginFetch(ev));
+                self.perform(shell, requests, event_loop);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn invite_join_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
+        if let Some(res) = self
+            .pending_invite_join
+            .as_ref()
+            .and_then(crate::invite::PendingInviteJoin::poll)
+        {
+            self.pending_invite_join = None;
+            match res {
+                Ok(addr) => self.pending_invite_address = Some(addr),
+                Err(err) => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        menu.menu_console
+                            .log(crate::dev_console::ConsoleSeverity::Error, err);
+                    }
+                }
+            }
+        }
+        if let Some(addr) = self.pending_invite_address.take()
+            && let Some(menu) = self.menu.as_mut()
+        {
+            let reqs = menu.act(mandrake_session::Action::JoinByAddress {
+                address: Text(addr.into_bytes()),
+                password: Text::default(),
+            });
+            self.perform(shell, reqs, event_loop);
+        }
+    }
+
+    pub(super) fn execute_menu_console_line(
+        &mut self,
+        shell: &mut ShellHost,
+        event_loop: &ActiveEventLoop,
+        line: &str,
+    ) {
+        let Some(mut menu) = self.menu.take() else {
+            return;
+        };
+        let mut console = std::mem::take(&mut menu.menu_console);
+        {
+            let mut host = MenuConsoleHost {
+                scene: self,
+                menu: &mut menu,
+                shell,
+            };
+            console.execute(line, &mut host);
+        }
+        menu.menu_console = console;
+        self.menu = Some(menu);
+        let _ = event_loop;
     }
 
     fn trade_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
@@ -1015,7 +1458,13 @@ impl Myth2Scene {
                     })
                     .collect(),
                 counts: rows.iter().map(|r| r.placed).collect(),
-                top: app.hud.as_ref().map_or(0, |h| h.status.rect.bottom),
+                top: app.hud.as_ref().map_or(0, |h| {
+                    if h.status_bar_shown() {
+                        h.status.rect.bottom
+                    } else {
+                        h.status.rect.top
+                    }
+                }),
             };
             info!(
                 "net: untr opens at tick {} (local time {}): {:?}",
@@ -1048,6 +1497,321 @@ impl Myth2Scene {
         }
         if !events.is_empty() {
             self.net_events(shell, events, event_loop);
+        }
+    }
+}
+
+struct MenuConsoleHost<'a> {
+    scene: &'a mut Myth2Scene,
+    menu: &'a mut crate::app::shell_menu::Menu,
+    shell: &'a mut ShellHost,
+}
+
+impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
+    fn apply_cvar(
+        &mut self,
+        name: &str,
+        value: &crate::dev_console::CvarValue,
+    ) -> Result<Option<String>, String> {
+        use crate::dev_console::host_common::{
+            CommonConsoleContext, apply_hrtf_cvar, compute_snapped_ui_zoom, parse_reverb_cvar,
+            parse_sampling_cvar, parse_sprite_filter_cvar, parse_water_mode_cvar,
+        };
+
+        let link = self
+            .shell
+            .audio
+            .as_ref()
+            .map(crate::audio_out::AudioOutput::link);
+        let mut fps_override = None;
+        {
+            let mut common = CommonConsoleContext {
+                fps_cap_override: &mut fps_override,
+                resolution_scale: &mut self.shell.view.resolution_scale,
+                ao_config: &mut self.shell.view.ao_config,
+                audio_link: link.as_ref(),
+                control_options: &mut self.shell.controls.options,
+            };
+            if let Some(res) = common.try_apply(name, value) {
+                let note = res?;
+                if let Some(cap) = fps_override {
+                    self.shell.set_fps_cap_override(cap);
+                }
+                self.shell.args.resolution_scale = self.shell.view.resolution_scale;
+                return Ok(note);
+            }
+        }
+        match name {
+            "display.night_brightness" => {
+                let pct = value
+                    .as_int()
+                    .ok_or_else(|| "expected integer".to_owned())? as i16;
+                let clamped = mandrake_conf::clamp_night_brightness(pct);
+                self.shell.args.night_brightness = Some(clamped);
+                Ok(None)
+            }
+            "display.ui_zoom" => {
+                let (level, note) = compute_snapped_ui_zoom(value, self.shell.map_size())?;
+                self.shell.apply_ui_zoom_level(level);
+                Ok(note)
+            }
+            "display.frame_budget" => Ok(Some("takes effect when a map is loaded".to_owned())),
+            "render.sampling" => {
+                let s = parse_sampling_cvar(
+                    value.as_str().ok_or_else(|| "expected string".to_owned())?,
+                )?;
+                self.shell.view.sampling = s;
+                self.shell.args.sampling = s;
+                Ok(None)
+            }
+            "render.sprites" => {
+                let f = parse_sprite_filter_cvar(
+                    value.as_str().ok_or_else(|| "expected string".to_owned())?,
+                )?;
+                self.shell.view.sprite_filter = Some(f);
+                self.shell.args.sprite_filter = Some(f);
+                Ok(None)
+            }
+            "render.lighting" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.view.extras.lighting = on;
+                self.shell.args.lighting = Some(if on {
+                    crate::args::Lighting::On
+                } else {
+                    crate::args::Lighting::Off
+                });
+                Ok(None)
+            }
+            "render.fog" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.view.extras.fog = on;
+                self.shell.args.fog = Some(if on {
+                    crate::args::Fog::On
+                } else {
+                    crate::args::Fog::Off
+                });
+                Ok(None)
+            }
+            "render.water" => {
+                let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
+                let (water, maps) = parse_water_mode_cvar(mode, &self.shell.view.water_maps)?;
+                self.shell.view.water = water;
+                self.shell.view.water_maps = maps.clone();
+                self.shell.args.water = water;
+                self.shell.args.water_maps = maps;
+                Ok(None)
+            }
+            "render.fire" => {
+                let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
+                let fire = match mode {
+                    "enhanced" => crate::args::Fire::Enhanced,
+                    "off" => crate::args::Fire::Off,
+                    _ => return Err(format!("invalid fire mode '{mode}'")),
+                };
+                self.shell.view.fire = fire;
+                self.shell.args.fire = Some(fire);
+                Ok(None)
+            }
+            "audio.sound_3d" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.args.sound_3d = Some(if on {
+                    crate::args::Sound3d::On
+                } else {
+                    crate::args::Sound3d::Off
+                });
+                Ok(None)
+            }
+            "audio.hrtf" => apply_hrtf_cvar(
+                value,
+                link.as_ref(),
+                self.shell.args.sound_3d_enabled(),
+                Some(&mut self.shell.args.hrtf),
+            ),
+            "audio.reverb" => {
+                let mode =
+                    parse_reverb_cvar(value.as_str().ok_or_else(|| "expected string".to_owned())?)?;
+                self.shell.args.reverb = Some(mode);
+                Ok(None)
+            }
+            "stream.enabled" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.view.async_streaming = on;
+                self.shell.args.async_streaming = Some(if on {
+                    crate::args::AsyncStreaming::On
+                } else {
+                    crate::args::AsyncStreaming::Off
+                });
+                Ok(None)
+            }
+            "stream.budget_mb" => {
+                let mb = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?
+                    .clamp(
+                        crate::args::MIN_STREAM_BUDGET_MB,
+                        crate::args::MAX_STREAM_BUDGET_MB,
+                    );
+                self.shell.view.stream_budget_mb = mb;
+                self.shell.args.stream_budget_mb = Some(mb);
+                Ok(None)
+            }
+            "render.sun_shadows"
+            | "lighting.sun_azimuth"
+            | "lighting.sun_elevation"
+            | "lighting.sun_intensity"
+            | "lighting.sun_shadow_strength"
+            | "lighting.sun_softness"
+            | "fog.density"
+            | "fog.height" => Ok(Some(
+                "per-map tuning cvar (load a map to preview live)".to_owned(),
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    fn stats(&self) -> crate::dev_console::ConsoleStats {
+        crate::dev_console::ConsoleStats {
+            game: "Myth II",
+            map_id: "menu".to_owned(),
+            map_name: "Main Menu".to_owned(),
+            ..crate::dev_console::ConsoleStats::default()
+        }
+    }
+
+    fn plugins(&self) -> Vec<crate::dev_console::PluginInfo> {
+        installed_plugins(self.menu.game_dir())
+            .into_iter()
+            .map(|p| crate::dev_console::PluginInfo {
+                name: mandrake_common::mac_roman::decode(mandrake_net::player_data::until_nul(
+                    &p.name,
+                )),
+                checksum: p.checksum,
+            })
+            .collect()
+    }
+
+    fn sync_status(&self) -> crate::dev_console::SyncHealth {
+        crate::dev_console::SyncHealth::NotApplicable
+    }
+
+    fn preset_dump_data(&self) -> crate::dev_console::PresetDumpData {
+        crate::dev_console::PresetDumpData {
+            game: mandrake_tag::tfl::Game::Myth2,
+            mesh_id: "none".to_owned(),
+            lighting: None,
+            fog: None,
+            fog_enabled: false,
+            water_enhanced: false,
+            water: None,
+        }
+    }
+
+    fn save_path(&self) -> Option<std::path::PathBuf> {
+        self.shell.args.conf.clone().or_else(crate::conf::in_use)
+    }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        let count = self.menu.refresh_plugins(&self.shell.args).len();
+        Ok(format!(
+            "reloaded plugins from plugins/ ({count} installed plugins)"
+        ))
+    }
+
+    fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
+        let target = crate::conf::plugins_settings_path(self.save_path().as_deref());
+        match crate::plugin_fetch::apply_plugins_registry_args(
+            &mut self.shell.args.plugins_settings,
+            target.as_deref(),
+            args,
+            true,
+        )? {
+            crate::plugin_fetch::RegistryCommandOutcome::Status(msg) => Ok(msg),
+            crate::plugin_fetch::RegistryCommandOutcome::Updated(msg) => {
+                self.menu
+                    .set_plugin_auto_fetch(self.shell.args.plugins_settings.auto_fetch);
+                Ok(msg)
+            }
+            crate::plugin_fetch::RegistryCommandOutcome::RefreshRequested => {
+                if self
+                    .shell
+                    .args
+                    .plugins_settings
+                    .registry_url
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(
+                        "no plugin registry URL configured ([plugins] registry_url is empty)"
+                            .to_owned(),
+                    );
+                }
+                self.scene
+                    .plugin_fetch
+                    .start_registry_refresh(&self.shell.args);
+                Ok(format!(
+                    "refreshing plugin registry from {}...",
+                    self.shell.args.plugins_settings.registry_url.trim()
+                ))
+            }
+        }
+    }
+
+    fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
+        let target = crate::conf::plugins_settings_path(self.save_path().as_deref());
+        let (changed, msg) = crate::plugin_fetch::apply_plugins_peer_uploads_args(
+            &mut self.shell.args.plugins_settings,
+            target.as_deref(),
+            args,
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if changed {
+            let game_dir = self.menu.game_dir().to_path_buf();
+            if let Some(net) = self
+                .scene
+                .app
+                .as_ref()
+                .and_then(|app| app.net.as_ref())
+                .or(self.scene.pending_net.as_ref())
+            {
+                sync_host_peer_plugins_with(
+                    &self.shell.args,
+                    &game_dir,
+                    &self.scene.peer_hash_cache,
+                    &net.endpoint,
+                    None,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = changed;
+        Ok(msg)
+    }
+
+    fn invite_join(&mut self, target: &mandrake_conf::InviteTarget) -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(format!(
+                "validated invite target ({}); open /join/<room> in the browser or pass --open-url on desktop",
+                target.display_summary()
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match target {
+                mandrake_conf::InviteTarget::DirectTcp { host, port } => {
+                    let addr = mandrake_conf::format_host_port(host, *port);
+                    self.scene.pending_invite_address = Some(addr.clone());
+                    Ok(format!("joining {addr}..."))
+                }
+                mandrake_conf::InviteTarget::Room { .. } => {
+                    let summary = target.display_summary();
+                    self.scene.pending_invite_join = Some(crate::invite::PendingInviteJoin::start(
+                        target.clone(),
+                        self.shell.args.allow_insecure_invite_http,
+                    ));
+                    Ok(format!("resolving {summary}..."))
+                }
+            }
         }
     }
 }

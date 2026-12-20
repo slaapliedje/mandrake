@@ -12,6 +12,26 @@ pub(crate) enum Water {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Ao {
+    #[value(alias = "false")]
+    Off,
+    #[default]
+    #[value(alias = "on", alias = "true")]
+    Low,
+    High,
+}
+
+impl Ao {
+    pub(crate) fn into_quality(self) -> mandrake_render::AoQuality {
+        match self {
+            Self::Off => mandrake_render::AoQuality::Off,
+            Self::Low => mandrake_render::AoQuality::Low,
+            Self::High => mandrake_render::AoQuality::High,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Fire {
     Enhanced,
     #[default]
@@ -65,6 +85,27 @@ pub(crate) enum HdSprites {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum AsyncStreaming {
+    #[default]
+    #[value(alias = "true")]
+    On,
+    #[value(alias = "false")]
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum PluginAutoFetch {
+    #[value(alias = "true")]
+    On,
+    #[value(alias = "false")]
+    Off,
+}
+
+pub(crate) const DEFAULT_STREAM_BUDGET_MB: f32 = 4.0;
+pub(crate) const MIN_STREAM_BUDGET_MB: f32 = 0.5;
+pub(crate) const MAX_STREAM_BUDGET_MB: f32 = 64.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum DetailShadows {
     On,
@@ -103,6 +144,16 @@ pub enum Sound3d {
     #[default]
     #[value(alias = "true")]
     On,
+    #[value(alias = "false")]
+    Off,
+    Hrtf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HrtfMode {
+    #[value(alias = "true")]
+    On,
+    #[default]
     #[value(alias = "false")]
     Off,
 }
@@ -156,6 +207,61 @@ fn parse_non_empty_name(text: &str) -> Result<String, String> {
         return Err("expected a non-empty plugin name".to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+fn parse_metaserver_room(text: &str) -> Result<i16, String> {
+    let room: i16 = text.trim().parse().map_err(|_| {
+        format!(
+            "invalid metaserver room id '{text}': expected 0..={}",
+            i16::MAX
+        )
+    })?;
+    if room < 0 {
+        return Err(format!("metaserver room id must be >= 0 (got {room})"));
+    }
+    Ok(room)
+}
+
+fn parse_metaserver_join_host(text: &str) -> Result<u32, String> {
+    let id: u32 = text.trim().parse().map_err(|_| {
+        format!("invalid metaserver host user id '{text}': expected positive integer")
+    })?;
+    if id == 0 {
+        return Err("metaserver host user id must be > 0".to_owned());
+    }
+    Ok(id)
+}
+
+fn parse_metaserver_game_name(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("expected a non-empty game name".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_room_code(text: &str) -> Result<String, String> {
+    mandrake_conf::validate_room_code(text.trim()).map_err(|e| e.to_string())
+}
+
+fn parse_open_url(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    mandrake_conf::InviteTarget::parse(trimmed).map_err(|e| e.to_string())?;
+    Ok(trimmed.to_owned())
+}
+
+fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
+    let value: f32 = text.trim().parse().map_err(|_| {
+        format!(
+            "{text}: expected a number in MiB ({MIN_STREAM_BUDGET_MB}..={MAX_STREAM_BUDGET_MB})"
+        )
+    })?;
+    if !value.is_finite() || !(MIN_STREAM_BUDGET_MB..=MAX_STREAM_BUDGET_MB).contains(&value) {
+        return Err(format!(
+            "stream budget must be between {MIN_STREAM_BUDGET_MB} and {MAX_STREAM_BUDGET_MB} MiB"
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,6 +365,15 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "NAME",
+        value_parser = parse_non_empty_name,
+        help = "With --game tfl: activate a TFL external plugin from tags/plugins/ (by filename, \
+                stem, header name, or path) at startup for Single Player and default Multiplayer"
+    )]
+    pub(crate) tfl_plugin: Option<String>,
+
+    #[arg(
+        long,
         help = "With --game tfl: emit stock TFL 1.5 wire descriptions (version 0 instead of the \
                 TFL5 marker) for interoperability with stock TFL 1.5 peers"
     )]
@@ -301,6 +416,37 @@ pub struct Args {
 
     #[arg(
         long,
+        help = "Experimental: enable loading Myth III multiplayer maps inside Myth II \
+                (overrides [experimental] m3_maps_in_myth2)"
+    )]
+    pub(crate) experimental_m3_maps: bool,
+
+    #[arg(
+        long,
+        value_name = "MAP",
+        help = "Experimental: directly launch a Myth III multiplayer map (tag ID or name) inside \
+                Myth II (implies --experimental-m3-maps)"
+    )]
+    pub(crate) m3_map: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "FILE|NAME",
+        help = "Experimental: apply a .m3m2.toml balance overlay (file path or name in \
+                <mandrake_dir>/m3_maps/) when launching a Myth III map"
+    )]
+    pub(crate) m3_balance: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "SOURCE",
+        help = "Headless: import compact Myth III MP base assets from SOURCE into \
+                <mandrake_dir>/m3_maps/myth3_mp_base.tag and exit"
+    )]
+    pub(crate) import_m3_mp_assets: Option<PathBuf>,
+
+    #[arg(
+        long,
         help = "Path to landscape textures archive (defaults to 'large install' in tags dir)"
     )]
     pub(crate) textures_archive: Option<PathBuf>,
@@ -325,9 +471,17 @@ pub struct Args {
 
     #[arg(
         long,
-        help = "With --game myth3: load loose tag overrides from the Myth III local/ folder \
-                on top of base archives, ffPatch.tag, and --plugin archives. Ignored when \
-                replaying a film"
+        help = "Disable loading loose tag overrides from the local/ folder in single-player \
+                (Myth II and Myth III). Loose local/ overrides are always disabled in multiplayer \
+                and film replays"
+    )]
+    pub(crate) no_local: bool,
+
+    #[arg(
+        long,
+        hide = true,
+        help = "Deprecated no-op: loose local/ overrides are enabled by default in single-player \
+                (use --no-local to disable)"
     )]
     pub(crate) m3_local: bool,
 
@@ -705,6 +859,9 @@ pub struct Args {
     #[arg(skip)]
     pub(crate) from_conf: Vec<&'static str>,
 
+    #[arg(skip)]
+    pub(crate) plugins_settings: mandrake_conf::PluginsSettings,
+
     #[arg(
         long,
         help = "Game seed (game parameters +0x18) of the -mesh game: the RNG starts at \
@@ -927,6 +1084,23 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "FACTOR",
+        value_parser = parse_sun_softness,
+        help = "With --lighting on: directional sun shadow penumbra softness (0 to 3, default 1; 0 for fixed contact PCF)"
+    )]
+    pub(crate) lighting_sun_softness: Option<f32>,
+
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        value_name = "PCT",
+        value_parser = parse_night_brightness,
+        help = "With --lighting on: night-map ambient brightness adjustment in percent (-50..=100, default 0)"
+    )]
+    pub(crate) night_brightness: Option<i16>,
+
+    #[arg(
+        long,
         value_enum,
         help = "Fade a reflection over a few pixels where the dry shore is drawn over it (not \
                 parity): on or off. Without this option it follows --sampling: off with linear, \
@@ -951,6 +1125,15 @@ pub struct Args {
                 off (the default): the engine's look"
     )]
     pub(crate) fire: Option<Fire>,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "Not parity: half-resolution horizon-based ambient occlusion (GTAO) on terrain \
+                and opaque 3D models (Myth II, TFL, and Myth III). off (the default): disabled; \
+                low: 2 directions x 2 steps; high: 4 directions x 3 steps"
+    )]
+    pub(crate) ao: Option<Ao>,
 
     #[arg(
         long,
@@ -1001,11 +1184,28 @@ pub struct Args {
 
     #[arg(
         long,
+        value_enum,
+        help = "Stream terrain detail textures, HD sprites, and Myth III textures on background \
+                worker threads within the per-frame GPU upload budget: on or off (default on)"
+    )]
+    pub(crate) async_streaming: Option<AsyncStreaming>,
+
+    #[arg(
+        long,
+        value_name = "MB",
+        value_parser = parse_stream_budget_mb,
+        help = "Per-frame GPU upload budget in MiB for async asset streaming (0.5..=64.0; default 4.0)"
+    )]
+    pub(crate) stream_budget_mb: Option<f32>,
+
+    #[arg(
+        long,
         value_name = "AUTO|STOCK|NAME",
         default_value = "auto",
         value_parser = parse_addon_choice,
-        help = "Type-6 formation add-on selector: auto (default, highest-version add-on), \
-                stock (disable type-6 formation add-ons), or a specific add-on plugin name"
+        help = "Custom formation selector: auto (default, local/formations/ then highest-version \
+                type-6 add-on), stock (disable custom formations), or a specific type-6 add-on \
+                plugin name"
     )]
     pub(crate) formation_addon: mandrake_conf::AddonChoice,
 
@@ -1030,11 +1230,213 @@ pub struct Args {
 
     #[arg(
         long = "metaserver-host",
-        value_name = "HOST[:PORT]",
+        value_name = "HOST[:PORT]|URL",
         value_parser = parse_non_empty_name,
-        help = "Override the metaserver login server address (HOST or HOST:PORT, default port 6321)"
+        help = "Override the metaserver login server address (HOST, HOST:PORT, or WebSocket bridge URL/path)"
     )]
     pub(crate) metaserver_host: Option<String>,
+
+    #[arg(
+        long = "metaserver-room",
+        value_name = "ROOM_ID",
+        allow_hyphen_values = true,
+        value_parser = parse_metaserver_room,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and enter room ROOM_ID (>= 0) on startup"
+    )]
+    pub(crate) metaserver_room: Option<i16>,
+
+    #[arg(
+        long = "metaserver-join-host",
+        value_name = "USER_ID",
+        allow_hyphen_values = true,
+        value_parser = parse_metaserver_join_host,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and join the game hosted by user ID USER_ID (> 0) on startup"
+    )]
+    pub(crate) metaserver_join_host: Option<u32>,
+
+    #[arg(
+        long = "metaserver-join-game",
+        value_name = "NAME",
+        value_parser = parse_metaserver_game_name,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and join the game named NAME on startup (or fallback name alongside --metaserver-join-host)"
+    )]
+    pub(crate) metaserver_join_game: Option<String>,
+
+    #[arg(
+        long = "metaserver-host-game",
+        conflicts_with_all = [
+            "metaserver_join_host",
+            "metaserver_join_game",
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and host a new game lobby once the startup room is entered"
+    )]
+    pub(crate) metaserver_host_game: bool,
+
+    #[arg(
+        long = "metaserver-guest",
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver as a guest on startup without modifying saved credentials"
+    )]
+    pub(crate) metaserver_guest: bool,
+
+    #[arg(
+        long,
+        value_name = "CODE",
+        value_parser = parse_room_code,
+        conflicts_with_all = ["replay", "play", "net_host", "net_join"],
+        help = "Join the dedicated room CODE on startup (used by browser ?room=CODE links via /?room=CODE)"
+    )]
+    pub(crate) room: Option<String>,
+
+    #[arg(
+        long = "open-url",
+        value_name = "URL",
+        value_parser = parse_open_url,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "net_host",
+            "net_join",
+            "room",
+            "allow_insecure_invite_http",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Open a mandrake:// invite link (prompts for explicit confirmation before connecting)"
+    )]
+    pub(crate) open_url: Option<String>,
+
+    #[arg(
+        long = "allow-insecure-invite-http",
+        hide = true,
+        help = "Developer opt-in: allow http:// loopback resolution for mandrake://join links"
+    )]
+    pub(crate) allow_insecure_invite_http: bool,
+
+    #[arg(skip)]
+    pub(crate) resolved_invite_address: Option<String>,
 
     #[arg(
         long = "disabled-plugins",
@@ -1044,6 +1446,31 @@ pub struct Args {
                 they reference)"
     )]
     pub(crate) disabled_plugins: Vec<String>,
+
+    #[arg(
+        long = "plugin-registry",
+        value_name = "URL",
+        help = "Override [plugins] registry_url with a curated plugin registry manifest URL (HTTPS)"
+    )]
+    pub(crate) plugin_registry: Option<String>,
+
+    #[arg(
+        long = "plugin-auto-fetch",
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        help = "Enable or disable missing-plugin auto-fetch lookup in lobbies and film browser: on or off (wins over [plugins] auto_fetch)"
+    )]
+    pub(crate) plugin_auto_fetch: Option<PluginAutoFetch>,
+
+    #[arg(
+        long = "allow-peer-plugin-uploads",
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        help = "Opt in to share active third-party lobby plugins with joining Mandrake peers over the game port: on or off (wins over [plugins] allow_peer_uploads)"
+    )]
+    pub(crate) allow_peer_plugin_uploads: Option<PluginAutoFetch>,
 
     #[arg(
         long,
@@ -1088,9 +1515,9 @@ pub struct Args {
         value_name = "SECONDS",
         help = "Developer: turn vsync off, measure a whole frame by stage (sim, CPU \
                 build, GPU by pass from timestamp queries, present) for this long after a 2 s \
-                warm-up, print average, 99th percentile and maximum against the 4 ms budget, and \
-                quit. Windowed only. With --session the level or film is measured inside the \
-                session, from BeginPlay"
+                warm-up, print p50 (median), average, 99th percentile and maximum against the \
+                4 ms budget, and quit. Windowed only. With --session the level or film is \
+                measured inside the session, from BeginPlay"
     )]
     pub(crate) frame_budget: Option<f32>,
 
@@ -1196,6 +1623,27 @@ pub struct Args {
     )]
     pub(crate) frame_budget_follow: Option<u32>,
 
+    #[arg(
+        long,
+        value_name = "X,Y",
+        allow_hyphen_values = true,
+        value_parser = parse_world_point,
+        requires = "frame_budget",
+        conflicts_with = "frame_budget_follow",
+        help = "With --frame-budget: hold the view centre on world coordinates X,Y (engine world \
+                units, 512 per cell), with the mouse and keys ignored, so that runs compare"
+    )]
+    pub(crate) frame_budget_focus: Option<(i32, i32)>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "frame_budget",
+        help = "With --frame-budget: write per-frame tick and whole-frame interval (ms) rows to \
+                this CSV file when the report finishes"
+    )]
+    pub(crate) frame_budget_csv: Option<PathBuf>,
+
     #[arg(long, default_value_t = 1280, help = "Window/frame width")]
     pub(crate) width: u32,
 
@@ -1295,6 +1743,12 @@ pub struct Args {
 
     #[arg(
         long,
+        help = "Start with the in-game settings console open (also drawn in headless screenshots)"
+    )]
+    pub(crate) console_open: bool,
+
+    #[arg(
+        long,
         value_delimiter = ',',
         value_name = "ID,...",
         help = "Headless: these units are the targets of a command just given (object flag \
@@ -1384,10 +1838,22 @@ pub struct Args {
         long = "3d-sound",
         value_enum,
         help = "3D spatial panning and Doppler across Myth II, TFL, and Myth III: on (or true, \
-                the default) or off (or false, 2D software panning and disables reverb). Wins \
-                over [sound] sound_3d in the settings file"
+                the default), off (or false, 2D software panning and disables reverb), or hrtf \
+                (enables 3D sound plus binaural headphone HRTF). Wins over [sound] sound_3d in \
+                the settings file"
     )]
     pub(crate) sound_3d: Option<Sound3d>,
+
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        help = "Binaural HRTF headphone 3D spatialization when 3D sound is on: on (or true, or \
+                bare --hrtf) or off (or false, the default). Wins over [sound] hrtf in the \
+                settings file"
+    )]
+    pub(crate) hrtf: Option<HrtfMode>,
 
     #[arg(
         long,
@@ -1425,6 +1891,25 @@ pub struct Args {
         help = "Write the shipped settings, every table with its comments, to this path and exit"
     )]
     pub(crate) write_default_conf: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        num_args = 0..,
+        action = clap::ArgAction::Append,
+        help = "Headless: validate one or more plugin preset TOML files and exit"
+    )]
+    pub(crate) check_preset: Option<Vec<PathBuf>>,
+
+    #[arg(value_name = "PATH", requires = "check_preset", hide = true)]
+    pub(crate) check_preset_files: Vec<PathBuf>,
+
+    #[arg(
+        long,
+        requires = "check_preset",
+        help = "With --check-preset: enforce strict mandrake-presets registry rules and fail on warnings"
+    )]
+    pub(crate) strict: bool,
 
     #[arg(
         long,
@@ -1564,6 +2049,17 @@ pub(crate) fn parse_game(text: &str) -> Result<mandrake_tag::tfl::Game, String> 
         .map_err(|_| format!("unknown game '{text}' (expected soulblighter, tfl, or myth3)"))
 }
 
+fn parse_world_point(text: &str) -> Result<(i32, i32), String> {
+    let parts = text
+        .split(',')
+        .map(|t| t.trim().parse::<i32>().map_err(|e| format!("{t}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    match parts[..] {
+        [x, y] => Ok((x, y)),
+        _ => Err("two integers in world units (512 per cell), as X,Y".to_owned()),
+    }
+}
+
 fn parse_fog_color(text: &str) -> Result<[f32; 3], String> {
     let parts = text
         .split(',')
@@ -1589,6 +2085,23 @@ fn parse_fog_softness(text: &str) -> Result<f32, String> {
     }
 }
 
+fn parse_sun_softness(text: &str) -> Result<f32, String> {
+    match text.trim().parse::<f32>() {
+        Ok(v) if (0.0..=3.0).contains(&v) => Ok(v),
+        _ => Err("a number from 0 to 3".to_owned()),
+    }
+}
+
+pub(crate) fn parse_night_brightness(text: &str) -> Result<i16, String> {
+    mandrake_conf::parse_night_brightness_str(text).ok_or_else(|| {
+        format!(
+            "invalid night brightness '{text}': expected integer percent from {} to {}",
+            mandrake_conf::NIGHT_BRIGHTNESS_MIN,
+            mandrake_conf::NIGHT_BRIGHTNESS_MAX
+        )
+    })
+}
+
 pub(crate) fn parse_ambient_color(text: &str) -> Result<[f32; 3], String> {
     let parts = text
         .split(',')
@@ -1605,8 +2118,19 @@ pub(crate) fn water_enhanced_on(a: &Args, mesh: &str) -> bool {
     water_on(a.water, &a.water_maps, mesh)
 }
 
+#[cfg(test)]
 pub(crate) fn water_on(water: Option<Water>, maps: &[String], mesh: &str) -> bool {
-    water == Some(Water::Enhanced) && (maps.is_empty() || maps.iter().any(|m| m == mesh))
+    water_on_with_preset(water, maps, mesh, false)
+}
+
+pub(crate) fn water_on_with_preset(
+    water: Option<Water>,
+    maps: &[String],
+    mesh: &str,
+    preset_has_map: bool,
+) -> bool {
+    water == Some(Water::Enhanced)
+        && (maps.is_empty() || preset_has_map || maps.iter().any(|m| m == mesh))
 }
 
 pub(crate) fn reflection_soft_edge_enabled(
@@ -1663,7 +2187,11 @@ pub(crate) fn session_error(a: &Args) -> Option<&'static str> {
 }
 
 pub(crate) fn records_direct_game(a: &Args) -> bool {
-    (a.mesh.is_some() || a.play.is_some() || a.net_join.is_some() || a.net_host.is_some())
+    (a.mesh.is_some()
+        || a.m3_map.is_some()
+        || a.play.is_some()
+        || a.net_join.is_some()
+        || a.net_host.is_some())
         && a.replay.is_none()
         && !a.headless
         && a.screenshot.is_none()
@@ -1675,6 +2203,10 @@ pub(crate) fn records_direct_game(a: &Args) -> bool {
 }
 
 impl Args {
+    pub(crate) fn include_local(&self) -> bool {
+        !self.no_local
+    }
+
     pub(crate) fn tfl_sprite_cache_cli_requested(&self) -> bool {
         self.tfl_sprite_cache_status
             || self.build_tfl_sprite_cache
@@ -1682,12 +2214,28 @@ impl Args {
             || self.clear_tfl_sprite_cache
     }
 
+    pub(crate) fn check_preset_requested(&self) -> bool {
+        self.check_preset.is_some()
+    }
+
+    pub(crate) fn check_preset_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.check_preset.clone().unwrap_or_default();
+        paths.extend(self.check_preset_files.iter().cloned());
+        paths
+    }
+
     pub(crate) fn is_headless(&self) -> bool {
         self.headless
             || self.screenshot.is_some()
             || self.capture_video.is_some()
             || self.export_menu_music.is_some()
+            || self.import_m3_mp_assets.is_some()
             || self.tfl_sprite_cache_cli_requested()
+            || self.check_preset_requested()
+    }
+
+    pub(crate) fn experimental_m3_maps_enabled(&self) -> bool {
+        self.experimental_m3_maps || self.m3_map.is_some() || self.m3_balance.is_some()
     }
 
     pub(crate) fn capture_spec(&self) -> Option<crate::video_capture::CaptureSpec> {
@@ -1700,7 +2248,15 @@ impl Args {
     }
 
     pub(crate) fn sound_3d_enabled(&self) -> bool {
-        self.sound_3d.unwrap_or_default() == Sound3d::On
+        self.sound_3d.unwrap_or_default() != Sound3d::Off
+    }
+
+    pub(crate) fn hrtf_enabled(&self) -> bool {
+        match self.hrtf {
+            Some(HrtfMode::On) => true,
+            Some(HrtfMode::Off) => false,
+            None => self.sound_3d == Some(Sound3d::Hrtf),
+        }
     }
 
     pub(crate) fn reverb_mode(&self) -> ReverbMode {
@@ -1711,8 +2267,59 @@ impl Args {
         self.m3_ragdolls.unwrap_or_default() == M3Ragdolls::On
     }
 
+    pub fn metaserver_host(&self) -> Option<&str> {
+        self.metaserver_host.as_deref()
+    }
+
+    pub fn metaserver_startup_requested(&self) -> bool {
+        self.metaserver_room.is_some()
+            || self.metaserver_join_host.is_some()
+            || self.metaserver_join_game.is_some()
+            || self.metaserver_host_game
+            || self.metaserver_guest
+    }
+
+    pub fn metaserver_room(&self) -> Option<i16> {
+        self.metaserver_room
+    }
+
+    pub fn metaserver_join_host(&self) -> Option<u32> {
+        self.metaserver_join_host
+    }
+
+    pub fn metaserver_join_game(&self) -> Option<&str> {
+        self.metaserver_join_game.as_deref()
+    }
+
+    pub fn metaserver_host_game(&self) -> bool {
+        self.metaserver_host_game
+    }
+
+    pub fn metaserver_guest(&self) -> bool {
+        self.metaserver_guest
+    }
+
     pub(crate) fn fire_enhanced_enabled(&self) -> bool {
         self.fire.unwrap_or_default().is_enhanced()
+    }
+
+    pub(crate) fn async_streaming_enabled(&self) -> bool {
+        self.async_streaming.unwrap_or_default() != AsyncStreaming::Off
+    }
+
+    pub(crate) fn stream_budget_mb_value(&self) -> f32 {
+        self.stream_budget_mb
+            .filter(|v| v.is_finite())
+            .map_or(DEFAULT_STREAM_BUDGET_MB, |v| {
+                v.clamp(MIN_STREAM_BUDGET_MB, MAX_STREAM_BUDGET_MB)
+            })
+    }
+
+    pub(crate) fn ao_quality(&self) -> mandrake_render::AoQuality {
+        match self.ao {
+            Some(ao) => ao.into_quality(),
+            None => mandrake_render::AoQuality::Off,
+        }
     }
 
     pub(crate) fn enhancement_pack_selection(&self) -> EnhancementPackSelection {
@@ -1757,6 +2364,7 @@ impl Args {
 pub(crate) fn wants_menu(a: &Args) -> bool {
     a.session
         || (a.mesh.is_none()
+            && a.m3_map.is_none()
             && a.play.is_none()
             && a.net_join.is_none()
             && a.net_host.is_none()
@@ -2175,6 +2783,7 @@ mod fog_tests {
         assert_eq!(a.lighting_darkness, None);
         assert_eq!(a.lighting_ambient_color, None);
         assert_eq!(a.lighting_light_intensity, None);
+        assert_eq!(a.lighting_sun_softness, None);
 
         let a = Args::try_parse_from([
             "mandrake",
@@ -2186,12 +2795,39 @@ mod fog_tests {
             "0.25,0.32,0.45",
             "--lighting-light-intensity",
             "0.85",
+            "--lighting-sun-softness",
+            "1.5",
         ])
         .unwrap();
         assert_eq!(a.lighting, Some(Lighting::On));
         assert_eq!(a.lighting_darkness, Some(0.2));
         assert_eq!(a.lighting_ambient_color, Some([0.25, 0.32, 0.45]));
         assert_eq!(a.lighting_light_intensity, Some(0.85));
+        assert_eq!(a.lighting_sun_softness, Some(1.5));
+        assert_eq!(a.night_brightness, None);
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "0"]).is_ok());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "3.0"]).is_ok());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "3.5"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "-0.1"]).is_err());
+
+        for (raw, expected) in [
+            ("-50", -50),
+            ("-30", -30),
+            ("0", 0),
+            ("40", 40),
+            ("+50%", 50),
+            ("100", 100),
+            ("default", 0),
+        ] {
+            let parsed = Args::try_parse_from(["mandrake", "--night-brightness", raw]).unwrap();
+            assert_eq!(parsed.night_brightness, Some(expected), "{raw}");
+        }
+        for bad in ["-51", "101", "bright"] {
+            assert!(
+                Args::try_parse_from(["mandrake", "--night-brightness", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
 
@@ -2305,12 +2941,33 @@ mod sound_flag_tests {
             ("true", Sound3d::On),
             ("off", Sound3d::Off),
             ("false", Sound3d::Off),
+            ("hrtf", Sound3d::Hrtf),
         ] {
             let a = parse(&["--3d-sound", raw]).unwrap();
             assert_eq!(a.sound_3d, Some(expected), "{raw}");
-            assert_eq!(a.sound_3d_enabled(), expected == Sound3d::On, "{raw}");
+            assert_eq!(a.sound_3d_enabled(), expected != Sound3d::Off, "{raw}");
+            assert_eq!(a.hrtf_enabled(), expected == Sound3d::Hrtf, "{raw}");
         }
         assert!(parse(&["--3d-sound", "maybe"]).is_err());
+
+        assert!(!def.hrtf_enabled());
+        let bare_hrtf = parse(&["--hrtf"]).unwrap();
+        assert_eq!(bare_hrtf.hrtf, Some(HrtfMode::On));
+        assert!(bare_hrtf.hrtf_enabled());
+        for (raw, expected) in [
+            ("on", HrtfMode::On),
+            ("true", HrtfMode::On),
+            ("off", HrtfMode::Off),
+            ("false", HrtfMode::Off),
+        ] {
+            let a = parse(&["--hrtf", raw]).unwrap();
+            assert_eq!(a.hrtf, Some(expected), "{raw}");
+            assert_eq!(a.hrtf_enabled(), expected == HrtfMode::On, "{raw}");
+        }
+        let hrtf_override_off = parse(&["--3d-sound", "hrtf", "--hrtf", "off"]).unwrap();
+        assert!(hrtf_override_off.sound_3d_enabled());
+        assert!(!hrtf_override_off.hrtf_enabled());
+        assert!(parse(&["--hrtf", "stereo"]).is_err());
 
         for (raw, expected) in [
             ("auto", ReverbMode::Auto),
@@ -2374,10 +3031,46 @@ mod sound_flag_tests {
     }
 
     #[test]
-    fn m3_local_flag_defaults_false_and_parses_with_plugins() {
+    fn ao_mode_defaults_off_and_parses_values() {
+        use mandrake_render::AoQuality;
+        let def = parse(&[]).unwrap();
+        assert_eq!(def.ao, None);
+        assert_eq!(def.ao_quality(), AoQuality::Off);
+
+        let lin = parse(&["--sampling", "linear"]).unwrap();
+        assert_eq!(lin.ao, None);
+        assert_eq!(lin.ao_quality(), AoQuality::Off);
+
+        let low = parse(&["--ao", "low"]).unwrap();
+        assert_eq!(low.ao, Some(Ao::Low));
+        assert_eq!(low.ao_quality(), AoQuality::Low);
+
+        let lin_high = parse(&["--sampling", "linear", "--ao", "high"]).unwrap();
+        assert_eq!(lin_high.ao, Some(Ao::High));
+        assert_eq!(lin_high.ao_quality(), AoQuality::High);
+
+        let off = parse(&["--ao", "off"]).unwrap();
+        assert_eq!(off.ao, Some(Ao::Off));
+        assert_eq!(off.ao_quality(), AoQuality::Off);
+
+        let high = parse(&["--ao", "high"]).unwrap();
+        assert_eq!(high.ao, Some(Ao::High));
+        assert_eq!(high.ao_quality(), AoQuality::High);
+
+        assert!(parse(&["--ao", "ultra"]).is_err());
+    }
+
+    #[test]
+    fn no_local_and_legacy_m3_local_flags_parse() {
         let def = parse(&["--game", "myth3"]).unwrap();
+        assert!(!def.no_local);
+        assert!(def.include_local());
         assert!(!def.m3_local);
         assert!(def.plugin.is_empty());
+
+        let disabled = parse(&["--game", "myth3", "--no-local"]).unwrap();
+        assert!(disabled.no_local);
+        assert!(!disabled.include_local());
 
         let with = parse(&[
             "--game",
@@ -2392,8 +3085,12 @@ mod sound_flag_tests {
         ])
         .unwrap();
         assert!(with.m3_local);
+        assert!(with.include_local());
         assert_eq!(with.plugin, ["my_mod", "extra.tag"]);
         assert_eq!(with.mesh.as_deref(), Some("cstm"));
+
+        let both = parse(&["--game", "myth3", "--m3-local", "--no-local"]).unwrap();
+        assert!(!both.include_local());
     }
 
     #[test]
@@ -2468,6 +3165,7 @@ mod sound_flag_tests {
             camera_addon: AddonChoice::Stock,
             metaserver: Some("GateofStormsNet".to_owned()),
             disabled_plugins: vec!["Plugin One, v1".to_owned(), "Plugin Two".to_owned()],
+            local_overrides: false,
         };
         let profile_args = profile.cli_args();
         let argv: Vec<&str> = std::iter::once("mandrake")
@@ -2494,8 +3192,11 @@ mod sound_flag_tests {
         assert_eq!(parsed.camera_addon, AddonChoice::Stock);
         assert_eq!(parsed.metaserver_plugin.as_deref(), Some("GateofStormsNet"));
         assert_eq!(parsed.disabled_plugins, ["Plugin One, v1", "Plugin Two"]);
+        assert!(parsed.no_local);
+        assert!(!parsed.include_local());
 
         let tfl_none = TflPluginProfile {
+            external_plugin: None,
             enhancement_mode: EnhancementMode::None,
             enhancement_packs: vec!["Ignored".to_owned()],
         };
@@ -2504,14 +3205,36 @@ mod sound_flag_tests {
             .chain(tfl_args.iter().map(String::as_str))
             .collect();
         let parsed_tfl = Args::try_parse_from(tfl_argv).unwrap();
+        assert_eq!(parsed_tfl.tfl_plugin, None);
         assert_eq!(
             parsed_tfl.enhancement_pack_selection(),
             EnhancementPackSelection::None
         );
 
+        let tfl_with_plugin = TflPluginProfile {
+            external_plugin: Some("Fallen Campaign.gor".to_owned()),
+            enhancement_mode: EnhancementMode::Custom,
+            enhancement_packs: vec!["TFL Detail".to_owned()],
+        };
+        let tfl_plugin_args = tfl_with_plugin.cli_args();
+        let tfl_plugin_argv: Vec<&str> = std::iter::once("mandrake")
+            .chain(tfl_plugin_args.iter().map(String::as_str))
+            .collect();
+        let parsed_tfl_plugin = Args::try_parse_from(tfl_plugin_argv).unwrap();
+        assert_eq!(
+            parsed_tfl_plugin.tfl_plugin.as_deref(),
+            Some("Fallen Campaign.gor")
+        );
+        assert_eq!(
+            parsed_tfl_plugin.enhancement_pack_selection(),
+            EnhancementPackSelection::Explicit(vec!["TFL Detail".to_owned()])
+        );
+
         assert!(parse(&["--formation-addon", ""]).is_err());
         assert!(parse(&["--camera-addon", "   "]).is_err());
         assert!(parse(&["--metaserver-plugin", ""]).is_err());
+        assert!(parse(&["--tfl-plugin", ""]).is_err());
+        assert!(parse(&["--tfl-plugin", "   "]).is_err());
     }
 
     #[test]
@@ -2551,5 +3274,211 @@ mod sound_flag_tests {
 
         assert!(parse(&["--tfl-sprite-cache-status", "--build-tfl-sprite-cache"]).is_err());
         assert!(parse(&["--clear-tfl-sprite-cache", "--rebuild-tfl-sprite-cache"]).is_err());
+    }
+
+    #[test]
+    fn check_preset_cli_flags_parse_all_forms_and_reject_invalid_uses() {
+        let parse_cli = |extra: &[&str]| {
+            let mut words: Vec<std::ffi::OsString> = vec!["mandrake".into()];
+            words.extend(extra.iter().map(std::ffi::OsString::from));
+            crate::parse_command_line(words)
+        };
+
+        let single = parse_cli(&["--check-preset", "a.toml"]).unwrap();
+        assert!(single.check_preset_requested());
+        assert!(!single.strict);
+        assert!(single.is_headless());
+        assert!(!wants_menu(&single));
+        assert_eq!(single.check_preset_paths(), vec![PathBuf::from("a.toml")]);
+
+        let multi_then_strict =
+            parse_cli(&["--check-preset", "a.toml", "b.toml", "--strict"]).unwrap();
+        assert!(multi_then_strict.strict);
+        assert_eq!(
+            multi_then_strict.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        let strict_between =
+            parse_cli(&["--check-preset", "--strict", "a.toml", "b.toml"]).unwrap();
+        assert!(strict_between.strict);
+        assert_eq!(
+            strict_between.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        let strict_before = parse_cli(&["--strict", "--check-preset", "a.toml", "b.toml"]).unwrap();
+        assert!(strict_before.strict);
+        assert_eq!(
+            strict_before.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        let repeated = parse_cli(&[
+            "--check-preset",
+            "a.toml",
+            "--check-preset",
+            "b.toml",
+            "--strict",
+        ])
+        .unwrap();
+        assert!(repeated.strict);
+        assert_eq!(
+            repeated.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        assert!(parse_cli(&["--strict"]).is_err());
+        assert!(parse_cli(&["--check-preset"]).is_err());
+        assert!(parse_cli(&["--check-preset", "--strict"]).is_err());
+        assert!(parse_cli(&["stray.toml"]).is_err());
+    }
+
+    #[test]
+    fn async_streaming_and_stream_budget_mb_parse_and_validate() {
+        let bare = Args::try_parse_from(["mandrake"]).unwrap();
+        assert_eq!(bare.async_streaming, None);
+        assert!(bare.async_streaming_enabled());
+        assert_eq!(bare.stream_budget_mb, None);
+        assert!((bare.stream_budget_mb_value() - DEFAULT_STREAM_BUDGET_MB).abs() < 1e-6);
+
+        let off = Args::try_parse_from(["mandrake", "--async-streaming", "off"]).unwrap();
+        assert_eq!(off.async_streaming, Some(AsyncStreaming::Off));
+        assert!(!off.async_streaming_enabled());
+
+        let false_alias = Args::try_parse_from(["mandrake", "--async-streaming", "false"]).unwrap();
+        assert_eq!(false_alias.async_streaming, Some(AsyncStreaming::Off));
+
+        let custom = Args::try_parse_from(["mandrake", "--stream-budget-mb", "12.5"]).unwrap();
+        assert_eq!(custom.stream_budget_mb, Some(12.5));
+        assert!((custom.stream_budget_mb_value() - 12.5).abs() < 1e-6);
+
+        assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "0.1"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "65"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "nan"]).is_err());
+    }
+
+    #[test]
+    fn room_and_open_url_validate_and_reject_invalid_inputs() {
+        let room = Args::try_parse_from(["mandrake", "--room", "Dwarves_42"]).unwrap();
+        assert_eq!(room.room.as_deref(), Some("dwarves_42"));
+        assert!(wants_menu(&room));
+        assert!(Args::try_parse_from(["mandrake", "--room", "ab"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--room", "../evil"]).is_err());
+
+        let open = Args::try_parse_from([
+            "mandrake",
+            "--open-url",
+            "mandrake://join/play.example.com/dwarves42",
+        ])
+        .unwrap();
+        assert_eq!(
+            open.open_url.as_deref(),
+            Some("mandrake://join/play.example.com/dwarves42")
+        );
+        assert!(wants_menu(&open));
+        assert!(
+            Args::try_parse_from(["mandrake", "--open-url", "https://example.com/join/abc"])
+                .is_err()
+        );
+        let bad_userinfo = format!("mandrake://join/user{}example.com/abc", '@');
+        assert!(Args::try_parse_from(["mandrake", "--open-url", &bad_userinfo]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "mandrake",
+                "--open-url",
+                "mandrake://join/example.com/abc",
+                "--net-join",
+                "127.0.0.1:3453"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn metaserver_startup_cli_flags_parse_validate_and_enforce_conflicts() {
+        let def = parse(&[]).unwrap();
+        assert!(!def.metaserver_startup_requested());
+        assert_eq!(def.metaserver_room(), None);
+        assert_eq!(def.metaserver_join_host(), None);
+        assert_eq!(def.metaserver_join_game(), None);
+        assert!(!def.metaserver_host_game());
+        assert!(!def.metaserver_guest());
+
+        let room0 = parse(&["--metaserver-room", "0"]).unwrap();
+        assert!(room0.metaserver_startup_requested());
+        assert_eq!(room0.metaserver_room(), Some(0));
+        assert!(wants_menu(&room0));
+
+        let combined_join = parse(&[
+            "--metaserver-room",
+            "12",
+            "--metaserver-join-host",
+            "4242",
+            "--metaserver-join-game",
+            "  Bagrada FFA  ",
+            "--metaserver-guest",
+        ])
+        .unwrap();
+        assert!(combined_join.metaserver_startup_requested());
+        assert_eq!(combined_join.metaserver_room(), Some(12));
+        assert_eq!(combined_join.metaserver_join_host(), Some(4242));
+        assert_eq!(combined_join.metaserver_join_game(), Some("Bagrada FFA"));
+        assert!(combined_join.metaserver_guest());
+        assert!(!combined_join.metaserver_host_game());
+        assert!(wants_menu(&combined_join));
+
+        let host_in_room = parse(&["--metaserver-room", "3", "--metaserver-host-game"]).unwrap();
+        assert!(host_in_room.metaserver_startup_requested());
+        assert_eq!(host_in_room.metaserver_room(), Some(3));
+        assert!(host_in_room.metaserver_host_game());
+        assert!(wants_menu(&host_in_room));
+
+        for bad in [
+            &["--metaserver-room", "-1"][..],
+            &["--metaserver-room=-1"],
+            &["--metaserver-room", "40000"],
+            &["--metaserver-room", "abc"],
+            &["--metaserver-join-host", "0"],
+            &["--metaserver-join-host", "-5"],
+            &["--metaserver-join-host", "abc"],
+            &["--metaserver-join-game", ""],
+            &["--metaserver-join-game", "   "],
+            &["--metaserver-host-game", "--metaserver-join-host", "42"],
+            &["--metaserver-host-game", "--metaserver-join-game", "FFA"],
+        ] {
+            assert!(parse(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        for startup_flag in [
+            &["--metaserver-room", "1"][..],
+            &["--metaserver-join-host", "7"],
+            &["--metaserver-join-game", "Match"],
+            &["--metaserver-host-game"],
+            &["--metaserver-guest"],
+        ] {
+            for conflicting in [
+                &["--replay", "a.m2rec"][..],
+                &["--play", "cr01"],
+                &["--mesh", "00tm"],
+                &["--m3-map", "dorf"],
+                &["--net-host", "3453"],
+                &["--net-join", "127.0.0.1:3453"],
+                &["--room", "Dwarves42"],
+                &["--open-url", "mandrake://join/play.example.com/abc"],
+                &["--headless"],
+                &["--write-default-conf", "out.toml"],
+                &["--check-preset", "a.toml"],
+                &["--import-m3-mp-assets", "/tmp/src"],
+                &["--export-menu-music", "out.wav"],
+                &["--screenshot", "out.png"],
+                &["--film-report", "out.draws"],
+                &["--unit-draw-log", "out.log"],
+                &["--tfl-sprite-cache-status"],
+            ] {
+                let argv = [startup_flag, conflicting].concat();
+                assert!(parse(&argv).is_err(), "expected conflict for {argv:?}");
+            }
+        }
     }
 }

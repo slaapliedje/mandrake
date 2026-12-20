@@ -129,6 +129,7 @@ fn build_player_rows(lobby: &LobbyScreen<'_>, show_ready: bool) -> Vec<PlayerRow
             is_buddy: false,
             is_gagged: false,
             is_admin_watermark: false,
+            dimmed: false,
         };
         if p.team != -1 && p.team == p.net_id {
             rows.push(PlayerRow {
@@ -179,10 +180,10 @@ fn build_nema(res: &mut Resources) -> Option<Dialog> {
         chat.set_flag(list_flags::FRAME, false);
         chat.set_flag(list_flags::FOCUS_RING, false);
         chat.set_flag(list_flags::TILED_TRACK, false);
-        chat.set_font(res.m3_font(2).cloned());
+        chat.set_font(res.m3_font(4).cloned());
     }
 
-    style_m3_edit(&mut dialog, NEMA_CHAT_EDIT, 2, TEXT_COLOR, CHAT_MAX, res);
+    style_m3_edit(&mut dialog, NEMA_CHAT_EDIT, 4, TEXT_COLOR, CHAT_MAX, res);
     dialog.set_focus(NEMA_CHAT_EDIT);
     dialog.set_default_item(NEMA_SEND);
     dialog.set_cancel_item(NEMA_LEAVE);
@@ -215,7 +216,8 @@ fn build_plli(res: &mut Resources) -> Option<Dialog> {
         list.set_flag(list_flags::FRAME, false);
         list.set_flag(list_flags::FOCUS_RING, false);
         list.set_flag(list_flags::TILED_TRACK, false);
-        list.set_font(res.m3_font(2).cloned());
+        list.set_font(res.m3_font(4).cloned());
+        list.set_player_name_padding(4);
     }
     Some(dialog)
 }
@@ -232,7 +234,7 @@ fn show_gasa_details(dialog: &mut Dialog, details: Option<FilmDetails>, res: &mu
         .or_else(|| res.art(crate::controls::game::NO_ART));
     if let Some((item, game)) = dialog.control_mut(GASA_GAME).and_then(|c| c.game_mut()) {
         game.set_m3(item, true);
-        game.set_font(item, res.m3_font(3).cloned());
+        game.set_font(item, res.m3_font(4).cloned());
         game.set_description(item, details, art.or(fallback));
     }
 }

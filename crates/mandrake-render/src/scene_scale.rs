@@ -50,6 +50,7 @@ pub struct SceneScaleTarget {
     color_texture: wgpu::Texture,
     color_view: wgpu::TextureView,
     interface_view: wgpu::TextureView,
+    depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
     scene_format: wgpu::TextureFormat,
@@ -58,6 +59,13 @@ pub struct SceneScaleTarget {
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
+}
+
+impl Drop for SceneScaleTarget {
+    fn drop(&mut self) {
+        self.color_texture.destroy();
+        self.depth_texture.destroy();
+    }
 }
 
 impl SceneScaleTarget {
@@ -136,18 +144,20 @@ impl SceneScaleTarget {
             cache: None,
         });
         let size = (size.0.max(1), size.1.max(1));
-        let (color_texture, color_view, interface_view, depth_view, bind_group) = Self::allocate(
-            device,
-            size,
-            scene_format,
-            interface_format,
-            &bind_group_layout,
-            &sampler,
-        );
+        let (color_texture, color_view, interface_view, depth_texture, depth_view, bind_group) =
+            Self::allocate(
+                device,
+                size,
+                scene_format,
+                interface_format,
+                &bind_group_layout,
+                &sampler,
+            );
         Self {
             color_texture,
             color_view,
             interface_view,
+            depth_texture,
             depth_view,
             size,
             scene_format,
@@ -170,6 +180,7 @@ impl SceneScaleTarget {
         wgpu::Texture,
         wgpu::TextureView,
         wgpu::TextureView,
+        wgpu::Texture,
         wgpu::TextureView,
         wgpu::BindGroup,
     ) {
@@ -232,6 +243,7 @@ impl SceneScaleTarget {
             color_texture,
             color_view,
             interface_view,
+            depth_texture,
             depth_view,
             bind_group,
         )
@@ -240,7 +252,9 @@ impl SceneScaleTarget {
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         let size = (size.0.max(1), size.1.max(1));
         if self.size != size {
-            let (color_texture, color_view, interface_view, depth_view, bind_group) =
+            self.color_texture.destroy();
+            self.depth_texture.destroy();
+            let (color_texture, color_view, interface_view, depth_texture, depth_view, bind_group) =
                 Self::allocate(
                     device,
                     size,
@@ -252,6 +266,7 @@ impl SceneScaleTarget {
             self.color_texture = color_texture;
             self.color_view = color_view;
             self.interface_view = interface_view;
+            self.depth_texture = depth_texture;
             self.depth_view = depth_view;
             self.bind_group = bind_group;
             self.size = size;

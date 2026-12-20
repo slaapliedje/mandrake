@@ -42,8 +42,10 @@ pub use archive::{ArchiveFormat, ArchiveSource, TagArchive, TagEntry};
 pub use archive_writer::{MonolithTag, write_monolith};
 pub use collection::{
     BITMAP_FLAG_RAW_COLOR_TABLE, BitmapFrame, CollectionSequence, CollectionTag, CorePermutations,
-    HueChange, LandscapeShadingTable, SequenceBounds, SequenceWorldBounds, ShadowDescriptor,
-    TerrainTexture, displayed_views, hsv_to_rgb, mirror_view, rgb_to_hsv, view_for_relative_angle,
+    HueChange, LandscapeShadingTable, OVERHEAD_MAX_OPAQUE_COLORS, SequenceBounds,
+    SequenceWorldBounds, ShadowDescriptor, TerrainTexture, displayed_views,
+    export_overhead_dot256_rgba, hsv_to_rgb, mirror_view, quantize_albedo_to_palette,
+    replace_overhead_dot256_rgba, rgb_to_hsv, view_for_relative_angle,
 };
 pub use connector::{ConnectorTag, MeshConnector, MeshConnectorList};
 pub use crc::{myth_crc32, myth_crc32_update};
@@ -91,7 +93,8 @@ pub use tag_files::{
     EngineTagFiles, TagLookup, dialog_tag_files, dialog_tag_files_with_metaserver,
     engine_interface_tag_files, engine_interface_tag_files_with_options,
     engine_interface_tag_files_with_plugin, engine_tag_files, engine_tag_files_with_metaserver,
-    interface_plugins, metaserver_plugins, open_tfl_tags, tfl_tag_files,
+    interface_plugins, m2_local_archive, m2_local_archive_in_vfs, m2_local_loose_tag_count,
+    metaserver_plugins, open_tfl_tags, tfl_tag_files,
 };
 pub use tfl::Game;
 pub use unit::{

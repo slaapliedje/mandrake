@@ -312,6 +312,7 @@ fn loaded_plugin_save_carries_art_plugins_into_postgame() {
     plugin_save.game.plugins = vec![FilmPlugin {
         checksum: 0x1234,
         name: "Might & Magic - DATA".to_owned(),
+        url: String::new(),
     }];
     let saves = SaveFolder {
         saves: vec![plugin_save],

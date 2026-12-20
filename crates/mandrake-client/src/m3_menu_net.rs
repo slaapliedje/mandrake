@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use mandrake_common::FourCC;
 use mandrake_net::endpoint::Endpoint;
+#[cfg(not(target_arch = "wasm32"))]
+use mandrake_net::endpoint::HostMode;
 use mandrake_net::game_kind::GameKind;
 use mandrake_rec::m3::M3MonsterInitializer;
 use mandrake_session::m3::{m3_dir_foundation_checksum, m3_installed_net_plugins, m3_string_lines};
@@ -16,14 +18,45 @@ use crate::args::Args;
 use crate::clock::Instant;
 use crate::m3::map::M3Map;
 use crate::m3::net::{M3NetPlay, M3NetWindow};
-use crate::net_menu_common::{
-    AsyncConnect, HeldEndpoint, HeldGameWindow, build_host_options, dispatch_menu_request,
-};
+use crate::net_menu_common::{AsyncConnect, HeldEndpoint, HeldGameWindow, dispatch_menu_request};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::net_menu_common::{ConnectError, m3_connect_failure_event};
+use crate::net_menu_common::{ConnectError, build_host_options, m3_connect_failure_event};
 
-#[cfg(target_arch = "wasm32")]
-const WEB_M3_PATH: &str = "/myth2-ws/m3";
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const WEB_M3_PATH: &str = "/myth2-ws/m3";
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn m3_web_direct_server(
+    cli_metaserver_host: Option<&str>,
+    site_address: &str,
+) -> Option<Text> {
+    let direct_addr = if site_address.contains('/') {
+        site_address.to_owned()
+    } else {
+        format!("{site_address}{WEB_M3_PATH}")
+    };
+    crate::metaserver::web_direct_server(cli_metaserver_host, &direct_addr)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn m3_web_join_url(
+    text: &str,
+    on_metaserver: bool,
+    bridge_base: Option<&str>,
+    cli_metaserver_host: Option<&str>,
+    origin: Option<&crate::metaserver::WebOrigin>,
+) -> Result<String, String> {
+    if on_metaserver {
+        let base = bridge_base
+            .or(cli_metaserver_host)
+            .unwrap_or(crate::metaserver::DEFAULT_WEB_METASERVER_PATH);
+        crate::metaserver::web_bridge_game_url(base, origin, text)
+    } else if text.contains('/') {
+        Ok(text.to_owned())
+    } else {
+        Ok(format!("{text}{WEB_M3_PATH}"))
+    }
+}
 
 impl HeldGameWindow for M3NetWindow {
     fn core_mut(&mut self) -> &mut NetLoop {
@@ -49,6 +82,17 @@ pub struct M3MenuNet {
     offered: bool,
     announced: bool,
     connecting: Option<AsyncConnect>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_proxy_peers: Vec<crate::net_game::PendingProxyPeer>,
+    #[cfg(not(target_arch = "wasm32"))]
+    active_proxy_dials: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    cli_metaserver_host: Option<String>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    metaserver_startup_requested: bool,
+    #[cfg(target_arch = "wasm32")]
+    bridge_base: Option<String>,
+    host_port: u16,
     clock: Instant,
     held: HeldEndpoint<M3NetWindow>,
     sync_counter: i32,
@@ -69,6 +113,16 @@ impl M3MenuNet {
         offered: bool,
         settings_path: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_metaserver_host(game_dir, archive, offered, settings_path, None)
+    }
+
+    pub fn new_with_metaserver_host(
+        game_dir: PathBuf,
+        archive: impl Into<Arc<TagArchive>>,
+        offered: bool,
+        settings_path: Option<PathBuf>,
+        cli_metaserver_host: Option<String>,
+    ) -> Self {
         let archive = archive.into();
         let internal = m3_string_lines(&archive, FourCC(*b"inns"));
         let foundation_checksum = m3_dir_foundation_checksum(&game_dir);
@@ -76,6 +130,15 @@ impl M3MenuNet {
             offered,
             announced: false,
             connecting: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_proxy_peers: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            active_proxy_dials: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cli_metaserver_host,
+            metaserver_startup_requested: false,
+            #[cfg(target_arch = "wasm32")]
+            bridge_base: None,
+            host_port: mandrake_session::net::DEFAULT_PORT,
             clock: Instant::now(),
             held: HeldEndpoint::None,
             sync_counter: 0,
@@ -88,6 +151,19 @@ impl M3MenuNet {
             waker: None,
             barrier_waiting: None,
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_bridge_base(&mut self, base: Option<String>) {
+        self.bridge_base = base;
+    }
+
+    pub fn host_port(&self) -> u16 {
+        self.host_port
+    }
+
+    pub fn set_metaserver_startup_requested(&mut self, requested: bool) {
+        self.metaserver_startup_requested = requested;
     }
 
     pub fn foundation_checksum(&self) -> u32 {
@@ -107,6 +183,75 @@ impl M3MenuNet {
         self.held.set_waker(waker);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_accept_proxy_peer(&self) -> bool {
+        matches!(
+            &self.held,
+            HeldEndpoint::Lobby(core)
+                if core
+                    .endpoint
+                    .as_host()
+                    .is_some_and(|h| h.topology().accepting())
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_proxy_peer(&mut self, host: String, port: u16, allow_private: bool) {
+        if !self.can_accept_proxy_peer() {
+            return;
+        }
+        match crate::net_game::PendingProxyPeer::start(
+            host,
+            port,
+            allow_private,
+            &self.active_proxy_dials,
+            crate::net_game::MAX_PENDING_PROXY_PEERS,
+            self.waker.clone(),
+        ) {
+            Ok(peer) => self.pending_proxy_peers.push(peer),
+            Err(err) => warn!("m3 net: reverse-connect rejected: {err}"),
+        }
+    }
+
+    fn poll_proxy_peers(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.can_accept_proxy_peer() {
+                self.pending_proxy_peers.clear();
+                return;
+            }
+            if self.pending_proxy_peers.is_empty() {
+                return;
+            }
+            let mut still_pending = Vec::new();
+            let mut ready = Vec::new();
+            for peer in self.pending_proxy_peers.drain(..) {
+                match peer.poll() {
+                    Some(Ok(stream)) => ready.push((peer.target, stream)),
+                    Some(Err(err)) => {
+                        warn!("m3 net: reverse-connect to {} failed: {err}", peer.target);
+                    }
+                    None => still_pending.push(peer),
+                }
+            }
+            self.pending_proxy_peers = still_pending;
+            for (target, stream) in ready {
+                if let HeldEndpoint::Lobby(core) = &mut self.held
+                    && core
+                        .endpoint
+                        .as_host()
+                        .is_some_and(|h| h.topology().accepting())
+                {
+                    if core.endpoint.accept_outbound_stream(stream) {
+                        info!("m3 net: accepted reverse-connect peer {target}");
+                    } else {
+                        warn!("m3 net: host rejected reverse-connect peer {target}");
+                    }
+                }
+            }
+        }
+    }
+
     pub fn step(&mut self, session: &mut Session) {
         let mut events = Vec::new();
         if !self.announced && self.offered {
@@ -116,11 +261,15 @@ impl M3MenuNet {
             } else {
                 session.set_m3_net(self.foundation_checksum);
             }
-            let settings = self
-                .settings_path
-                .as_deref()
-                .and_then(|p| crate::settings::load_m3_net_settings(p).ok())
-                .unwrap_or_else(crate::settings::net_defaults);
+            let settings = match self.settings_path.as_deref() {
+                Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                    crate::settings::load_user_m3_net_settings().ok()
+                }
+                Some(p) => crate::settings::load_m3_net_settings(p).ok(),
+                None => None,
+            }
+            .unwrap_or_else(crate::settings::net_defaults);
+            self.host_port = settings.port;
             let plugins = m3_installed_net_plugins(&self.game_dir);
             info!(
                 "m3 net: networking offered (checksum {:#010x}, {} plugins, player {:?})",
@@ -134,13 +283,14 @@ impl M3MenuNet {
                 foundation_checksum: self.foundation_checksum,
                 allow_downloads: false,
                 #[cfg(target_arch = "wasm32")]
-                server: Some(Text(
-                    crate::net_menu_common::web_ws_address(
+                server: if self.metaserver_startup_requested {
+                    None
+                } else {
+                    m3_web_direct_server(
+                        self.cli_metaserver_host.as_deref(),
                         &crate::web::site_address(),
-                        WEB_M3_PATH,
                     )
-                    .into_bytes(),
-                )),
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 server: None,
             })));
@@ -188,6 +338,7 @@ impl M3MenuNet {
                 }
             }
         }
+        self.poll_proxy_peers();
         events.extend(self.poll());
         for e in events {
             session.game_event(GameEvent::Net(e));
@@ -204,47 +355,95 @@ impl M3MenuNet {
         NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "m3-net")
     }
 
-    pub fn perform(&mut self, request: Request, game: Option<&mut M3NetWindow>) -> Vec<NetEvent> {
+    pub fn perform(
+        &mut self,
+        request: Request,
+        game: Option<&mut M3NetWindow>,
+        on_metaserver: bool,
+    ) -> Vec<NetEvent> {
         let mut out = Vec::new();
         let request = match request {
             Request::SaveNetPlayer(settings) => {
-                if let Some(path) = &self.settings_path
-                    && let Err(e) = crate::settings::save_m3_net_settings(path, &settings)
-                {
-                    warn!(
-                        "settings: {}: Myth III net player wasn't saved: {e}",
-                        path.display()
-                    );
+                self.host_port = settings.port;
+                if let Some(path) = &self.settings_path {
+                    let result = if crate::settings::user_net_profile_path().as_deref()
+                        == Some(path.as_path())
+                    {
+                        crate::settings::save_user_m3_net_settings(&settings, Some(&self.game_dir))
+                    } else if crate::settings::is_net_profile_path(path) {
+                        crate::settings::save_m3_net_settings_to_profile(
+                            path,
+                            &settings,
+                            Some(&self.game_dir),
+                        )
+                    } else {
+                        crate::settings::save_m3_net_settings(path, &settings)
+                    };
+                    if let Err(e) = result {
+                        warn!(
+                            "settings: {}: Myth III net player wasn't saved: {e}",
+                            path.display()
+                        );
+                    }
                 }
                 return out;
             }
             Request::Net(NetRequest::Join { address, request }) => {
                 let text = String::from_utf8_lossy(&address.0).trim().to_owned();
                 self.leave();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pending_proxy_peers.clear();
                 self.clock = Instant::now();
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let url = crate::net_menu_common::web_ws_address(&text, WEB_M3_PATH);
-                    match AsyncConnect::start_as(GameKind::Myth3, &url, *request) {
+                    let origin = crate::web::site_origin();
+                    let connecting = m3_web_join_url(
+                        &text,
+                        on_metaserver,
+                        self.bridge_base.as_deref(),
+                        self.cli_metaserver_host.as_deref(),
+                        origin.as_ref(),
+                    )
+                    .and_then(|url| {
+                        let res = if on_metaserver {
+                            AsyncConnect::start_metaserver_as(GameKind::Myth3, &url, *request, None)
+                        } else {
+                            AsyncConnect::start_as(GameKind::Myth3, &url, *request)
+                        };
+                        res.map_err(|e| format!("{url}: {e}"))
+                    });
+                    match connecting {
                         Ok(c) => self.connecting = Some(c),
                         Err(e) => {
-                            warn!("m3 net: {url}: {e}");
+                            warn!("m3 net: {e}");
                             out.push(NetEvent::TimedOut);
                         }
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    self.connecting = Some(AsyncConnect::start(
+                    self.connecting = Some(AsyncConnect::start_with_greeting(
                         GameKind::Myth3,
                         text,
                         *request,
                         self.waker.clone(),
                         "m3 net",
+                        !on_metaserver,
                     ));
                 }
                 return out;
             }
+            #[cfg(target_arch = "wasm32")]
+            Request::Net(NetRequest::Host { .. }) => {
+                self.connecting = None;
+                self.leave();
+                out.push(NetEvent::HostFailed(Text(
+                    b"Hosting directly is not supported in the browser; join a dedicated server."
+                        .to_vec(),
+                )));
+                return out;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Request::Net(NetRequest::Host {
                 port,
                 password,
@@ -252,9 +451,15 @@ impl M3MenuNet {
                 description,
             }) => {
                 self.leave();
+                self.pending_proxy_peers.clear();
                 let options = build_host_options(*player, password.0, *description);
+                let mode = if on_metaserver {
+                    HostMode::METASERVER.with_kind(GameKind::Myth3)
+                } else {
+                    HostMode::LAN.with_kind(GameKind::Myth3)
+                };
                 self.clock = Instant::now();
-                match Endpoint::host(port, options, 0) {
+                match Endpoint::host_with_mode(port, options, mode, 0) {
                     Ok(mut endpoint) => {
                         info!("m3 net: hosting on {:?}", endpoint.listen_addr());
                         endpoint.set_internal_messages(self.internal.clone());
@@ -273,6 +478,8 @@ impl M3MenuNet {
             }
             Request::Net(NetRequest::Leave) => {
                 self.connecting = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pending_proxy_peers.clear();
                 self.leave();
                 return out;
             }
@@ -331,6 +538,8 @@ impl M3MenuNet {
         args: &Args,
         game_dir: &Path,
     ) -> anyhow::Result<(Box<M3NetWindow>, M3Map, mandrake_m3_sim::M3Sim)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_proxy_peers.clear();
         match std::mem::replace(&mut self.held, HeldEndpoint::None) {
             HeldEndpoint::Lobby(core) => {
                 let mut play = match M3NetPlay::try_from_loop(
@@ -386,7 +595,69 @@ impl M3MenuNet {
     }
 
     pub fn leave(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_proxy_peers.clear();
         self.barrier_waiting = None;
         self.held.leave("m3 net");
+    }
+}
+
+#[cfg(test)]
+mod web_url_tests {
+    use super::*;
+    use crate::metaserver::WebOrigin;
+
+    #[test]
+    fn m3_web_direct_server_respects_metaserver_mode() {
+        assert_eq!(
+            m3_web_direct_server(None, "play.example.com"),
+            Some(Text(b"play.example.com/myth2-ws/m3".to_vec()))
+        );
+        assert_eq!(
+            m3_web_direct_server(Some("  "), "play.example.com"),
+            Some(Text(b"play.example.com/myth2-ws/m3".to_vec()))
+        );
+        assert_eq!(
+            m3_web_direct_server(None, "play.example.com/custom/m3"),
+            Some(Text(b"play.example.com/custom/m3".to_vec()))
+        );
+        assert_eq!(
+            m3_web_direct_server(Some("/metaserver-ws"), "play.example.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn m3_web_join_url_routes_direct_and_metaserver_joins() {
+        let https = WebOrigin::from_location("https:", "play.example.com");
+        let http = WebOrigin::from_location("http:", "127.0.0.1:8080");
+
+        assert_eq!(
+            m3_web_join_url("play.example.com", false, None, None, Some(&https)).unwrap(),
+            "play.example.com/myth2-ws/m3"
+        );
+        assert_eq!(
+            m3_web_join_url(
+                "203.0.113.10:3453",
+                true,
+                Some("wss://bridge.example.com/metaserver-ws"),
+                Some("/ignored"),
+                Some(&https),
+            )
+            .unwrap(),
+            "wss://bridge.example.com/metaserver-ws/game?target=203.0.113.10%3A3453"
+        );
+        assert_eq!(
+            m3_web_join_url(
+                "127.0.0.1:3453",
+                true,
+                None,
+                Some("/m3-meta-ws"),
+                Some(&http),
+            )
+            .unwrap(),
+            "ws://127.0.0.1:8080/m3-meta-ws/game?target=127.0.0.1%3A3453"
+        );
+        assert!(m3_web_join_url("", true, None, None, Some(&https)).is_err());
     }
 }

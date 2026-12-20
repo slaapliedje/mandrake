@@ -18,7 +18,7 @@ use crate::screen::{
 use crate::text::Text;
 use crate::tfl::{
     AfterMovie, LevelCarry, NO_PLUGIN, TFL_MAX_VISITED, TflGame, TflMovie, TflPrologue,
-    epilogue_level, solo_levels,
+    epilogue_level, solo_levels_with_first,
 };
 
 const TFL_MENU_MUSIC: [MenuTrack; 1] = [MenuTrack {
@@ -324,6 +324,14 @@ impl Session {
                     self.tfl_enter_level(level, difficulty);
                 }
             }
+            (state, Action::ReloadPlugins)
+                if !matches!(
+                    state,
+                    State::Loading(_) | State::Playing(_) | State::Restoring(_) | State::Quit
+                ) =>
+            {
+                self.requests.push(Request::ReloadPlugins);
+            }
             (_, action) => self.solo_act_common::<TflFlow>(action),
         }
     }
@@ -505,18 +513,29 @@ fn tfl_new_game(
     include_secret: bool,
     last: Option<FourCC>,
 ) -> NewGame {
-    let levels: Vec<LevelEntry> = solo_levels(&tfl.archive, &tfl.prefs, all_levels, include_secret)
-        .into_iter()
-        .map(|l| LevelEntry {
-            mesh: l.id,
-            name: Text(l.name),
-            selectable: true,
-            listed: true,
-            order: 0,
-        })
-        .collect();
+    let plugin_first = tfl.active_plugin_first_solo();
+    let levels: Vec<LevelEntry> = solo_levels_with_first(
+        &tfl.archive,
+        &tfl.prefs,
+        plugin_first,
+        all_levels,
+        include_secret,
+    )
+    .into_iter()
+    .map(|l| LevelEntry {
+        mesh: l.id,
+        name: Text(l.name),
+        selectable: true,
+        listed: true,
+        order: 0,
+    })
+    .collect();
     let listed = |mesh: FourCC| levels.iter().any(|l| l.mesh == mesh).then_some(mesh);
-    let level = last.and_then(listed).or_else(|| listed(TFL_FIRST_LEVEL));
+    let level = last
+        .and_then(listed)
+        .or_else(|| plugin_first.and_then(listed))
+        .or_else(|| listed(TFL_FIRST_LEVEL))
+        .or_else(|| levels.first().map(|l| l.mesh));
     NewGame {
         levels,
         level,

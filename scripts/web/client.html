@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Myth II: Soulblighter</title>
 <meta name="description" content="Myth II: Soulblighter in the browser: the demo's campaign and multiplayer.">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%2307080a'/%3E%3Crect x='3' y='3' width='58' height='58' rx='8' fill='none' stroke='%236b5531' stroke-width='2'/%3E%3Ctext x='32' y='47' font-family='Georgia,Times New Roman,serif' font-size='40' font-weight='700' text-anchor='middle' fill='%23e8c47c'%3EII%3C/text%3E%3C/svg%3E">
@@ -43,6 +43,10 @@
     color: var(--accent-hi); text-align: center; text-shadow: 0 0 14px rgba(201, 162, 90, 0.35); }
   .sub { margin: 4px 0 22px; text-align: center; color: var(--muted); font-size: 13px;
     letter-spacing: 0.18em; text-transform: uppercase; }
+  .demo-note { margin: 0 0 18px; padding: 11px 14px; background: rgba(201, 162, 90, 0.08);
+    border: 1px solid var(--line); border-radius: 4px; font-size: 13px; color: var(--text); }
+  .demo-note b { display: block; color: var(--accent-hi); margin-bottom: 4px; }
+  .demo-note p { margin: 0; color: var(--muted); line-height: 1.4; }
   fieldset { border: 0; margin: 0 0 18px; padding: 0; min-width: 0; }
   legend, label.field { display: block; font-size: 12px; color: var(--muted);
     text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 7px; padding: 0; }
@@ -71,6 +75,18 @@
   .swatch[aria-checked="true"] { box-shadow: 0 0 0 2px var(--accent-hi); }
   .swatch:focus-visible { outline: 2px solid var(--accent-hi); outline-offset: 2px; }
   .picked { font-size: 12px; color: var(--muted); margin-top: 6px; min-height: 1.4em; }
+
+  .room-row { display: flex; gap: 6px; align-items: stretch; }
+  .room-row input[type="text"] { flex: 1 1 auto; min-width: 0;
+    font: 13.5px/1.3 ui-monospace, monospace; padding: 9px 11px; }
+  .room-row input[type="text"][aria-invalid="true"] { border-color: var(--error); }
+  .room-btn { white-space: nowrap; flex: 0 0 auto; padding: 8px 11px; font-size: 12.5px; }
+  .room-btn.copied { border-color: var(--accent-hi); color: var(--accent-hi);
+    background: rgba(201, 162, 90, 0.14); }
+  .room-preview { margin-top: 6px; font: 12px/1.35 ui-monospace, monospace; color: var(--muted);
+    overflow-wrap: anywhere; }
+  .room-preview span { color: var(--accent-hi); }
+  .room-error { color: var(--error); }
 
   button { font: inherit; }
   .play { width: 100%; padding: 13px; margin-top: 4px; background: #8a6a32; color: #fff8ea;
@@ -108,12 +124,39 @@
     cursor: pointer; text-decoration: underline; font-size: 11.5px; }
   .report-trigger:hover { color: var(--accent-hi); }
 
-  #report-fab { position: fixed; top: 10px; right: 10px; z-index: 5;
+  #report-fab { position: fixed; top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right)); z-index: 5;
     padding: 5px 10px; border-radius: 4px; border: 1px solid var(--line-soft);
     background: rgba(16, 15, 13, 0.78); color: var(--muted); font-size: 12px;
     cursor: pointer; opacity: 0.42; transition: opacity 0.15s ease, border-color 0.15s ease, color 0.15s ease; }
   #report-fab:hover, #report-fab:focus-visible { opacity: 0.96; border-color: var(--accent);
     color: var(--accent-hi); outline: none; }
+
+  .touch-overlay { position: fixed; inset: 0; z-index: 4; pointer-events: none;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
+  .touch-cluster { position: fixed; display: flex; gap: 6px; pointer-events: auto;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
+  .touch-top-left { top: calc(10px + env(safe-area-inset-top)); left: calc(10px + env(safe-area-inset-left));
+    align-items: center; }
+  .touch-bottom-left { bottom: calc(12px + env(safe-area-inset-bottom)); left: calc(12px + env(safe-area-inset-left));
+    flex-direction: column; align-items: stretch; }
+  .touch-bottom-right { bottom: calc(12px + env(safe-area-inset-bottom)); right: calc(12px + env(safe-area-inset-right));
+    display: grid; grid-template-columns: repeat(2, minmax(52px, auto)); }
+  .touch-seg { display: flex; border-radius: 6px; overflow: hidden; border: 1px solid var(--line);
+    background: rgba(16, 15, 13, 0.78); }
+  .touch-btn { min-width: 44px; min-height: 44px; padding: 0 11px; border-radius: 6px;
+    border: 1px solid var(--line-soft); background: rgba(16, 15, 13, 0.78);
+    color: var(--text); font: 600 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    letter-spacing: 0.04em; cursor: pointer; backdrop-filter: blur(2px);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
+  .touch-seg-btn { border: 0; border-radius: 0; background: transparent; box-shadow: none;
+    color: var(--muted); min-width: 48px; }
+  .touch-seg-btn + .touch-seg-btn { border-left: 1px solid var(--line-soft); }
+  .touch-toggle { min-height: 40px; font-size: 12px; color: var(--muted); }
+  .touch-orbit { min-height: 40px; min-width: 48px; font-size: 12.5px; }
+  .touch-btn.is-active { background: rgba(201, 162, 90, 0.28); border-color: var(--accent-hi);
+    color: var(--accent-hi); box-shadow: 0 0 0 1px var(--accent) inset, 0 2px 10px rgba(0, 0, 0, 0.45); }
+  .touch-seg-btn.is-active { box-shadow: 0 0 0 1px var(--accent) inset; }
 
   #report-modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center;
     justify-content: center; padding: 16px; background: rgba(5, 6, 8, 0.78);
@@ -183,6 +226,9 @@
   @media (max-width: 460px) {
     .panel { padding: 22px 16px 18px; }
     .presets, .colours { grid-template-columns: 1fr; }
+    .room-row { flex-wrap: wrap; }
+    .room-row input[type="text"] { flex: 1 1 100%; }
+    .room-btn { flex: 1 1 auto; }
     .report-dialog { padding: 16px 14px; }
   }
 </style>
@@ -193,13 +239,24 @@
     <h1>Myth II: Soulblighter</h1>
     <div class="sub">in the browser</div>
 
+    <div id="room-note" class="demo-note" hidden>
+      <b id="room-note-title">Room Invite</b>
+      <p id="room-note-text"></p>
+    </div>
+
+    <div id="m3-demo-note" class="demo-note" hidden>
+      <b>Myth III Maps in Myth II — Feedback Demo</b>
+      <p>Experimental preview with all 25 Myth III multiplayer maps playable in Myth II.
+        Click Play, then choose Multiplayer to host or join a game (starts on Pepper Heights).</p>
+    </div>
+
     <div id="needs" role="alert" hidden>
       <b id="needs-title"></b>
       <p id="needs-text"></p>
     </div>
 
     <form id="choices" autocomplete="off">
-      <fieldset>
+      <fieldset id="game-fieldset">
         <legend>Game</legend>
         <div class="presets" id="games">
           <label class="preset"><input type="radio" name="game" value="myth2">
@@ -244,6 +301,18 @@
             <div class="picked" id="secondary-name"></div>
           </div>
         </div>
+      </fieldset>
+
+      <fieldset id="room-box" hidden>
+        <label class="field" for="room-input">Private Room</label>
+        <div class="room-row">
+          <input type="text" id="room-input" maxlength="24"
+            placeholder="lobby (public) or type any room name" spellcheck="false">
+          <button type="button" class="btn-ghost room-btn" id="room-random">Random</button>
+          <button type="button" class="btn-ghost room-btn" id="room-copy">Copy Invite Link</button>
+        </div>
+        <div class="room-preview" id="room-preview">Invite link: <span id="room-preview-url"></span></div>
+        <div class="hint room-error" id="room-error" role="alert" hidden></div>
       </fieldset>
 
       <button type="submit" class="play" id="play" disabled>Loading…</button>

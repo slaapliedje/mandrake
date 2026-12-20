@@ -26,5 +26,6 @@ services:
       - "127.0.0.1:${M2_REPORTS_PORT:-8082}:8082/tcp"
     volumes:
       - "${M2_REPORTS_DIR:-./data}:/reports"
+      - "${M2_REPORTS_CONFIG:-./reports.toml}:/etc/myth2/reports.toml:ro"
     tmpfs:
       - /tmp:noexec,nosuid,size=16m

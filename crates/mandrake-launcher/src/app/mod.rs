@@ -1,4 +1,5 @@
 mod advanced_tabs;
+mod bagrada_tab;
 mod chrome;
 mod controls_tab;
 mod modals;
@@ -8,6 +9,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -16,26 +18,41 @@ use std::time::SystemTime;
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
 use mandrake_common::report::{PendingCrashReport, RedactionContext};
 use mandrake_conf::{
-    CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref, MenuArtPref,
-    PreferencesState, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref, SamplingPref,
-    SpriteFilterPref, TflSelectionPref, TflSoundRulesPref, TflStatusBarPref, UiFilterPref,
-    UiScalePref,
+    AoPref, CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref,
+    MenuArtPref, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
+    NIGHT_BRIGHTNESS_STEP, PreferencesState, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN,
+    ReverbPref, STREAM_BUDGET_TENTHS_DEFAULT, STREAM_BUDGET_TENTHS_MAX, STREAM_BUDGET_TENTHS_MIN,
+    SamplingPref, SpriteFilterPref, TflSelectionPref, TflSoundRulesPref, TflStatusBarPref,
+    UiFilterPref, UiScalePref, clamp_night_brightness, format_night_brightness_label,
+    step_night_brightness,
 };
+use mandrake_session::metaserver::DEFAULT_METASERVER_HOST;
 use mandrake_tag::tfl::Game;
 
 use crate::controls::{
     ActionGroup, CapsLockOption, ControlAction, ControlsProfile, ControlsSet,
-    HorizMouseMovementOption, KeyBinding, KeyModifiers, LayoutPreset, MouseWheelOption, MythKey,
-    RightClickOption, binding_from_egui_key, egui_key_to_myth_key, format_binding_list,
-    is_egui_modifier_key,
+    HorizMouseMovementOption, KeyBinding, KeyModifiers, LayoutPreset, MouseWheelOption,
+    Myth2InputPrefs, Myth2InputSet, MythKey, RightClickOption, binding_from_egui_key,
+    egui_key_to_myth_key, find_myth2_input_prefs_path, find_myth2_preferences_dir,
+    format_binding_list, is_egui_modifier_key, load_myth2_input_prefs_file,
 };
 use crate::folders::{FolderValidation, GlobalGameFolders, game_label, game_short_label};
+use crate::invite_join::{parse_launcher_invite_input, resolve_invite_target};
 use crate::launch::{
-    LaunchOutcome, LaunchSpec, build_launch_command, resolve_mandrake_binary,
-    run_mandrake_from_launcher, split_extra_args,
+    BallisticLaunchSpec, LaunchOutcome, LaunchSpec, build_ballistic_command, build_launch_command,
+    build_replay_session_args, default_recordings_start_dir, resolve_ballistic_binary,
+    resolve_mandrake_binary, run_mandrake_from_launcher, spawn_detached_command, split_extra_args,
 };
-use crate::launcher_state::LauncherState;
-use crate::os_integration::{open_in_os, pick_folder};
+use crate::launcher_state::{
+    LAUNCHER_SCALE_DEFAULT_PCT, LAUNCHER_SCALE_MAX_PCT, LAUNCHER_SCALE_MIN_PCT,
+    LAUNCHER_SCALE_PRESETS_PCT, LAUNCHER_SCALE_STEP_PCT, LauncherState, clamp_launcher_scale_pct,
+    step_launcher_scale_pct,
+};
+use crate::m3_in_m2::{
+    M3InM2AssetStatus, M3InM2StatusSeverity, import_m3_mp_assets_to_dir, read_experimental_m3_maps,
+    write_experimental_m3_maps,
+};
+use crate::os_integration::{open_in_os, open_url, pick_folder, pick_open_files};
 use crate::per_map::{
     AppendBlockResult, MapCatalogCache, MapEntry, PerMapBlockKind, PerMapError, PerMapGame,
     append_map_block, shipped_per_map_defaults, validate_per_map_toml,
@@ -47,6 +64,15 @@ use crate::tfl_sprite_cache::{
     TflCacheJobKind, TflCacheNotice, TflCacheState, TflSpriteCacheManager, format_status_summary,
 };
 use crate::theme::{LauncherPalette, LauncherTheme, dark_visuals, light_visuals};
+use crate::toml_patch::{
+    MetaserverHostOverrides, NET_PROFILE_NAME, read_metaserver_host_overrides_from_dir,
+    validate_metaserver_host_override, write_metaserver_host_overrides_file,
+};
+use crate::updater::{
+    CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL, InstallLocation, InstallOutcome, ReleaseInfo,
+    ReleaseTarget, check_can_self_update_current, download_verify_and_install,
+    fetch_latest_release, is_newer_version, relaunch_launcher_with_overrides,
+};
 
 const ALL_GAMES: [Game; 3] = [Game::Myth2, Game::Tfl, Game::Myth3];
 
@@ -59,11 +85,12 @@ pub enum LauncherTab {
     Interface,
     Controls,
     PerMapOptions,
+    Bagrada,
     Advanced,
 }
 
 impl LauncherTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::GamesAndFolders,
         Self::Plugins,
         Self::Display,
@@ -71,6 +98,7 @@ impl LauncherTab {
         Self::Interface,
         Self::Controls,
         Self::PerMapOptions,
+        Self::Bagrada,
         Self::Advanced,
     ];
 
@@ -83,6 +111,7 @@ impl LauncherTab {
             Self::Interface => "Interface",
             Self::Controls => "Controls",
             Self::PerMapOptions => "Per-Map Options",
+            Self::Bagrada => "Bagrada",
             Self::Advanced => "Advanced",
         }
     }
@@ -96,7 +125,8 @@ impl LauncherTab {
             Self::Interface => "05_interface.png",
             Self::Controls => "06_controls.png",
             Self::PerMapOptions => "07_per_map.png",
-            Self::Advanced => "08_advanced.png",
+            Self::Bagrada => "08_bagrada.png",
+            Self::Advanced => "09_advanced.png",
         }
     }
 }
@@ -113,6 +143,7 @@ enum ModalDialog {
     ClonePreset {
         name_input: String,
         save_pending_edits: bool,
+        play_after_save: bool,
     },
     RenamePreset {
         old_name: String,
@@ -122,6 +153,92 @@ enum ModalDialog {
         name: String,
     },
     ShippedPerMapDefaults,
+    ImportMyth2Controls {
+        target_profile: ControlsProfile,
+        source_path: Option<PathBuf>,
+        parsed: Result<Myth2InputPrefs, String>,
+        selected_set: usize,
+    },
+    JoinInvite {
+        input: String,
+        direct_game: Game,
+        error: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UpdateCheckOutcome {
+    pub(super) release: ReleaseInfo,
+    pub(super) is_newer: bool,
+    pub(super) install_check: Option<Result<InstallLocation, String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdatePhase {
+    Checking,
+    UpToDate {
+        release: ReleaseInfo,
+    },
+    Available {
+        release: ReleaseInfo,
+        install_check: Result<InstallLocation, String>,
+    },
+    Downloading {
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        release: ReleaseInfo,
+    },
+    Installing {
+        release: ReleaseInfo,
+    },
+    Installed {
+        release: ReleaseInfo,
+        outcome: InstallOutcome,
+    },
+    Error {
+        message: String,
+        release: Option<ReleaseInfo>,
+    },
+}
+
+impl UpdatePhase {
+    pub(super) fn release(&self) -> Option<&ReleaseInfo> {
+        match self {
+            Self::Checking => None,
+            Self::UpToDate { release }
+            | Self::Available { release, .. }
+            | Self::Downloading { release, .. }
+            | Self::Verifying { release }
+            | Self::Installing { release }
+            | Self::Installed { release, .. } => Some(release),
+            Self::Error { release, .. } => release.as_ref(),
+        }
+    }
+
+    pub(super) fn is_in_flight_install(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::Verifying { .. } | Self::Installing { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum UpdateWorkerEvent {
+    CheckCompleted(Result<Box<UpdateCheckOutcome>, String>),
+    DownloadProgress { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Installing,
+    InstallCompleted(Result<InstallOutcome, String>),
+}
+
+pub(super) struct UpdateModalState {
+    pub(super) phase: UpdatePhase,
+    pub(super) target: ReleaseTarget,
+    pub(super) open: bool,
 }
 
 type CaptureSlot = Arc<Mutex<Option<Result<(), String>>>>;
@@ -159,11 +276,15 @@ struct ActiveLaunchContext {
 pub struct LauncherApp {
     config_dir: PathBuf,
     mandrake_bin: PathBuf,
+    ballistic_bin: Option<PathBuf>,
     folders: GlobalGameFolders,
     folder_inputs: [String; 3],
     store: PresetStore,
     state: LauncherState,
     active_theme: LauncherTheme,
+    active_scale_pct: u16,
+    theme_changed_in_session: bool,
+    scale_changed_in_session: bool,
 
     active_tab: LauncherTab,
     prefs: PreferencesState,
@@ -185,12 +306,22 @@ pub struct LauncherApp {
     per_map_add_notice: Option<(bool, String)>,
 
     plugins_tab: PluginsTabState,
+    bagrada: bagrada_tab::BagradaTabState,
     tfl_sprite_cache: TflSpriteCacheManager,
+    experimental_m3_maps: bool,
+    m3_in_m2_status: M3InM2AssetStatus,
+    metaserver_host_saved: MetaserverHostOverrides,
+    metaserver_host_myth2_input: String,
+    metaserver_host_tfl_input: String,
+    metaserver_host_m3_input: String,
+    uri_registration: crate::uri_register::UriRegistrationStatus,
 
     shipped_per_map_reference: String,
 
     modal: Option<ModalDialog>,
     report_modal: Option<report_modal::ReportModalState>,
+    update_modal: Option<UpdateModalState>,
+    available_update: Option<UpdateCheckOutcome>,
     status_notice: Option<String>,
     error_notice: Option<String>,
     launch_error: Option<LaunchErrorBanner>,
@@ -198,7 +329,13 @@ pub struct LauncherApp {
     active_launch: Option<ActiveLaunchContext>,
     running_rx: Option<Receiver<LaunchOutcome>>,
     picker_rx: Option<Receiver<(Game, Option<PathBuf>)>>,
+    controls_import_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    m3_import_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    m3_import_rx: Option<Receiver<Result<mandrake_m3_in_m2::ImportReport, String>>>,
+    film_replay_picker_rx: Option<Receiver<(Game, Option<PathBuf>)>>,
+    invite_resolve_rx: Option<Receiver<Result<String, String>>>,
     banner_save_rx: Option<Receiver<Option<Result<PathBuf, String>>>>,
+    update_rx: Option<Receiver<UpdateWorkerEvent>>,
 
     capture: Option<CaptureScript>,
 }
@@ -216,12 +353,16 @@ impl LauncherApp {
         config_dir: PathBuf,
         capture_dir: Option<PathBuf>,
         theme_override: Option<LauncherTheme>,
+        scale_override: Option<u16>,
     ) -> Self {
         let mandrake_bin = resolve_mandrake_binary();
+        let ballistic_bin = resolve_ballistic_binary();
         let folders = GlobalGameFolders::load(&config_dir);
         let store = PresetStore::discover(config_dir.clone());
         let mut state = LauncherState::load(&config_dir);
         let active_theme = theme_override.unwrap_or(state.theme);
+        let active_scale_pct =
+            clamp_launcher_scale_pct(scale_override.unwrap_or(state.ui_scale_pct));
         let startup_preset = state.startup_preset();
         state.preset = if store.exists(&startup_preset) {
             startup_preset
@@ -255,15 +396,40 @@ impl LauncherApp {
         let controls_profile = ControlsProfile::for_game(state.game);
         let per_map_game = PerMapGame::for_game(state.game);
         let (plugins_tab, plugins_load_err) = PluginsTabState::load(&config_dir);
+        let bagrada = bagrada_tab::BagradaTabState::new(
+            &config_dir,
+            &state.bagrada_api_base,
+            &state.bagrada_api_title,
+            state.bagrada_last_instance,
+            state.bagrada_account_collapsed,
+        );
+        let experimental_m3_maps = read_experimental_m3_maps(&config_dir);
+        let m3_in_m2_status =
+            M3InM2AssetStatus::inspect(&config_dir, folders.effective_dir(Game::Myth3));
+        let metaserver_host_saved = read_metaserver_host_overrides_from_dir(&config_dir);
+        let metaserver_host_myth2_input = metaserver_host_saved.myth2.clone().unwrap_or_default();
+        let metaserver_host_tfl_input = metaserver_host_saved
+            .tfl
+            .clone()
+            .unwrap_or_else(|| DEFAULT_METASERVER_HOST.to_owned());
+        let metaserver_host_m3_input = metaserver_host_saved
+            .m3
+            .clone()
+            .unwrap_or_else(|| DEFAULT_METASERVER_HOST.to_owned());
+        let uri_registration = crate::uri_register::inspect_mandrake_uri_scheme(&mandrake_bin);
 
         Self {
             config_dir,
             mandrake_bin,
+            ballistic_bin,
             folders,
             folder_inputs,
             store,
             state,
             active_theme,
+            active_scale_pct,
+            theme_changed_in_session: false,
+            scale_changed_in_session: false,
             active_tab: LauncherTab::GamesAndFolders,
             prefs: loaded.preferences,
             controls: loaded.controls,
@@ -282,17 +448,33 @@ impl LauncherApp {
             per_map_search: String::new(),
             per_map_add_notice: None,
             plugins_tab,
+            bagrada,
             tfl_sprite_cache: TflSpriteCacheManager::new(),
+            experimental_m3_maps,
+            m3_in_m2_status,
+            metaserver_host_saved,
+            metaserver_host_myth2_input,
+            metaserver_host_tfl_input,
+            metaserver_host_m3_input,
+            uri_registration,
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
             report_modal: None,
+            update_modal: None,
+            available_update: None,
             status_notice: None,
             error_notice: plugins_load_err,
             launch_error: None,
             active_launch: None,
             running_rx: None,
             picker_rx: None,
+            controls_import_picker_rx: None,
+            m3_import_picker_rx: None,
+            m3_import_rx: None,
+            film_replay_picker_rx: None,
+            invite_resolve_rx: None,
             banner_save_rx: None,
+            update_rx: None,
             capture: capture_dir.map(CaptureScript::new),
         }
     }
@@ -301,7 +483,13 @@ impl LauncherApp {
         ctx.set_theme(self.active_theme.to_egui_preference());
     }
 
+    pub fn apply_active_scale(&self, ctx: &egui::Context) {
+        ctx.set_zoom_factor(f32::from(self.active_scale_pct) / 100.0);
+    }
+
     pub fn configure_style(ctx: &egui::Context) {
+        // Keyboard zoom is handled explicitly so key capture is respected and changes persist.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.set_visuals_of(egui::Theme::Dark, dark_visuals());
         ctx.set_visuals_of(egui::Theme::Light, light_visuals());
         ctx.all_styles_mut(|style| {
@@ -349,6 +537,7 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background_tasks(&ctx);
+        self.handle_scale_shortcuts(&ctx);
         let palette = LauncherPalette::for_ui(ui);
 
         egui::Panel::top("launcher_header")
@@ -387,11 +576,13 @@ impl eframe::App for LauncherApp {
                     .show(ui, |ui| match self.active_tab {
                         LauncherTab::GamesAndFolders => self.render_games_tab(ui),
                         LauncherTab::Plugins => {
-                            let notice = self.plugins_tab.render_tab(
+                            let ballistic_err = self.can_launch_ballistic(self.state.game).err();
+                            let notice = self.plugins_tab.render_tab_with_ballistic(
                                 ui,
                                 self.state.game,
                                 &self.config_dir,
                                 &self.folders,
+                                ballistic_err.as_deref(),
                             );
                             self.apply_plugins_notice(notice);
                         }
@@ -400,6 +591,7 @@ impl eframe::App for LauncherApp {
                         LauncherTab::Interface => self.render_interface_tab(ui),
                         LauncherTab::Controls => self.render_controls_tab(ui),
                         LauncherTab::PerMapOptions => self.render_per_map_tab(ui),
+                        LauncherTab::Bagrada => self.render_bagrada_tab(ui),
                         LauncherTab::Advanced => self.render_advanced_tab(ui),
                     });
             });
@@ -413,6 +605,7 @@ impl eframe::App for LauncherApp {
         let modal_notice = self.plugins_tab.render_modals(&ctx, &self.config_dir);
         self.apply_plugins_notice(modal_notice);
         self.render_modals(&ctx);
+        self.render_update_modal(&ctx);
         self.render_report_modal(&ctx);
         self.step_capture_script(&ctx);
     }

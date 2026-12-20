@@ -70,22 +70,35 @@ impl SelectionInventoryCache {
     }
 }
 
-fn budget_scene(sim: &mandrake_sim::Simulation, billboards: usize, models: usize) -> FrameScene {
-    let (mut xs, mut ys): (Vec<i32>, Vec<i32>) = sim
-        .units
-        .values()
-        .filter(|u| u.is_alive())
-        .map(|u| sim.world_to_command_point(u.position))
-        .unzip();
-    xs.sort_unstable();
-    ys.sort_unstable();
-    let middle = |v: &[i32]| v.get(v.len() / 2).map_or(0.0, |&p| p as f32 / 512.0);
+fn budget_scene(
+    sim: &mandrake_sim::Simulation,
+    billboards: usize,
+    models: usize,
+    compute_middle: bool,
+) -> FrameScene {
+    let (living, living_middle) = if compute_middle {
+        let (mut xs, mut ys): (Vec<i32>, Vec<i32>) = sim
+            .units
+            .values()
+            .filter(|u| u.is_alive())
+            .map(|u| sim.world_to_command_point(u.position))
+            .unzip();
+        xs.sort_unstable();
+        ys.sort_unstable();
+        let middle = |v: &[i32]| v.get(v.len() / 2).map_or(0.0, |&p| p as f32 / 512.0);
+        (xs.len(), [middle(&xs), middle(&ys)])
+    } else {
+        (
+            sim.units.values().filter(|u| u.is_alive()).count(),
+            [0.0, 0.0],
+        )
+    };
     FrameScene {
         tick: sim.current_tick,
         billboards,
         models,
-        living: xs.len(),
-        living_middle: [middle(&xs), middle(&ys)],
+        living,
+        living_middle,
     }
 }
 
@@ -108,6 +121,7 @@ impl ClientApp {
             .frame_budget
             .as_mut()
             .map(|budget| budget.start_frame(self.sim.current_tick));
+        self.frame_timing.record(crate::clock::Instant::now());
         self.update_physics_and_simulation();
         self.sync_replay_theater_for_render();
         lap(&mut clock, Lap::Sim);
@@ -143,7 +157,27 @@ impl ClientApp {
             reload.poll(&mut self.fog);
         }
         if let Some(reload) = self.lighting_reload.as_mut() {
-            reload.poll(&mut self.lighting);
+            let prev_sun = self.lighting.sun;
+            reload.poll_with_projectiles(
+                &mut self.lighting,
+                self.fire_state.projectile_lighting_mut(),
+            );
+            if self.lighting.sun != prev_sun {
+                crate::dev_console::host_common::sync_sun_cvars_live(
+                    &mut self.dev_console.registry,
+                    self.lighting.sun,
+                    true,
+                );
+                if !self.water_explicit_light
+                    && let Some(settings) = self.water.as_mut()
+                {
+                    settings.light_direction = None;
+                    crate::water_config::align_with_sun(settings, self.lighting.sun);
+                    if let Some(water) = gpu.rig.water.as_mut() {
+                        water.set_light_direction(&gpu.rig.queue, settings.light_direction);
+                    }
+                }
+            }
         }
         self.fog_seconds = self.fog.seconds_now();
         let local_time = media::local_time(self.sim.current_tick);
@@ -154,6 +188,24 @@ impl ClientApp {
             formats.scene,
             formats.interface,
         );
+        let stream_detail = if self.snapshot_wanted.is_some() || self.screenshot_requested {
+            gpu.rig.drain_streaming_sync(
+                &self.mesh_tag,
+                &self.connectors,
+                local_time,
+                self.render_camera.eye_position(),
+            )
+        } else {
+            gpu.rig.pump_streaming(
+                &self.mesh_tag,
+                &self.connectors,
+                local_time,
+                self.render_camera.eye_position(),
+            )
+        };
+        if let Some(detail) = stream_detail {
+            self.landscape_detail = Some(detail);
+        }
         let mut encoder = gpu
             .rig
             .device
@@ -238,6 +290,7 @@ impl ClientApp {
                 landscape: RigLandscapeMode::Incremental {
                     edits: &self.landscape_edits,
                 },
+                m3_lightmap: self.m3_map.as_ref().map(|m| &m.visuals.lightmap),
             },
             RigTargets {
                 fallback: WorldTargets {
@@ -457,6 +510,33 @@ impl ClientApp {
                     &theater.stats,
                 ));
             }
+            if self.dev_console.is_open() {
+                let (font, locale) = hud
+                    .prompt_tags()
+                    .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+                let top_bar_height = hud.status.rect.bottom.max(0);
+                let status = crate::dev_console::ConsoleStatus::new(
+                    "Myth II",
+                    self.mesh_tag.mesh_id.as_str(),
+                );
+                gpu.dev_console_renderer.update(
+                    &gpu.overlay,
+                    &gpu.rig.device,
+                    &gpu.rig.queue,
+                    ui.logical.0 as i32,
+                    ui.logical.1 as i32,
+                    top_bar_height,
+                    &self.dev_console,
+                    status,
+                    font,
+                    locale,
+                );
+                let elapsed_ms = self.machine_clock.elapsed().as_millis() as u64;
+                draws.extend(gpu.dev_console_renderer.draws(
+                    &self.dev_console,
+                    crate::dev_console::DevConsole::cursor_blink_visible(elapsed_ms),
+                ));
+            }
             encode_hud_with_ingame_fade(
                 BarTargets {
                     device: &gpu.rig.device,
@@ -542,6 +622,7 @@ impl ClientApp {
         if let Some(end) = self.map_end.as_mut() {
             end.frame_presented(end_fade);
         }
+        let film_ended = crate::app::window::replay_film_ended(self.replay.is_some(), &self.sim);
         let billboard_count = world_output.billboard_count;
         if let (Some(budget), Some(clock)) = (self.frame_budget.as_mut(), clock.take()) {
             let scene = budget_scene(
@@ -552,8 +633,12 @@ impl ClientApp {
                     .iter()
                     .filter(|i| i.in_region.get())
                     .count(),
+                budget.needs_scan_middle(self.sim.current_tick),
             );
             budget.end_frame(clock, scene, gpu.gpu_timer.as_mut(), &gpu.rig.device);
+            if film_ended {
+                budget.finish_early();
+            }
         }
         if let Some(hud) = self.hud.as_mut() {
             hud.fps

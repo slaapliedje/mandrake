@@ -579,9 +579,9 @@ impl ClientApp {
         animator.seed_motions(unit_motions(&self.sim, animator.engine_model()));
         self.unit_animator = animator;
 
+        self.fire_state.reset_for_rewind();
         if rewound {
             self.landscape_edits.clear();
-            self.fire_state = crate::fire_fx::FireFxState::default();
         }
 
         if let Some(gpu) = self.gpu_state.as_mut() {

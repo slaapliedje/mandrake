@@ -162,11 +162,23 @@ fn command_name(ty: u8) -> &'static str {
 }
 
 impl TflLive {
+    #[allow(dead_code)]
     pub(crate) fn start_with(
         game_dir: &Path,
         map: &mut TflMap,
         game: SoloGame,
         carry: &TflCarry,
+    ) -> (Self, Option<TflReplay>) {
+        Self::start_with_plugin(game_dir, map, game, carry, None, None)
+    }
+
+    pub(crate) fn start_with_plugin(
+        game_dir: &Path,
+        map: &mut TflMap,
+        game: SoloGame,
+        carry: &TflCarry,
+        plugin_path: Option<&Path>,
+        plugin_checksum: Option<u32>,
     ) -> (Self, Option<TflReplay>) {
         let mut live = Self {
             script: Default::default(),
@@ -182,7 +194,7 @@ impl TflLive {
             films: None,
             written_at: None,
             restored_ambient_volumes: Vec::new(),
-            checksums: film::checksums(game_dir, None),
+            checksums: film::checksums(game_dir, plugin_checksum),
         };
         let bytes = live.film(0);
         map.film = mandrake_rec::tfl::TflRecording::from_bytes(&bytes)
@@ -190,7 +202,7 @@ impl TflLive {
             .map(|r| crate::tfl_map::with_game_colours(r.header));
         map.film_bytes = Some(bytes);
         let mode = map.film.as_ref().map_or(film::SOLO_GAME as i16, |h| h.mode);
-        let mut replay = TflReplay::new_as(game_dir, map, mode);
+        let mut replay = TflReplay::new_as_with_plugin(game_dir, map, mode, plugin_path);
         if let Some(sim) = replay.as_mut().and_then(TflReplay::sim_mut) {
             sim.set_previous_permanent_rankings(&carry.permanent);
             live.veterans = mandrake_tfl_sim::statistics::encode_monster_initializers(
@@ -271,14 +283,32 @@ impl TflLive {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn begin_restore(
         game_dir: &Path,
         map: &mut TflMap,
         saved: &save::TflSave,
     ) -> Result<(Self, Option<TflReplay>, u32), String> {
+        Self::begin_restore_with_plugin(game_dir, map, saved, None, None)
+    }
+
+    pub(crate) fn begin_restore_with_plugin(
+        game_dir: &Path,
+        map: &mut TflMap,
+        saved: &save::TflSave,
+        plugin_path: Option<&Path>,
+        plugin_checksum: Option<u32>,
+    ) -> Result<(Self, Option<TflReplay>, u32), String> {
         let game = saved.game().ok_or("the save's film doesn't read")?;
         let script = LiveScript::of_film(&saved.film).ok_or("the save's film doesn't read")?;
-        let (mut live, replay) = Self::start_with(game_dir, map, game, &saved.carry());
+        let (mut live, replay) = Self::start_with_plugin(
+            game_dir,
+            map,
+            game,
+            &saved.carry(),
+            plugin_path,
+            plugin_checksum,
+        );
         live.follow(script);
         Ok((live, replay, saved.end_tick()))
     }

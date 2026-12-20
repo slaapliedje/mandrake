@@ -71,7 +71,23 @@ impl BallisticApp {
     }
 
     pub(super) fn request_guarded_action(&mut self, action: PendingAction, ctx: &egui::Context) {
-        if self.project.dirty {
+        let needs_confirm = match &action {
+            PendingAction::M2NewPlugin | PendingAction::M2OpenPlugin => {
+                self.has_unsaved_m2_changes()
+            }
+            PendingAction::M2CloseTagTab(key) => {
+                self.m2_studio.tag_editors.get(key).is_some_and(|e| e.dirty)
+            }
+            PendingAction::Quit => {
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    self.has_unsaved_m2_changes()
+                } else {
+                    self.project.dirty
+                }
+            }
+            _ => self.project.dirty,
+        };
+        if needs_confirm {
             self.modal = Some(ModalDialog::UnsavedChanges { pending: action });
         } else {
             self.execute_pending_action(action, ctx);
@@ -136,6 +152,15 @@ impl BallisticApp {
                     self.error_banner = Some(format!("Revert failed: {e}"));
                 }
             },
+            PendingAction::M2NewPlugin => {
+                self.reset_m2_plugin_project();
+            }
+            PendingAction::M2OpenPlugin => {
+                self.trigger_open_m2_plugin(ctx);
+            }
+            PendingAction::M2CloseTagTab(key) => {
+                self.close_m2_tag_tab_immediately(key);
+            }
             PendingAction::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -218,6 +243,244 @@ impl BallisticApp {
                 "Select Myth III: The Wolf Age Data Folder",
                 start.as_deref(),
             ))
+        });
+    }
+
+    pub(super) fn trigger_pick_myth2_folder(&mut self, ctx: &egui::Context) {
+        let start = self.myth2_dir.clone();
+        self.spawn_picker(ctx, move || {
+            PickerRequest::Myth2Folder(pick_folder(
+                "Select Myth II: Soulblighter Data Folder",
+                start.as_deref(),
+            ))
+        });
+    }
+
+    fn default_m2_export_stem(&self) -> String {
+        let stem: String = self
+            .project
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if stem.is_empty() {
+            "m3_myth2_pack".to_owned()
+        } else {
+            stem
+        }
+    }
+
+    pub(super) fn trigger_export_m2_dependent_plugin(&mut self, ctx: &egui::Context) {
+        let start = resolve_m3_maps_dir(self.config_dir.as_deref());
+        let _ = std::fs::create_dir_all(&start);
+        let default_name = format!("{}.tag", self.default_m2_export_stem());
+        self.spawn_picker(ctx, move || {
+            PickerRequest::ExportM2DependentPlugin(pick_save_file(
+                "Export M3-Dependent Myth II Plugin (.tag)",
+                Some(&start),
+                &default_name,
+                "Myth III-in-II Plugin",
+                "tag",
+            ))
+        });
+    }
+
+    pub(super) fn trigger_export_m2_self_contained_pack(&mut self, ctx: &egui::Context) {
+        let start = resolve_m3_maps_dir(self.config_dir.as_deref());
+        let _ = std::fs::create_dir_all(&start);
+        let default_name = format!("{}_standalone.tag", self.default_m2_export_stem());
+        self.spawn_picker(ctx, move || {
+            PickerRequest::ExportM2SelfContainedPack(pick_save_file(
+                "Export Self-Contained Myth II Pack (.tag)",
+                Some(&start),
+                &default_name,
+                "Self-Contained M3-in-M2 Pack",
+                "tag",
+            ))
+        });
+    }
+
+    pub(super) fn trigger_export_m2_balance_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        mesh_key: TagKey,
+    ) {
+        let start = resolve_m3_maps_dir(self.config_dir.as_deref());
+        let _ = std::fs::create_dir_all(&start);
+        let default_name = format!(
+            "{}_{}.m3m2.toml",
+            self.default_m2_export_stem(),
+            mesh_key.id
+        );
+        self.spawn_picker(ctx, move || PickerRequest::ExportM2BalanceOverlay {
+            mesh_key,
+            path: pick_save_file(
+                "Export Myth II Balance Overlay (.m3m2.toml)",
+                Some(&start),
+                &default_name,
+                "M3-in-M2 Balance Overlay",
+                "toml",
+            ),
+        });
+    }
+
+    fn export_balance_overlay_for_mesh(
+        &self,
+        mesh_key: TagKey,
+        out_path: &Path,
+    ) -> anyhow::Result<mandrake_m3_in_m2::M3BalanceOverlay> {
+        let m2_ctx = self
+            .m2_context
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Select a valid Myth II data folder first"))?;
+        let session = self.mesh_sessions.get(&mesh_key).ok_or_else(|| {
+            anyhow::anyhow!("Open mesh {mesh_key} before exporting a balance overlay")
+        })?;
+        let catalog = self.catalog.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Myth III catalog is required to diff against stock mesh")
+        })?;
+        let base_bytes = catalog.read_tag_bytes(mesh_key)?;
+        let base_editable = M3EditableMesh::from_bytes(&base_bytes)?;
+        let m3_archive = catalog.build_merged_archive()?;
+        let edited_native = project_uses_native_m2_units(&self.project, mesh_key.id);
+        let overlay_name = out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.strip_suffix(mandrake_m3_in_m2::M3_BALANCE_EXT))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.project.name)
+            .to_owned();
+        export_balance_overlay(
+            &overlay_name,
+            "base",
+            mesh_key.id,
+            &base_editable,
+            &session.editable,
+            m2_ctx.archive(),
+            &m3_archive,
+            false,
+            edited_native,
+            out_path,
+        )
+    }
+
+    pub(super) fn launch_test_in_myth2(
+        &mut self,
+        ctx: &egui::Context,
+        mesh_id: FourCC,
+        as_balance_overlay: bool,
+    ) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some(m2_ctx) = self.m2_context.as_ref() else {
+            self.error_banner = Some("Select a valid Myth II data folder first".to_owned());
+            return;
+        };
+        let m2_dir = m2_ctx.myth2_dir().to_path_buf();
+        let m3_maps_dir = resolve_m3_maps_dir(self.config_dir.as_deref());
+
+        let staged = if as_balance_overlay {
+            let mesh_key = TagKey::new(FourCC(*b"mesh"), mesh_id);
+            let Some(session) = self.mesh_sessions.get(&mesh_key) else {
+                self.error_banner = Some(format!("Open mesh {mesh_key} to test a balance overlay"));
+                return;
+            };
+            let Some(catalog) = self.catalog.as_ref() else {
+                self.error_banner =
+                    Some("Myth III catalog required for balance overlay test".to_owned());
+                return;
+            };
+            let base_editable = match catalog
+                .read_tag_bytes(mesh_key)
+                .and_then(|b| Ok(M3EditableMesh::from_bytes(&b)?))
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    self.error_banner = Some(format!("Failed to read base mesh {mesh_key}: {e}"));
+                    return;
+                }
+            };
+            let m3_archive = match catalog.build_merged_archive() {
+                Ok(a) => a,
+                Err(e) => {
+                    self.error_banner = Some(format!("Failed to build M3 archive: {e}"));
+                    return;
+                }
+            };
+            let edited_native = project_uses_native_m2_units(&self.project, mesh_id);
+            let overlay = mandrake_m3_in_m2::build_balance_overlay_from_meshes(
+                &format!("{} Preview", self.project.name),
+                "base",
+                mesh_id,
+                &base_editable.mesh,
+                &base_editable.header,
+                &session.editable.mesh,
+                &session.editable.header,
+                m2_ctx.archive(),
+                &m3_archive,
+                false,
+                edited_native,
+            );
+            if let Err(e) = overlay.require_valid_m2_units(m2_ctx.archive()) {
+                self.error_banner = Some(format!("Balance overlay validation failed: {e}"));
+                return;
+            }
+            match prepare_myth2_balance_for_launch(&overlay, &m3_maps_dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.error_banner =
+                        Some(format!("Failed to stage balance overlay for Myth II: {e}"));
+                    return;
+                }
+            }
+        } else {
+            let m2_arch = Some(m2_ctx.archive());
+            match prepare_myth2_plugin_for_launch(
+                &mut self.project,
+                self.catalog.as_ref(),
+                m2_arch,
+                &m3_maps_dir,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.error_banner = Some(format!("Failed to stage pack for Myth II: {e}"));
+                    return;
+                }
+            }
+        };
+
+        let cmd = build_myth2_test_command(&Myth2TestLaunchSpec {
+            binary: self.mandrake_bin.clone(),
+            myth2_dir: Some(m2_dir),
+            myth3_dir: self.game_dir.clone(),
+            mesh_id,
+            balance_path: staged.balance_path,
+        });
+        let display = cmd.display_command();
+        self.error_banner = None;
+        self.launch_error_detail = None;
+        self.status_message = format!("Launching Myth II test: {display}");
+
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        self.running = Some(RunningMandrake {
+            rx,
+            command_display: display,
+            temp_plugin: staged.temp_file,
+            temp_dir: None,
+        });
+
+        std::thread::spawn(move || {
+            let outcome = run_mandrake_blocking(&cmd);
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
         });
     }
 
@@ -484,6 +747,7 @@ impl BallisticApp {
             rx,
             command_display: display,
             temp_plugin: staged.temp_file,
+            temp_dir: None,
         });
 
         std::thread::spawn(move || {
@@ -500,6 +764,72 @@ impl BallisticApp {
                     self.set_game_dir(dir);
                     self.refresh_all_open_tabs(ctx);
                 }
+                Ok(PickerRequest::Myth2Folder(Some(dir))) => {
+                    self.set_myth2_dir(dir);
+                    if self.editor_game == crate::theme::EditorGame::Myth3 && !self.m2_target_mode {
+                        self.set_m2_target_mode(true);
+                    }
+                    self.refresh_all_open_tabs(ctx);
+                }
+                Ok(PickerRequest::ExportM2DependentPlugin(Some(path))) => {
+                    match export_m3_dependent_plugin(&self.project, self.catalog.as_ref(), &path) {
+                        Ok(report) => {
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Exported M3-dependent Myth II plugin ({} tags, {} mesh(es), {}) to {}",
+                                report.tag_count,
+                                report.mesh_count,
+                                format_bytes(report.bytes_written),
+                                report.out_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.error_banner =
+                                Some(format!("M3-dependent Myth II export failed: {e}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::ExportM2SelfContainedPack(Some(path))) => {
+                    let m2_arch = self.m2_context.as_ref().map(|c| c.archive());
+                    match export_self_contained_pack(
+                        &self.project,
+                        self.catalog.as_ref(),
+                        m2_arch,
+                        &path,
+                    ) {
+                        Ok(report) => {
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Exported self-contained Myth II pack ({} tags, {} mesh(es), {}) to {}",
+                                report.tag_count,
+                                report.mesh_count,
+                                format_bytes(report.bytes_written),
+                                report.out_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.error_banner =
+                                Some(format!("Self-contained Myth II pack export blocked: {e}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::ExportM2BalanceOverlay {
+                    mesh_key,
+                    path: Some(path),
+                }) => match self.export_balance_overlay_for_mesh(mesh_key, &path) {
+                    Ok(overlay) => {
+                        self.error_banner = None;
+                        self.status_message = format!(
+                            "Exported Myth II balance overlay '{}' ({} map rule(s)) to {}",
+                            overlay.name,
+                            overlay.maps.len(),
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(format!("Balance overlay export failed: {e}"));
+                    }
+                },
                 Ok(PickerRequest::OpenPlugin(Some(path))) => {
                     self.open_plugin_path(&path);
                     self.refresh_all_open_tabs(ctx);
@@ -833,6 +1163,102 @@ impl BallisticApp {
                         }
                     }
                 }
+                Ok(PickerRequest::OpenM2Plugin(Some(path))) => {
+                    match crate::m2_studio::catalog::M2PluginProject::open_file(&path) {
+                        Ok(proj) => {
+                            let cnt = proj.tags.len();
+                            let pname = proj.name.clone();
+                            let first_proj_map =
+                                proj.entry_tags.first().map(|e| e.tag_id).or_else(|| {
+                                    proj.tags
+                                        .iter()
+                                        .find(|t| t.header.tag_type == FourCC(*b"mesh"))
+                                        .map(|t| t.header.tag_id)
+                                });
+                            self.m2_studio.plugin_project = proj;
+                            self.m2_studio.plugin_revision =
+                                self.m2_studio.plugin_revision.wrapping_add(1);
+                            self.m2_studio.open_tabs.clear();
+                            self.m2_studio.active_tab = None;
+                            self.m2_studio.tag_editors.clear();
+                            self.m2_studio.preset.dirty = false;
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Opened Myth II plugin '{}' ({cnt} tags) from {}",
+                                pname,
+                                path.display()
+                            );
+                            if let Some(map_id) = first_proj_map.or(self.m2_studio.selected_map) {
+                                self.open_m2_map(map_id);
+                            }
+                        }
+                        Err(err) => {
+                            self.error_banner = Some(format!("Failed opening Myth II .tag: {err}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::SaveM2Plugin {
+                    path: Some(path),
+                    after,
+                }) => match self.m2_studio.plugin_project.save_as(&path) {
+                    Ok(crc) => {
+                        self.error_banner = None;
+                        self.status_message =
+                            format!("Saved Myth II plugin (0x{crc:08x}) to {}", path.display());
+                        if let Some(next) = after {
+                            if self.m2_studio.preset.dirty {
+                                self.trigger_save_m2_preset_with_after(ctx, Some(next));
+                            } else {
+                                self.execute_pending_action(next, ctx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.error_banner = Some(format!("Failed saving Myth II .tag: {err}"));
+                    }
+                },
+                Ok(PickerRequest::OpenM2Preset(Some(path))) => {
+                    let target_mesh = self.m2_studio.selected_map;
+                    match crate::m2_studio::preset::M2PresetState::load_from_path(
+                        &path,
+                        target_mesh,
+                    ) {
+                        Ok((loaded, report)) => {
+                            let errs = report.error_count();
+                            let warns = report.warning_count();
+                            self.m2_studio.preset = loaded;
+                            self.m2_studio.preset_report = Some(report);
+                            self.viewport.sync_m2_preset(&self.m2_studio.preset);
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Loaded preset {} ({errs} error(s), {warns} warning(s))",
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.error_banner = Some(format!("Failed loading preset: {err}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::SaveM2Preset {
+                    path: Some(path),
+                    after,
+                }) => match self.m2_studio.preset.save_to_path(&path) {
+                    Ok(report) => {
+                        let errs = report.error_count();
+                        let warns = report.warning_count();
+                        self.m2_studio.preset_report = Some(report);
+                        self.error_banner = None;
+                        self.status_message =
+                            format!("Exported preset to {} ({errs}E/{warns}W)", path.display());
+                        if let Some(next) = after {
+                            self.execute_pending_action(next, ctx);
+                        }
+                    }
+                    Err(err) => {
+                        self.error_banner = Some(format!("Failed exporting preset: {err}"));
+                    }
+                },
                 Ok(_) => {}
                 Err(mpsc::TryRecvError::Empty) => {
                     self.picker_rx = Some(rx);
@@ -846,6 +1272,9 @@ impl BallisticApp {
                 Ok(outcome) => {
                     if let Some(temp) = running.temp_plugin {
                         let _ = std::fs::remove_file(temp);
+                    }
+                    if let Some(dir) = running.temp_dir {
+                        let _ = std::fs::remove_dir_all(dir);
                     }
                     if outcome.success {
                         self.status_message = "Mandrake exited cleanly".to_owned();
@@ -873,6 +1302,9 @@ impl BallisticApp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if let Some(temp) = running.temp_plugin {
                         let _ = std::fs::remove_file(temp);
+                    }
+                    if let Some(dir) = running.temp_dir {
+                        let _ = std::fs::remove_dir_all(dir);
                     }
                 }
             }

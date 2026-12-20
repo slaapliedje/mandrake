@@ -60,6 +60,35 @@ pub struct FilmGame {
     pub art: Option<FourCC>,
     pub art_plugins: Vec<String>,
     pub starting_locations: i32,
+    pub preview_rgba: Option<PreviewImage>,
+    pub plugin_notice: Option<Text>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+impl PartialEq for PreviewImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && (std::sync::Arc::ptr_eq(&self.rgba, &other.rgba) || self.rgba == other.rgba)
+    }
+}
+
+impl Eq for PreviewImage {}
+
+impl From<mandrake_m3_in_m2::DecodedRgbaImage> for PreviewImage {
+    fn from(img: mandrake_m3_in_m2::DecodedRgbaImage) -> Self {
+        Self {
+            width: img.width,
+            height: img.height,
+            rgba: std::sync::Arc::from(img.rgba),
+        }
+    }
 }
 
 impl Default for FilmGame {
@@ -88,13 +117,16 @@ impl Default for FilmGame {
             art: None,
             art_plugins: Vec::new(),
             starting_locations: 0,
+            preview_rgba: None,
+            plugin_notice: None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilmPlugin {
     pub name: String,
+    pub url: String,
     pub checksum: i32,
 }
 
@@ -174,11 +206,12 @@ fn decode_plugins(block: &[u8]) -> Vec<FilmPlugin> {
         };
         let checksum = be32(word, 0);
         at += 4;
-        let (Some(name), Some(_url)) = (string(&mut at, 0x1f), string(&mut at, 0x3f)) else {
+        let (Some(name), Some(url)) = (string(&mut at, 0x1f), string(&mut at, 0x3f)) else {
             break;
         };
         plugins.push(FilmPlugin {
             name: mandrake_rec::mac_roman::decode(&name),
+            url: mandrake_rec::mac_roman::decode(&url),
             checksum,
         });
     }
@@ -323,6 +356,85 @@ impl<'a> FilmTags<'a> {
     }
 
     pub fn look_up(&self, game: &mut FilmGame) {
+        self.look_up_with_m3(game, false, None);
+    }
+
+    pub fn look_up_with_m3(
+        &self,
+        game: &mut FilmGame,
+        m3_enabled: bool,
+        m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+    ) {
+        self.look_up_with_m3_preview(game, m3_enabled, m3_catalog, |cat, mapset, mesh| {
+            cat.decode_map_preview_rgba(mapset, mesh)
+                .map(PreviewImage::from)
+        });
+    }
+
+    pub fn look_up_with_m3_preview<F>(
+        &self,
+        game: &mut FilmGame,
+        m3_enabled: bool,
+        m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+        mut decode_preview: F,
+    ) where
+        F: FnMut(
+            &mandrake_m3_in_m2::M3MapsetCatalog,
+            &mandrake_m3_in_m2::M3MapsetEntry,
+            FourCC,
+        ) -> Option<PreviewImage>,
+    {
+        match crate::m3_in_m2::check_m3_film_plugins(&game.plugins, m3_enabled, m3_catalog) {
+            Ok(crate::m3_in_m2::M3PluginMatch::NotM3) => {}
+            Ok(crate::m3_in_m2::M3PluginMatch::Matched(mapset)) => {
+                let extra_plugins: Vec<FilmPlugin> = game
+                    .plugins
+                    .iter()
+                    .filter(|p| {
+                        !mandrake_m3_in_m2::is_m3_virtual_url(&p.url)
+                            && !crate::net::is_built_in_plugin_name(
+                                p.checksum as u32,
+                                &mandrake_rec::mac_roman::encode(&p.name),
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                let extra_installed = self.installed(&extra_plugins);
+                game.plugins_missing = extra_installed.iter().any(Option::is_none);
+                game.plugins_present = !game.plugins_missing;
+                game.plugin_notice = None;
+                game.art = None;
+                game.art_plugins.clear();
+                if let Some(map) = mapset.maps.iter().find(|m| m.id == game.mesh) {
+                    game.map_name = Some(Text(mandrake_rec::mac_roman::encode(&map.name)));
+                    game.map_subtitle = (!map.subtitle.is_empty())
+                        .then(|| Text(mandrake_rec::mac_roman::encode(&map.subtitle)));
+                    game.starting_locations = map.starting_locations;
+                    game.preview_rgba =
+                        m3_catalog.and_then(|cat| decode_preview(cat, mapset, game.mesh));
+                } else {
+                    game.map_name = None;
+                    game.map_subtitle = None;
+                    game.starting_locations = 0;
+                    game.preview_rgba = None;
+                }
+                return;
+            }
+            Err(refusal) => {
+                game.plugins_missing = true;
+                game.plugins_present = false;
+                game.map_name = None;
+                game.map_subtitle = None;
+                game.art = None;
+                game.art_plugins.clear();
+                game.starting_locations = 0;
+                game.preview_rgba = None;
+                game.plugin_notice = Some(refusal.film_notice());
+                return;
+            }
+        }
+        game.plugin_notice = None;
+        game.preview_rgba = None;
         let installed = self.installed(&game.plugins);
         let found: Vec<usize> = installed.iter().flatten().copied().collect();
         game.plugins_missing = installed.iter().any(Option::is_none);
@@ -411,14 +523,26 @@ fn read_header_from_open(
     (be16(&header, 0) <= NEWEST_VERSION).then_some(header)
 }
 
-fn film_from_header(
+fn film_from_header_with_m3<F>(
     path: &Path,
     file_name: Vec<u8>,
     header: &[u8; HEADER_SIZE],
     tags: &FilmTags<'_>,
-) -> FilmFile {
+    m3_enabled: bool,
+    m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+    decode_preview: &mut F,
+) -> FilmFile
+where
+    F: FnMut(
+        &mandrake_m3_in_m2::M3MapsetCatalog,
+        &mandrake_m3_in_m2::M3MapsetEntry,
+        FourCC,
+    ) -> Option<PreviewImage>,
+{
     let mut game = parse_game(header);
-    tags.look_up(&mut game);
+    tags.look_up_with_m3_preview(&mut game, m3_enabled, m3_catalog, |cat, mapset, mesh| {
+        decode_preview(cat, mapset, mesh)
+    });
     let mut name = display_name(&file_name);
     name.truncate(0x400);
     FilmFile {
@@ -430,12 +554,52 @@ fn film_from_header(
 }
 
 pub fn read_film(path: &Path, tags: &FilmTags<'_>) -> Option<FilmFile> {
+    read_film_with_m3(path, tags, false, None)
+}
+
+pub fn read_film_with_m3(
+    path: &Path,
+    tags: &FilmTags<'_>,
+    m3_enabled: bool,
+    m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+) -> Option<FilmFile> {
+    let mut decode = |cat: &mandrake_m3_in_m2::M3MapsetCatalog,
+                      mapset: &mandrake_m3_in_m2::M3MapsetEntry,
+                      mesh: FourCC| {
+        cat.decode_map_preview_rgba(mapset, mesh)
+            .map(PreviewImage::from)
+    };
+    read_film_with_m3_preview(path, tags, m3_enabled, m3_catalog, &mut decode)
+}
+
+fn read_film_with_m3_preview<F>(
+    path: &Path,
+    tags: &FilmTags<'_>,
+    m3_enabled: bool,
+    m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+    decode_preview: &mut F,
+) -> Option<FilmFile>
+where
+    F: FnMut(
+        &mandrake_m3_in_m2::M3MapsetCatalog,
+        &mandrake_m3_in_m2::M3MapsetEntry,
+        FourCC,
+    ) -> Option<PreviewImage>,
+{
     let mut file = std::fs::File::open(path).ok()?;
     let mut head = [0u8; TAG_HEADER_SIZE];
     std::io::Read::read_exact(&mut file, &mut head).ok()?;
     let header = read_header_from_open(&mut file, &head)?;
     let file_name = path.file_name()?.to_string_lossy().as_bytes().to_vec();
-    Some(film_from_header(path, file_name, &header, tags))
+    Some(film_from_header_with_m3(
+        path,
+        file_name,
+        &header,
+        tags,
+        m3_enabled,
+        m3_catalog,
+        decode_preview,
+    ))
 }
 
 pub fn short_name(name: &Text) -> Text {
@@ -443,6 +607,41 @@ pub fn short_name(name: &Text) -> Text {
 }
 
 pub fn list_folder(game_dir: &Path, tags: &CampaignTags) -> FilmFolder {
+    list_folder_with_m3(game_dir, tags, false, None)
+}
+
+pub fn list_folder_with_m3(
+    game_dir: &Path,
+    tags: &CampaignTags,
+    m3_enabled: bool,
+    m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+) -> FilmFolder {
+    list_folder_with_m3_preview(
+        game_dir,
+        tags,
+        m3_enabled,
+        m3_catalog,
+        |cat, mapset, mesh| {
+            cat.decode_map_preview_rgba(mapset, mesh)
+                .map(PreviewImage::from)
+        },
+    )
+}
+
+pub fn list_folder_with_m3_preview<F>(
+    game_dir: &Path,
+    tags: &CampaignTags,
+    m3_enabled: bool,
+    m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>,
+    mut decode_preview: F,
+) -> FilmFolder
+where
+    F: FnMut(
+        &mandrake_m3_in_m2::M3MapsetCatalog,
+        &mandrake_m3_in_m2::M3MapsetEntry,
+        FourCC,
+    ) -> Option<PreviewImage>,
+{
     let tags = FilmTags::new(tags);
     let folder = game_dir.join(FOLDER);
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&folder)
@@ -479,7 +678,15 @@ pub fn list_folder(game_dir: &Path, tags: &CampaignTags) -> FilmFolder {
         };
         names.push((file_name.clone(), Text(display_name(&file_name))));
         if let Some(header) = read_header_from_open(&mut file, &head) {
-            films.push(film_from_header(path, file_name, &header, &tags));
+            films.push(film_from_header_with_m3(
+                path,
+                file_name,
+                &header,
+                &tags,
+                m3_enabled,
+                m3_catalog,
+                &mut decode_preview,
+            ));
         }
     }
     films.sort_by(|a, b| csstrcmp(&a.file_name, &b.file_name));
@@ -493,9 +700,12 @@ pub fn list_folder(game_dir: &Path, tags: &CampaignTags) -> FilmFolder {
                 .find(|f| f.file_name == last_name)
                 .cloned()
                 .or_else(|| {
-                    read_film(
+                    read_film_with_m3_preview(
                         &folder.join(String::from_utf8_lossy(&last_name).as_ref()),
                         &tags,
+                        m3_enabled,
+                        m3_catalog,
+                        &mut decode_preview,
                     )
                 })
         })

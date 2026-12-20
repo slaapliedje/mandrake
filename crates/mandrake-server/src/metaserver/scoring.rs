@@ -27,24 +27,16 @@ impl MetaserverState {
         let mut seen_uids: BTreeSet<u32> = BTreeSet::new();
 
         for p in &score.players[..count] {
-            let uid = if p.metaserver_id > 0 {
-                p.metaserver_id as u32
-            } else if p.player_id > 0 {
-                p.player_id
-            } else {
+            if p.metaserver_id <= 0 {
                 continue;
-            };
+            }
+            let uid = p.metaserver_id as u32;
             if uid >= FIRST_GUEST_USER_ID || !roster.contains(&uid) || !seen_uids.insert(uid) {
                 continue;
             }
-            let (place, place_tie) = if p.team_index >= 0 {
-                score
-                    .teams
-                    .get(p.team_index as usize)
-                    .map_or((1, 0), |t| (t.place, t.place_tie))
-            } else {
-                (1, 0)
-            };
+            let (place, place_tie) = score
+                .team_result(p.team_index)
+                .map_or((1, 0), |t| (t.place, i16::from(score.is_tied(t.place))));
             let Some(acc) = self.accounts_by_id.get_mut(&uid) else {
                 continue;
             };
@@ -54,7 +46,7 @@ impl MetaserverState {
                 place_tie,
                 p.damage_given,
                 p.damage_taken,
-                p.dropped != 0,
+                p.finished == 0,
             );
             if is_ranked {
                 record_score_datum(
@@ -63,7 +55,7 @@ impl MetaserverState {
                     place_tie,
                     p.damage_given,
                     p.damage_taken,
-                    p.dropped != 0,
+                    p.finished == 0,
                 );
             }
             record_score_datum(
@@ -72,7 +64,7 @@ impl MetaserverState {
                 place_tie,
                 p.damage_given,
                 p.damage_taken,
-                p.dropped != 0,
+                p.finished == 0,
             );
 
             if acc.order_id != 0 {
@@ -87,7 +79,7 @@ impl MetaserverState {
                     });
                 entry.damage_given = entry.damage_given.saturating_add(p.damage_given);
                 entry.damage_taken = entry.damage_taken.saturating_add(p.damage_taken);
-                entry.dropped = entry.dropped.saturating_add(u16::from(p.dropped != 0));
+                entry.dropped = entry.dropped.saturating_add(u16::from(p.finished == 0));
             }
         }
 

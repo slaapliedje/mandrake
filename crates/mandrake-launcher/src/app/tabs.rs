@@ -11,12 +11,14 @@ impl LauncherApp {
                 .color(palette.secondary_text),
             );
             if ui.button("Rescan Folders").clicked() {
+                self.refresh_ballistic_binary();
                 self.folders.refresh_auto_detect();
                 self.interface_plugins_cache = (None, Vec::new());
                 self.tfl_sprite_cache.invalidate();
                 for g in ALL_GAMES {
                     self.sync_folder_input(g);
                 }
+                self.refresh_m3_in_m2_status();
                 self.status_notice = Some("Rescanned game folders.".to_owned());
             }
         });
@@ -29,10 +31,12 @@ impl LauncherApp {
             let is_selected = self.state.game == game;
             let current_default = self.resolved_default_preset(game);
             let custom_names = self.store.custom_names().to_vec();
+            let ballistic_check = self.can_launch_ballistic(game).map(Path::to_path_buf);
             let mut apply_now = false;
             let mut browse_now = false;
             let mut clear_now = false;
             let mut chosen_default: Option<PresetId> = None;
+            let mut open_ballistic = false;
             let mut start_tfl_cache_build = false;
             let mut cancel_tfl_cache = false;
             let mut switch_to_display = false;
@@ -225,6 +229,35 @@ impl LauncherApp {
                                 {
                                     inner_interacted = true;
                                 }
+
+                                if let Some((btn_label, hover_tip)) = match game {
+                                    Game::Myth2 => Some((
+                                        "Open Ballistic Studio",
+                                        "Open Mandrake Ballistic in Myth II Studio mode (map browser, tag editors, and 3D WYSIWYG preset studio)",
+                                    )),
+                                    Game::Myth3 => Some((
+                                        "Open Ballistic Editor",
+                                        "Open Mandrake Ballistic in Myth III Editor mode (3D terrain, markers, map actions, and .tag plugins)",
+                                    )),
+                                    Game::Tfl => None,
+                                } {
+                                    ui.add_space(4.0);
+                                    let resp = ui
+                                        .add_enabled(
+                                            ballistic_check.is_ok(),
+                                            egui::Button::new(btn_label),
+                                        )
+                                        .on_hover_text(hover_tip);
+                                    if let Err(reason) = &ballistic_check {
+                                        resp.clone().on_disabled_hover_text(reason);
+                                    }
+                                    if resp.clicked() {
+                                        open_ballistic = true;
+                                        inner_interacted = true;
+                                    } else if resp.hovered() {
+                                        inner_interacted = true;
+                                    }
+                                }
                             });
 
                             if game == Game::Tfl
@@ -329,6 +362,7 @@ impl LauncherApp {
                     if game == Game::Tfl {
                         self.tfl_sprite_cache.invalidate();
                     }
+                    self.refresh_m3_in_m2_status();
                     self.status_notice = Some(format!(
                         "Reset {} folder to auto-detection",
                         game_short_label(game)
@@ -346,7 +380,106 @@ impl LauncherApp {
             if switch_to_display {
                 self.active_tab = LauncherTab::Display;
             }
+            if open_ballistic {
+                self.launch_ballistic(game, None);
+            }
             ui.add_space(6.0);
+        }
+
+        ui.add_space(4.0);
+        let mut toggle_experimental = self.experimental_m3_maps;
+        let mut import_m3_clicked = false;
+        let mut configure_m3_clicked = false;
+        let mut rescan_m3_clicked = false;
+        let importing = self.m3_import_rx.is_some();
+        let picking_import = self.m3_import_picker_rx.is_some();
+        let (status_sev, status_text) = self.m3_in_m2_status.summary_line();
+        let has_base = self.m3_in_m2_status.has_base();
+        let picker_busy = self.picker_rx.is_some();
+
+        Self::section_frame(
+            ui,
+            "Experimental",
+            Some("Opt-in experimental features stored globally in mandrake.toml ([experimental])."),
+            |ui| {
+                ui.checkbox(
+                    &mut toggle_experimental,
+                    "Myth III multiplayer maps in Myth II (Experimental)",
+                );
+                ui.add_space(4.0);
+                let status_color = match status_sev {
+                    M3InM2StatusSeverity::Ready => palette.status_ok_text,
+                    M3InM2StatusSeverity::Partial => palette.status_warn_text,
+                    M3InM2StatusSeverity::Missing => palette.status_warn_text,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Myth III assets:")
+                            .small()
+                            .color(palette.secondary_text),
+                    );
+                    ui.label(
+                        RichText::new(&status_text)
+                            .small()
+                            .strong()
+                            .color(status_color),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let import_btn = ui
+                        .add_enabled(
+                            !importing && !picking_import,
+                            egui::Button::new("Import Myth III MP Assets..."),
+                        )
+                        .on_disabled_hover_text("Import already in progress.");
+                    if import_btn.clicked() {
+                        import_m3_clicked = true;
+                    }
+                    if !has_base
+                        && ui
+                            .add_enabled(
+                                !picker_busy,
+                                egui::Button::new("Configure Myth III Folder..."),
+                            )
+                            .clicked()
+                    {
+                        configure_m3_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!importing, egui::Button::new("Rescan M3 Assets"))
+                        .clicked()
+                    {
+                        rescan_m3_clicked = true;
+                    }
+                    if importing {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(
+                                "Importing Myth III MP assets into m3_maps/myth3_mp_base.tag...",
+                            )
+                            .small()
+                            .color(palette.secondary_text),
+                        );
+                    }
+                });
+            },
+        );
+
+        if toggle_experimental != self.experimental_m3_maps {
+            self.set_experimental_m3_maps(toggle_experimental);
+        }
+        if import_m3_clicked {
+            let ctx = ui.ctx().clone();
+            self.trigger_m3_mp_asset_import(&ctx);
+        }
+        if configure_m3_clicked {
+            let ctx = ui.ctx().clone();
+            self.trigger_folder_browse(&ctx, Game::Myth3);
+        }
+        if rescan_m3_clicked {
+            self.refresh_m3_in_m2_status();
+            self.status_notice = Some("Rescanned Myth III assets for Myth II.".to_owned());
         }
     }
 
@@ -396,6 +529,7 @@ impl LauncherApp {
                                 UiScalePref::Pct200,
                                 UiScalePref::Pct250,
                                 UiScalePref::Pct300,
+                                UiScalePref::Pct400,
                                 UiScalePref::Fit768p,
                             ],
                             UiScalePref::label,
@@ -481,7 +615,7 @@ impl LauncherApp {
                         );
                         ui.end_row();
 
-                        let lighting_tip = "Toggle per-map real-time lighting and dynamic fire/light shadows across Myth II, TFL, and Myth III";
+                        let lighting_tip = "Toggle per-map real-time lighting, dynamic point-light shadows, and contact-hardening PCSS directional sun shadows across Myth II, TFL, and Myth III.";
                         ui.label("Real-Time Lighting").on_hover_text(lighting_tip);
                         if ui
                             .checkbox(
@@ -495,6 +629,55 @@ impl LauncherApp {
                         }
                         ui.end_row();
 
+                        let night_tip = "Adjust night-map ambient visibility for non-OLED monitors while keeping real-time lights and shadows active (in-game hotkeys: [ and ]).";
+                        ui.label("Night Brightness").on_hover_text(night_tip);
+                        ui.add_enabled_ui(self.prefs.lighting, |ui| {
+                            ui.horizontal(|ui| {
+                                let pct = clamp_night_brightness(self.prefs.night_brightness);
+                                if ui
+                                    .add_enabled(
+                                        pct > NIGHT_BRIGHTNESS_MIN,
+                                        egui::Button::new("- Darken"),
+                                    )
+                                    .on_hover_text(night_tip)
+                                    .clicked()
+                                {
+                                    self.prefs.night_brightness =
+                                        step_night_brightness(pct, -NIGHT_BRIGHTNESS_STEP);
+                                    changed = true;
+                                }
+                                ui.add_sized(
+                                    [92.0, 20.0],
+                                    egui::Label::new(format_night_brightness_label(pct)),
+                                )
+                                .on_hover_text(night_tip);
+                                if ui
+                                    .add_enabled(
+                                        pct < NIGHT_BRIGHTNESS_MAX,
+                                        egui::Button::new("Brighten +"),
+                                    )
+                                    .on_hover_text(night_tip)
+                                    .clicked()
+                                {
+                                    self.prefs.night_brightness =
+                                        step_night_brightness(pct, NIGHT_BRIGHTNESS_STEP);
+                                    changed = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        pct != NIGHT_BRIGHTNESS_DEFAULT,
+                                        egui::Button::new("Reset"),
+                                    )
+                                    .on_hover_text("Reset night brightness to 0% (Default)")
+                                    .clicked()
+                                {
+                                    self.prefs.night_brightness = NIGHT_BRIGHTNESS_DEFAULT;
+                                    changed = true;
+                                }
+                            });
+                        });
+                        ui.end_row();
+
                         ui.label("Height Fog");
                         changed |= enum_combo(
                             ui,
@@ -503,6 +686,36 @@ impl LauncherApp {
                             &[FogPref::On, FogPref::Engine, FogPref::Off],
                             FogPref::label,
                         );
+                        ui.end_row();
+
+                        let ao_tip = "Half-resolution screen-space ground-truth ambient occlusion (GTAO) on terrain and opaque 3D models (--ao: off, low, or high).";
+                        ui.label("Ambient Occlusion (GTAO)").on_hover_text(ao_tip);
+                        if self.prefs.sampling == SamplingPref::Linear {
+                            let mut disabled_ao = AoPref::Off;
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = enum_combo(
+                                    ui,
+                                    "ambient_occlusion",
+                                    &mut disabled_ao,
+                                    &[AoPref::Off, AoPref::Low, AoPref::High],
+                                    AoPref::label,
+                                );
+                            })
+                            .response
+                            .on_disabled_hover_text(
+                                "GTAO is disabled when Landscape Sampling is set to Linear (Original OpenGL mode).",
+                            );
+                        } else {
+                            changed |= enum_combo_with_tooltip(
+                                ui,
+                                "ambient_occlusion",
+                                200.0,
+                                &mut self.prefs.ao,
+                                &[AoPref::Off, AoPref::Low, AoPref::High],
+                                AoPref::label,
+                                ao_tip,
+                            );
+                        }
                         ui.end_row();
 
                         let water_tip = "Enable enhanced water only on maps that have a [water.map.*] configuration";
@@ -535,28 +748,98 @@ impl LauncherApp {
                         );
                         ui.end_row();
 
-                        ui.label("Detail Textures");
+                        let detail_tip = "Blend high-frequency plugin detail textures across Myth II, The Fallen Lords terrain, and submerged water beds (--detail-textures).";
+                        ui.label("Detail Textures").on_hover_text(detail_tip);
                         if ui
                             .checkbox(
                                 &mut self.prefs.detail_textures,
                                 "Enable plugin detail textures",
                             )
+                            .on_hover_text(detail_tip)
                             .changed()
                         {
                             changed = true;
                         }
                         ui.end_row();
 
-                        ui.label("HD Sprites");
+                        let hd_tip = "Substitute high-resolution plugin sprite collections and 3D model textures (d256 tags) when installed (--hd-sprites).";
+                        ui.label("HD Sprites").on_hover_text(hd_tip);
                         if ui
                             .checkbox(
                                 &mut self.prefs.hd_sprites,
-                                "Enable plugin high-res sprites (d256)",
+                                "Enable plugin high-res sprites and 3D model textures (d256)",
                             )
+                            .on_hover_text(hd_tip)
                             .changed()
                         {
                             changed = true;
                         }
+                        ui.end_row();
+
+                        let async_tip = "Decode detail textures, HD sprites, and Myth III textures in background worker threads with budgeted per-frame GPU uploads (--async-streaming: on or off).";
+                        ui.label("Async Asset Streaming").on_hover_text(async_tip);
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.async_streaming,
+                                "Stream detail textures, HD sprites, and Myth III textures asynchronously",
+                            )
+                            .on_hover_text(async_tip)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        let budget_tip = "Per-frame GPU upload budget in MiB for async asset streaming (--stream-budget-mb: 0.5..=64.0, default 4.0).";
+                        ui.label("Streaming Upload Budget").on_hover_text(budget_tip);
+                        ui.add_enabled_ui(self.prefs.async_streaming, |ui| {
+                            ui.vertical(|ui| {
+                                let clamped_tenths = self
+                                    .prefs
+                                    .stream_budget_mb_tenths
+                                    .clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX);
+                                let mut budget_mb = f32::from(clamped_tenths) / 10.0;
+                                let slider = egui::Slider::new(
+                                    &mut budget_mb,
+                                    (f32::from(STREAM_BUDGET_TENTHS_MIN) / 10.0)
+                                        ..=(f32::from(STREAM_BUDGET_TENTHS_MAX) / 10.0),
+                                )
+                                .step_by(0.5)
+                                .fixed_decimals(1)
+                                .suffix(" MiB");
+                                if ui.add(slider).on_hover_text(budget_tip).changed() {
+                                    let next_tenths = ((budget_mb * 10.0).round() as u16)
+                                        .clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX);
+                                    if next_tenths != self.prefs.stream_budget_mb_tenths {
+                                        self.prefs.stream_budget_mb_tenths = next_tenths;
+                                        changed = true;
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for (tenths, label) in [
+                                        (20u16, "2 MB"),
+                                        (STREAM_BUDGET_TENTHS_DEFAULT, "4 MB Default"),
+                                        (80, "8 MB"),
+                                        (160, "16 MB"),
+                                    ] {
+                                        let active = self.prefs.stream_budget_mb_tenths == tenths;
+                                        if ui
+                                            .selectable_label(active, label)
+                                            .on_hover_text(budget_tip)
+                                            .clicked()
+                                            && !active
+                                        {
+                                            self.prefs.stream_budget_mb_tenths = tenths;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                        .response
+                        .on_disabled_hover_text(
+                            "Enable Async Asset Streaming to adjust the per-frame GPU upload budget.",
+                        );
                         ui.end_row();
 
                         ui.label("VSync");
@@ -960,6 +1243,22 @@ impl LauncherApp {
                         }
                         ui.end_row();
 
+                        let hrtf_tip = "Measured MIT KEMAR HRIR binaural headphone spatialization with inter-aural time delay, head shadowing, and elevation/front-back pinna cues. Requires 3D Sound.";
+                        ui.label("HRTF Binaural").on_hover_text(hrtf_tip);
+                        ui.add_enabled_ui(self.prefs.sound_3d, |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.prefs.hrtf,
+                                    "Enable HRTF binaural 3D audio for headphones (Myth II, TFL, Myth III)",
+                                )
+                                .on_hover_text(hrtf_tip)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("Reverb");
                         ui.add_enabled_ui(self.prefs.sound_3d, |ui| {
                             changed |= enum_combo_with_tooltip(
@@ -1019,6 +1318,18 @@ impl LauncherApp {
                     .spacing([20.0, 8.0])
                     .min_col_width(165.0)
                     .show(ui, |ui| {
+                        ui.label("Status Bar");
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.status_bar_visible,
+                                "Show top status bar in game",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
                         ui.label("Control Bar");
                         if ui
                             .checkbox(

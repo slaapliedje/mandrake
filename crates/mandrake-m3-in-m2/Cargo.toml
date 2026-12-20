@@ -1,0 +1,15 @@
+[package]
+name = "mandrake-m3-in-m2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mandrake-common.workspace = true
+mandrake-tag.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mandrake-sim.workspace = true

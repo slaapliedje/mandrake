@@ -23,6 +23,7 @@ fn save(name: &str, subgroup: &[u8; 4], modified: i64) -> SaveFile {
             difficulty: 2,
             plugins: vec![FilmPlugin {
                 name: "Patch 1.8.5 Maps".to_owned(),
+                url: String::new(),
                 checksum: 7,
             }],
             map_name: Some(text("Down a Broken Path")),

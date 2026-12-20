@@ -24,13 +24,13 @@ pub use model::{
     append_selected_marker_pos_to_param, append_selected_markers_to_param, deactivates_label,
     decode_string_param, default_parameter, duplicate_action_ids, duplicate_action_record,
     encode_string_param, find_mesh_marker_indices_for_param, format_action_tag_code,
-    format_marker_entry_label, is_marker_param_kind, make_new_action, next_unique_action_id,
-    param_value_to_action_id, parameter_kind_label, parameter_marker_type, parameter_tag_group,
-    remove_element_at, resolve_marker_label, set_action_name,
+    format_marker_entry_label, formation_label, is_marker_param_kind, make_new_action,
+    next_unique_action_id, param_value_to_action_id, parameter_kind_label, parameter_marker_type,
+    parameter_tag_group, remove_element_at, resolve_marker_label, set_action_name,
 };
 pub use presets::{
-    CHAINING_PARAM_PRESETS, DEACTIVATES_OPTIONS, KNOWN_ACTION_TYPES, KnownActionType, ParamPreset,
-    action_type_presets,
+    CHAINING_PARAM_PRESETS, DEACTIVATES_OPTIONS, KNOWN_ACTION_TYPES, KNOWN_FORMATIONS,
+    KnownActionType, ParamPreset, action_type_presets,
 };
 
 use model::format_fourcc_editable;
@@ -1554,6 +1554,434 @@ mod tests {
         assert_eq!(
             persist_count, 1,
             "unfocusing after multi-keystroke edit must commit exactly 1 undo/PersistAndSync"
+        );
+    }
+
+    fn find_ak_node_rect(
+        out: &egui::FullOutput,
+        predicate: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> Option<egui::Rect> {
+        let update = out.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(_, node)| {
+            if !predicate(node) {
+                return None;
+            }
+            let b = node.bounds()?;
+            Some(egui::Rect::from_min_max(
+                egui::Pos2::new(b.x0 as f32, b.y0 as f32),
+                egui::Pos2::new(b.x1 as f32, b.y1 as f32),
+            ))
+        })
+    }
+
+    fn pointer_click_sequence<S>(
+        run: &impl Fn(&mut S, f64, Vec<egui::Event>) -> egui::FullOutput,
+        state: &mut S,
+        t: &mut f64,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        *t += 0.03;
+        let _ = run(
+            state,
+            *t,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        *t += 0.03;
+        let _ = run(
+            state,
+            *t,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        *t += 0.03;
+        run(state, *t, Vec::new())
+    }
+
+    #[test]
+    fn action_type_filter_combobox_stays_open_does_not_click_through_and_selects() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 700.0));
+        let mut session = make_session_with_markers();
+        let mut init_actions = Vec::new();
+        session.map_actions_add_new(&mut init_actions);
+        let initial_flags = session.editable.map_actions.actions[0].flags;
+        let project = PluginProject::new_empty();
+        let mesh_key = TagKey::new(FourCC(*b"mesh"), FourCC(*b"m001"));
+        let mut state = (session, Vec::<MeshUiAction>::new());
+        let mut t = 0.0;
+
+        let run = |st: &mut (MeshEditorSession, Vec<MeshUiAction>),
+                   time: f64,
+                   events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let cache = st.0.map_actions_ui.ensure_cache(&st.0.editable.map_actions);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Window::new("Map Actions")
+                        .fixed_pos([40.0, 40.0])
+                        .fixed_size([720.0, 480.0])
+                        .show(ui.ctx(), |ui| {
+                            st.0.render_selected_action_inspector(
+                                ui, mesh_key, 0, &cache, &project, None, false, &mut st.1,
+                            );
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run(&mut state, t, Vec::new());
+        t += 0.03;
+        let out = run(&mut state, t, Vec::new());
+
+        let combo_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::ComboBox && n.value() == Some("none — Container")
+        })
+        .expect("Type ComboBox rect");
+        let cb_active_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::CheckBox && n.label() == Some("Initially Active")
+        })
+        .expect("Initially Active checkbox rect");
+        let cb_once_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::CheckBox && n.label() == Some("Activates Only Once")
+        })
+        .expect("Activates Only Once checkbox rect");
+
+        let out = pointer_click_sequence(&run, &mut state, &mut t, combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        let filter_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::TextInput && n.placeholder() == Some("Filter type or 4CC...")
+        })
+        .expect("filter TextEdit rect inside open Type popup");
+
+        let overlap = filter_rect.intersect(cb_once_rect);
+        let overlap_active = filter_rect.intersect(cb_active_rect);
+        let click_pos = if overlap.is_positive() {
+            overlap.center()
+        } else if overlap_active.is_positive() {
+            overlap_active.center()
+        } else {
+            filter_rect.center()
+        };
+
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, click_pos);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "clicking filter TextEdit must keep Type popup open"
+        );
+        assert!(
+            ctx.memory(|m| m.focused().is_some()),
+            "filter TextEdit must have keyboard focus after click"
+        );
+        assert_eq!(
+            state.0.editable.map_actions.actions[0].flags, initial_flags,
+            "clicking filter TextEdit must not toggle underlying checkboxes"
+        );
+
+        t += 0.03;
+        let _ = run(&mut state, t, vec![egui::Event::Text("mov".to_owned())]);
+        assert_eq!(state.0.map_actions_ui.action_type_filter, "mov");
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        t += 0.03;
+        let _ = run(
+            &mut state,
+            t,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::ArrowLeft,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("e".to_owned()),
+            ],
+        );
+        assert_eq!(state.0.map_actions_ui.action_type_filter, "move");
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        t += 0.03;
+        let out = run(&mut state, t, Vec::new());
+        let move_item_rect = find_ak_node_rect(&out, |n| n.label() == Some("move — Move"))
+            .expect("filtered 'move — Move' item");
+        assert!(
+            find_ak_node_rect(&out, |n| n.label() == Some("atta — Attack")).is_none(),
+            "non-matching items must be filtered out"
+        );
+
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, move_item_rect.center());
+        assert_eq!(
+            state.0.editable.map_actions.actions[0].tag,
+            fcc_u32(b"move")
+        );
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "selecting an action type must close the popup"
+        );
+        assert_eq!(state.0.editable.map_actions.actions[0].flags, initial_flags);
+
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, egui::Pos2::new(900.0, 650.0));
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "clicking outside the popup must close it"
+        );
+    }
+
+    #[test]
+    fn action_ref_filter_combobox_stays_open_filters_and_closes_on_select_or_outside() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 700.0));
+        let mut session = make_session_with_markers();
+        let mut init_actions = Vec::new();
+        session.map_actions_add_new(&mut init_actions);
+        session.map_actions_add_new(&mut init_actions);
+        set_action_name(&mut session.editable.map_actions.actions[0], "Trigger List");
+        set_action_name(&mut session.editable.map_actions.actions[1], "Ambush Squad");
+        session.editable.map_actions.actions[1].tag = fcc_u32(b"atta");
+        session.editable.map_actions.actions[0]
+            .parameters
+            .push(default_parameter(3, FourCC(*b"acos")));
+        session.map_actions_ui.bump_revision();
+
+        let project = PluginProject::new_empty();
+        let mesh_key = TagKey::new(FourCC(*b"mesh"), FourCC(*b"m001"));
+        let mut state = (session, Vec::<MeshUiAction>::new());
+        let mut t = 0.0;
+
+        let run = |st: &mut (MeshEditorSession, Vec<MeshUiAction>),
+                   time: f64,
+                   events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let cache = st.0.map_actions_ui.ensure_cache(&st.0.editable.map_actions);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    st.0.render_selected_action_inspector(
+                        ui, mesh_key, 0, &cache, &project, None, false, &mut st.1,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run(&mut state, t, Vec::new());
+        t += 0.03;
+        let out = run(&mut state, t, Vec::new());
+
+        let combo_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::ComboBox && n.value() == Some("+ Add Action Ref...")
+        })
+        .expect("Add Action Ref ComboBox rect");
+
+        let out = pointer_click_sequence(&run, &mut state, &mut t, combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        let filter_rect = find_ak_node_rect(&out, |n| {
+            n.role() == egui::Role::TextInput && n.placeholder() == Some("Filter actions...")
+        })
+        .expect("action ref filter TextEdit rect");
+
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, filter_rect.center());
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "clicking action ref filter must keep popup open"
+        );
+
+        t += 0.03;
+        let _ = run(&mut state, t, vec![egui::Event::Text("ambush".to_owned())]);
+        t += 0.03;
+        let out = run(&mut state, t, Vec::new());
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        let item_rect = find_ak_node_rect(&out, |n| n.label() == Some("[2] Ambush Squad ('atta')"))
+            .expect("filtered Ambush Squad action ref item");
+        assert!(
+            find_ak_node_rect(&out, |n| { n.label() == Some("[1] Trigger List ('none')") })
+                .is_none(),
+            "non-matching actions must be filtered out"
+        );
+
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, item_rect.center());
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "clicking an action ref item must close the popup"
+        );
+        let acos = state.0.editable.map_actions.actions[0]
+            .parameters
+            .iter()
+            .find(|p| p.name == FourCC(*b"acos"))
+            .expect("acos parameter");
+        assert_eq!(acos.values, vec![2]);
+
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, combo_rect.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, egui::Pos2::new(900.0, 650.0));
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn formation_label_maps_all_canonical_ids_and_custom_fallback() {
+        let expected = [
+            (0, "0 — Short Line"),
+            (1, "1 — Long Line"),
+            (2, "2 — Loose Line"),
+            (3, "3 — Staggered Line"),
+            (4, "4 — Tight Box"),
+            (5, "5 — Rabble"),
+            (6, "6 — Shallow Encirclement"),
+            (7, "7 — Deep Encirclement"),
+            (8, "8 — Vanguard"),
+            (9, "9 — Circle"),
+        ];
+        assert_eq!(KNOWN_FORMATIONS.len(), expected.len());
+        for (id, text) in expected {
+            assert_eq!(formation_label(id), text);
+        }
+        assert_eq!(formation_label(-1), "-1 — Custom");
+        assert_eq!(formation_label(10), "10 — Custom");
+        assert_eq!(formation_label(99), "99 — Custom");
+    }
+
+    #[test]
+    fn formation_param_renders_named_selector_for_form_and_grfo() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 700.0));
+        let mut session = make_session_with_markers();
+        let mut init_actions = Vec::new();
+        session.map_actions_add_new(&mut init_actions);
+        session.editable.map_actions.actions[0].tag = fcc_u32(b"move");
+        session.editable.map_actions.actions[0]
+            .parameters
+            .push(default_parameter(5, FourCC(*b"form")));
+        session.editable.map_actions.actions[0]
+            .parameters
+            .push(default_parameter(5, FourCC(*b"grfo")));
+        session.editable.map_actions.actions[0]
+            .parameters
+            .push(default_parameter(5, FourCC(*b"coun")));
+        session.map_actions_ui.bump_revision();
+
+        let project = PluginProject::new_empty();
+        let mesh_key = TagKey::new(FourCC(*b"mesh"), FourCC(*b"m001"));
+        let mut state = (session, Vec::<MeshUiAction>::new());
+        let mut t = 0.0;
+
+        let run = |st: &mut (MeshEditorSession, Vec<MeshUiAction>),
+                   time: f64,
+                   events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let cache = st.0.map_actions_ui.ensure_cache(&st.0.editable.map_actions);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    st.0.render_selected_action_inspector(
+                        ui, mesh_key, 0, &cache, &project, None, false, &mut st.1,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run(&mut state, t, Vec::new());
+        t += 0.03;
+        let out = run(&mut state, t, Vec::new());
+
+        let mut formation_combos: Vec<egui::Rect> = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update")
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                if n.role() == egui::Role::ComboBox && n.value() == Some("0 — Short Line") {
+                    let b = n.bounds()?;
+                    Some(egui::Rect::from_min_max(
+                        egui::Pos2::new(b.x0 as f32, b.y0 as f32),
+                        egui::Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        formation_combos.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert_eq!(
+            formation_combos.len(),
+            2,
+            "both 'form' and 'grfo' must render formation ComboBoxes, while 'coun' must not"
+        );
+
+        let out = pointer_click_sequence(&run, &mut state, &mut t, formation_combos[0].center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let vanguard_rect = find_ak_node_rect(&out, |n| n.label() == Some("8 — Vanguard"))
+            .expect("Vanguard option in form dropdown");
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, vanguard_rect.center());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(
+            state.0.editable.map_actions.actions[0].parameters[1].values,
+            vec![8]
+        );
+        assert!(state.1.iter().any(|a| matches!(
+            a,
+            MeshUiAction::PersistAndSync { status, .. } if status == "Edit Formation Parameter"
+        )));
+
+        let out = pointer_click_sequence(&run, &mut state, &mut t, formation_combos[1].center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let shallow_rect =
+            find_ak_node_rect(&out, |n| n.label() == Some("6 — Shallow Encirclement"))
+                .expect("Shallow Encirclement option in grfo dropdown");
+        let _ = pointer_click_sequence(&run, &mut state, &mut t, shallow_rect.center());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(
+            state.0.editable.map_actions.actions[0].parameters[2].values,
+            vec![6]
         );
     }
 }

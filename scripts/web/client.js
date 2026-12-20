@@ -20,10 +20,17 @@ const {
   report_context_json, last_recording_bytes, redact_report_text,
   compute_report_signature, detect_recording_game,
 } = await import(codeUrl('./pkg/mandrake_web.js'));
-const { M2WebAudio } = await import(codeUrl('./js/mandrake-web-audio.js'));
-const { installNet } = await import(codeUrl('./js/mandrake-net-ws.js'));
+const { M2WebAudio, unlockAudioContext, preferPlaybackAudioSession } = await import(
+  codeUrl('./js/mandrake-web-audio.js')
+);
+const { installNet, ROOM_CODE_RE: ROOM_RE, sanitizeExtraArgs, sanitizeMetaserverParam } = await import(
+  codeUrl('./js/mandrake-net-ws.js')
+);
+const { installTouchControls, parseTouchEnabled } = await import(
+  codeUrl('./js/mandrake-touch.js')
+);
 
-const DIRS = ['tags', 'plugins', 'recordings', 'preferences'];
+const DIRS = ['tags', 'plugins', 'recordings', 'preferences', 'm3_maps'];
 const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 const isOsJunkFile = (name) => {
   const lower = name.toLowerCase();
@@ -35,7 +42,36 @@ const film = params.get('film') ?? 'salvation_vic_new';
 const play = params.get('play');
 const mesh = params.get('mesh');
 let menu = params.has('menu');
-const extra = (params.get('args') ?? '').split(' ').filter(Boolean);
+const metaserverCheck = sanitizeMetaserverParam(
+  params.has('metaserver') ? params.get('metaserver') : null,
+);
+const metaserver = metaserverCheck.value;
+const ROOM_WORDS = [
+  'dwarf', 'thrall', 'wight', 'ghol', 'fetch', 'warlock', 'trow', 'maul',
+  'berserk', 'heron', 'shade', 'mortar', 'gimble', 'willow', 'madrigal',
+  'alric', 'firbolg', 'brethren', 'soulless', 'myrmidon',
+];
+if (tfl && params.has('room')) {
+  const cleanQuery = new URLSearchParams(location.search);
+  cleanQuery.delete('room');
+  const qs = cleanQuery.toString();
+  globalThis.history?.replaceState?.(
+    null,
+    '',
+    location.pathname + (qs ? '?' + qs : '') + location.hash,
+  );
+}
+const rawRoom = tfl ? null : params.get('room');
+let room = rawRoom !== null && ROOM_RE.test(rawRoom)
+  ? rawRoom.toLowerCase()
+  : null;
+const extraCheck = sanitizeExtraArgs(
+  (params.get('args') ?? '').split(' ').filter(Boolean),
+  location,
+  tfl,
+);
+const extra = extraCheck.words;
+const urlPolicyError = metaserverCheck.error || extraCheck.error;
 const devGame = params.has('dev-game');
 const SERVED = tfl
   ? { list: '/game/tfl/list', url: '/game/tfl/', opfs: 'served-tfl', ownOpfs: 'game-tfl', vfs: '/tfl/' }
@@ -370,6 +406,143 @@ async function servedList(url = SERVED.list) {
   } catch { return null; }
 }
 
+async function fetchRoomsEnabled() {
+  if (tfl) return false;
+  try {
+    const r = await fetch('/healthz', { cache: 'no-store' });
+    if (!r.ok || !(r.headers.get('content-type') ?? '').startsWith('application/json')) return false;
+    const data = await r.json();
+    return Boolean(data && data.rooms === true);
+  } catch { return false; }
+}
+
+function randomRoomCode() {
+  const buf = new Uint32Array(2);
+  if (globalThis.crypto?.getRandomValues) {
+    crypto.getRandomValues(buf);
+  } else {
+    buf[0] = Math.floor(Math.random() * 0xffffffff);
+    buf[1] = Math.floor(Math.random() * 0xffffffff);
+  }
+  const word = ROOM_WORDS[buf[0] % ROOM_WORDS.length];
+  const num = 1000 + (buf[1] % 9000);
+  return `${word}-${num}`;
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {  }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+function initRoomBox() {
+  const box = $('room-box');
+  const input = $('room-input');
+  const randomBtn = $('room-random');
+  const copyBtn = $('room-copy');
+  const previewUrl = $('room-preview-url');
+  const roomError = $('room-error');
+  let copyTimer = null;
+  const noteShown = Boolean(room);
+
+  const inviteUrl = (code) => `${location.origin}/join/${code}`;
+  const setValidationError = (msg) => {
+    if (msg) {
+      input.setAttribute('aria-invalid', 'true');
+      roomError.textContent = msg;
+      roomError.hidden = false;
+    } else {
+      input.removeAttribute('aria-invalid');
+      roomError.textContent = '';
+      roomError.hidden = true;
+    }
+  };
+  const sync = (showInvalid) => {
+    const raw = input.value.trim();
+    if (!raw) {
+      room = null;
+      previewUrl.textContent = inviteUrl('lobby');
+      setValidationError('');
+      if (noteShown) $('room-note').hidden = true;
+      return true;
+    }
+    if (!ROOM_RE.test(raw)) {
+      room = null;
+      previewUrl.textContent = inviteUrl('lobby');
+      if (showInvalid) {
+        setValidationError('Use 3–24 letters, digits, _ or -, or leave blank for public lobby.');
+      } else {
+        setValidationError('');
+      }
+      if (noteShown) $('room-note').hidden = true;
+      return false;
+    }
+    room = raw.toLowerCase();
+    previewUrl.textContent = inviteUrl(room);
+    setValidationError('');
+    if (noteShown) {
+      $('room-note').hidden = false;
+      $('room-note-title').textContent = `Joining Room "${room}"`;
+    }
+    return true;
+  };
+
+  box.hidden = false;
+  input.value = room ?? '';
+  sync(false);
+
+  input.addEventListener('input', () => {
+    const raw = input.value.trim();
+    const badChars = raw.length > 0 && !/^[a-zA-Z0-9_-]*$/.test(raw);
+    sync(badChars);
+  });
+  input.addEventListener('blur', () => {
+    if (input.value.trim().length > 0) sync(true);
+  });
+  randomBtn.addEventListener('click', () => {
+    const code = randomRoomCode();
+    input.value = code;
+    sync(false);
+    $('error').hidden = true;
+  });
+  copyBtn.addEventListener('click', async () => {
+    const raw = input.value.trim();
+    if (raw && !ROOM_RE.test(raw)) {
+      sync(true);
+      input.focus();
+      return;
+    }
+    const target = raw ? raw.toLowerCase() : 'lobby';
+    input.value = target;
+    sync(false);
+    const ok = await copyText(inviteUrl(target));
+    if (copyTimer) clearTimeout(copyTimer);
+    copyBtn.textContent = ok ? 'Copied!' : 'Copy failed';
+    copyBtn.classList.toggle('copied', ok);
+    copyTimer = setTimeout(() => {
+      copyBtn.textContent = 'Copy Invite Link';
+      copyBtn.classList.remove('copied');
+      copyTimer = null;
+    }, 1800);
+  });
+
+  return () => sync(true);
+}
+
 async function opfsGame(create) {
   const root = await navigator.storage.getDirectory();
   return root.getDirectoryHandle(SERVED.ownOpfs, { create });
@@ -432,7 +605,8 @@ async function needed(files) {
   const order = engine_tag_set(names('tags'), plugins, heads, filmPlugins, metaserver);
   const unity = plugins.filter((n) => /^Patch 1\.[45] Unity$/.test(n)).map((n) => 'plugins/' + n);
   const want = new Set([...order, ...unity, ...names('tags').map((n) => 'tags/' + n),
-    ...names('preferences').map((n) => 'preferences/' + n)]);
+    ...names('preferences').map((n) => 'preferences/' + n),
+    ...names('m3_maps').map((n) => 'm3_maps/' + n)]);
   if (!play && !mesh) want.add(filmPath);
   return [...want].filter((p) => files.has(p));
 }
@@ -492,6 +666,15 @@ async function run(files, picked, words0) {
   } else if (play) words.push('--play', play);
   else if (mesh) words.push('--mesh', mesh);
   else if (!menu) words.push('--replay', '/game/recordings/' + film + '.m2rec');
+  const hasMetaserverArg = extra.some(
+    (w) => w === '--metaserver-host' || w.startsWith('--metaserver-host='),
+  );
+  if (metaserver && !hasMetaserverArg) words.push('--metaserver-host', metaserver);
+  const hasRoomArg = extra.some((w) => w === '--room' || w.startsWith('--room='));
+  if (room && !hasRoomArg) words.push('--room', room);
+  if (!tfl && paths.some((p) => p.startsWith('m3_maps/')) && !extra.includes('--experimental-m3-maps')) {
+    words.push('--experimental-m3-maps');
+  }
   words.push(...words0, ...extra);
   status('start: ' + words.join(' '));
   progress('Starting the game', 1, 1, '');
@@ -500,28 +683,83 @@ async function run(files, picked, words0) {
   start_game(words);
   $('landing').hidden = !params.has('keep-status');
   reporter.syncUi();
+  touchControls.syncUi();
   const canvas = $('myth2');
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.focus();
 }
 
+const traceAudio = devGame || params.has('post-log');
 let audioPeak = 0;
 let audioMixed = 0;
+let pendingAudioContext = null;
+
+function primePendingAudio() {
+  if (params.has('mute')) return null;
+  if (pendingAudioContext && pendingAudioContext.state === 'closed') {
+    pendingAudioContext = null;
+  }
+  if (!pendingAudioContext) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    try {
+      preferPlaybackAudioSession();
+      pendingAudioContext = new Ctx({ latencyHint: 'interactive' });
+    } catch {
+      return null;
+    }
+  }
+  unlockAudioContext(pendingAudioContext);
+  return pendingAudioContext;
+}
+
+function closePendingAudio() {
+  if (!pendingAudioContext) return;
+  const ctx = pendingAudioContext;
+  pendingAudioContext = null;
+  if (ctx.state !== 'closed') {
+    try {
+      const res = ctx.close();
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    } catch {
+    }
+  }
+}
+
 async function startAudio() {
-  if (params.has('mute')) return;
+  if (params.has('mute')) {
+    closePendingAudio();
+    return;
+  }
   const game = {
     set_audio_sample_rate: (rate) => set_audio_rate(rate),
     mix_audio: (block) => {
-      if (mix_audio(block)) {
+      if (mix_audio(block) && traceAudio) {
         audioMixed += block.length / 2;
         for (const v of block) audioPeak = Math.max(audioPeak, Math.abs(v));
       }
     },
   };
+  const precreated = pendingAudioContext && pendingAudioContext.state !== 'closed'
+    ? pendingAudioContext
+    : null;
+  pendingAudioContext = null;
   try {
-    const audio = await M2WebAudio.attach(game, { workletUrl: codeUrl('./js/mandrake-audio-worklet.js') });
-    status(`audio: ${audio.mode}, ${audio.context.sampleRate} Hz, ${audio.context.state}`);
+    const audio = await M2WebAudio.attach(game, {
+      workletUrl: codeUrl('./js/mandrake-audio-worklet.js'),
+      context: precreated ?? undefined,
+    });
+    const sessionType = navigator.audioSession?.type;
+    const sessionInfo = sessionType ? `, session=${sessionType}` : '';
+    status(`audio: ${audio.mode}, ${audio.context.sampleRate} Hz, ${audio.context.state}${sessionInfo}`);
   } catch (e) {
+    if (precreated && precreated.state !== 'closed') {
+      try {
+        const res = precreated.close();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch {
+      }
+    }
     status('audio: none (' + e.message + ')');
   }
 }
@@ -574,7 +812,12 @@ function showGames(choices, tflServed) {
       readChoices(choices);
       saveChoices(choices);
       const q = new URLSearchParams(location.search);
-      if (r.value === 'tfl') q.set('game', 'tfl'); else q.delete('game');
+      if (r.value === 'tfl') {
+        q.set('game', 'tfl');
+        q.delete('room');
+      } else {
+        q.delete('game');
+      }
       const s = q.toString();
       location.replace(location.pathname + (s ? '?' + s : ''));
     };
@@ -595,12 +838,37 @@ function readChoices(c) {
   return c;
 }
 
+const coarsePointer = () => Boolean(globalThis.matchMedia?.('(pointer: coarse)').matches);
+const touchControls = installTouchControls({
+  canvas: $('myth2'),
+  enabled: parseTouchEnabled(location.search, coarsePointer()),
+  isGameActive: () => engineStarted && $('landing').hidden,
+  isModalOpen: () => !$('report-modal').hidden,
+});
+const clientCaps = () => ({
+  gpu: navigator.gpu ? '1' : '0',
+  opfs: navigator.storage?.getDirectory ? '1' : '0',
+  touch: coarsePointer() ? '1' : '0',
+});
+
 function showError(e) {
+  closePendingAudio();
   const msg = e && e.message ? e.message : String(e);
   status('error: ' + msg);
   console.error(e);
+  if (!autoplay && !devGame) {
+    const cleanErr = msg.replace(/[^\x20-\x7e]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const q = new URLSearchParams({
+      stage: engineStarted ? 'start' : 'load',
+      game: tfl ? 'tfl' : 'myth2',
+      ...clientCaps(),
+      err: cleanErr,
+    });
+    fetch('/launch-error?' + q, { method: 'POST', keepalive: true }).catch(() => {});
+  }
   $('landing').hidden = false;
   reporter.syncUi();
+  touchControls.syncUi();
   $('error').hidden = false;
   $('error').textContent = (engineStarted ? 'The game could not start: ' : 'Could not load the game data: ')
     + msg;
@@ -613,6 +881,7 @@ function showError(e) {
 function missingNeeds() {
   if (!window.isSecureContext) {
     return {
+      reason: 'insecure',
       title: 'Open this page over https',
       text: `This page was opened over plain http (${location.origin}). Browsers give the game its `
         + 'storage and WebGPU only on a secure page, so it cannot run from here. Open the site\'s '
@@ -621,6 +890,7 @@ function missingNeeds() {
   }
   if (!navigator.gpu) {
     return {
+      reason: 'no-webgpu',
       title: 'This browser has no WebGPU',
       text: 'The game draws with WebGPU, which this browser does not offer (or has turned off). '
         + 'Use a recent Chrome, Edge or Chromium on a computer; Firefox and Safari do not run '
@@ -629,6 +899,7 @@ function missingNeeds() {
   }
   if (!navigator.storage?.getDirectory) {
     return {
+      reason: 'no-opfs',
       title: 'This browser has no file storage',
       text: 'The game keeps its data in the browser\'s storage (OPFS), which this browser does '
         + 'not offer. Use a recent Chrome, Edge or Chromium.',
@@ -639,6 +910,10 @@ function missingNeeds() {
 
 function showNeeds(need) {
   status('cannot run: ' + need.title);
+  if (!autoplay && !devGame) {
+    const q = new URLSearchParams({ reason: need.reason ?? 'unknown', ...clientCaps() });
+    fetch('/needs?' + q, { method: 'POST', keepalive: true }).catch(() => {});
+  }
   $('needs-title').textContent = need.title;
   $('needs-text').textContent = need.text;
   $('needs').hidden = false;
@@ -670,7 +945,25 @@ try {
     $('link-own-anchor').textContent = 'Use your own Myth: The Fallen Lords folder instead.';
     $('own-folder-label').innerHTML = 'Myth: The Fallen Lords folder (the one with <code>tags</code>)';
   }
-  const list = devGame || params.has('own') ? null : await servedList();
+  const [list, roomsEnabled] = await Promise.all([
+    devGame || params.has('own') ? Promise.resolve(null) : servedList(),
+    !autoplay && !tfl ? fetchRoomsEnabled() : Promise.resolve(false),
+  ]);
+  const m3MapsServed = !tfl && Array.isArray(list) && list.some((e) => e.path.startsWith('m3_maps/'));
+  if (urlPolicyError) {
+    showError(new Error(urlPolicyError));
+  } else if (rawRoom !== null && !room) {
+    showError(new Error('Invalid room code in URL (expected 3..24 letters, digits, _ or -).'));
+  } else if (room) {
+    $('room-note').hidden = false;
+    $('room-note-title').textContent = `Joining Room "${room}"`;
+    $('room-note-text').textContent = 'Click Play to connect straight to this room lobby.';
+  }
+  const validateRoom = !autoplay && !tfl && (roomsEnabled || Boolean(room)) ? initRoomBox() : null;
+  if (m3MapsServed) {
+    $('m3-demo-note').hidden = false;
+    $('game-fieldset').hidden = true;
+  }
   const stored = devGame || list ? null : await fromOpfs();
   const source = devGame ? fromDevServer
     : list ? () => fromServer(list)
@@ -686,7 +979,7 @@ try {
     location.reload();
   };
 
-  if (autoplay) {
+  if (autoplay && !urlPolicyError) {
     if (list && !play && !mesh && !params.has('film')) menu = true;
     if (devGame) status('dev game');
     if (!source) throw new Error('no game data: open the page without ?autoplay to choose a folder');
@@ -705,13 +998,16 @@ try {
       choices.secondary = gameColours.slice(4, 7);
     }
     showChoices(choices);
-    showGames(choices, tfl ? !!list : !!(await servedList('/game/tfl/list')));
+    if (!m3MapsServed) {
+      showGames(choices, tfl ? !!list : !!(await servedList('/game/tfl/list')));
+    }
     const playButton = $('play');
     playButton.disabled = false;
     playButton.textContent = 'Play';
     const input = $('pick-input');
     let busy = false;
     const go = async (getFiles, picked) => {
+      primePendingAudio();
       busy = true;
       playButton.disabled = true;
       playButton.textContent = 'Loading…';
@@ -719,7 +1015,12 @@ try {
       try {
         readChoices(choices);
         saveChoices(choices);
-        const launch = new URLSearchParams({ preset: choices.preset, name: choices.name });
+        const launch = new URLSearchParams({
+          preset: choices.preset,
+          name: choices.name,
+          game: tfl ? 'tfl' : 'myth2',
+          ...clientCaps(),
+        });
         fetch('/launch?' + launch, { method: 'POST', keepalive: true }).catch(() => {});
         const presetWords = await installPreset(choices.preset);
         netPlayer.set(choices.name, [...choices.primary, 0, ...choices.secondary, 0],
@@ -737,13 +1038,22 @@ try {
       e.preventDefault();
       if (busy) return;
       if (engineStarted) { location.reload(); return; }
+      if (validateRoom && !validateRoom()) {
+        $('room-input').focus();
+        return;
+      }
       if (source) {
         go(source, false);
       } else if (window.showDirectoryPicker) {
+        primePendingAudio();
         window.showDirectoryPicker({ mode: 'read' })
           .then((root) => go(() => fromHandle(root), true))
-          .catch((err) => { if (err.name !== 'AbortError') showError(err); });
+          .catch((err) => {
+            if (err.name === 'AbortError') closePendingAudio();
+            else showError(err);
+          });
       } else {
+        primePendingAudio();
         input.click();
       }
     };

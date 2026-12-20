@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use mandrake_common::FourCC;
 use mandrake_common::game_options;
-use mandrake_session::FilmDetails;
 use mandrake_session::films::gameplay_version_to_string;
+use mandrake_session::{FilmDetails, PreviewImage};
 use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, TextLocale, text_flags};
 use mandrake_view::interface_bitmap::{InterfaceArt, copy_bitmap};
 
@@ -32,6 +32,7 @@ pub struct GameGraphic {
     m3: bool,
     details: Option<FilmDetails>,
     art: Option<Arc<InterfaceArt>>,
+    rgba_art: Option<PreviewImage>,
     lines: Vec<Vec<u8>>,
     game_types: Vec<Vec<u8>>,
     difficulties: Vec<Vec<u8>>,
@@ -46,6 +47,7 @@ impl GameGraphic {
             m3: false,
             details: None,
             art: None,
+            rgba_art: None,
             lines: res.string_list(LINES).to_vec(),
             game_types: res.string_list(GAME_TYPES).to_vec(),
             difficulties: res.string_list(DIFFICULTIES).to_vec(),
@@ -79,6 +81,7 @@ impl GameGraphic {
         details: Option<FilmDetails>,
         art: Option<Arc<InterfaceArt>>,
     ) {
+        self.rgba_art = details.as_ref().and_then(|d| d.game.preview_rgba.clone());
         self.details = details;
         self.art = art;
         item.dirty = true;
@@ -191,7 +194,17 @@ impl GameGraphic {
 impl ControlProc for GameGraphic {
     fn draw(&self, item: &ItemState, ctx: &DrawContext<'_>, bitmap: &mut Bitmap32) {
         let b = item.rect;
-        if self.m3 {
+        if let Some(rgba) = &self.rgba_art
+            && rgba.width > 0
+            && rgba.height > 0
+            && rgba.rgba.len()
+                >= (rgba.width as usize)
+                    .saturating_mul(rgba.height as usize)
+                    .saturating_mul(4)
+        {
+            draw_cover_rgba(bitmap, b, rgba.width, rgba.height, &rgba.rgba);
+            fill_rect(bitmap, [0; 3], b, 0x9000);
+        } else if self.m3 {
             let mut drew_art = false;
             if let Some(art) = &self.art
                 && let Some((src, _)) = art
@@ -313,35 +326,54 @@ impl ControlProc for GameGraphic {
                 text_flags::SHADOW,
             );
         }
-        let (name, warning) = match &d.game.map_name {
-            Some(name) => (name.0.clone(), false),
-            None if d.game.plugins_missing => {
-                (format_one(b"|b%s", b"Warning: Plugin(s) Not Found"), true)
-            }
-            None => (b"ERROR".to_vec(), true),
+        let (name, warning, wrap_notice) = match (&d.game.map_name, &d.game.plugin_notice) {
+            (Some(name), _) => (name.0.clone(), false, false),
+            (None, Some(notice)) => (notice.0.clone(), true, true),
+            (None, None) if d.game.plugins_missing => (
+                format_one(b"|b%s", b"Warning: Plugin(s) Not Found"),
+                true,
+                false,
+            ),
+            (None, None) => (b"ERROR".to_vec(), true, false),
         };
-        let mut name = format_one(self.line(2), &name);
+        let mut name = if wrap_notice {
+            name
+        } else {
+            format_one(self.line(2), &name)
+        };
         if !self.is_replay
+            && !wrap_notice
             && i32::from(d.game.version_of_id) > game_options::GAMEPLAY_1_8_4
             && d.game.flags & 1 != 0
         {
             name.extend_from_slice(FROM_SAVE);
         }
-        let text = if d.game.options & game_options::TFL != 0 {
+        let text = if wrap_notice {
+            [&name[..], b"\r\r"].concat()
+        } else if d.game.options & game_options::TFL != 0 {
             format_one(b"|bTFL|i %s\r\r", &name)
         } else if d.game.options & game_options::ANTI_CLUMP != 0 {
             [&name[..], b" (anti-clump)\r\r"].concat()
         } else {
             [&name[..], b"\r\r"].concat()
         };
+        let name_flags = if wrap_notice {
+            text_flags::SHADOW | text_flags::WRAP
+        } else {
+            text_flags::SHADOW
+        };
         pen = draw(
             bitmap,
             pen,
             rect,
-            font::STYLE_ITALIC,
+            if wrap_notice {
+                font::STYLE_PLAIN
+            } else {
+                font::STYLE_ITALIC
+            },
             if warning { RED } else { WHITE },
             &text,
-            text_flags::SHADOW,
+            name_flags,
         );
         let options = if d.game.options & game_options::COOPERATIVE != 0 {
             self.solo_options(d)
@@ -361,3 +393,72 @@ impl ControlProc for GameGraphic {
 }
 
 const FROM_SAVE: &[u8] = b" (From Save)";
+
+fn draw_cover_rgba(
+    bitmap: &mut Bitmap32,
+    rect: mandrake_tag::Rect,
+    src_w: u32,
+    src_h: u32,
+    rgba: &[u8],
+) {
+    let bw = rect.width();
+    let bh = rect.height();
+    if bw <= 0 || bh <= 0 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let dw = bw as f32;
+    let dh = bh as f32;
+    let scale = (dw / sw).max(dh / sh);
+    let vis_w = dw / scale;
+    let vis_h = dh / scale;
+    let src_x0 = (sw - vis_w) * 0.5;
+    let src_y0 = (sh - vis_h) * 0.5;
+    let max_x = (src_w - 1) as usize;
+    let max_y = (src_h - 1) as usize;
+    let stride = src_w as usize;
+
+    for dy in 0..bh {
+        let y = rect.top + dy;
+        if !(0..bitmap.height).contains(&y) {
+            continue;
+        }
+        let sy = (src_y0 + (dy as f32 + 0.5) / scale - 0.5).clamp(0.0, max_y as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let fy = sy - y0 as f32;
+        for dx in 0..bw {
+            let x = rect.left + dx;
+            if !(0..bitmap.width).contains(&x) {
+                continue;
+            }
+            let sx = (src_x0 + (dx as f32 + 0.5) / scale - 0.5).clamp(0.0, max_x as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let fx = sx - x0 as f32;
+
+            let i00 = (y0 * stride + x0) * 4;
+            let i10 = (y0 * stride + x1) * 4;
+            let i01 = (y1 * stride + x0) * 4;
+            let i11 = (y1 * stride + x1) * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let chan = |c: usize| -> u8 {
+                let v = f32::from(rgba[i00 + c]) * w00
+                    + f32::from(rgba[i10 + c]) * w10
+                    + f32::from(rgba[i01 + c]) * w01
+                    + f32::from(rgba[i11 + c]) * w11;
+                v.round().clamp(0.0, 255.0) as u8
+            };
+            bitmap.set(
+                x,
+                y,
+                mandrake_view::interface_bitmap::palette_pixel([chan(0), chan(1), chan(2), 255]),
+            );
+        }
+    }
+}

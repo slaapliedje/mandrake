@@ -1,0 +1,349 @@
+name: Build Release Artifacts
+
+on:
+  workflow_call:
+    inputs:
+      version_label:
+        description: "Version label for archive names and bundle metadata (e.g. v0.7.2, dev-1234abcd, nightly)"
+        type: string
+        required: true
+      readme_version:
+        description: "Display version substituted for @VERSION@ in README.txt (defaults to version_label)"
+        type: string
+        required: false
+        default: ""
+      ref:
+        description: "Optional git ref or commit SHA to check out (defaults to caller ref)"
+        type: string
+        required: false
+        default: ""
+      verify_cargo_version:
+        description: "Verify Cargo.toml [workspace.package] version matches version_label"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            ext: zip
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            ext: zip
+          - name: macos-x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+            cross: "true"
+            ext: zip
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            zigbuild: "true"
+            ext: tar.gz
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            zigbuild: "true"
+            ext: tar.gz
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Verify Cargo.toml version matches release tag
+        if: inputs.verify_cargo_version
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          EXPECTED="${VERSION_LABEL#v}"
+          ACTUAL="$(awk '
+            /^[[:space:]]*\[/ {
+              sec = $0
+              gsub(/\r/, "", sec)
+              sub(/^[[:space:]]+/, "", sec)
+              sub(/[[:space:]]*(#.*)?$/, "", sec)
+              in_pkg = (sec == "[workspace.package]")
+              next
+            }
+            in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
+              line = $0
+              gsub(/\r/, "", line)
+              sub(/^[^=]*=[[:space:]]*/, "", line)
+              sub(/[[:space:]]*(#.*)?$/, "", line)
+              sub(/^["\047]/, "", line)
+              sub(/["\047]$/, "", line)
+              print line
+              exit
+            }
+          ' Cargo.toml)"
+          if [[ -z "${ACTUAL}" ]]; then
+            echo "::error::Could not extract [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+            echo "::error::Cargo.toml [workspace.package] version (${ACTUAL}) does not match release tag v${EXPECTED}. Update [workspace.package] version in Cargo.toml and refresh Cargo.lock before tagging."
+            exit 1
+          fi
+          echo "Verified Cargo.toml version matches release tag: ${ACTUAL} == v${EXPECTED}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake nasm
+          sudo mkdir -p /opt/zig
+          curl -fsSL "https://ziglang.org/download/0.14.0/zig-linux-$(uname -m)-0.14.0.tar.xz" | sudo tar -xJ -C /opt/zig --strip-components=1
+          sudo ln -sf /opt/zig/zig /usr/local/bin/zig
+          zig version
+          cargo install --locked cargo-zigbuild
+
+      - name: Run self-contained tests
+        if: matrix.name != 'windows-arm64' && matrix.cross != 'true'
+        run: cargo test --workspace --locked
+
+      - name: Run self-contained tests (Windows ARM64)
+        if: matrix.name == 'windows-arm64'
+        env:
+          RUSTFLAGS: -C link-arg=/STACK:16777216
+          RUST_MIN_STACK: 16777216
+        run: cargo test --workspace --locked -- --test-threads=1
+
+      - name: Build mandrake and mandrake-launcher (Windows / macOS)
+        if: matrix.zigbuild != 'true'
+        run: >
+          cargo build --release --locked
+          -p mandrake-client --bin mandrake
+          -p mandrake-launcher --bin mandrake-launcher
+          --target ${{ matrix.target }}
+
+      - name: Build mandrake-ballistic (Windows / macOS)
+        if: matrix.zigbuild != 'true'
+        run: >
+          cargo build --release --locked
+          -p mandrake-ballistic --bin mandrake-ballistic
+          --target ${{ matrix.target }}
+
+      - name: Build mandrake, mandrake-launcher, and mandrake-ballistic (Linux glibc 2.31)
+        if: matrix.zigbuild == 'true'
+        run: |
+          cargo zigbuild --release --locked \
+            -p mandrake-client --bin mandrake \
+            -p mandrake-launcher --bin mandrake-launcher \
+            --target ${{ matrix.target }}.2.31
+          cargo zigbuild --release --locked \
+            -p mandrake-ballistic --bin mandrake-ballistic \
+            --target ${{ matrix.target }}.2.31
+          for BIN in \
+            "target/${{ matrix.target }}/release/mandrake" \
+            "target/${{ matrix.target }}/release/mandrake-launcher" \
+            "target/${{ matrix.target }}/release/mandrake-ballistic"; do
+            MAX="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -t_ -k2,2V | tail -1)"
+            echo "$(basename "$BIN") max glibc symbol: $MAX"
+            [ "$(printf '%s\n' "$MAX" GLIBC_2.31 | sort -t_ -k2,2V | tail -1)" = GLIBC_2.31 ]
+          done
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+          README_VERSION: ${{ inputs.readme_version || inputs.version_label }}
+        run: |
+          $ver = $env:VERSION_LABEL
+          $readmeVer = $env:README_VERSION
+          $name = "mandrake-$ver-${{ matrix.name }}"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/mandrake.exe" "$stage/mandrake.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mandrake-launcher.exe" "$stage/mandrake-launcher.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mandrake-ballistic.exe" "$stage/mandrake-ballistic.exe"
+          Copy-Item "crates/mandrake-client/mandrake.original.toml" "$stage/"
+          Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" "$stage/"
+          Get-Content "scripts/dist/README.txt" | ForEach-Object { $_.Replace("@VERSION@", $readmeVer) } | Set-Content "$stage/README.txt"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip" -Force
+
+      - name: Package macOS archive
+        if: runner.os == 'macOS'
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+          README_VERSION: ${{ inputs.readme_version || inputs.version_label }}
+        run: |
+          VER="${VERSION_LABEL}"
+          README_VER="${README_VERSION}"
+          SHORT_VER="${VER#v}"
+          NAME="mandrake-${VER}-${{ matrix.name }}"
+          STAGE="dist/${NAME}"
+          APP="${STAGE}/Mandrake.app"
+          BALLISTIC_APP="${STAGE}/Mandrake Ballistic.app"
+          BIN="target/${{ matrix.target }}/release/mandrake"
+          LAUNCHER_BIN="target/${{ matrix.target }}/release/mandrake-launcher"
+          BALLISTIC_BIN="target/${{ matrix.target }}/release/mandrake-ballistic"
+          EXPECTED_ARCH="$( [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && echo x86_64 || echo arm64 )"
+          for B in "${BIN}" "${LAUNCHER_BIN}" "${BALLISTIC_BIN}"; do
+            lipo -info "${B}"
+            [ "$(lipo -archs "${B}")" = "${EXPECTED_ARCH}" ]
+          done
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp "${BIN}" "${APP}/Contents/MacOS/mandrake"
+          cp "${LAUNCHER_BIN}" "${APP}/Contents/MacOS/mandrake-launcher"
+          chmod +x "${APP}/Contents/MacOS/mandrake" "${APP}/Contents/MacOS/mandrake-launcher"
+          cp "crates/mandrake-client/assets/mandrake.icns" "${APP}/Contents/Resources/mandrake.icns"
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Mandrake</string>
+            <key>CFBundleDisplayName</key>
+            <string>Mandrake</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.bbeazley.mandrake</string>
+            <key>CFBundleVersion</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>mandrake-launcher</string>
+            <key>CFBundleIconFile</key>
+            <string>mandrake.icns</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          mkdir -p "${BALLISTIC_APP}/Contents/MacOS" "${BALLISTIC_APP}/Contents/Resources"
+          cp "${BALLISTIC_BIN}" "${BALLISTIC_APP}/Contents/MacOS/mandrake-ballistic"
+          chmod +x "${BALLISTIC_APP}/Contents/MacOS/mandrake-ballistic"
+          cp "crates/mandrake-client/assets/mandrake.icns" "${BALLISTIC_APP}/Contents/Resources/mandrake.icns"
+          cat > "${BALLISTIC_APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Mandrake Ballistic</string>
+            <key>CFBundleDisplayName</key>
+            <string>Mandrake Ballistic</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.bbeazley.mandrake-ballistic</string>
+            <key>CFBundleVersion</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>mandrake-ballistic</string>
+            <key>CFBundleIconFile</key>
+            <string>mandrake.icns</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "${APP}/Contents/Info.plist" "${BALLISTIC_APP}/Contents/Info.plist"
+          codesign --force --sign - "${APP}/Contents/MacOS/mandrake"
+          codesign --force --sign - "${APP}"
+          codesign --force --sign - "${BALLISTIC_APP}"
+          codesign --verify --deep --strict --verbose=4 "${APP}" "${BALLISTIC_APP}"
+          cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
+          ESCAPED_README_VER="${README_VER//\\/\\\\}"
+          ESCAPED_README_VER="${ESCAPED_README_VER//&/\\&}"
+          ESCAPED_README_VER="${ESCAPED_README_VER//|/\\|}"
+          sed "s|@VERSION@|${ESCAPED_README_VER}|g" scripts/dist/README.txt > "${STAGE}/README.txt"
+          ditto -c -k --sequesterRsrc "${STAGE}" "dist/${NAME}.zip"
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE}"' EXIT
+          ditto -x -k "dist/${NAME}.zip" "${SMOKE}"
+          codesign --verify --deep --strict --verbose=4 "${SMOKE}/Mandrake.app" "${SMOKE}/Mandrake Ballistic.app"
+          if [ "${{ matrix.cross }}" != "true" ]; then
+            OUT="$("${SMOKE}/Mandrake.app/Contents/MacOS/mandrake" --help)"
+            grep -q 'Usage: mandrake' <<< "${OUT}"
+            OUT="$("${SMOKE}/Mandrake.app/Contents/MacOS/mandrake-launcher" --help 2>&1 || true)"
+            grep -q 'Usage: mandrake-launcher' <<< "${OUT}"
+            OUT="$("${SMOKE}/Mandrake Ballistic.app/Contents/MacOS/mandrake-ballistic" --help 2>&1 || true)"
+            grep -q 'Usage: mandrake-ballistic' <<< "${OUT}"
+          fi
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+          README_VERSION: ${{ inputs.readme_version || inputs.version_label }}
+        run: |
+          VER="${VERSION_LABEL}"
+          README_VER="${README_VERSION}"
+          NAME="mandrake-${VER}-${{ matrix.name }}"
+          STAGE="dist/stage/mandrake"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/mandrake" "${STAGE}/mandrake"
+          cp "target/${{ matrix.target }}/release/mandrake-launcher" "${STAGE}/mandrake-launcher"
+          cp "target/${{ matrix.target }}/release/mandrake-ballistic" "${STAGE}/mandrake-ballistic"
+          strip "${STAGE}/mandrake" "${STAGE}/mandrake-launcher" "${STAGE}/mandrake-ballistic"
+          cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
+          cp scripts/dist/mandrake.sh "${STAGE}/mandrake.sh"
+          chmod 755 "${STAGE}/mandrake.sh"
+          ESCAPED_README_VER="${README_VER//\\/\\\\}"
+          ESCAPED_README_VER="${ESCAPED_README_VER//&/\\&}"
+          ESCAPED_README_VER="${ESCAPED_README_VER//|/\\|}"
+          sed "s|@VERSION@|${ESCAPED_README_VER}|g" scripts/dist/README.txt > "${STAGE}/README.txt"
+          tar -C dist/stage --owner=0 --group=0 -czf "dist/${NAME}.tar.gz" mandrake
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mandrake-${{ matrix.name }}
+          path: dist/mandrake-*.${{ matrix.ext }}
+
+  checksums:
+    name: Generate Checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: mandrake-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum mandrake-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: checksums
+          path: release-assets/SHA256SUMS.txt

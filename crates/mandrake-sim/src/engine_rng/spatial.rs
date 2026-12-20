@@ -172,6 +172,15 @@ impl MonsterIndex {
         }
     }
 
+    pub(super) fn clear_by_object(&mut self, object_index: i32, i: usize) {
+        if let Ok(o) = usize::try_from(object_index)
+            && let Some(slot) = self.by_object.get_mut(o)
+            && *slot == i as u16
+        {
+            *slot = MONSTER_INDEX_EMPTY;
+        }
+    }
+
     pub(super) fn move_monster(&mut self, i: usize, cx: i32, cy: i32) {
         if !self.active || i >= self.cell_of.len() {
             return;
@@ -221,11 +230,11 @@ impl MonsterIndex {
         for (i, m) in monsters.iter().enumerate() {
             if m.identifier != 0 {
                 self.sort_scratch.push((m.cell_link, std::cmp::Reverse(i)));
-            }
-            if let Ok(o) = usize::try_from(m.object.index)
-                && o > max_obj
-            {
-                max_obj = o;
+                if let Ok(o) = usize::try_from(m.object.index)
+                    && o > max_obj
+                {
+                    max_obj = o;
+                }
             }
         }
         self.sort_scratch.sort_unstable();
@@ -246,7 +255,8 @@ impl MonsterIndex {
         }
         self.by_object.fill(MONSTER_INDEX_EMPTY);
         for (i, m) in monsters.iter().enumerate() {
-            if let Ok(o) = usize::try_from(m.object.index)
+            if m.identifier != 0
+                && let Ok(o) = usize::try_from(m.object.index)
                 && self.by_object[o] == MONSTER_INDEX_EMPTY
             {
                 self.by_object[o] = i as u16;
@@ -786,7 +796,7 @@ impl EngineWorld {
         }
         crate::pathfinding::ObjectView {
             index: o.index as i16,
-            identifier: 0,
+            identifier: o.identifier as u16,
             flags,
             position: sc.position,
             facing: sc.facing,
@@ -820,7 +830,7 @@ impl EngineWorld {
         }
         crate::pathfinding::ObjectView {
             index: o.index as i16,
-            identifier: 0,
+            identifier: o.identifier as u16,
             flags,
             position: m.position,
             facing: m.facing,
@@ -892,6 +902,9 @@ impl EngineWorld {
     pub(crate) fn unlink_monster_from_index(&mut self, i: usize) {
         if self.monster_index.active {
             self.monster_index.unlink(i);
+            if let Some(m) = self.monsters.get(i) {
+                self.monster_index.clear_by_object(m.object.index, i);
+            }
         }
     }
 
@@ -909,11 +922,15 @@ impl EngineWorld {
             #[cfg(feature = "identity-checks")]
             assert_eq!(
                 hit,
-                self.monsters.iter().position(|m| m.object.index == index)
+                self.monsters
+                    .iter()
+                    .position(|m| m.identifier != 0 && m.object.index == index)
             );
             hit
         } else {
-            self.monsters.iter().position(|m| m.object.index == index)
+            self.monsters
+                .iter()
+                .position(|m| m.identifier != 0 && m.object.index == index)
         }
     }
 
@@ -1240,7 +1257,7 @@ impl EngineWorld {
                     }
                     crate::pathfinding::ObjectView {
                         index: o.index as i16,
-                        identifier: 0,
+                        identifier: o.identifier as u16,
                         flags,
                         position: sc.position,
                         facing: sc.facing,
@@ -1274,7 +1291,7 @@ impl EngineWorld {
                     }
                     crate::pathfinding::ObjectView {
                         index: o.index as i16,
-                        identifier: 0,
+                        identifier: o.identifier as u16,
                         flags,
                         position: m.position,
                         facing: m.facing,
@@ -1387,5 +1404,108 @@ impl EngineWorld {
         }
         v.sort_by_key(|&(link, _)| std::cmp::Reverse(link));
         v.into_iter().map(|(_, o)| o).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mandrake_common::FourCC;
+
+    use crate::engine_rng::{EngineMonster, EngineObject, EngineWorld, MonsterDefinition};
+
+    #[test]
+    fn monster_object_views_preserve_object_identifier() {
+        let mut w = EngineWorld::default();
+        w.cells.width = 16;
+        w.cells.height = 16;
+        w.monster_definitions
+            .push(MonsterDefinition::from_bytes(FourCC::new(*b"mon0"), &vec![0u8; 0x224]).unwrap());
+        let mut obj = EngineObject::new(12, FourCC::new(*b"col0"));
+        obj.identifier = 0x1234;
+        w.monsters.push(EngineMonster {
+            index: 0,
+            identifier: 7,
+            first_draw: 0,
+            definition: 0,
+            object: obj,
+            mode: 1,
+            anim_state: 0,
+            speed: 0,
+            position: (2 * 512 + 100, 3 * 512 + 100),
+            flags: 0,
+            flags_8: 0,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 1,
+            flying_height: 0,
+        });
+
+        assert_eq!(w.monster_object_view(0).identifier, 0x1234);
+
+        let cells = w.objects_in_box(2, 3, 1, 1);
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].len(), 1);
+        assert_eq!(cells[0][0].identifier, 0x1234);
+    }
+
+    #[test]
+    fn monster_index_by_object_excludes_deleted_monsters() {
+        let mut w = EngineWorld::default();
+        w.cells.width = 16;
+        w.cells.height = 16;
+        w.monster_definitions
+            .push(MonsterDefinition::from_bytes(FourCC::new(*b"mon0"), &vec![0u8; 0x224]).unwrap());
+        let make_monster = |index: usize, identifier: i16, obj_index: i32| EngineMonster {
+            index,
+            identifier,
+            first_draw: 0,
+            definition: 0,
+            object: EngineObject::new(obj_index, FourCC::new(*b"col0")),
+            mode: 1,
+            anim_state: 0,
+            speed: 0,
+            position: (2 * 512 + 100, 3 * 512 + 100),
+            flags: 0,
+            flags_8: 0,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 1,
+            flying_height: 0,
+        };
+
+        w.monsters.push(make_monster(0, 7, 12));
+        w.activate_monster_index();
+        assert_eq!(w.monster_index_by_object(12), Some(0));
+
+        w.unlink_monster_from_index(0);
+        w.monsters[0].identifier = 0;
+        assert_eq!(w.monster_index_by_object(12), None);
+
+        w.deactivate_monster_index();
+        assert_eq!(w.monster_index_by_object(12), None);
+
+        w.activate_monster_index();
+        assert_eq!(w.monster_index_by_object(12), None);
+
+        w.monsters.push(make_monster(1, 8, 12));
+        w.deactivate_monster_index();
+        assert_eq!(w.monster_index_by_object(12), Some(1));
+
+        w.activate_monster_index();
+        assert_eq!(w.monster_index_by_object(12), Some(1));
     }
 }

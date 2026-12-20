@@ -6,7 +6,7 @@
 
 - **Minimal runtime image**: built in a Rust stage and copied into `gcr.io/distroless/cc-debian13:nonroot` containing only `/usr/local/bin/mandrake-reports`, `/etc/myth2/reports.toml`, and licence files — no shell, `curl`, `python`, or package manager.
 - **Least-privilege runtime**: distinct non-root numeric UID/GID (`1001:1001` by default, separate from `myth2-server`'s `1000:1000`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `mem_limit: 128m`, `cpus: 0.5`, `pids_limit: 64`, and `tmpfs` `/tmp:noexec,nosuid,size=16m`.
-- **Single data mount**: mounts only `/reports` (`${M2_REPORTS_DIR:-./data}`), with zero access to game tags, films, server config, or the Docker socket.
+- **Minimal mounts**: mounts only writable `/reports` (`${M2_REPORTS_DIR:-./data}`) and read-only `/etc/myth2/reports.toml` (`${M2_REPORTS_CONFIG:-./reports.toml}`), with zero access to game tags, films, server config, or the Docker socket.
 - **Loopback-only HTTP**: binds `127.0.0.1:8082` on the host for a local TLS reverse proxy or tunnel; never exposes a read/admin API.
 - **Zero outbound egress**: `mandrake-reports` makes no outbound network connections. Because Docker's `internal: true` bridge blocks host port publishing, enforce zero egress at the host firewall if desired (for example, dropping outbound traffic from the compose bridge subnet via `nftables`/`iptables`).
 
@@ -27,9 +27,10 @@ M2_REPORTS_UID=1001
 M2_REPORTS_GID=1001
 M2_REPORTS_PORT=8082
 M2_REPORTS_DIR=/var/lib/mandrake-reports
+M2_REPORTS_CONFIG=./reports.local.toml
 ```
 
-To use custom settings (for example, your own `allowed_origins`), copy `docker/reports/reports.toml`, edit it, and mount it read-only over `/etc/myth2/reports.toml` (or pass a custom path via `command:` / `MANDRAKE_REPORTS_CONFIG`).
+To use custom settings (for example, your own `allowed_origins = [...]`), create a git-ignored `docker/reports/reports.local.toml` and point `M2_REPORTS_CONFIG` at it in `docker/reports/.env`. It only needs the keys you want to override — any omitted keys inherit `ReportsConfig::default()` — and setting `M2_REPORTS_CONFIG` in `.env` persists across `docker compose -f docker/reports/compose.yaml up -d --build`. (You can also pass a custom path via `command:` / `MANDRAKE_REPORTS_CONFIG`.)
 
 ## 2. Build and start
 

@@ -90,6 +90,12 @@ impl HostMode {
         }
     }
 
+    pub const fn tfl_metaserver(tfl_wire: TflWireMode) -> Self {
+        Self::METASERVER
+            .with_kind(GameKind::Tfl)
+            .with_tfl_wire(tfl_wire)
+    }
+
     pub const fn with_kind(mut self, kind: GameKind) -> Self {
         self.kind = Some(kind);
         self
@@ -351,7 +357,7 @@ fn valid_dedicated_command(
             14 => p.len() >= 8,
             15 => skip_counted_array(p, 2, 2).is_some(),
             16 => valid_sync_formation(p),
-            17 | 18 => skip_counted_array(p, 4, 2).is_some(),
+            17..=20 => skip_counted_array(p, 4, 2).is_some(),
             _ => false,
         },
         GameKind::Tfl => match c.kind {
@@ -1647,8 +1653,8 @@ mod tests {
     }
 
     #[test]
-    fn myth2_dedicated_allows_valid_inventory_and_inventory_drop() {
-        for kind in [17u8, 18u8] {
+    fn myth2_dedicated_allows_valid_inventory_commands() {
+        for kind in [17u8, 18u8, 19u8, 20u8] {
             let empty = cmd(kind, inventory_payload(3, 0, 0, &[]));
             assert!(
                 valid_dedicated_command(GameKind::Myth2, &empty, false, false, 2),
@@ -1664,7 +1670,7 @@ mod tests {
 
     #[test]
     fn myth2_dedicated_rejects_truncated_or_negative_inventory_commands() {
-        for kind in [17u8, 18u8] {
+        for kind in [17u8, 18u8, 19u8, 20u8] {
             for short in [vec![], vec![0, 1, 0, 2], vec![0, 1, 0, 2, 0]] {
                 let c = cmd(kind, short);
                 assert!(
@@ -1700,7 +1706,7 @@ mod tests {
     #[test]
     fn non_myth2_dedicated_does_not_accept_myth2_inventory_payloads() {
         let valid_m2 = inventory_payload(3, 1, 1, &[42]);
-        for kind in [17u8, 18u8] {
+        for kind in [17u8, 18u8, 19u8, 20u8] {
             assert!(!valid_dedicated_command(
                 GameKind::Tfl,
                 &cmd(kind, valid_m2.clone()),
@@ -1709,12 +1715,14 @@ mod tests {
                 2
             ));
         }
-        assert!(!valid_dedicated_command(
-            GameKind::Myth3,
-            &cmd(18, valid_m2),
-            false,
-            false,
-            2
-        ));
+        for kind in [18u8, 19u8, 20u8] {
+            assert!(!valid_dedicated_command(
+                GameKind::Myth3,
+                &cmd(kind, valid_m2.clone()),
+                false,
+                false,
+                2
+            ));
+        }
     }
 }

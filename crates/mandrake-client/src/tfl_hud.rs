@@ -324,6 +324,7 @@ pub(crate) struct TflHud {
     bar: Option<Dialog>,
     bar_def: Option<DialogDefinition>,
     bar_mode: StatusBar,
+    status_bar_shown: bool,
     map: Option<TflOverheadMap>,
     colors: Option<InterfaceColorTable>,
     setup: TflHudSetup,
@@ -413,6 +414,7 @@ impl TflHud {
             bar,
             bar_def,
             bar_mode: StatusBar::Original,
+            status_bar_shown: true,
             map,
             colors,
             setup,
@@ -567,6 +569,22 @@ impl TflHud {
         }
     }
 
+    pub(crate) fn set_status_bar_shown(&mut self, shown: bool) {
+        if self.status_bar_shown != shown {
+            self.status_bar_shown = shown;
+            if !shown {
+                self.tracking = None;
+            }
+            self.bar_revision += 1;
+        }
+    }
+
+    pub(crate) fn toggle_status_bar(&mut self) -> bool {
+        let shown = !self.status_bar_shown;
+        self.set_status_bar_shown(shown);
+        shown
+    }
+
     fn bar_width(&self, screen_width: i32) -> Option<i32> {
         let w = self.bar_def.as_ref()?.width();
         Some(match self.bar_mode {
@@ -634,13 +652,16 @@ impl TflHud {
     }
 
     pub(crate) fn bar_rect(&self, size: (i32, i32)) -> Option<Rect> {
-        if self.trading.is_some() {
+        if self.trading.is_some() || !self.status_bar_shown {
             return None;
         }
         self.layout_rect(size)
     }
 
     fn layout_rect(&self, size: (i32, i32)) -> Option<Rect> {
+        if !self.status_bar_shown && self.trading.is_none() {
+            return None;
+        }
         let b = self.bar.as_ref()?.bounds();
         let left = (size.0 - b.width()) / 2;
         let height = self.trading.unwrap_or(b.height());
@@ -877,6 +898,10 @@ impl TflHud {
 
     pub(crate) fn print(&mut self, text: &[u8]) {
         self.console.cputs(-1, text, self.tick as i32);
+    }
+
+    pub(crate) fn print_transient(&mut self, prefix: &[u8], text: &[u8]) {
+        self.console.cputs_transient(prefix, text, self.tick as i32);
     }
 
     pub(crate) fn console_log(&self) -> &[crate::console::ConsoleLine] {

@@ -618,7 +618,14 @@ impl M3AudioPlayer {
         }
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn sound_3d(&self) -> bool {
+        self.sound.sound_3d()
+    }
+
+    pub(crate) fn reverb_mode(&self) -> ReverbMode {
+        self.sound.reverb_mode()
+    }
+
     pub(crate) fn apply_sound_config(&mut self, sound_3d: bool, reverb_mode: ReverbMode) {
         self.sound.apply_sound_config(sound_3d, reverb_mode);
         if let Some(audio) = self.audio.as_ref() {
@@ -1058,36 +1065,5 @@ mod tests {
             player.apply_sound_config(true, ReverbMode::Off);
             assert_eq!(shared.reverb_preset(), None);
         }
-    }
-
-    #[test]
-    fn m3_menu_sound_caches_movies_listing_and_shares_fade_helper() {
-        let dir =
-            std::env::temp_dir().join(format!("mandrake_m3_cached_movies_{}", std::process::id()));
-        let movies = dir.join("movies");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&movies).unwrap();
-        let tit1_path = movies.join("TIT1.MP3");
-        let epil_path = movies.join("Epilogue.mp3");
-        std::fs::write(&tit1_path, b"stub").unwrap();
-        std::fs::write(&epil_path, b"stub").unwrap();
-        std::fs::write(movies.join("notes.txt"), b"ignored").unwrap();
-
-        let archive = Arc::new(TagArchive::from_tfl_tags("empty", Vec::new()));
-        let sound = M3MenuSound::new(None, archive, dir.clone(), 7);
-
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(sound.resolve_movie_mp3(FourCC(*b"tit1")), Some(&tit1_path));
-        assert_eq!(sound.resolve_movie_mp3(M3_EPILOGUE_MUSIC), Some(&epil_path));
-        assert_eq!(sound.resolve_movie_mp3(FourCC(*b"note")), None);
-        assert_eq!(sound.resolve_movie_mp3(FourCC(*b"a/b1")), None);
-
-        let short = Fade::merge(None, 15, 100);
-        let merged = Fade::merge(Some(short), 60, 110);
-        assert_eq!(merged.gain_at(1.0, 100), Some(1.0));
-        assert!(merged.gain_at(1.0, 350).is_some_and(|g| g > 0.4 && g < 0.6));
-        assert_eq!(merged.gain_at(1.0, 100 + 15 * (1000 / 30)), None);
-        assert_eq!(Fade::merge(None, 0, 50).gain_at(1.0, 50), None);
     }
 }

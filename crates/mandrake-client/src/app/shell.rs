@@ -25,9 +25,22 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
 pub(super) const MENU_HIDDEN_WAKE: Duration = Duration::from_millis(100);
+#[cfg(not(target_arch = "wasm32"))]
 const MONITOR_CHECK: Duration = Duration::from_secs(1);
 
 const FPS_REPORT_WARM_UP: u64 = 2;
+
+pub(crate) const fn idle_control_flow() -> ControlFlow {
+    idle_control_flow_on(cfg!(target_arch = "wasm32"))
+}
+
+const fn idle_control_flow_on(web: bool) -> ControlFlow {
+    if web {
+        ControlFlow::Wait
+    } else {
+        ControlFlow::Poll
+    }
+}
 
 pub(crate) struct ShellGpu {
     pub(super) surface: wgpu::Surface<'static>,
@@ -41,7 +54,7 @@ pub(crate) struct ShellGpu {
     pub(crate) device_type: wgpu::DeviceType,
     pub(super) instance: wgpu::Instance,
     pub(super) budget_surface: String,
-    pub(super) renderers: std::cell::OnceCell<Arc<crate::app::gpu::MapRenderers>>,
+    pub(super) renderers: crate::app::gpu::SharedMapRenderers,
     bar_reservation: Option<std::cell::RefCell<BarReservation>>,
 }
 
@@ -240,7 +253,7 @@ impl ShellGpu {
             device_type: info.device_type,
             instance,
             budget_surface,
-            renderers: std::cell::OnceCell::new(),
+            renderers: crate::app::gpu::new_shared_renderers(),
             bar_reservation: bar_reservation.map(std::cell::RefCell::new),
         })
     }
@@ -296,6 +309,9 @@ fn set_window_fullscreen(window: &Window, fullscreen: bool) {
         use winit::platform::macos::WindowExtMacOS;
         if fullscreen {
             if !is_window_fullscreen(window) && window.current_monitor().is_some() {
+                // Hide the Dock and the menu bar instead of auto-hiding them, so the bottom and
+                // top screen edges scroll the map rather than bring them up.
+                window.set_borderless_game(true);
                 window.set_simple_fullscreen(true);
             }
         } else {
@@ -416,6 +432,7 @@ pub(crate) struct ShellHost {
     pacer: Pacer,
     scene_timeouts: window_surface::SurfaceTimeoutLog,
     cap_monitor: Option<(Option<MonitorHandle>, Option<u32>)>,
+    #[cfg(not(target_arch = "wasm32"))]
     monitor_checked: Option<Instant>,
     cap_line: String,
     scene_title: String,
@@ -488,6 +505,7 @@ pub(crate) fn acquire_surface(
     config: &wgpu::SurfaceConfiguration,
     timeouts: &mut window_surface::SurfaceTimeoutLog,
 ) -> Option<wgpu::SurfaceTexture> {
+    let _phase = super::guard::enter_phase(super::guard::HangPhase::AcquireSurface);
     match surface.get_current_texture() {
         wgpu::CurrentSurfaceTexture::Success(frame)
         | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -616,6 +634,7 @@ impl ShellHost {
             pacer: Pacer::default(),
             scene_timeouts: window_surface::SurfaceTimeoutLog::default(),
             cap_monitor: None,
+            #[cfg(not(target_arch = "wasm32"))]
             monitor_checked: None,
             cap_line: String::new(),
             scene_title: String::new(),
@@ -664,7 +683,7 @@ impl ShellHost {
         make: impl FnOnce(&Args, SceneSetup) -> anyhow::Result<Box<dyn GameScene>>,
     ) -> anyhow::Result<()> {
         let event_loop = winit::event_loop::EventLoop::new()?;
-        event_loop.set_control_flow(ControlFlow::Poll);
+        event_loop.set_control_flow(idle_control_flow());
         let scene = self.make_scene(make, controls)?;
         let shell = run_event_loop(event_loop, Shell::new(self, scene))?;
         match shell.and_then(|mut s| s.take_failure()) {
@@ -707,16 +726,21 @@ impl ShellHost {
                 label: Some("Scene Encoder"),
             });
         let size = (gpu.surface_config.width, gpu.surface_config.height);
-        scene.frame(SceneFrame {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            encoder: &mut encoder,
-            color: &color,
-            interface: &interface,
-            size,
-            formats,
-            ui: ui_scale::UiScale::new(self.ui_mode, size.0, size.1),
-        });
+        let flush_streaming = self.scene_shot || self.scene_bug_bundle;
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::SceneFrame);
+            scene.frame(SceneFrame {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                encoder: &mut encoder,
+                color: &color,
+                interface: &interface,
+                size,
+                formats,
+                ui: ui_scale::UiScale::new(self.ui_mode, size.0, size.1),
+                flush_streaming,
+            });
+        }
         window_surface::present_canvas(gpu.canvas.as_ref(), &mut encoder, &frame);
         let shot_source = window_surface::screenshot_texture(
             gpu.canvas.as_ref(),
@@ -728,14 +752,21 @@ impl ShellHost {
         let readback = (want_shot || want_bug_bundle)
             .then(|| crate::screenshot::Readback::encode(&gpu.device, &mut encoder, shot_source));
         let timed = self.args.frame_budget.is_some().then(Instant::now);
-        gpu.queue.submit(std::iter::once(encoder.finish()));
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueueSubmit);
+            gpu.queue.submit(std::iter::once(encoder.finish()));
+        }
         let submitted = timed.map(|t| (t, Instant::now()));
-        gpu.queue.present(frame);
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueuePresent);
+            gpu.queue.present(frame);
+        }
         if let Some((started, submitted)) = submitted {
             let ms = |d: Duration| d.as_secs_f32() * 1e3;
             scene.submitted(ms(submitted - started), ms(submitted.elapsed()));
         }
         let pixels = readback.map(|copy| {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::Readback);
             copy.ok_or_else(|| anyhow::anyhow!("this window's surface can't be read"))
                 .and_then(|copy| copy.read(&gpu.device))
         });
@@ -825,23 +856,31 @@ impl ShellHost {
                 if self.gpu.is_some() {
                     self.apply_pending_size(scene);
                 }
-                self.pacer.frame_drawn(Instant::now());
+                if self.gpu.is_some() {
+                    self.frame_drawn();
+                }
                 self.scene_frame(scene);
             }
             event => {
-                let pressed = match &event {
-                    WindowEvent::KeyboardInput {
-                        event:
-                            key_event @ KeyEvent {
-                                state: ElementState::Pressed,
-                                repeat: false,
-                                ..
-                            },
-                        ..
-                    } => {
-                        myth_key_for_event(key_event, self.controls.options.system_keyboard_layout)
+                let console_open = scene.dev_console_open();
+                let pressed = if console_open {
+                    None
+                } else {
+                    match &event {
+                        WindowEvent::KeyboardInput {
+                            event:
+                                key_event @ KeyEvent {
+                                    state: ElementState::Pressed,
+                                    repeat: false,
+                                    ..
+                                },
+                            ..
+                        } => myth_key_for_event(
+                            key_event,
+                            self.controls.options.system_keyboard_layout,
+                        ),
+                        _ => None,
                     }
-                    _ => None,
                 };
                 let held = binding_modifiers(self.modifiers);
                 if let Some(delta) = pressed.and_then(|key| ui_scale::zoom_key_delta(key, held)) {
@@ -862,6 +901,12 @@ impl ShellHost {
                 }
                 let size = self.map_size();
                 scene.window_event(&event, size);
+                if let Some(cap) = scene.take_fps_cap_override() {
+                    self.set_fps_cap_override(cap);
+                }
+                if let Some(level) = scene.take_ui_zoom_override() {
+                    self.apply_ui_zoom_level(level);
+                }
             }
         }
         if scene.wants_exit() {
@@ -891,9 +936,21 @@ impl ShellHost {
         let Some(level) = super::window::ui_zoom_press(self.ui_mode, &ui, delta, window) else {
             return;
         };
+        self.apply_ui_zoom_level(level);
+    }
+
+    pub(crate) fn apply_ui_zoom_level(&mut self, level: u16) {
+        let size = self.map_size();
+        let window = self.window.as_deref();
         self.ui_mode = ui_scale::UiScaleMode::from_zoom(level);
         super::window::ui_zoom_applied(level, size, window, self.settings_path.as_deref());
         self.sync_scene_min_window();
+    }
+
+    pub(crate) fn set_fps_cap_override(&mut self, cap: FpsCap) {
+        self.fps_cap = (cap, "console");
+        self.cap_monitor = None;
+        self.follow_monitor();
     }
 
     fn sync_scene_min_window(&mut self) {
@@ -951,8 +1008,14 @@ impl ShellHost {
             });
         clear_target(&mut encoder, &view, wgpu::Color::BLACK, "Initial Clear");
         window_surface::present_canvas(gpu.canvas.as_ref(), &mut encoder, &frame);
-        gpu.queue.submit(std::iter::once(encoder.finish()));
-        gpu.queue.present(frame);
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueueSubmit);
+            gpu.queue.submit(std::iter::once(encoder.finish()));
+        }
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueuePresent);
+            gpu.queue.present(frame);
+        }
     }
 
     fn init_gpu<S: GameScene + ?Sized>(
@@ -1021,10 +1084,14 @@ impl ShellHost {
     }
 
     pub(super) fn follow_monitor(&mut self) {
+        let _phase = super::guard::enter_phase(super::guard::HangPhase::FollowMonitor);
         let (Some(window), Some(gpu)) = (&self.window, &self.gpu) else {
             return;
         };
-        self.monitor_checked = Some(Instant::now());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.monitor_checked = Some(Instant::now());
+        }
         let monitor = window.current_monitor();
         let refresh = monitor
             .as_ref()
@@ -1103,10 +1170,14 @@ impl ShellHost {
     }
 
     pub(super) fn frame_drawn(&mut self) {
-        self.pacer.frame_drawn(Instant::now());
+        let now = Instant::now();
+        self.pacer.frame_drawn(now);
+        crate::crash_report::record_frame_present(now);
     }
 
     pub(super) fn pace_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let _phase = super::guard::enter_phase(super::guard::HangPhase::PaceFrame);
+        #[cfg(not(target_arch = "wasm32"))]
         if self
             .monitor_checked
             .is_some_and(|at| at.elapsed() >= MONITOR_CHECK)
@@ -1128,7 +1199,7 @@ impl ShellHost {
         }
         event_loop.set_control_flow(match next {
             Some(deadline) => ControlFlow::WaitUntil(Pacer::wake_at(deadline)),
-            None => ControlFlow::Poll,
+            None => idle_control_flow(),
         });
     }
 
@@ -1298,6 +1369,10 @@ impl ShellHost {
         self.window_facts.occluded
     }
 
+    pub(crate) fn net_waker(&self) -> Option<mandrake_net::transport::Waker> {
+        self.net_waker.clone()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wake_on_net(&mut self, event_loop: &winit::event_loop::EventLoop<()>) {
         use std::sync::atomic::Ordering;
@@ -1388,7 +1463,7 @@ impl ApplicationHandler for Shell {
             if matches!(event, WindowEvent::Focused(false)) {
                 host.modifiers = ModifiersState::empty();
             }
-            if !host.fullscreen_key(&event) {
+            if scene.dev_console_open() || !host.fullscreen_key(&event) {
                 if matches!(
                     event,
                     WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
@@ -1399,6 +1474,15 @@ impl ApplicationHandler for Shell {
             }
         }
         self.drop_ended_scene();
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        self.scene.on_device_event(&mut self.host, event);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1589,5 +1673,19 @@ mod tests {
             assert!(!is_fullscreen_shortcut(&controls, KeyCode::Enter, alt, os));
             assert!(is_fullscreen_shortcut(&controls, KeyCode::F11, alt, os));
         }
+    }
+
+    #[test]
+    fn idle_control_flow_waits_on_web_and_polls_on_native() {
+        assert_eq!(idle_control_flow_on(true), ControlFlow::Wait);
+        assert_eq!(idle_control_flow_on(false), ControlFlow::Poll);
+        assert_eq!(
+            idle_control_flow(),
+            if cfg!(target_arch = "wasm32") {
+                ControlFlow::Wait
+            } else {
+                ControlFlow::Poll
+            }
+        );
     }
 }

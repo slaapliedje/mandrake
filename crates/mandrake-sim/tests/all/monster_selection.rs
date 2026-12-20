@@ -16,5 +16,7 @@ fn custom_colors_need_a_hue_change_to_replace() {
     assert!(!colors_replace_core(&core, &[1], &[on, on]));
     core[0x0f] = 0;
     core[0x153] = 1;
+    assert!(colors_replace_core(&core, &[1], &[on, on]));
+    core[0x150..0x152].copy_from_slice(&1u16.to_be_bytes());
     assert!(!colors_replace_core(&core, &[1], &[on, on]));
 }

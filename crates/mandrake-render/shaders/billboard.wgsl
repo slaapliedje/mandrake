@@ -655,6 +655,120 @@ fn billboard_shadow_visibility(
     return point_light_shadow_visibility(shadow_pos, light_idx, shadow_offset);
 }
 
+fn billboard_sun_visibility(in: VertexOutput, sun_dir: vec3<f32>) -> f32 {
+    let receiver_offset = vec3<f32>(0.0, 0.12, 0.0) + sun_dir * 0.18;
+    if ((in.flags & (256u | 32768u | 524288u)) != 0u) {
+        return sun_shadow_visibility(in.world_pos, receiver_offset);
+    }
+    let shadow_pos = vec3<f32>(in.shadow_center.x, in.world_pos.y, in.shadow_center.y);
+    return sun_shadow_visibility(shadow_pos, receiver_offset);
+}
+
+fn billboard_apply_night(base_rgb: vec3<f32>, light_sum: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.78);
+    var lit_color = base_rgb * (scene.ambient_tint.rgb + compressed);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        lit_color = lit_color * exp(-neg_sum * 1.2);
+    }
+    return lit_color;
+}
+
+fn billboard_apply_night_sun(
+    base_rgb: vec3<f32>,
+    light_sum: vec3<f32>,
+    neg_sum: vec3<f32>,
+    shadow_tint: vec3<f32>,
+    sun_term: vec3<f32>,
+) -> vec3<f32> {
+    let total_light = light_sum + sun_term;
+    let compressed = total_light / (vec3<f32>(1.0) + total_light * 0.78);
+    var lit_color = base_rgb * (scene.ambient_tint.rgb * shadow_tint + compressed);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        lit_color = lit_color * exp(-neg_sum * 1.2);
+    }
+    return lit_color;
+}
+
+fn billboard_apply_day_sun(
+    color: vec4<f32>,
+    in: VertexOutput,
+    bounce: vec3<f32>,
+    neg_sum: vec3<f32>,
+    shadow_tint: vec3<f32>,
+    sun_term: vec3<f32>,
+) -> vec3<f32> {
+    let straight = color.rgb / max(color.a, 1.0e-4);
+    if ((in.flags & 2u) != 0u && (in.flags & 192u) == 0u) {
+        let v_bottom = select(
+            clamp(in.uv.y, 0.0, 1.0),
+            1.0 - clamp(in.uv.y, 0.0, 1.0),
+            (in.flags & 65536u) != 0u,
+        );
+        let under_weight = smoothstep(0.15, 0.90, v_bottom);
+        let under_glow = bounce * (0.16 + 0.84 * under_weight) * 1.05 + straight * sun_term;
+        var lit_straight = clamp(
+            straight * shadow_tint + under_glow / (vec3<f32>(1.0) + under_glow * 0.58),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        if (any(neg_sum > vec3<f32>(0.0))) {
+            lit_straight = clamp(lit_straight * exp(-neg_sum * 2.4), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        return lit_straight * color.a;
+    }
+    let luma = dot(straight, vec3<f32>(0.299, 0.587, 0.114));
+    let albedo_response = straight * 0.85 + vec3<f32>(luma * 0.15);
+    let added = bounce * albedo_response * 0.92 + straight * sun_term;
+    var lit_straight = clamp(
+        straight * shadow_tint + added / (vec3<f32>(1.0) + added * 0.65),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        lit_straight = clamp(lit_straight * exp(-neg_sum * 2.4), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return lit_straight * color.a;
+}
+
+fn billboard_apply_day(
+    color: vec4<f32>,
+    in: VertexOutput,
+    bounce: vec3<f32>,
+    neg_sum: vec3<f32>,
+) -> vec3<f32> {
+    let straight = color.rgb / max(color.a, 1.0e-4);
+    if ((in.flags & 2u) != 0u && (in.flags & 192u) == 0u) {
+        let v_bottom = select(
+            clamp(in.uv.y, 0.0, 1.0),
+            1.0 - clamp(in.uv.y, 0.0, 1.0),
+            (in.flags & 65536u) != 0u,
+        );
+        let under_weight = smoothstep(0.15, 0.90, v_bottom);
+        let under_glow = bounce * (0.16 + 0.84 * under_weight) * 1.05;
+        var lit_straight = clamp(
+            straight + under_glow / (vec3<f32>(1.0) + under_glow * 0.58),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        if (any(neg_sum > vec3<f32>(0.0))) {
+            lit_straight = clamp(lit_straight * exp(-neg_sum * 2.4), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        return lit_straight * color.a;
+    }
+    let luma = dot(straight, vec3<f32>(0.299, 0.587, 0.114));
+    let albedo_response = straight * 0.85 + vec3<f32>(luma * 0.15);
+    let added = bounce * albedo_response * 0.92;
+    var lit_straight = clamp(
+        straight + added / (vec3<f32>(1.0) + added * 0.65),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        lit_straight = clamp(lit_straight * exp(-neg_sum * 2.4), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return lit_straight * color.a;
+}
+
 fn shade_sprite(in: VertexOutput) -> vec4<f32> {
     let tex0 = in.uv * in.frame.zw;
     let tex0_dx = dpdx(tex0);
@@ -706,11 +820,17 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
     if (color.a < 0.01) {
         return vec4<f32>(0.0);
     }
-    if (scene.ambient_tint.a > 0.0) {
-        let base_ambient = color.rgb * scene.ambient_tint.rgb;
-        var lit_color = base_ambient;
+    let ambient_blend = clamp(scene.ambient_tint.a, 0.0, 1.0);
+    let need_night = ambient_blend > 0.0;
+    let need_day = ambient_blend < 1.0 && scene.light_params.y != 0u && (in.flags & 192u) == 0u;
+    let sun_enabled = sun_shadow.shadow_params.x > 0.0 && (in.flags & 192u) == 0u;
+    if (need_night || need_day || sun_enabled) {
         let count = min(scene.light_params.x, 16u);
-        if (count > 0u) {
+        var light_sum = vec3<f32>(0.0);
+        var night_neg = vec3<f32>(0.0);
+        var bounce = vec3<f32>(0.0);
+        var day_neg = vec3<f32>(0.0);
+        if ((need_night || need_day) && count > 0u) {
             for (var i = 0u; i < count; i = i + 1u) {
                 let light = scene.lights[i];
                 let light_pos = light.pos.xyz;
@@ -721,65 +841,69 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
                 if (d2 < r2 && radius > 0.0) {
                     let d = sqrt(d2);
                     let norm_d = 1.0 - d / radius;
-                    let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
-                    let weight = light.color.w * atten;
+                    let norm_d2 = norm_d * norm_d;
+                    let night_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.045 * (d2 + 0.35))), need_night);
+                    let day_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.09 * d2)), need_day);
                     var shadow = 1.0;
-                    if (weight > 0.004) {
+                    if (max(abs(night_weight), abs(day_weight)) > 0.004) {
                         let dir_to_light = delta / max(d, 0.0001);
                         shadow = billboard_shadow_visibility(in, light_pos, i, dir_to_light);
                     }
-                    lit_color += light.color.rgb * (weight * shadow) * color.rgb;
+                    if (need_night) {
+                        if (night_weight >= 0.0) {
+                            light_sum += light.color.rgb * (night_weight * shadow);
+                        } else {
+                            night_neg += light.color.rgb * (-night_weight * shadow);
+                        }
+                    }
+                    if (need_day) {
+                        if (day_weight >= 0.0) {
+                            bounce += light.color.rgb * (day_weight * shadow);
+                        } else {
+                            day_neg += light.color.rgb * (-day_weight * shadow);
+                        }
+                    }
                 }
             }
         }
-        color = vec4<f32>(lit_color, color.a);
-    } else if (scene.light_params.y != 0u && (in.flags & 192u) == 0u) {
-        let count = min(scene.light_params.x, 16u);
-        var bounce = vec3<f32>(0.0);
-        for (var i = 0u; i < count; i = i + 1u) {
-            let light = scene.lights[i];
-            let radius = light.pos.w;
-            let delta = light.pos.xyz - in.world_pos;
-            let d2 = dot(delta, delta);
-            let r2 = radius * radius;
-            if (d2 < r2 && radius > 0.0) {
-                let d = sqrt(d2);
-                let norm_d = 1.0 - d / radius;
-                let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
-                let weight = light.color.w * atten;
-                var shadow = 1.0;
-                if (weight > 0.004) {
-                    let dir_to_light = delta / max(d, 0.0001);
-                    shadow = billboard_shadow_visibility(in, light.pos.xyz, i, dir_to_light);
-                }
-                bounce += light.color.rgb * (weight * shadow);
+        if (sun_enabled) {
+            let sun_dir = sun_shadow.sun_dir_intensity.xyz;
+            let sun_intensity = sun_shadow.sun_dir_intensity.w;
+            let sun_color = sun_shadow.sun_color_shadow.rgb;
+            let sun_shadow_strength = sun_shadow.sun_color_shadow.w * 0.52;
+            let vis = billboard_sun_visibility(in, sun_dir);
+            let ambient_luma = dot(scene.ambient_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let sun_term = sun_color * (sun_intensity * 0.75 * vis);
+            if (ambient_blend >= 1.0) {
+                let shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, true);
+                color = vec4<f32>(
+                    billboard_apply_night_sun(color.rgb, light_sum, night_neg, shadow_tint, sun_term),
+                    color.a,
+                );
+            } else if (ambient_blend > 0.0) {
+                let night_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, true);
+                let day_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, false);
+                let night_lit = billboard_apply_night_sun(color.rgb, light_sum, night_neg, night_tint, sun_term);
+                let day_lit = billboard_apply_day_sun(color, in, bounce, day_neg, day_tint, sun_term);
+                color = vec4<f32>(mix(day_lit, night_lit, ambient_blend), color.a);
+            } else {
+                let shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, false);
+                color = vec4<f32>(
+                    billboard_apply_day_sun(color, in, bounce, day_neg, shadow_tint, sun_term),
+                    color.a,
+                );
             }
-        }
-        let straight = color.rgb / max(color.a, 1.0e-4);
-        if ((in.flags & 2u) != 0u) {
-            let v_bottom = select(
-                clamp(in.uv.y, 0.0, 1.0),
-                1.0 - clamp(in.uv.y, 0.0, 1.0),
-                (in.flags & 65536u) != 0u,
-            );
-            let under_weight = smoothstep(0.15, 0.90, v_bottom);
-            let under_glow = bounce * vec3<f32>(1.0, 0.74, 0.42) * (0.16 + 0.84 * under_weight) * 1.10;
-            let lit_straight = clamp(
-                straight + under_glow / (vec3<f32>(1.0) + under_glow * 0.58),
-                vec3<f32>(0.0),
-                vec3<f32>(1.0),
-            );
-            color = vec4<f32>(lit_straight * color.a, color.a);
+        } else if (ambient_blend >= 1.0) {
+            color = vec4<f32>(billboard_apply_night(color.rgb, light_sum, night_neg), color.a);
+        } else if (ambient_blend > 0.0) {
+            let night_lit = billboard_apply_night(color.rgb, light_sum, night_neg);
+            var day_lit = color.rgb;
+            if (need_day) {
+                day_lit = billboard_apply_day(color, in, bounce, day_neg);
+            }
+            color = vec4<f32>(mix(day_lit, night_lit, ambient_blend), color.a);
         } else {
-            let luma = dot(straight, vec3<f32>(0.299, 0.587, 0.114));
-            let albedo_response = straight * 0.85 + vec3<f32>(luma * 0.15);
-            let added = bounce * albedo_response * 0.92;
-            let lit_straight = clamp(
-                straight + added / (vec3<f32>(1.0) + added * 0.65),
-                vec3<f32>(0.0),
-                vec3<f32>(1.0),
-            );
-            color = vec4<f32>(lit_straight * color.a, color.a);
+            color = vec4<f32>(billboard_apply_day(color, in, bounce, day_neg), color.a);
         }
     }
     let height_fog_after = SPRITE_HEIGHT_FOG_AFTER && scene.fog_height.x != 0.0;

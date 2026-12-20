@@ -267,6 +267,29 @@ impl BallisticApp {
             });
             ui.add_space(4.0);
 
+            if let Some(m2_err) = self.m2_status_error.clone()
+                && self.m2_target_mode
+            {
+                egui::Frame::new()
+                    .fill(palette.warn_banner_bg)
+                    .stroke(Stroke::new(1.0, palette.warn_banner_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(&m2_err)
+                                    .small()
+                                    .color(palette.warn_banner_text),
+                            );
+                            if ui.small_button("Select Myth II Folder...").clicked() {
+                                self.trigger_pick_myth2_folder(&ctx);
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
             self.viewport.render_toolbar(ui);
             if self.viewport.options.show_terrain_type {
                 ui.add_space(4.0);
@@ -286,12 +309,14 @@ impl BallisticApp {
                             &mesh_bytes,
                             self.game_dir.as_deref(),
                         );
+                        self.m2_sprites_synced_key = None;
                     }
                     Err(e) => {
                         self.error_banner = Some(format!("Failed to load mesh {}: {e}", tab.key));
                     }
                 }
             }
+            self.sync_viewport_m2_sprites(tab.key);
 
             let mut mesh_actions: Vec<MeshUiAction> = Vec::new();
             let mut session_opt = self.mesh_sessions.remove(&tab.key);
@@ -310,7 +335,8 @@ impl BallisticApp {
                 let gap = 6.0;
                 let tools_w = 200.0f32.min((total_avail.x * 0.24).max(150.0));
                 let palette_w = if session.show_palette_sidebar {
-                    210.0f32.min((total_avail.x * 0.24).max(165.0))
+                    let target_w: f32 = if self.m2_target_mode { 268.0 } else { 210.0 };
+                    target_w.min((total_avail.x * 0.28).max(165.0))
                 } else {
                     0.0
                 };
@@ -567,6 +593,8 @@ impl BallisticApp {
                 }
 
                 if session.show_palette_sidebar {
+                    self.ensure_m2_palette_sidebar_view(tab.key, &session.editable.mesh);
+                    let m2_sidebar_view = self.m2_palette_sidebar_cache.as_ref().map(|c| &c.view);
                     let project = &self.project;
                     let catalog = self.catalog.as_ref();
                     ui.scope_builder(
@@ -600,6 +628,7 @@ impl BallisticApp {
                                                         .map(|e| e.name.clone())
                                                 })
                                         },
+                                        m2_sidebar_view,
                                         &mut mesh_actions,
                                     );
                                 });
@@ -897,6 +926,10 @@ impl BallisticApp {
                         .clicked()
                     {
                         self.request_guarded_action(PendingAction::BuildFromLocal, &ctx);
+                    }
+                    ui.separator();
+                    if ui.button("Switch to Myth II Studio").clicked() {
+                        self.set_editor_game(crate::theme::EditorGame::Myth2);
                     }
                 });
             });

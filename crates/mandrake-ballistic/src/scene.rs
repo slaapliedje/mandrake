@@ -31,6 +31,7 @@ use mandrake_view::media::{MediaSurface, MediaWobble};
 use tracing::warn;
 
 use crate::camera::EditorCamera;
+use crate::m2_target::Myth2TargetContext;
 use crate::mesh_edit::AxisMode;
 use crate::overlays::{
     BrushCursorOverlay, GridOverlayKind, MarkerDisplayMode, MarkerOverlayInput, OverlayGpuRenderer,
@@ -74,6 +75,7 @@ pub struct SceneStats {
     pub other_markers: usize,
     pub local_lights: usize,
     pub grsp_instances: usize,
+    pub m2_unit_sprites: usize,
     pub has_water: bool,
     pub has_colormap: bool,
     pub ballistic_helpers_loaded: bool,
@@ -124,6 +126,133 @@ struct BallisticGrsp {
     instance_buffer: wgpu::Buffer,
     instance_count: u32,
     shard_runs: Vec<(u32, std::ops::Range<u32>)>,
+}
+
+struct M2UnitBillboards {
+    atlas: Option<TextureAtlas>,
+    instance_buffer: Option<wgpu::Buffer>,
+    instance_count: u32,
+    shard_runs: Vec<(u32, std::ops::Range<u32>)>,
+    fallback_labels: Vec<([f32; 3], String)>,
+}
+
+impl M2UnitBillboards {
+    fn build(
+        mesh: &M3MeshTag,
+        m2_ctx: &mut Myth2TargetContext,
+        m3_archive: Option<&TagArchive>,
+        native_m2_units: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        billboard_renderer: &BillboardRenderer,
+    ) -> Self {
+        let unit_palettes: Vec<&MarkerPaletteEntry> = mesh
+            .mesh
+            .palettes
+            .iter()
+            .filter(|p| p.marker_type == MarkerPaletteEntry::TYPE_UNIT)
+            .collect();
+
+        let mut images: Vec<image::RgbaImage> = Vec::new();
+        let mut offsets: Vec<(i16, i16)> = Vec::new();
+        let mut world_sizes: Vec<[f32; 2]> = Vec::new();
+        let mut sprite_slot_by_m2_tag: HashMap<FourCC, Option<usize>> = HashMap::new();
+
+        let resolved_palettes: Vec<(FourCC, Option<usize>)> = unit_palettes
+            .iter()
+            .map(|pal| {
+                let mapping = mandrake_m3_in_m2::map_m3_unit_to_m2_optional(
+                    pal.tag_id,
+                    m2_ctx.archive(),
+                    m3_archive,
+                    native_m2_units,
+                );
+                let slot = *sprite_slot_by_m2_tag
+                    .entry(mapping.m2_tag)
+                    .or_insert_with(|| {
+                        let decoded = m2_ctx.decode_unit_sprite(mapping.m2_tag)?;
+                        let img = image::RgbaImage::from_raw(
+                            decoded.width,
+                            decoded.height,
+                            decoded.rgba.clone(),
+                        )?;
+                        let idx = images.len();
+                        images.push(img);
+                        offsets.push((decoded.offset_x, decoded.offset_y));
+                        world_sizes.push(decoded.world_size);
+                        Some(idx)
+                    });
+                (mapping.m2_tag, slot)
+            })
+            .collect();
+
+        let atlas = (!images.is_empty()).then(|| {
+            create_atlas_from_images_with_offsets(
+                device,
+                queue,
+                &billboard_renderer.texture_bind_group_layout,
+                &images,
+                &offsets,
+            )
+        });
+
+        let half_w = f32::from(mesh.mesh.cell_width) * 0.5;
+        let half_d = f32::from(mesh.mesh.cell_height) * 0.5;
+        let mut instances: Vec<BillboardInstance> = Vec::new();
+        let mut fallback_labels: Vec<([f32; 3], String)> = Vec::new();
+
+        for marker in &mesh.mesh.markers {
+            if marker.marker_type != MarkerPaletteEntry::TYPE_UNIT {
+                continue;
+            }
+            let Ok(pidx) = usize::try_from(marker.palette_index) else {
+                continue;
+            };
+            let Some(&(m2_tag, slot)) = resolved_palettes.get(pidx) else {
+                continue;
+            };
+            let col = marker.x as f32 / 512.0;
+            let row = marker.y as f32 / 512.0;
+            let ground_y = mesh.mesh.terrain_height_at(col, row);
+            let raw_y = marker.z as f32 / 512.0;
+            let wy = if (raw_y - ground_y) > 0.5 {
+                raw_y
+            } else {
+                ground_y
+            };
+            let pos = [half_w - col, wy, row - half_d];
+            let invisible = (marker.flags & MARKER_FLAG_INVISIBLE) != 0;
+
+            if let (Some(atlas_ref), Some(img_idx)) = (atlas.as_ref(), slot)
+                && let Some(mut inst) = atlas_ref.create_instance_with_world_size(
+                    img_idx,
+                    pos,
+                    world_sizes[img_idx],
+                    false,
+                )
+            {
+                if invisible {
+                    inst.tint = [0.75, 0.85, 1.0, 0.55];
+                }
+                instances.push(inst);
+            } else {
+                fallback_labels.push(([pos[0], pos[1] + 0.35, pos[2]], format!("[{m2_tag}]")));
+            }
+        }
+
+        let instance_count = instances.len() as u32;
+        let shard_runs = group_atlas_shard_runs(&instances);
+        let instance_buffer = (!instances.is_empty())
+            .then(|| BillboardRenderer::create_instance_buffer(device, &instances));
+
+        Self {
+            atlas,
+            instance_buffer,
+            instance_count,
+            shard_runs,
+            fallback_labels,
+        }
+    }
 }
 
 fn build_grsp_instance(
@@ -461,6 +590,8 @@ pub struct BallisticMeshScene {
     water: Option<M3WaterRenderer>,
     billboard_renderer: BillboardRenderer,
     grsp: Option<BallisticGrsp>,
+    m2_target_mode: bool,
+    m2_unit_billboards: Option<M2UnitBillboards>,
     overlay_renderer: OverlayGpuRenderer,
     terrain_mesh: TerrainMesh,
     lowered_terrain_vb: Option<wgpu::Buffer>,
@@ -474,7 +605,7 @@ pub struct BallisticMeshScene {
     opaque_specs: Vec<BatchSpec>,
     translucent_specs: Vec<BatchSpec>,
     marker_revision: u64,
-    cached_instance_key: Option<(u64, MarkerDisplayMode)>,
+    cached_instance_key: Option<(u64, MarkerDisplayMode, bool)>,
     instance_upload_count: u64,
     skmd_rebuild_count: u64,
     render_grid_buf: OverlayMeshBuffer,
@@ -687,6 +818,7 @@ impl BallisticMeshScene {
             other_markers,
             local_lights: local_lights.len(),
             grsp_instances: grsp.as_ref().map_or(0, |g| g.instance_count as usize),
+            m2_unit_sprites: 0,
             has_water: water.is_some(),
             has_colormap: landscape_tex.is_some(),
             ballistic_helpers_loaded,
@@ -709,6 +841,8 @@ impl BallisticMeshScene {
             water,
             billboard_renderer,
             grsp,
+            m2_target_mode: false,
+            m2_unit_billboards: None,
             overlay_renderer,
             terrain_mesh,
             lowered_terrain_vb,
@@ -1185,6 +1319,48 @@ impl BallisticMeshScene {
         self.stats.grsp_instances = self.grsp.as_ref().map_or(0, |g| g.instance_count as usize);
     }
 
+    pub fn sync_m2_unit_sprites(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enabled: bool,
+        m2_ctx: Option<&mut Myth2TargetContext>,
+        m3_archive: Option<&TagArchive>,
+        native_m2_units: bool,
+    ) {
+        let mode_changed = self.m2_target_mode != enabled;
+        self.m2_target_mode = enabled;
+        if enabled && let Some(ctx) = m2_ctx {
+            let built = M2UnitBillboards::build(
+                &self.mesh,
+                ctx,
+                m3_archive,
+                native_m2_units,
+                device,
+                queue,
+                &self.billboard_renderer,
+            );
+            self.stats.m2_unit_sprites = built.instance_count as usize;
+            self.m2_unit_billboards = Some(built);
+        } else {
+            self.m2_unit_billboards = None;
+            self.stats.m2_unit_sprites = 0;
+        }
+        if mode_changed || enabled {
+            self.cached_marker_mode = None;
+            self.cached_instance_key = None;
+        }
+    }
+
+    pub fn m2_fallback_labels(&self) -> &[([f32; 3], String)] {
+        if !self.m2_target_mode {
+            return &[];
+        }
+        self.m2_unit_billboards
+            .as_ref()
+            .map_or(&[], |b| b.fallback_labels.as_slice())
+    }
+
     pub fn sync_local_lights(
         &mut self,
         _device: &wgpu::Device,
@@ -1252,9 +1428,17 @@ impl BallisticMeshScene {
             .placed_markers
             .iter()
             .map(|m| {
+                let has_m2_sprite = self.m2_target_mode
+                    && m.marker_type == MarkerPaletteEntry::TYPE_UNIT
+                    && self
+                        .m2_unit_billboards
+                        .as_ref()
+                        .is_some_and(|b| b.instance_count > 0);
                 let has_model = match mode {
-                    MarkerDisplayMode::SimpleModels => m.skmd_idx.is_some() && !m.is_helper_model,
-                    MarkerDisplayMode::ComplexModels => m.skmd_idx.is_some(),
+                    MarkerDisplayMode::SimpleModels => {
+                        has_m2_sprite || (m.skmd_idx.is_some() && !m.is_helper_model)
+                    }
+                    MarkerDisplayMode::ComplexModels => has_m2_sprite || m.skmd_idx.is_some(),
                     _ => false,
                 };
                 MarkerOverlayInput {
@@ -1305,7 +1489,7 @@ impl BallisticMeshScene {
         queue: &wgpu::Queue,
         mode: MarkerDisplayMode,
     ) {
-        let key = (self.marker_revision, mode);
+        let key = (self.marker_revision, mode, self.m2_target_mode);
         if self.cached_instance_key == Some(key) {
             return;
         }
@@ -1316,7 +1500,11 @@ impl BallisticMeshScene {
         let mut translucent_entries = Vec::new();
         if mode.shows_models() {
             let show_complex = mode.shows_complex_attachments();
+            let hide_m3_unit_models = self.m2_target_mode && self.m2_unit_billboards.is_some();
             for marker in &self.placed_markers {
+                if hide_m3_unit_models && marker.marker_type == MarkerPaletteEntry::TYPE_UNIT {
+                    continue;
+                }
                 let Some(skmd_idx) = marker.skmd_idx else {
                     continue;
                 };
@@ -1517,8 +1705,15 @@ impl BallisticMeshScene {
             }
         }
 
+        let has_m2_sprites = self.m2_target_mode
+            && options.marker_mode.shows_models()
+            && self
+                .m2_unit_billboards
+                .as_ref()
+                .is_some_and(|b| b.instance_count > 0);
         let has_overlays = options.show_water && self.water.is_some()
             || options.show_ground_sprites && self.grsp.is_some()
+            || has_m2_sprites
             || options.show_terrain_type
             || options.show_render_grid
             || options.show_physics_grid
@@ -1567,6 +1762,21 @@ impl BallisticMeshScene {
                         Some(&self.terrain_renderer.uniform_bind_group),
                         Some(grsp.atlas.shard_bind_group(*shard)),
                         &grsp.instance_buffer,
+                        range.clone(),
+                    );
+                }
+            }
+
+            if has_m2_sprites
+                && let Some(m2_sprites) = &self.m2_unit_billboards
+                && let (Some(atlas), Some(buf)) = (&m2_sprites.atlas, &m2_sprites.instance_buffer)
+            {
+                for (shard, range) in &m2_sprites.shard_runs {
+                    self.billboard_renderer.render_range(
+                        &mut pass,
+                        Some(&self.terrain_renderer.uniform_bind_group),
+                        Some(atlas.shard_bind_group(*shard)),
+                        buf,
                         range.clone(),
                     );
                 }

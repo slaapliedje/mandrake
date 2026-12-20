@@ -282,6 +282,8 @@ impl ClientApp {
         let file = file.filter(|_| writes_film_files());
         let mesh = self.mesh_tag.mesh_id;
         if self.replay.is_some() || mesh == TRAINING_MAP {
+            #[cfg(target_arch = "wasm32")]
+            crate::crash_report::clear_web_live_recording();
             return;
         }
         let (seed, veterans, recording) =
@@ -325,12 +327,25 @@ impl ClientApp {
                 );
                 (seed, veterans, recording)
             } else {
+                let difficulty = if args.play.is_some() {
+                    args.difficulty
+                } else {
+                    mandrake_sim::engine_rng::GameParameters::COMMAND_LINE.difficulty
+                };
+                let mut plugins = plugin_infos(game_dir, &args.plugin);
+                if let Some(vp) = self.m3_map.as_ref().and_then(|m| m.virtual_plugin.as_ref()) {
+                    plugins.push(PluginInfo {
+                        name: vp.name.clone(),
+                        url: vp.url.clone(),
+                        checksum: vp.checksum,
+                    });
+                }
                 let game = NewGameData::solo(&SoloNewGame {
                     mesh,
-                    difficulty: args.difficulty,
+                    difficulty,
                     seed: self.sim.sync_snapshot.0,
                     options: self.sim.game_option_flags(),
-                    plugins: plugin_infos(game_dir, &args.plugin),
+                    plugins,
                 });
                 let seed = game.seed();
                 let veterans = self.sim.carried_initializers.len();
@@ -355,6 +370,11 @@ impl ClientApp {
         if let Some(ref file) = recording.file {
             crate::crash_report::set_last_recording_path(Some(file.path()));
         }
+        #[cfg(target_arch = "wasm32")]
+        crate::crash_report::init_web_live_recording(
+            recording.recorder.clone(),
+            self.sim.current_tick,
+        );
         self.sim.recorded_commands = Some(Vec::new());
         self.sim.recording_ended = false;
         self.recording = Some(recording);
@@ -362,6 +382,11 @@ impl ClientApp {
 
     pub(crate) fn checkpoint_recording(&mut self) {
         let tick = self.sim.current_tick;
+        #[cfg(target_arch = "wasm32")]
+        if self.recording.is_some() {
+            let commands = self.sim.recorded_commands.as_deref().unwrap_or_default();
+            crate::crash_report::sync_web_live_recording(commands, tick);
+        }
         let Some(recording) = self.recording.as_mut().filter(|r| r.checkpoint_due(tick)) else {
             return;
         };
@@ -377,6 +402,8 @@ impl ClientApp {
             "recording: stopped at tick {tick} with {} commands",
             recording.before_count + commands.len()
         );
+        #[cfg(target_arch = "wasm32")]
+        crate::crash_report::finish_web_live_recording(&commands, tick);
         let data = recording.film(&commands, tick);
         recording.write(tick, &data);
         Some(data)
@@ -386,6 +413,8 @@ impl ClientApp {
         let tick = self.sim.current_tick;
         let recording = self.recording.as_mut()?;
         let commands = self.sim.recorded_commands.as_deref().unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        crate::crash_report::sync_web_live_recording(commands, tick);
         let data = recording.film(commands, tick);
         recording.write(tick, &data)
     }
@@ -442,6 +471,7 @@ pub(crate) fn stop_line(
 
 impl Drop for ClientApp {
     fn drop(&mut self) {
+        self.release_freecam_cursor();
         if self.recording.is_some() {
             warn!("recording: the map went without its end: the film is written now");
             self.finish_recording();

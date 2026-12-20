@@ -3,7 +3,7 @@ use crate::app::input::{DialogAsk, ModelessRoute, modeless_route};
 use crate::app::myth2_scene::Myth2Scene;
 use crate::app::recording::FilmFile;
 use crate::app::save_game::SnapshotTaken;
-use crate::app::shell::{Shell, ShellHost};
+use crate::app::shell::{Shell, ShellHost, idle_control_flow};
 use crate::app::shell_menu::MENU_TITLE;
 use crate::args::{self, Args};
 use crate::clock::Instant;
@@ -17,7 +17,7 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 
 pub(crate) const FADE_OUT_SECONDS: f64 =
     mandrake_dialogs::fade::MYTH_II.load_fade_out_ms as f64 / 1000.0;
@@ -297,6 +297,7 @@ enum PreloadSync {
 fn reconcile_speculative_preload<T>(
     slot: &mut Option<BackgroundLoad<T>>,
     target: Option<&GameStart>,
+    defer_spawn: bool,
 ) -> PreloadSync {
     match target {
         Some(game) => {
@@ -307,7 +308,11 @@ fn reconcile_speculative_preload<T>(
                 return PreloadSync::Keep;
             }
             cancel_background_slot(slot);
-            PreloadSync::Spawn
+            if defer_spawn {
+                PreloadSync::Keep
+            } else {
+                PreloadSync::Spawn
+            }
         }
         None => {
             if slot.as_ref().is_some_and(|bg| bg.speculative) {
@@ -376,6 +381,8 @@ impl LoadTimes {
 fn level_args(base: &Args, game: &GameStart) -> Args {
     let mut args = base.clone();
     args.mesh = None;
+    args.m3_map = None;
+    args.m3_balance = None;
     match &game.film {
         Some(film) => {
             args.play = None;
@@ -508,11 +515,31 @@ impl Myth2Scene {
         let tick = self.app.as_ref().map(|app| app.sim.current_tick);
         let shift = host.modifiers.shift_key();
         let ctrl = host.modifiers.control_key();
-        let Some(menu) = self.menu.as_mut() else {
-            return;
+        let requests = {
+            let Self {
+                menu,
+                app,
+                recording_stream,
+                active_metaserver_game_id,
+                metaserver_user_id,
+                ..
+            } = self;
+            let Some(menu) = menu.as_mut() else {
+                return;
+            };
+            let size = logical.filter(|_| menu.over_the_game()).unwrap_or(window);
+            let game_id = *active_metaserver_game_id;
+            let user_id = *metaserver_user_id;
+            menu.step_with_quit_hook(size, shift, ctrl, tick, |menu| {
+                Self::queue_metaserver_map_over_events(
+                    menu,
+                    app.as_ref(),
+                    recording_stream,
+                    game_id,
+                    user_id,
+                );
+            })
         };
-        let size = logical.filter(|_| menu.over_the_game()).unwrap_or(window);
-        let requests = menu.step(size, shift, ctrl, tick);
         self.perform(host, requests, event_loop);
         self.net_step(host, event_loop);
         if host.window().is_none() {
@@ -594,6 +621,9 @@ impl Myth2Scene {
 
     fn follow_input_owner(&mut self, host: &ShellHost) {
         let has_input = self.menu.as_ref().is_some_and(|menu| menu.has_input());
+        if let Some(app) = self.app.as_mut() {
+            app.set_dialog_has_input(has_input);
+        }
         if has_input == self.front_end_had_input {
             return;
         }
@@ -700,6 +730,9 @@ impl Myth2Scene {
         for request in requests {
             match request {
                 Request::LoadGame(game) => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        menu.score_reported_for_match = false;
+                    }
                     if game.reset_rankings {
                         host.args.carried_rankings.clear();
                         host.args.carried_initializers.clear();
@@ -816,10 +849,18 @@ impl Myth2Scene {
                     }
                 }
                 Request::Exit => host.quit(self, event_loop),
+                Request::ReloadPlugins => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        menu.refresh_plugins(&host.args);
+                    }
+                }
                 request @ (Request::Net(_)
                 | Request::SaveNetPlayer(_)
                 | Request::DescribeNetGame(_)
-                | Request::NetChatTo(..)) => {
+                | Request::NetChatTo(..)
+                | Request::ResolveMissingPlugins { .. }
+                | Request::StartPluginFetch { .. }
+                | Request::CancelPluginFetch) => {
                     self.net_request(host, request, event_loop);
                 }
             }
@@ -956,8 +997,12 @@ impl Myth2Scene {
                             .and_then(|menu| menu.briefing_preload_game())
                     })
                     .flatten();
+                let defer_spawn = self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.awaiting_first_briefing_frame());
                 if matches!(
-                    reconcile_speculative_preload(&mut self.bg_load, target.as_ref()),
+                    reconcile_speculative_preload(&mut self.bg_load, target.as_ref(), defer_spawn),
                     PreloadSync::Spawn
                 ) && let Some(game) = target
                 {
@@ -992,6 +1037,7 @@ impl Myth2Scene {
                     ..LoadTimes::default()
                 };
                 if let Some(menu) = self.menu.as_mut() {
+                    menu.menu_console.close();
                     menu.stop_sound();
                 }
                 let fail_next_load = self
@@ -1557,7 +1603,7 @@ fn malloc_in_use() -> String {
 
 pub(crate) fn run_rebuilds(args: Args) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(idle_control_flow());
     let rebuilds = Rebuilds {
         meshes: args.rebuild_first.clone(),
         count: args.rebuild_count,

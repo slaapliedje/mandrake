@@ -114,6 +114,15 @@ impl MarkerPaletteEntry {
     pub fn team_index(&self) -> i16 {
         i16::from_be_bytes([self.user_data[0], self.user_data[1]])
     }
+
+    pub fn game_type_mask(&self) -> u32 {
+        u32::from_be_bytes([
+            self.user_data[4],
+            self.user_data[5],
+            self.user_data[6],
+            self.user_data[7],
+        ])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1284,5 +1293,20 @@ mod tests {
                 "sample {i} ({x},{y}): fixed {fixed} vs float {float}"
             );
         }
+    }
+
+    #[test]
+    fn test_marker_palette_entry_game_type_mask() {
+        let mut user_data = [0u8; 24];
+        user_data[0..2].copy_from_slice(&(-1i16).to_be_bytes());
+        user_data[4..8].copy_from_slice(&0x0000_2025u32.to_be_bytes());
+        let entry = MarkerPaletteEntry {
+            marker_type: MarkerPaletteEntry::TYPE_SCENERY,
+            flags: 0,
+            tag_id: FourCC::new(*b"scen"),
+            user_data,
+        };
+        assert_eq!(entry.team_index(), -1);
+        assert_eq!(entry.game_type_mask(), 0x0000_2025);
     }
 }

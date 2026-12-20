@@ -146,6 +146,73 @@ fn filtered_model_texel(mode: u32, uv: vec2<f32>, linear: vec4<f32>) -> vec4<f32
     return mix(filtered, linear, clamp((rho - 1.0) / (FILTER_FADE_END - 1.0), 0.0, 1.0));
 }
 
+fn model_apply_night(base: vec3<f32>, light_sum: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+    var out = base * (scene.ambient_tint.rgb + compressed);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 1.2);
+    }
+    return out;
+}
+
+fn model_apply_night_sun(
+    base: vec3<f32>,
+    light_sum: vec3<f32>,
+    neg_sum: vec3<f32>,
+    shadow_tint: vec3<f32>,
+    sun_term: vec3<f32>,
+    facade_sun: vec3<f32>,
+) -> vec3<f32> {
+    let base_luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    let facade_headroom = clamp(1.30 - base_luma * 1.15, 0.25, 1.10);
+    let facade_compressed = (facade_sun * facade_headroom) / (vec3<f32>(1.0) + facade_sun * 0.30);
+    let light_compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+    let sun_compressed = sun_term / (vec3<f32>(1.0) + sun_term * 0.55);
+    var out = base * (
+        scene.ambient_tint.rgb * shadow_tint
+        + light_compressed
+        + sun_compressed
+        + facade_compressed
+    );
+    let over = max(out - vec3<f32>(0.78), vec3<f32>(0.0));
+    out = min(out, vec3<f32>(0.78)) + over / (vec3<f32>(1.0) + over * 4.55);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 1.2);
+    }
+    return out;
+}
+
+fn model_apply_day(base: vec3<f32>, bounce: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    let albedo_response = base * 0.85 + vec3<f32>(luma * 0.15);
+    let added = bounce * albedo_response;
+    var out = base + added / (vec3<f32>(1.0) + added * 0.65);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 2.4);
+    }
+    return out;
+}
+
+fn model_apply_day_sun(
+    base: vec3<f32>,
+    bounce: vec3<f32>,
+    neg_sum: vec3<f32>,
+    shadow_tint: vec3<f32>,
+    sun_term: vec3<f32>,
+    facade_sun: vec3<f32>,
+) -> vec3<f32> {
+    let base_luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    let facade_headroom = clamp(1.30 - base_luma * 1.15, 0.25, 1.10);
+    let facade_compressed = (facade_sun * facade_headroom) / (vec3<f32>(1.0) + facade_sun * 0.30);
+    let albedo_response = base * 0.85 + vec3<f32>(base_luma * 0.15);
+    let added = bounce * albedo_response + base * (sun_term + facade_compressed);
+    var out = base * shadow_tint + added / (vec3<f32>(1.0) + added * 0.65);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 2.4);
+    }
+    return out;
+}
+
 fn shade_model(in: VertexOutput) -> vec4<f32> {
     let sampling = u32(scene.render_params.x);
     var tex_color: vec4<f32>;
@@ -166,70 +233,101 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
     let c = albedo * model.tint.rgb;
     let l = dot(vec3<f32>(0.4, 0.6, 0.2), c);
     var s = c * model.shade_kpqr.x + alpha * model.shade_kpqr.yzw + l * model.shade_xyz.xyz;
-    if (scene.ambient_tint.a > 0.0) {
-        let base_ambient = s * scene.ambient_tint.rgb;
-        var lit_color = base_ambient;
+    let ambient_blend = clamp(scene.ambient_tint.a, 0.0, 1.0);
+    let need_night = ambient_blend > 0.0;
+    let need_day = ambient_blend < 1.0 && scene.light_params.y != 0u;
+    let sun_enabled = sun_shadow.shadow_params.x > 0.0;
+    if (need_night || need_day || sun_enabled) {
         let count = min(scene.light_params.x, 16u);
-        if (count > 0u) {
-            let n_len = length(in.normal);
-            var N = vec3<f32>(0.0, 1.0, 0.0);
-            if (n_len > 1.0e-5) {
-                N = in.normal / n_len;
-            }
+        var light_sum = vec3<f32>(0.0);
+        var night_neg = vec3<f32>(0.0);
+        var bounce = vec3<f32>(0.0);
+        var day_neg = vec3<f32>(0.0);
+        let n_len = length(in.normal);
+        let N = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(n_len, 1.0e-5), n_len > 1.0e-5);
+        if ((need_night || need_day) && count > 0u) {
             for (var i = 0u; i < count; i = i + 1u) {
                 let light = scene.lights[i];
-                let light_pos = light.pos.xyz;
                 let radius = light.pos.w;
-                let to_light = light_pos - in.world_pos;
+                let to_light = light.pos.xyz - in.world_pos;
                 let d2 = dot(to_light, to_light);
                 let r2 = radius * radius;
                 if (d2 < r2 && radius > 0.0) {
                     let d = max(sqrt(d2), 0.0001);
                     let L = to_light / d;
                     let diff = max(dot(N, L), 0.0);
-                    if (diff > 0.0) {
-                        let norm_d = 1.0 - d / radius;
-                        let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
-                        let weight = light.color.w * atten;
-                        var shadow = 1.0;
-                        if (weight * diff > 0.004) {
-                            shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
+                    let norm_d = 1.0 - d / radius;
+                    let norm_d2 = norm_d * norm_d;
+                    let night_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.045 * (d2 + 0.15))), need_night);
+                    let day_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.09 * d2)), need_day);
+                    let needs_shadow = (need_night && diff > 0.0 && abs(night_weight * diff) > 0.004)
+                        || (need_day && abs(day_weight) > 0.004);
+                    var shadow = 1.0;
+                    if (needs_shadow) {
+                        shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
+                    }
+                    if (need_night && diff > 0.0) {
+                        if (night_weight >= 0.0) {
+                            light_sum += light.color.rgb * (night_weight * diff * shadow);
+                        } else {
+                            night_neg += light.color.rgb * (-night_weight * diff * shadow);
                         }
-                        lit_color += light.color.rgb * (weight * diff * shadow) * s;
+                    }
+                    if (need_day) {
+                        let wrap_diff = 0.42 + 0.58 * diff;
+                        if (day_weight >= 0.0) {
+                            bounce += light.color.rgb * (day_weight * wrap_diff * shadow);
+                        } else {
+                            day_neg += light.color.rgb * (-day_weight * wrap_diff * shadow);
+                        }
                     }
                 }
             }
         }
-        s = lit_color;
-    } else if (scene.light_params.y != 0u) {
-        let count = min(scene.light_params.x, 16u);
-        var bounce = vec3<f32>(0.0);
-        let n_len = length(in.normal);
-        let N = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(n_len, 1.0e-5), n_len > 1.0e-5);
-        for (var i = 0u; i < count; i = i + 1u) {
-            let light = scene.lights[i];
-            let radius = light.pos.w;
-            let to_light = light.pos.xyz - in.world_pos;
-            let d2 = dot(to_light, to_light);
-            let r2 = radius * radius;
-            if (d2 < r2 && radius > 0.0) {
-                let d = max(sqrt(d2), 0.0001);
-                let L = to_light / d;
-                let wrap_diff = 0.42 + 0.58 * max(dot(N, L), 0.0);
-                let norm_d = 1.0 - d / radius;
-                let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
-                let weight = light.color.w * atten;
-                var shadow = 1.0;
-                if (weight > 0.004) {
-                    shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
-                }
-                bounce += light.color.rgb * (weight * wrap_diff * shadow);
+        if (sun_enabled) {
+            let sun_dir = sun_shadow.sun_dir_intensity.xyz;
+            let sun_intensity = sun_shadow.sun_dir_intensity.w;
+            let sun_color = sun_shadow.sun_color_shadow.rgb;
+            let sun_shadow_strength = sun_shadow.sun_color_shadow.w;
+            let up_sky = clamp(N.y, 0.0, 1.0);
+            let verticality = 1.0 - clamp(abs(N.y), 0.0, 1.0);
+            let ndotl_raw = dot(N, sun_dir);
+            let direct_cos = max(ndotl_raw, 0.0);
+            let ndotl = clamp((ndotl_raw + 0.35) / 1.35, 0.0, 1.0);
+            let vis = sun_shadow_visibility_biased(in.world_pos, N * 0.022 + sun_dir * 0.045, ndotl_raw);
+            let model_shadow_strength = sun_shadow_strength * (1.0 - 0.52 * up_sky * up_sky);
+            let ambient_luma = dot(scene.ambient_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let shade_weight = 1.0 - vis * direct_cos;
+            let sky_fill = vec3<f32>(0.82, 0.91, 1.00)
+                * (sun_intensity * 0.30 * (0.38 + 0.62 * up_sky) * shade_weight);
+            let ground_bounce = sun_color * (sun_intensity * 0.16 * verticality * shade_weight);
+            let sun_term = sun_color * (sun_intensity * ndotl * vis) + sky_fill + ground_bounce;
+            let facade_sun = sun_color * (sun_intensity * 2.55 * verticality * direct_cos * vis);
+            if (ambient_blend >= 1.0) {
+                let shadow_tint = sun_sky_shadow_tint(model_shadow_strength, vis, ambient_luma, true);
+                s = model_apply_night_sun(s, light_sum, night_neg, shadow_tint, sun_term, facade_sun);
+            } else if (ambient_blend > 0.0) {
+                let night_tint = sun_sky_shadow_tint(model_shadow_strength, vis, ambient_luma, true);
+                let day_tint = sun_sky_shadow_tint(model_shadow_strength, vis, ambient_luma, false);
+                let night_lit = model_apply_night_sun(s, light_sum, night_neg, night_tint, sun_term, facade_sun);
+                let day_lit = model_apply_day_sun(s, bounce, day_neg, day_tint, sun_term, facade_sun);
+                s = mix(day_lit, night_lit, ambient_blend);
+            } else {
+                let shadow_tint = sun_sky_shadow_tint(model_shadow_strength, vis, ambient_luma, false);
+                s = model_apply_day_sun(s, bounce, day_neg, shadow_tint, sun_term, facade_sun);
             }
+        } else if (ambient_blend >= 1.0) {
+            s = model_apply_night(s, light_sum, night_neg);
+        } else if (ambient_blend > 0.0) {
+            let night_lit = model_apply_night(s, light_sum, night_neg);
+            var day_lit = s;
+            if (need_day) {
+                day_lit = model_apply_day(s, bounce, day_neg);
+            }
+            s = mix(day_lit, night_lit, ambient_blend);
+        } else {
+            s = model_apply_day(s, bounce, day_neg);
         }
-        let luma = dot(s, vec3<f32>(0.299, 0.587, 0.114));
-        let albedo_response = s * 0.85 + vec3<f32>(luma * 0.15);
-        let added = bounce * albedo_response;
-        s = s + added / (vec3<f32>(1.0) + added * 0.65);
     }
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
         s = mix(scene.fog.rgb, s, height_fog_factor(in.clip_position, in.world_pos));

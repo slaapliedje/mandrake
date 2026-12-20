@@ -1,3 +1,5 @@
 # Local runtime volume and compose settings.
 /.env
 /data/
+/reports.local.toml
+/compose.override.yaml

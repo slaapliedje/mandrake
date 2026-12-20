@@ -364,6 +364,13 @@ impl BallisticApp {
             self.viewport
                 .mark_active_revision(key, self.catalog_revision);
         }
+        if scope.markers {
+            self.invalidate_m2_palette_sidebar_cache();
+        }
+        if scope.markers && self.m2_target_mode {
+            self.m2_sprites_synced_key = None;
+            self.sync_viewport_m2_sprites(key);
+        }
         if let Some(tab_idx) = self.open_tabs.iter().position(|t| t.key == key)
             && let Some(tag) = self.project.get_tag(key)
         {
@@ -1102,7 +1109,23 @@ impl BallisticApp {
         }
         let report = {
             let session = self.mesh_sessions.get(&mesh_key)?;
-            lint_mesh(&session.editable, &self.project, self.catalog.as_ref())
+            if self.m2_target_mode
+                && let Some(m2_ctx) = self.m2_context.as_ref()
+            {
+                let native_m2 = project_uses_native_m2_units(&self.project, mesh_key.id);
+                let check_self_contained =
+                    project_manifest(&self.project).is_some_and(|m| !m.requires_m3_base);
+                let mut m2_opts = M2LintContext::new(m2_ctx.archive(), native_m2);
+                m2_opts.check_self_contained = check_self_contained;
+                lint_mesh_with_m2_target(
+                    &session.editable,
+                    &self.project,
+                    self.catalog.as_ref(),
+                    Some(m2_opts),
+                )
+            } else {
+                lint_mesh(&session.editable, &self.project, self.catalog.as_ref())
+            }
         };
         let session = self.mesh_sessions.get_mut(&mesh_key)?;
         session.lint_report = Some(report);
@@ -1321,6 +1344,9 @@ impl BallisticApp {
                 MeshUiAction::OpenEditPaletteDialog(idx) => {
                     self.open_palette_modal(key, Some(idx));
                 }
+                MeshUiAction::ConvertMeshToNativeM2 => {
+                    self.convert_mesh_to_native_m2(ctx, key);
+                }
                 MeshUiAction::ImportMapActions => {
                     self.trigger_import_map_actions(ctx, key);
                 }
@@ -1434,6 +1460,38 @@ impl BallisticApp {
             apply_difficulty: single,
             flags,
         });
+    }
+
+    pub(super) fn convert_mesh_to_native_m2(&mut self, ctx: &egui::Context, mesh_key: TagKey) {
+        let Some(m2_ctx) = self.m2_context.as_ref() else {
+            self.error_banner = Some("Select a valid Myth II data folder first".to_owned());
+            return;
+        };
+        let m3_arch = self.project.effective_archive(self.catalog.as_ref()).ok();
+        let changed = if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+            convert_mesh_palettes_to_native_m2(
+                &mut session.editable,
+                m2_ctx.archive(),
+                m3_arch.as_ref(),
+            )
+        } else {
+            return;
+        };
+        let mut manifest = project_manifest(&self.project).unwrap_or_default();
+        manifest.native_m2_units = true;
+        if manifest.name.is_none() {
+            manifest.name = Some(self.project.name.clone());
+        }
+        upsert_project_manifest(&mut self.project, &manifest);
+        self.persist_and_sync_mesh(
+            ctx,
+            mesh_key,
+            MeshSyncScope::MARKERS,
+            format!(
+                "Converted mesh {} to native Myth II units ({changed} palette(s) remapped, text:m3m2 native_m2_units = true)",
+                mesh_key.id
+            ),
+        );
     }
 
     pub(super) fn open_palette_modal(&mut self, mesh_key: TagKey, edit_index: Option<usize>) {
@@ -1574,8 +1632,13 @@ impl BallisticApp {
     }
 
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.project.dirty
-        {
+        let is_m2 = self.editor_game == crate::theme::EditorGame::Myth2;
+        let has_unsaved = if is_m2 {
+            self.has_unsaved_m2_changes()
+        } else {
+            self.project.dirty
+        };
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && has_unsaved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Some(ModalDialog::UnsavedChanges {
                 pending: PendingAction::Quit,
@@ -1609,6 +1672,67 @@ impl BallisticApp {
                     i.consume_shortcut(&reload_sc),
                 )
             });
+
+        if is_m2 {
+            if do_new {
+                self.request_guarded_action(PendingAction::M2NewPlugin, ctx);
+                return;
+            } else if do_open {
+                self.request_guarded_action(PendingAction::M2OpenPlugin, ctx);
+                return;
+            } else if do_save {
+                self.trigger_save_m2_plugin(ctx, false);
+                return;
+            } else if do_save_as {
+                self.trigger_save_m2_plugin(ctx, true);
+                return;
+            } else if do_find {
+                self.show_all_tags_panel = true;
+                self.m2_studio.focus_search = true;
+                return;
+            } else if do_quit {
+                self.request_guarded_action(PendingAction::Quit, ctx);
+                return;
+            } else if do_reload {
+                if let Some(dir) = self.myth2_dir.clone() {
+                    self.reload_m2_catalog(&dir);
+                } else {
+                    self.error_banner = Some("Select a Myth II folder first".to_owned());
+                }
+                return;
+            }
+
+            if ctx.egui_wants_keyboard_input() {
+                return;
+            }
+
+            if let Some((tag_key, is_read_only)) = self.active_m2_tag_editor_info() {
+                let undo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+                let redo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+                let redo_shift_sc =
+                    KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+                let (do_undo, do_redo) = ctx.input_mut(|i| {
+                    let redo = i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc);
+                    let undo = !redo && i.consume_shortcut(&undo_sc);
+                    (undo, redo)
+                });
+                if do_undo || do_redo {
+                    if is_read_only {
+                        self.status_message =
+                            "Read-only tag: click 'Copy to Active Plugin' to modify.".to_owned();
+                    } else if let Some(editor) = self.m2_studio.tag_editors.get_mut(&tag_key) {
+                        if do_undo && editor.undo() {
+                            self.status_message = format!("Undid edit to {tag_key}");
+                            ctx.request_repaint();
+                        } else if do_redo && editor.redo() {
+                            self.status_message = format!("Redid edit to {tag_key}");
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         if do_new {
             self.request_guarded_action(PendingAction::NewPlugin, ctx);

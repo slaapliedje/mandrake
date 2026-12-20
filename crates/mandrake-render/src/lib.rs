@@ -5,6 +5,7 @@ pub mod detail;
 pub mod fire;
 pub mod frame_canvas;
 pub mod gpu_buf;
+pub mod gtao;
 pub mod interface_frame;
 pub mod interface_present;
 pub mod interface_scale;
@@ -19,17 +20,19 @@ pub mod reflection_edge;
 pub mod rife46;
 pub mod scene_scale;
 pub mod screen_fade;
+pub mod sun_shadow;
 #[cfg(test)]
 #[path = "../../mandrake-common/tests/support/require_data.rs"]
 pub(crate) mod test_data;
 pub mod uniforms;
+pub mod upload_budget;
 pub mod vertex;
 pub mod water;
 
 pub use billboard::{
-    BillboardRenderer, TextureAtlas, create_atlas_from_collection, create_atlas_from_images,
-    create_atlas_from_images_with_offsets, create_texture_from_rgba, frame_to_rgba_image,
-    grow_atlas_from_images_with_offsets,
+    BillboardRenderer, PreparedAtlasCell, TextureAtlas, atlas_max_cell_dim, build_atlas_cell_rgba,
+    create_atlas_from_collection, create_atlas_from_images, create_atlas_from_images_with_offsets,
+    create_texture_from_rgba, frame_to_rgba_image, grow_atlas_from_images_with_offsets,
 };
 pub use frame_canvas::{CANVAS_FORMAT, FrameCanvas};
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +40,10 @@ pub use gpu_buf::OffscreenReadbackError;
 pub use gpu_buf::{
     GrowableGpuBuffer, OffscreenTarget, checked_rgba_len, clamp_extent_to_limits,
     clamp_rgba_image_to_limit, fit_dimensions_to_limit, next_grown_capacity, validate_rgba_texture,
+};
+pub use gtao::{
+    AO_RADIUS_MAX, AO_RADIUS_MIN, AO_STRENGTH_MAX, AO_STRENGTH_MIN, AoQuality, DEFAULT_AO_RADIUS,
+    DEFAULT_AO_STRENGTH, GtaoConfig, GtaoPass, GtaoUniforms,
 };
 pub use interface_frame::{DrawInterface, InterfaceFrame};
 pub use interface_present::{InterfacePresenter, MenuCanvasGpu};
@@ -59,7 +66,22 @@ pub use point_shadow::{
 pub use reflection_edge::ReflectionEdge;
 pub use scene_scale::{SceneScaleTarget, is_native_scale, scaled_dimensions};
 pub use screen_fade::ScreenFade;
+pub use sun_shadow::{
+    DEFAULT_SUN_SOFTNESS, SUN_PCSS_MAX_RADIUS_TEXELS, SUN_PCSS_MAX_WORLD_RADIUS,
+    SUN_PCSS_PENUMBRA_PER_UNIT, SUN_SHADOW_BASE_BIAS, SUN_SHADOW_HALF_EXTENT, SUN_SHADOW_MAP_SIZE,
+    SUN_SHADOW_PCF_RADIUS_TEXELS, SUN_SHADOW_SLOPE_BIAS, SunShadowBounds, SunShadowConfig,
+    SunShadowFrustum, SunShadowMap, SunShadowUniforms, camera_horizontal_right_xz,
+    clamped_sun_shadow_map_size, is_sun_shadow_caster_billboard, sun_shadow_bounds_for_camera,
+    sun_shadow_bounds_for_camera_with_height, sun_shadow_focus,
+};
+#[doc(hidden)]
+pub use tracing;
 pub use uniforms::{MAX_LIGHTS, PointLight, SceneUniforms, TextureSampling};
+pub use upload_budget::{
+    BudgetedUploadQueue, DEFAULT_MAX_UPLOAD_MS_PER_FRAME, DEFAULT_MAX_UPLOADS_PER_FRAME,
+    DEFAULT_STREAM_BUDGET_BYTES, DEFAULT_STREAM_BUDGET_MB, DrainReport, STREAM_BUDGET_MB_MAX,
+    STREAM_BUDGET_MB_MIN, StreamingStats, UploadBudgetConfig, UploadPriority,
+};
 pub use vertex::{OccluderVertex, TerrainVertex};
 
 pub const SCENE_UNIFORMS_WGSL: &str = include_str!("../shaders/scene_uniforms.wgsl");

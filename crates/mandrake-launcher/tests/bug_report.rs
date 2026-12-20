@@ -293,7 +293,7 @@ fn pending_discovery_manual_report_and_attachment_limits() {
     assert!(preview.contains("Willow Creek"));
     assert!(preview.contains("Happened after loading save"));
 
-    let mut app = LauncherApp::new(config_dir.clone(), None, Some(LauncherTheme::Dark));
+    let mut app = LauncherApp::new(config_dir.clone(), None, Some(LauncherTheme::Dark), None);
     app.open_pending_crash_report(&pending_path);
 
     let _ = std::fs::remove_dir_all(&root);

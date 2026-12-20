@@ -521,6 +521,13 @@ pub(super) fn press_now(game: &mut GameView, action: ControlAction, shift: bool)
         ControlAction::ToggleReplayHud => {
             game.toggle_replay_hud();
         }
+        ControlAction::ToggleStatusBar => {
+            if let Some(hud) = game.hud.as_mut() {
+                let shown = hud.toggle_status_bar();
+                crate::interface_config::remember_status_bar(shown);
+                info!("Status bar {}", if shown { "shown" } else { "hidden" });
+            }
+        }
         ControlAction::ToggleFpsDisplay => {
             if let Some(hud) = game.hud.as_mut() {
                 hud.fps.toggle();
@@ -643,6 +650,7 @@ impl TflApp {
         let Some(game) = self.game.as_mut() else {
             return;
         };
+        let mut brightness_delta = 0i16;
         for action in actions {
             match action {
                 ControlAction::Quicksave => {
@@ -650,12 +658,48 @@ impl TflApp {
                         menus.session.act(mandrake_session::Action::Quicksave);
                     }
                 }
+                ControlAction::DarkenLighting => {
+                    brightness_delta -= crate::lighting::NIGHT_BRIGHTNESS_STEP;
+                }
+                ControlAction::BrightenLighting => {
+                    brightness_delta += crate::lighting::NIGHT_BRIGHTNESS_STEP;
+                }
                 a => {
                     if !press_now(game, a, shift) {
                         game.presses.push((a, shift));
                     }
                 }
             }
+        }
+        if brightness_delta != 0 {
+            self.adjust_night_brightness(brightness_delta);
+        }
+    }
+
+    pub(super) fn adjust_night_brightness(&mut self, delta: i16) {
+        let Some(game) = self.game.as_mut() else {
+            return;
+        };
+        let current = game
+            .current_night_brightness()
+            .or(self.args.night_brightness)
+            .unwrap_or(crate::lighting::NIGHT_BRIGHTNESS_DEFAULT);
+        let next = mandrake_conf::step_night_brightness(current, delta);
+        self.args.night_brightness = Some(next);
+        self.dev_console.registry.sync_live(
+            "display.night_brightness",
+            crate::dev_console::CvarValue::Int(i32::from(next)),
+        );
+        let map_lit = game.apply_night_brightness(next);
+        let msg = crate::lighting::night_brightness_hud_message(next, map_lit);
+        info!("{msg}");
+        if let Some(hud) = game.hud.as_mut() {
+            hud.print_transient(crate::lighting::NIGHT_BRIGHTNESS_HUD_PREFIX, msg.as_bytes());
+        }
+        if let Some(path) = game.settings_path.as_deref()
+            && let Err(e) = crate::settings::save_night_brightness(path, next)
+        {
+            tracing::warn!("night_brightness: failed saving to {}: {e}", path.display());
         }
     }
 

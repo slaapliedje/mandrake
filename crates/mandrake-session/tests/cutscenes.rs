@@ -276,6 +276,7 @@ fn game(mesh: FourCC) -> FilmGame {
         difficulty: 3,
         plugins: vec![FilmPlugin {
             name: "Patch 1.8.5 Maps".to_owned(),
+            url: String::new(),
             checksum: 7,
         }],
         map_name: Some(text("A level")),

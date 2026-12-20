@@ -153,7 +153,7 @@ impl<L: Layer> Layered<L> {
         (Self { user, ..self }, diags)
     }
 
-    fn key(game: Game, mesh_tag: &str) -> String {
+    pub(crate) fn key(game: Game, mesh_tag: &str) -> String {
         if L::LOWERCASE_TAGS {
             map_key(game, &mesh_tag.to_ascii_lowercase())
         } else {
@@ -166,21 +166,73 @@ impl<L: Layer> Layered<L> {
         self.shipped.maps.contains_key(&key) || self.user.maps.contains_key(&key)
     }
 
-    pub(crate) fn layers(&self, game: Game, mesh_tag: &str) -> impl Iterator<Item = &L> {
+    pub(crate) fn resolve_layer_with_sidecars(
+        &self,
+        sidecars: &[LayeredFile<L>],
+        game: Game,
+        mesh_tag: &str,
+        flags: &L,
+    ) -> L {
         let key = Self::key(game, mesh_tag);
-        [&self.shipped, &self.user]
-            .into_iter()
-            .flat_map(move |file| std::iter::once(&file.default).chain(file.maps.get(&key)))
-    }
-
-    pub(crate) fn resolve_layer_in(&self, game: Game, mesh_tag: &str, flags: &L) -> L {
         let mut layer = L::default();
-        for l in self.layers(game, mesh_tag) {
-            layer.apply(l);
+        let files = std::iter::once(&self.shipped)
+            .chain(sidecars.iter())
+            .chain(std::iter::once(&self.user));
+        for file in files {
+            layer.apply(&file.default);
+            if let Some(map_layer) = file.maps.get(&key) {
+                layer.apply(map_layer);
+            }
         }
         layer.apply(flags);
         layer
     }
+}
+
+pub(crate) fn parse_layer_field<L: Layer>(
+    layer: &mut L,
+    key: &str,
+    item: &toml_edit::Item,
+    title: &str,
+    is_map: bool,
+    at: Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) {
+    match L::FIELDS.iter().find(|f| f.key() == key) {
+        Some(Field::Color {
+            maps_only: true, ..
+        }) if !is_map => report(
+            at,
+            format!("{title}: `{key}` is only allowed in a [map.<mesh tag>] table"),
+        ),
+        Some(field) => {
+            if let Err(message) = field.set(layer, item) {
+                report(at, format!("{title}: {message}"));
+            }
+        }
+        None => report(
+            at,
+            format!(
+                "{title}: unknown key `{key}` (expected {})",
+                L::EXPECTED[usize::from(is_map)]
+            ),
+        ),
+    }
+}
+
+pub(crate) fn parse_layer_in<L: Layer>(
+    table: &dyn toml_edit::TableLike,
+    title: &str,
+    is_map: bool,
+    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) -> L {
+    let mut layer = L::default();
+    for (key, item) in table.iter() {
+        let at = line(table, key);
+        parse_layer_field(&mut layer, key, item, title, is_map, at, report);
+    }
+    layer
 }
 
 fn parse_layer<L: Layer>(
@@ -189,32 +241,8 @@ fn parse_layer<L: Layer>(
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) -> L {
-    let mut layer = L::default();
     let is_map = title != "[default]";
-    for (key, item) in table.iter() {
-        let at = line(table, key);
-        match L::FIELDS.iter().find(|f| f.key() == key) {
-            Some(Field::Color {
-                maps_only: true, ..
-            }) if !is_map => report(
-                at,
-                format!("[default]: `{key}` is only allowed in a [map.<mesh tag>] table"),
-            ),
-            Some(field) => {
-                if let Err(message) = field.set(&mut layer, item) {
-                    report(at, format!("{title}: {message}"));
-                }
-            }
-            None => report(
-                at,
-                format!(
-                    "{title}: unknown key `{key}` (expected {})",
-                    L::EXPECTED[usize::from(is_map)]
-                ),
-            ),
-        }
-    }
-    layer
+    parse_layer_in(table, title, is_map, line, report)
 }
 
 pub(crate) fn parse<L: Layer>(text: &str, source: &str) -> (LayeredFile<L>, Vec<Diagnostic>) {
@@ -279,6 +307,34 @@ pub(crate) fn parse<L: Layer>(text: &str, source: &str) -> (LayeredFile<L>, Vec<
     (file, diags)
 }
 
+pub(crate) fn parse_map_tables<L: Layer>(
+    maps: &dyn toml_edit::TableLike,
+    section: &str,
+    game: Game,
+    out: &mut BTreeMap<String, L>,
+    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) {
+    for (tag, item) in maps.iter() {
+        let at = line(maps, tag);
+        let Some(table) = item.as_table_like() else {
+            report(at, format!("`{section}.{tag}` must be a table"));
+            continue;
+        };
+        if tag.len() != 4 || !tag.is_ascii() {
+            report(
+                at,
+                format!("[{section}.{tag}]: a mesh tag has four characters (ASCII), as cr01"),
+            );
+            continue;
+        }
+        let layer = parse_layer(table, &format!("[{section}.{tag}]"), line, report);
+        out.entry(Layered::<L>::key(game, tag))
+            .or_default()
+            .apply(&layer);
+    }
+}
+
 fn parse_maps<L: Layer>(
     maps: &dyn toml_edit::TableLike,
     game: Game,
@@ -286,21 +342,5 @@ fn parse_maps<L: Layer>(
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) {
-    let section = section(game);
-    for (tag, item) in maps.iter() {
-        let at = line(maps, tag);
-        let Some(table) = item.as_table_like() else {
-            report(at, format!("`{section}.{tag}` must be a table"));
-            continue;
-        };
-        if tag.len() != 4 {
-            report(
-                at,
-                format!("[{section}.{tag}]: a mesh tag has four characters, as cr01"),
-            );
-            continue;
-        }
-        let layer = parse_layer(table, &format!("[{section}.{tag}]"), line, report);
-        file.maps.insert(Layered::<L>::key(game, tag), layer);
-    }
+    parse_map_tables(maps, section(game), game, &mut file.maps, line, report);
 }

@@ -822,6 +822,21 @@ impl ParticleSprites {
         }
     }
 
+    pub fn refresh_atlas_entries(
+        &mut self,
+        upgraded: &std::collections::BTreeMap<usize, [f32; 2]>,
+        anchor: impl Fn(usize) -> [f32; 2],
+    ) {
+        for bitmap in self.bitmaps.iter_mut().flatten() {
+            if let Some(&[rx, ry]) = upgraded.get(&bitmap.atlas_index) {
+                bitmap.world_size[0] *= rx;
+                bitmap.world_size[1] *= ry;
+                bitmap.rect =
+                    InstanceRect::from_sprite(bitmap.world_size, anchor(bitmap.atlas_index));
+            }
+        }
+    }
+
     pub fn shade(&self, global_tint: media::CoreTint) -> [u8; 8] {
         let tint = self.core.resolve(global_tint);
         let slot = ShadingSlot {

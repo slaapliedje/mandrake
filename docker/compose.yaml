@@ -19,18 +19,28 @@ services:
       - ALL
     ports:
       - "${M2_BIND:-0.0.0.0}:${M2_PORT:-3453}:3453/tcp"
+      - "${M2_BIND:-0.0.0.0}:${M2_ROOMS_PORT_START:-3460}-${M2_ROOMS_PORT_END:-3467}:${M2_ROOMS_PORT_START:-3460}-${M2_ROOMS_PORT_END:-3467}/tcp"
       - "${M2_WEB_BIND:-127.0.0.1}:${M2_WEB_PORT:-8080}:8080/tcp"
       - "${M2_BIND:-0.0.0.0}:${M2_TFL_PORT:-3454}:3454/tcp"
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
       M2_SERVER_ARGS: "${M2_SERVER_ARGS:-}"
       M2_SITE_DATA: "${M2_SITE_DATA:-0}"
+      M2_ALLOW_PLUGIN_DOWNLOADS: "${M2_ALLOW_PLUGIN_DOWNLOADS:-0}"
       M2_TFL_SERVER_ARGS: "${M2_TFL_SERVER_ARGS:-}"
       M2_SITE_TFL: "${M2_SITE_TFL:-0}"
+      M2_SITE_M3_MAPS: "${M2_SITE_M3_MAPS:-0}"
+      M2_ROOMS_ENABLED: "${M2_ROOMS_ENABLED:-0}"
+      M2_ROOMS_MAX: "${M2_ROOMS_MAX:-8}"
+      M2_ROOMS_PORT_START: "${M2_ROOMS_PORT_START:-3460}"
+      M2_ROOMS_PORT_END: "${M2_ROOMS_PORT_END:-3467}"
+      M2_PUBLIC_HOST: "${M2_PUBLIC_HOST:-}"
+      M2_TRUSTED_PROXIES: "${M2_TRUSTED_PROXIES:-}"
     volumes:
       - "${MYTH2_DATA:-./data}:/data/myth2:ro"
       - "${MYTH2_PLUGINS:-./plugins}:/data/plugins:ro"
       - "${TFL_DATA:-./tfl}:/data/tfl:ro"
+      - "${M3_MAPS_DATA:-./m3_maps}:/data/m3_maps:ro"
       - "${M2_CONFIG:-./config}:/config:ro"
       - "${M2_FILMS:-./films}:/films"
       - "${M2_LOGS:-./logs}:/logs"

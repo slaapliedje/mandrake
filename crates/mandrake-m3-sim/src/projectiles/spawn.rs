@@ -392,36 +392,86 @@ pub(super) fn spawn_projectile_with_inherited_skmd(
         z = i32::from(cell.media_height);
     }
 
+    enum InheritedMatch<'a> {
+        ExactSkmd {
+            part: u16,
+            is_root: bool,
+            inh: &'a InheritedSkmd,
+        },
+        SameSkan {
+            is_root: bool,
+            inh: &'a InheritedSkmd,
+        },
+    }
+
     let matched_inherited = inherited_skmd.and_then(|inh| {
-        if !inh.root_used && proj.tag.skmd_tag == Some(inh.tag) {
-            inh.root_used = true;
-            return Some((inh.skmd_part, &*inh));
-        }
         let p_skmd = proj.tag.skmd_tag?;
-        let attached_idx = data
+        if !inh.root_used && p_skmd == inh.tag {
+            inh.root_used = true;
+            return Some(InheritedMatch::ExactSkmd {
+                part: inh.skmd_part,
+                is_root: true,
+                inh: &*inh,
+            });
+        }
+        let attached = data
             .skmd_defs
             .get(&inh.tag)
-            .and_then(|s| s.part_attached_skmds.get(usize::from(inh.skmd_part)))
-            .and_then(|attached| {
-                attached.iter().enumerate().position(|(i, &c)| {
-                    c == p_skmd && !inh.attached_used.get(i).copied().unwrap_or(false)
-                })
-            })?;
+            .and_then(|s| s.part_attached_skmds.get(usize::from(inh.skmd_part)));
+        if let Some(attached_idx) = attached.and_then(|list| {
+            list.iter().enumerate().position(|(i, &c)| {
+                c == p_skmd && !inh.attached_used.get(i).copied().unwrap_or(false)
+            })
+        }) {
+            if let Some(used) = inh.attached_used.get_mut(attached_idx) {
+                *used = true;
+            }
+            let child_part = inh
+                .attached_skmd_parts
+                .get(attached_idx)
+                .copied()
+                .unwrap_or(0);
+            return Some(InheritedMatch::ExactSkmd {
+                part: child_part,
+                is_root: false,
+                inh: &*inh,
+            });
+        }
+        let p_skan = data.skmd_defs.get(&p_skmd).and_then(|s| s.skan_tag)?;
+        if !inh.root_used && data.skmd_defs.get(&inh.tag).and_then(|s| s.skan_tag) == Some(p_skan) {
+            inh.root_used = true;
+            return Some(InheritedMatch::SameSkan {
+                is_root: true,
+                inh: &*inh,
+            });
+        }
+        let attached_idx = attached.and_then(|list| {
+            list.iter().enumerate().position(|(i, &c)| {
+                !inh.attached_used.get(i).copied().unwrap_or(false)
+                    && data.skmd_defs.get(&c).and_then(|s| s.skan_tag) == Some(p_skan)
+            })
+        })?;
         if let Some(used) = inh.attached_used.get_mut(attached_idx) {
             *used = true;
         }
-        let child_part = inh
-            .attached_skmd_parts
-            .get(attached_idx)
-            .copied()
-            .unwrap_or(0);
-        Some((child_part, &*inh))
+        Some(InheritedMatch::SameSkan {
+            is_root: false,
+            inh: &*inh,
+        })
     });
     let (skmd_part, txst_perm, attached_skmd_parts) = match &matched_inherited {
-        Some((part, inh)) => (*part, inh.txst_perm, inh.attached_skmd_parts.clone()),
-        None => draw_skelmodel_instance(data, rng, proj.tag.skmd_tag, None),
+        Some(InheritedMatch::ExactSkmd { part, inh, .. }) => {
+            (*part, inh.txst_perm, inh.attached_skmd_parts.clone())
+        }
+        Some(InheritedMatch::SameSkan { .. }) | None => {
+            draw_skelmodel_instance(data, rng, proj.tag.skmd_tag, None)
+        }
     };
-    let matched_inherited = matched_inherited.map(|(_, inh)| inh);
+    let (matched_is_root, matched_is_exact_skmd, matched_inherited) = match matched_inherited {
+        Some(InheritedMatch::ExactSkmd { is_root, inh, .. }) => (is_root, true, Some(inh)),
+        Some(InheritedMatch::SameSkan { is_root, inh }) => (is_root, false, Some(inh)),
+        None => (false, false, None),
+    };
     let radius = if let Some(od) = obj_def {
         let delta = if od.radius_range > 0 {
             rng.draw_scaled(crate::setup::SITE_OBJECT_RADIUS, i32::from(od.radius_range)) as i16
@@ -487,7 +537,7 @@ pub(super) fn spawn_projectile_with_inherited_skmd(
     };
     let inherited_same_skmd = matched_inherited
         .as_ref()
-        .filter(|inh| proj.tag.skmd_tag == Some(inh.tag));
+        .filter(|_| matched_is_root && matched_is_exact_skmd);
     let keep_inherited_anim = inherited_same_skmd.is_some_and(|inh| {
         if anim_state < 0 {
             return true;
@@ -594,7 +644,11 @@ pub(super) fn spawn_projectile_with_inherited_skmd(
     let (skelmodel_id, attached_skmds) = match inherited_same_skmd {
         Some(inh) if inh.skelmodel_id != 0 => (inh.skelmodel_id, inh.attached_skmds.clone()),
         _ => (
-            0,
+            if matched_is_root {
+                matched_inherited.map_or(0, |inh| inh.skelmodel_id)
+            } else {
+                0
+            },
             crate::setup::build_initial_attached_skmds(
                 data,
                 proj.tag.skmd_tag,

@@ -1,12 +1,15 @@
-# Dedicated server (mandrake-server, docker/)
+# Dedicated server, metaserver & WebSocket proxy (mandrake-server, docker/)
 
-The `mandrake-server` crate is a headless dedicated server for Myth II 1.8.5 network games, plus a
-WebSocket proxy and small web site that let browsers play on it, and the `docker/` folder that
-packages all of it as one container. This file covers the server's game loop, its config file,
-who starts a game (the owner, or the autohost rule), the proxy and the site, and how to build and
-run the container. The network protocol itself is in [networking.md](networking.md); the web
-client the site serves is in [web.md](web.md); the client's own settings files are in
-[configuration.md](configuration.md).
+The `mandrake-server` crate provides the headless dedicated server for Myth II 1.8.5, TFL 1.5, and
+Myth III 1.3.1 network games (with optional Myth II and Myth III metaserver auto-registration), a
+standalone Myth II / TFL / Myth III metaserver (`mandrake-metaserver`), a WebSocket proxy and web
+site (`mandrake-ws-proxy`, including an allowlist-only WebSocket metaserver bridge), and the
+`docker/` folder that packages the server and web client as one container. This file covers the
+server's game loop, its config file, who starts a game (the owner, or the autohost rule),
+dedicated-host metaserver auto-registration, the standalone metaserver, the proxy and the site, and
+how to build and run the container. The network and metaserver protocols are in
+[networking.md](networking.md); the web client the site serves is in [web.md](web.md); the client's
+own settings files are in [configuration.md](configuration.md).
 
 ## What the server is
 
@@ -24,21 +27,31 @@ host with **"Server is Observer"** on:
   so (time limit, victory), the SYNC checksums come from it, and it writes **a film per game**;
 - it logs everything to stdout (`tracing`, filtered by `RUST_LOG`, `info` by default).
 
-The binaries: `mandrake-server` (the server), `mandrake-ws-proxy` (the WebSocket proxy and web site),
-`mandrake-ws-tunnel` (a test aid). Module map:
+The binaries: `mandrake-server` (the dedicated game server), `mandrake-metaserver` (the standalone
+Myth II / TFL / Myth III metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge,
+and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
 
 | Module | What |
 |-|-|
-| `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`) |
-| `mandrake_server::game` | one lobby and its games: `Server::host_one`, the tick loop, films |
+| `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`, `MetaserverHostConfig`) |
+| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite announcements (`RoomInviteInfo`, `format_room_invite_chat`), the tick loop, films |
+| `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
+| `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
+| `mandrake_server::match_loop` | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
+| `mandrake_server::metaserver_host` | dedicated-host Myth II and Myth III metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and Myth II film uploads |
+| `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
-| `mandrake_server::proxy` | the WebSocket proxy (`ProxyConfig`, `proxy::run`, `proxy::tunnel`) |
+| `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
+| `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
+| `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
 | `mandrake_server::ws` | RFC 6455 framing and handshake, std only |
 | `mandrake_server::site` | the web site on the proxy's port (`SiteConfig`, `site::answer`) |
 
-The crate uses `mandrake-net` for the protocol, `mandrake-session` for the shared network-game loop and the
-default description, `mandrake-sim` for the sim, `mandrake-rec` for films and `mandrake-tag` for the game data.
+The crate uses `mandrake-net` for the protocol, `mandrake-session` for the shared network-game loop,
+default descriptions, and shared metaserver scoring builders, `mandrake-sim`, `mandrake-tfl-sim`,
+and `mandrake-m3-sim` for the three authoritative sims, `mandrake-rec` for films, and `mandrake-tag`
+for game data.
 
 ## `mandrake-server` command line
 
@@ -59,13 +72,18 @@ config file's folder.
 
 | Key | Default | Meaning |
 |-|-|-|
-| `data_dir` | required | the Myth II folder (its `tags/`, and `plugins/` unless `plugins_dir`) |
+| `game_kind` | `"myth2"` | `"myth2"`, `"tfl"`, or `"myth3"`: one game per server instance |
+| `data_dir` | required | the game folder (`tags/`, and `plugins/` unless `plugins_dir`; for TFL, `tags/*.gor` and `tags/Local`; for Myth III, `tags/small.tag` and `plugins/ffPatch.tag`) |
+| `tfl_wire` | `"mandrake"` | TFL only: `"mandrake"` or `"1.5"` (`TflWireMode::Stock15` for stock TFL 1.5 peers) |
+| `tfl_plugin` | none | TFL only: optional external `.gor` plugin name, filename/stem, or hex checksum in `tags/plugins/` |
+| `tfl_data_words` | auto / stock 1.5 | TFL only: optional explicit two-word data checksum override |
 | `plugins_dir` | `data_dir/plugins` | the plugins folder, if elsewhere |
 | `port` | 3453 (`config::DEFAULT_PORT`) | the TCP port (and its UDP twin, see networking.md) |
 | `name` | `"Myth II Server"` | the server's player name and the game's name |
 | `films_dir` | `films` | where each game's film goes |
 | `work_dir` | `work` | where a game folder is put together when `plugins_dir` is apart from `data_dir` |
 | `download_url` | `config::DEFAULT_DOWNLOAD_URL` (`http://{host}:8080/plugins/`) | base URL for our clients' plugin downloads; `""` offers none |
+| `[plugins]` | `allow_downloads = false`, `allow_peer_uploads = false`, `max_download_mb = 512`, optional `offered_plugins` | server-wide HTTP and peer `M2PT` plugin transfer policy: HTTP `/plugins/<checksum>` & `/api/plugins/<checksum>` remain off unless enabled; single-room and multi-room proxies strictly serve active third-party lobby plugins and never stock or patch archives |
 | `[game] description_file` | none | a type-6 message as it travels, as the base description |
 | `[game] map` | | the map's mesh tag, four characters (required unless the base has one) |
 | `[game] game_type` | | the game type (0 Body Count, 2 Last Man on the Hill, ...) |
@@ -74,6 +92,8 @@ config file's folder.
 | `[game] max_players` | | at most this many players; also the cap on the owner's choice |
 | `[game] cooperative` | | true/false: game option 0x80 |
 | `[game] password` | `""` | the game's password |
+| `[metaserver]` | none | Myth II and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
+| `[rooms]` | `enabled = false` | on-demand multi-room mode (`RoomsConfig`): `enabled`, `max_rooms` (`8`, clamped `1..=64`), `port_start`..=`port_end` (`3453`..=`3460`), `bind_addr` (`0.0.0.0`), `control_bind` (`127.0.0.1:3452`), `allow_non_loopback_control` (`false`), `idle_timeout_secs` (`120`), `empty_reap_secs` (`30`), `create_rate_limit_per_ip` (`5` per 60 s), `public_host` |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
 or a new host's from `mandrake_session::net::host_description`), then the `[game]` keys over it, the
@@ -100,8 +120,10 @@ name it joined by, so one config works for any address.
 
 The **first of our clients to join a lobby** owns it. Our clients recognise the server by the mark
 in player 0's record (`mandrake_net::ours::SERVER_MARK`) and say `Ours::Hello`; `Owner::hello` makes the
-first one in a lobby that hasn't started the owner and tells it with `Ours::Owner`. Every Hello
-sender also gets `Ours::Downloads` with the config's `download_url` (unless it is `""`).
+first one in a lobby that hasn't started the owner and tells it with `Ours::Owner`. When
+`[plugins] allow_downloads = true` (or when `download_url` is explicitly set to a custom external
+URL rather than the server's default self-hosted `/plugins/` endpoint), each Hello sender also gets
+`Ours::Downloads` (`Config::effective_download_url`).
 
 The owner has the host's controls through extension messages (`Owner::request`):
 
@@ -154,7 +176,11 @@ restart in 30 seconds.") and restarts with the same players.
    carrying `SERVER_MARK`, which also turns on the host's hardening, see networking.md). The loop
    polls the endpoint, handles `HostEvent`s (Hello, the owner's requests, its Start, its leaving),
    runs the autohost rule when there is no owner, logs latencies every 10 s, and waits for
-   arrivals (`Endpoint::wait`, 5 ms at most).
+   arrivals (`Endpoint::wait`, 5 ms at most). When `Server::room_invite` is configured (set by
+   `ServerRoomBackend::spawn_room` from the room code and optional `[rooms] public_host`), each
+   joining player receives a lobby chat line (`format_room_invite_chat`) showing the room's
+   `https://<public_host>/join/<room>` invite link or room code fallback across native, web, and
+   original 1.8.5 clients.
 2. **Start with the map loaded first.** Before the Start goes out, the server takes the new-game
    data the Start will give (`Host::start_preview`), loads the map and the sim from it
    (`game::start_sim_with`), and only then sends the Start (`Host::start`) with the same seeds. A
@@ -190,12 +216,13 @@ is placed after the players in the sim's player order.
 
 ### Films
 
-`<films_dir>/<NNN>-<unix seconds>.m2rec`, where NNN (three digits) is the game's number since the server
-started, as each peer records it: the new-game data with the server's player local, the last
+`<films_dir>/<NNN>-<unix seconds>.m2rec` in single-room mode (tag name `Server Game <n>`), or
+`<films_dir>/<room>-<NNN>-<unix seconds>.m2rec` in multi-room mode (tag name
+`Server Game <room> <n>`), where `NNN` (three digits) is the game's number since that server or room
+instance started, as each peer records it: the new-game data with the server's player local, the last
 game's veteran table, every stamped command received in order (NULLs excluded), and the end tick
-(the forced end's tick when the game was ended by one). The film's tag name is
-`Server Game <n>`. Any copy of the original game can replay it; it should hold the same commands
-at the same ticks as every player's own film ([films.md](films.md)).
+(the forced end's tick when the game was ended by one). Any copy of the original game can replay it;
+it should hold the same commands at the same ticks as every player's own film ([films.md](films.md)).
 
 ### Logging
 
@@ -204,29 +231,107 @@ cover joins and leaves, the owner's requests, the autohost's lines, refused reco
 of the hardening, every DROP_PLAYER and CHAT as its tick runs, the lead, the lobby's round trips,
 every out-of-sync report of the server's sim, and each game's summary.
 
+## Dedicated-host metaserver auto-registration (`mandrake_server::metaserver_host`)
+
+When `[metaserver]` is configured on a Myth II or Myth III `mandrake-server` instance,
+`DedicatedMetaserver` automatically logs into the configured metaserver using the matching game
+identity (`MYTH2` or `MYTH3`), joins `room_id`, opens the host listener in metaserver mode
+(no-greeting handshake with `on_metaserver = true`), advertises the live lobby
+(`build_hosted_game_blob_for_kind`), updates player counts and in-progress flags as matches start
+and end, reports team rosters (`game_player_teams_from_sim` / `game_player_teams_from_m3_sim`),
+submits post-game scores (`game_score_from_sim` / `game_score_from_m3_sim`), streams recorded
+`.m2rec` films for Myth II rooms, and reconnects with exponential backoff
+(`INITIAL_RECONNECT_BACKOFF` 2 s up to `MAX_RECONNECT_BACKOFF` 60 s, `next_backoff`).
+
+Reverse-connect proxy requests from the metaserver (`HostProxyConnect`) are bounded to
+`MAX_PENDING_PROXY_DIALS` (8) concurrent outbound dials and checked against
+`proxy_target_allowed` (wrapping `mandrake_net::metaserver::is_private_or_special_ip`), rejecting
+private/special IPs unless `allow_private_proxy_connect = true`. Accepted outbound streams attach
+to the host via `Endpoint::accept_outbound_peer`.
+
+## Standalone metaserver (`mandrake-metaserver`, `mandrake_server::metaserver`)
+
+`mandrake-metaserver` runs a self-hosted Myth II / TFL / Myth III metaserver (login listener on
+port `6321` by default plus one TCP listener per configured room). Myth II (`MYTH2`), TFL
+(`MYTH1`), and Myth III (`MYTH3`) clients share the same wire framing and login/room lifecycle
+while keeping their advertised game blobs separated by gameplay version:
+
+```
+mandrake-metaserver [CONFIG.toml] [--bind ADDR] [--login-port PORT] [--advertised-host IP] [--recordings-dir DIR] [--no-guests]
+```
+
+- **`MetaserverConfig` (`metaserver/config.rs`)**: `bind_addr`, `login_port`, `advertised_host`,
+  `allow_guests` (`FIRST_GUEST_USER_ID = 0x8000_0000`), `recordings_dir`, room definitions
+  (`RoomConfig`), static accounts (`AccountConfig`), and DoS bounds (`DEFAULT_MAX_CONNECTIONS = 256`,
+  `DEFAULT_MAX_SEND_QUEUE_BYTES = 4 MiB`, `DEFAULT_MAX_RECORDING_BYTES = 32 MiB`,
+  `DEFAULT_KEEPALIVE_IDLE_SECS = 15`, `DEFAULT_KEEPALIVE_MISSED_LIMIT = 3`,
+  `DEFAULT_DEAF_TIMEOUT_SECS = 420`, `DEFAULT_LOGIN_IDLE_TIMEOUT_SECS = 60`).
+- **`MetaserverHandle` (`metaserver/mod.rs`)**: coordinates `transport.rs` (non-blocking login &
+  room TCP listeners), `state.rs` (accounts, rooms, games, buddies, orders), `handlers.rs` (wire
+  dispatch, reverse-connect coordination, chunked film storage), `commands.rs` (room dot commands),
+  and `scoring.rs` (rankings and score persistence).
+
 ## The WebSocket proxy (`mandrake_server::proxy`, `mandrake_server::ws`)
 
 Browsers can't open raw TCP, so `mandrake-ws-proxy` carries a game's TCP stream over a WebSocket:
 
 ```
-mandrake-ws-proxy CONFIG.toml [--listen ADDR]
+mandrake-ws-proxy CONFIG.toml [--listen ADDR] [--rooms-control-url URL] [--public-host HOST] [--trusted-proxies LIST]
 ```
 
 - **Plain HTTP and WebSocket only**; TLS ends in front of it (a reverse proxy or tunnel). One
   port serves the WebSocket, the web site and `GET /healthz` (JSON:
-  `{"status":"ok","sessions":N,"max_sessions":M}`). Methods other than GET and HEAD get a 405
+  `{"status":"ok","sessions":N,"max_sessions":M,"rooms":B}`, where `rooms` is `true` when
+  multi-room routing is active and `false` otherwise). Methods other than GET and HEAD (plus POST on
+  `/api/rooms/<room>` when multi-room routing is active) get a 405
   (and are logged with their path). A request head must arrive whole within
   `proxy::HANDSHAKE_TIMEOUT` (10 s).
 - **Targets come from the config only**: the WebSocket path `path` (default `/myth2-ws`) goes to
   `target`; `<path>/<name>` or `?game=<name>` goes to `[targets].<name>`; anything else is a 404.
   The proxy is never an open relay. `max_sessions` sessions at once, then a 503.
+- **On-demand multi-room routing (`rooms_control_url` / `--rooms-control-url` / `M2_ROOMS_CONTROL_URL`)**:
+  when configured (strictly validated to a loopback HTTP address such as `http://127.0.0.1:3452`):
+  - `GET`/`POST /api/rooms/<room>` validates `<room>` (`^[a-zA-Z0-9_-]{3,24}$`, normalized lowercase),
+    queries the local `RoomManager` control API with the caller IP, and returns `{ room, port,
+    created, players, max_players, ws_path, deep_link, invite_url, tcp_address }` (or `400`/`429`/`503`).
+    `HEAD /api/rooms/<room>` is read-only (checks an existing room without spawning one or charging
+    rate limits). Public `/api/rooms` listing returns `404` so active room codes are not enumerable.
+  - `GET /join/<room>` resolves the room and renders a `noindex, nofollow` HTML invite landing page
+    with **"Play in Browser (WebGPU)"** (`/?room=<room>`), **"Open in Mandrake Desktop"**
+    (`mandrake://join/<host>/<room>`), and a copyable direct `<host>:<port>` TCP fallback for desktop
+    and original 1.8.5 clients. `HEAD /join/<room>` performs a read-only check without spawning a room.
+  - `/plugins/<checksum>` and `/api/plugins/<checksum>` route strictly through `RoomManager`'s
+    active third-party plugin check when `[plugins] allow_downloads = true` (never falling through
+    static `downloads_dir` scanning first).
+  - WebSocket upgrades on `<path>?room=<room>`, `/myth2-ws?room=<room>`, or `/?room=<room>` (and
+    bare `<path>` or `/`, which default to room `"lobby"` unless `?game=<name>` selects a named
+    `[targets]` entry) resolve `<room>` via the local control API and connect the upstream TCP
+    stream strictly to the room listener's loopback family (`127.0.0.1:<assigned_port>` or
+    `[::1]:<assigned_port>`, never to any user-supplied or non-loopback host). Named target subpaths
+    such as `<path>/tfl` still route straight to `[targets]`.
+- **Trusted reverse-proxy headers (`trusted_proxies` / `--trusted-proxies` / `M2_TRUSTED_PROXIES`)**:
+  defaults to `["loopback"]` and accepts `"loopback"`, IP addresses, or IPv4/IPv6 CIDR blocks (such
+  as a Docker bridge subnet). Only connections whose socket peer matches `trusted_proxies` have
+  `X-Forwarded-For` (taking the **rightmost** non-trusted client IP), `X-Forwarded-Host`, and
+  `X-Forwarded-Proto` honored for rate limiting and public invite link generation.
+- **Allowlist-only metaserver bridge (`[metaserver]`, `MetaserverProxyConfig`)**: when configured,
+  WebSocket upgrades under `metaserver.path` (default `DEFAULT_METASERVER_PATH = "/metaserver-ws"`)
+  bridge browser clients to allowlisted metaserver endpoints only:
+  - `/metaserver-ws/login` → `metaserver.login` (`RouteMode::RawTcp`, idle timeout
+    `RAW_TCP_IDLE_TIMEOUT = 600 s`),
+  - `/metaserver-ws/room/<id>` → `metaserver.rooms.<id>` (`RouteMode::RawTcp`),
+  - `/metaserver-ws/game?target=<id>` (and `/metaserver-ws/game/<id>`) → `metaserver.games.<id>`
+    (`RouteMode::GameNoGreeting`: relays the metaserver game stream without a 2-byte UDP greeting
+    while keeping ping answering).
+  Any path or ID not present in the static allowlist returns 404.
 - **Each session** is one TCP connection (`TCP_NODELAY`, connect timeout
-  `proxy::CONNECT_TIMEOUT`, 10 s) to its target. Bytes pass unchanged both ways: each TCP read is
-  one binary message to the browser; each binary frame's payload goes into the TCP stream. Text
-  frames are dropped.
-- **The greeting is rewritten**: the browser's 2-byte greeting (port 0) is replaced by the port of
-  a UDP socket the proxy binds for the session, because the host connects its UDP socket to the
-  joiner's port (nothing is sent on it).
+  `proxy::CONNECT_TIMEOUT`, 10 s, write timeout `SESSION_WRITE_TIMEOUT`, 30 s) to its target. Bytes
+  pass unchanged both ways: each TCP read is one binary message to the browser; each binary frame's
+  payload goes into the TCP stream. Text frames are dropped.
+- **The greeting is rewritten** (for `RouteMode::GameGreeting` LAN/dedicated targets): the
+  browser's 2-byte greeting (port 0) is replaced by the port of a UDP socket the proxy binds for
+  the session, because the host connects its UDP socket to the joiner's port (nothing is sent on
+  it). `RouteMode::GameNoGreeting` and `RouteMode::RawTcp` pass bytes with no greeting rewrite.
 - **The host's pings are answered by the proxy** once the page has sent one pong of its own (which
   gives its player id): each ping is answered at once with the same bytes the page would send, and
   the page's own pong for it is dropped, so the host still sees one pong per ping and a background
@@ -258,12 +363,20 @@ browser would. With `--once` it exits when the first connection ends.
 | `target` | `127.0.0.1:3453` | the default target: the local `mandrake-server` |
 | `max_sessions` | 64 | |
 | `[targets]` | none | `name = "host:port"`, reached at `<path>/<name>` or `?game=<name>` |
+| `[metaserver]` | none | allowlist-only metaserver bridge (`MetaserverProxyConfig`): `path` (default `/metaserver-ws`), `login`, `[metaserver.rooms]`, `[metaserver.games]` |
+| `max_connections` | `max(256, 4 * max_sessions)` | total concurrent HTTP/WS connections (`DEFAULT_MAX_CONNECTIONS`) |
 | `web_root` | none | the web client's files |
 | `game_dir` | none | its `tags/` served under `/game/tags/` |
 | `plugins_dir` | none | served under `/game/plugins/` |
-| `downloads_dir` | none | our clients' plugin downloads, `/plugins/<checksum>` |
+| `downloads_dir` | none | our clients' plugin downloads, `/plugins/<checksum>` and `/api/plugins/<checksum>` |
 | `offered_plugins` | all | only these file names of `downloads_dir` |
+| `allow_downloads` | `false` (`[plugins]` in `proxy.toml`) | opt-in HTTP plugin serving (`[plugins] allow_downloads = true` or `SiteConfig::allow_downloads`) |
+| `max_download_mb` | `512` (`[plugins]` in `proxy.toml`) | per-plugin HTTP cap (`1..=4096` MiB) |
 | `max_downloads` | 4 (`proxy::DEFAULT_MAX_DOWNLOADS`) | plugin downloads at once, then a 503 |
+| `max_file_transfers` | 16 (`proxy::DEFAULT_MAX_FILE_TRANSFERS`) | concurrent static/game file transfers |
+| `rooms_control_url` | none | loopback HTTP URL of local `RoomManager` control API (`http://127.0.0.1:3452`); non-loopback URLs are rejected |
+| `public_host` | none | optional `host[:port]` used when rendering `mandrake://join/...` and `https://.../join/...` links (`Host` header fallback otherwise) |
+| `trusted_proxies` | `["loopback"]` | trusted reverse-proxy peers (`"loopback"`, IP, or CIDR; `--trusted-proxies` / `M2_TRUSTED_PROXIES` override) allowed to supply `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` |
 
 ## The web site (`mandrake_server::site`)
 
@@ -277,17 +390,22 @@ answered by the site (`site::answer_range`) on the same port:
 | `/game/list` | JSON list of every served game file: `path`, `size`, `version` (`site::game_list`) | `no-store` |
 | `/game/tags/<name>` | `game_dir/tags/<name>` | `no-store` |
 | `/game/plugins/<name>` | `plugins_dir/<name>` | `no-store` |
-| `/plugins/<checksum>` | the plugin of `downloads_dir` whose file header checksum is that (8 hex digits) | `no-store` |
+| `/plugins/<checksum>` & `/api/plugins/<checksum>` | the active custom plugin matching that 8-hex header checksum (with `X-Plugin-Sha256` and `X-Plugin-Name`) | `no-store` |
 
 The web client downloads the game data through `/game/` once and keeps it in the browser's
 storage ([web.md](web.md)). A file's version and ETag are its modification time and size. A file
 with a newer pre-compressed copy beside it (`<name>.br`, `<name>.gz`) is sent as that copy with
-its `Content-Encoding` to a browser that accepts it (brotli first). `/plugins/<checksum>` serves
-only plugin files with a valid header (`site::plugin_checksum`, `site::offered_plugin`) and takes
-`Range: bytes=from-[to]` (206, or 416 past the end) so a cut download resumes. Names are one path
-segment each, percent-decoded, with no `..`, no hidden files and no folders: nothing outside the
-configured folders is reachable. **Everything under the served folders is public**; only ever
-serve data you are allowed to share (for example the freely distributed Myth II demo).
+its `Content-Encoding` to a browser that accepts it (brotli first). `/plugins/<checksum>` and
+`/api/plugins/<checksum>` (including multi-room forwarding via `RoomManager`'s loopback
+`/internal/plugins/<checksum>` route) serve only verified non-stock third-party Myth II plugins
+active in the room (`site::plugin_checksum`, `site::offered_plugin`,
+`RoomManager::active_third_party_plugin`), emit `X-Plugin-Sha256` and `X-Plugin-Name`, enforce
+`max_download_mb`, and accept `Range: bytes=from-[to]` (206, or 416 past the end) so a cut
+download resumes. Stock foundations (`small/medium/large install`, international files) and patch
+archives are always excluded. Names are one path segment each, percent-decoded, with no `..`, no
+hidden files and no folders: nothing outside the configured folders is reachable. **Everything
+under the served folders is public**; only ever serve data you are allowed to share (for example
+the freely distributed Myth II demo).
 
 ## The container (`docker/`)
 
@@ -316,15 +434,21 @@ page its version (the context has no git).
 
 **Run stage**: user and group 1000 (`myth2`); binaries in `/usr/local/bin`; the web client in
 `/usr/share/myth2/web`; default configs in `/etc/myth2`; licences in
-`/usr/share/doc/myth2-server`. Exposes 3453/tcp and 8080/tcp.
+`/usr/share/doc/myth2-server`. Exposes `3453/tcp`, `3454/tcp`, `3460-3467/tcp`, and `8080/tcp`.
 
 **Entrypoint** (`entrypoint.sh`): uses `/config/server.toml` and `/config/proxy.toml` if present,
 else the defaults in `/etc/myth2`; with `M2_SITE_DATA=1` and no `/config/proxy.toml` it takes
-`proxy-site.toml` (the site serves the data mounts). It exits with code 2 if `/data/myth2/tags`
-is missing or `/films` isn't writable. It starts both processes (with `M2_SERVER_ARGS` appended to
-`mandrake-server`'s arguments), copies each one's output to stdout and, when `/logs` is writable, to
-`/logs/server.log` and `/logs/proxy.log`; when either exits it stops the other and exits with its
-code, so the restart policy brings the whole container back. SIGTERM/SIGINT stop both.
+`proxy-site.toml` (the site serves the data mounts) and enables `[plugins] allow_downloads = true`
+(also enabled independently via `M2_ALLOW_PLUGIN_DOWNLOADS=1`). When `M2_PUBLIC_HOST` is a
+non-loopback hostname, generated server configs rewrite `download_url` to
+`https://<M2_PUBLIC_HOST>/plugins/`. When `/config/server.toml` is mounted, `M2_ROOMS_ENABLED=1`
+fails fast with exit code 2 unless `[rooms] enabled = true` is present, and `[rooms] enabled = true`
+in `/config/server.toml` automatically wires `M2_ROOMS_CONTROL_URL` for `mandrake-ws-proxy`. It also
+exits with code 2 if `/data/myth2/tags` is missing or `/films` isn't writable. Extra server flags in
+`M2_SERVER_ARGS` and `M2_TFL_SERVER_ARGS` are split into arrays without pathname globbing. It copies
+each process's output to stdout and, when `/logs` is writable, to `/logs/server.log` and
+`/logs/proxy.log` (plus `/logs/tfl-server.log`); when any supervised process exits it stops the rest
+and exits with its code. SIGTERM/SIGINT stop all supervised processes.
 
 **Compose** (`compose.yaml`; settings from the environment or `docker/.env`):
 
@@ -332,14 +456,22 @@ code, so the restart policy brings the whole container back. SIGTERM/SIGINT stop
 |-|-|-|
 | `MYTH2_DATA` | `./data` | the Myth II folder, mounted at `/data/myth2:ro` (needs `tags/`) |
 | `MYTH2_PLUGINS` | `./plugins` | mounted at `/data/plugins:ro` (may be empty) |
-| `M2_CONFIG` | `./config` | mounted at `/config:ro` (optional `server.toml`, `proxy.toml`) |
+| `TFL_DATA` | `./tfl` | optional TFL 1.5 folder mounted at `/data/tfl:ro` (starts a TFL server on `M2_TFL_PORT` when `tags/` is present) |
+| `M3_MAPS_DATA` | `./m3_maps` | optional Myth III MP `.tag` folder mounted at `/data/m3_maps:ro` |
+| `M2_CONFIG` | `./config` | mounted at `/config:ro` (optional `server.toml`, `proxy.toml`, `tfl-server.toml`) |
 | `M2_FILMS` | `./films` | mounted at `/films` (writable by `M2_UID`) |
 | `M2_LOGS` | `./logs` | mounted at `/logs` |
-| `M2_BIND`, `M2_PORT` | `0.0.0.0`, 3453 | the game port for native clients |
-| `M2_WEB_BIND`, `M2_WEB_PORT` | `127.0.0.1`, 8080 | the HTTP/WebSocket port, for a TLS front on the same machine |
-| `M2_UID`, `M2_GID` | 1000 | the container's user |
-| `M2_SITE_DATA` | 0 | 1: serve the data and plugins mounts to browsers |
-| `M2_SERVER_ARGS` | empty | extra `mandrake-server` arguments, e.g. `--games 1 --lobby-timeout 600` |
+| `M2_BIND`, `M2_PORT`, `M2_TFL_PORT` | `0.0.0.0`, `3453`, `3454` | the single-room Myth II and TFL game ports for native clients |
+| `M2_WEB_BIND`, `M2_WEB_PORT` | `127.0.0.1`, `8080` | the HTTP/WebSocket port, for a TLS front on the same machine |
+| `M2_UID`, `M2_GID` | `1000` | the container's user |
+| `M2_SITE_DATA` | `0` | `1`: serve the Myth II data and plugins mounts to browsers and enable `/plugins/<checksum>` |
+| `M2_ALLOW_PLUGIN_DOWNLOADS` | `0` | `1`: enable `/plugins/<checksum>` for active lobby plugins without `M2_SITE_DATA=1` |
+| `M2_SITE_TFL`, `M2_SITE_M3_MAPS` | `0`, `0` | `1`: serve `/data/tfl/tags` under `/game/tfl/` or `/data/m3_maps` under `/game/m3_maps/` |
+| `M2_ROOMS_ENABLED` | `0` | `1`: enable `[rooms]` multi-room hosting + loopback proxy room routing |
+| `M2_ROOMS_MAX`, `M2_ROOMS_PORT_START`..`END` | `8`, `3460`..`3467` | room cap and published TCP pool range (`3460-3467/tcp`) when `M2_ROOMS_ENABLED=1` (avoids TFL on `3454`) |
+| `M2_PUBLIC_HOST` | empty | optional public hostname for invite links and `https://<host>/plugins/` `download_url` rewrite |
+| `M2_TRUSTED_PROXIES` | empty (`loopback`) | comma-separated trusted reverse-proxy IPs/CIDRs (`loopback,172.16.0.0/12`, etc.) |
+| `M2_SERVER_ARGS`, `M2_TFL_SERVER_ARGS` | empty | extra `mandrake-server` arguments (split without globbing), e.g. `--games 1 --lobby-timeout 600` |
 | `RUST_LOG` | `info` | log filter |
 | `M2_REVISION`, `M2_REVISION_DATE` | `unknown`, empty | the build arguments for the landing page's version |
 
@@ -365,7 +497,9 @@ curl -s http://127.0.0.1:8080/healthz             # {"status":"ok",...}
 docker compose -f docker/compose.yaml logs --tail 20
 ```
 
-Native clients (ours and the original game) join on 3453/tcp, the only port to forward. Browsers
+Native clients (ours and the original game) join on `3453/tcp` in single-room mode (or on the
+assigned room port in `3460-3467/tcp` when `M2_ROOMS_ENABLED=1`, and `3454/tcp` when hosting TFL).
+Browsers
 need a secure context (https, or localhost on the same machine), so put a TLS front (a reverse
 proxy or tunnel) before port 8080 that passes `/`, `/game/` and the WebSocket path
 (`/myth2-ws`) through; the web client's Multiplayer then joins over `wss://<host>/myth2-ws`. With

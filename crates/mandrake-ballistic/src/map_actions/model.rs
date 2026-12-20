@@ -12,7 +12,7 @@ use crate::map_script::MAP_ACTION_FLAG_INITIALLY_ACTIVE;
 use crate::mesh_edit::{palette_type_label, palette_type_tag_group};
 use crate::project::PluginProject;
 
-use super::presets::{DEACTIVATES_OPTIONS, KNOWN_ACTION_TYPES};
+use super::presets::{DEACTIVATES_OPTIONS, KNOWN_ACTION_TYPES, KNOWN_FORMATIONS};
 
 #[derive(Clone, Debug)]
 pub struct ActionSummaryEntry {
@@ -109,6 +109,14 @@ pub fn deactivates_label(kind: i16) -> String {
         .find(|&&(k, _)| k == kind)
         .map(|&(_, l)| l.to_owned())
         .unwrap_or_else(|| format!("Custom ({kind})"))
+}
+
+pub fn formation_label(id: i32) -> String {
+    KNOWN_FORMATIONS
+        .iter()
+        .find(|&&(k, _)| k == id)
+        .map(|&(_, name)| format!("{id} — {name}"))
+        .unwrap_or_else(|| format!("{id} — Custom"))
 }
 
 pub fn parameter_kind_label(kind: i16) -> &'static str {

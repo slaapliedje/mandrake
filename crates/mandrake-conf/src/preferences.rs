@@ -6,7 +6,16 @@ use crate::{DEFAULT_CONF_TOML, MODERNRETRO_TEMPLATE_TOML, ORIGINAL_TEMPLATE_TOML
 pub const RESOLUTION_SCALE_MIN: u16 = 25;
 pub const RESOLUTION_SCALE_MAX: u16 = 200;
 pub const RESOLUTION_SCALE_DEFAULT: u16 = 100;
+pub const NIGHT_BRIGHTNESS_MIN: i16 = -50;
+pub const NIGHT_BRIGHTNESS_MAX: i16 = 100;
+pub const NIGHT_BRIGHTNESS_STEP: i16 = 10;
+pub const NIGHT_BRIGHTNESS_DEFAULT: i16 = 0;
+pub const STREAM_BUDGET_TENTHS_MIN: u16 = 5;
+pub const STREAM_BUDGET_TENTHS_MAX: u16 = 640;
+pub const STREAM_BUDGET_TENTHS_DEFAULT: u16 = 40;
+pub const ASYNC_STREAMING_DEFAULT: bool = true;
 pub const SOUND_3D_DEFAULT: bool = true;
+pub const HRTF_DEFAULT: bool = false;
 
 const CUSTOM_PREFIX: &str = "mandrake.";
 const CUSTOM_SUFFIX: &str = ".toml";
@@ -30,6 +39,7 @@ pub enum UiScalePref {
     Pct200,
     Pct250,
     Pct300,
+    Pct400,
     Fit768p,
 }
 
@@ -44,6 +54,7 @@ impl UiScalePref {
             Self::Pct200 => "200%",
             Self::Pct250 => "250%",
             Self::Pct300 => "300%",
+            Self::Pct400 => "400%",
             Self::Fit768p => "768p",
         }
     }
@@ -133,6 +144,41 @@ pub enum EnhancedWaterPref {
     #[default]
     DemoMaps,
     AllMaps,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AoPref {
+    Off,
+    #[default]
+    Low,
+    High,
+}
+
+impl AoPref {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::High => "High",
+        }
+    }
+
+    pub const fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" => Some(Self::Off),
+            "low" | "on" | "true" => Some(Self::Low),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -362,11 +408,15 @@ pub struct PreferencesState {
     pub sprite_filter: SpriteFilterPref,
     pub sampling: SamplingPref,
     pub lighting: bool,
+    pub night_brightness: i16,
     pub fog: FogPref,
+    pub ao: AoPref,
     pub enhanced_water: EnhancedWaterPref,
     pub fire: FirePref,
     pub detail_textures: bool,
     pub hd_sprites: bool,
+    pub async_streaming: bool,
+    pub stream_budget_mb_tenths: u16,
     pub detail_shadows: bool,
     pub vsync: bool,
     pub fps_cap: FpsCapPref,
@@ -375,9 +425,11 @@ pub struct PreferencesState {
 
     pub master_volume_pct: u16,
     pub sound_3d: bool,
+    pub hrtf: bool,
     pub reverb: ReverbPref,
     pub tfl_sound_rules: TflSoundRulesPref,
 
+    pub status_bar_visible: bool,
     pub control_bar: bool,
     pub menu_art: MenuArtPref,
     pub cutscene_filter: CutsceneFilterPref,
@@ -406,7 +458,9 @@ impl PreferencesState {
                 self.sampling,
                 self.lighting,
                 self.fog,
+                self.ao,
                 self.enhanced_water,
+                self.fire,
                 self.detail_textures,
                 self.hd_sprites,
                 self.detail_shadows,
@@ -418,7 +472,9 @@ impl PreferencesState {
                 SamplingPref::Software,
                 true,
                 FogPref::On,
+                AoPref::Off,
                 EnhancedWaterPref::DemoMaps,
+                FirePref::Enhanced,
                 false,
                 false,
                 true,
@@ -433,7 +489,9 @@ impl PreferencesState {
                 self.sampling,
                 self.lighting,
                 self.fog,
+                self.ao,
                 self.enhanced_water,
+                self.fire,
                 self.detail_textures,
                 self.hd_sprites,
                 self.detail_shadows,
@@ -445,7 +503,9 @@ impl PreferencesState {
                 SamplingPref::Software,
                 true,
                 FogPref::On,
+                AoPref::Off,
                 EnhancedWaterPref::DemoMaps,
+                FirePref::Enhanced,
                 true,
                 true,
                 true,
@@ -460,7 +520,9 @@ impl PreferencesState {
                 self.sampling,
                 self.lighting,
                 self.fog,
+                self.ao,
                 self.enhanced_water,
+                self.fire,
                 self.detail_textures,
                 self.hd_sprites,
                 self.detail_shadows,
@@ -472,7 +534,9 @@ impl PreferencesState {
                 SamplingPref::Linear,
                 false,
                 FogPref::Engine,
+                AoPref::Off,
                 EnhancedWaterPref::DemoMaps,
+                FirePref::Off,
                 false,
                 false,
                 false,
@@ -494,11 +558,15 @@ pub fn shipped_base_preferences() -> PreferencesState {
         sprite_filter: SpriteFilterPref::Sharp,
         sampling: SamplingPref::Software,
         lighting: true,
+        night_brightness: NIGHT_BRIGHTNESS_DEFAULT,
         fog: FogPref::On,
+        ao: AoPref::Off,
         enhanced_water: EnhancedWaterPref::Off,
         fire: FirePref::Off,
         detail_textures: false,
         hd_sprites: false,
+        async_streaming: ASYNC_STREAMING_DEFAULT,
+        stream_budget_mb_tenths: STREAM_BUDGET_TENTHS_DEFAULT,
         detail_shadows: true,
         vsync: false,
         fps_cap: FpsCapPref::Auto,
@@ -506,8 +574,10 @@ pub fn shipped_base_preferences() -> PreferencesState {
         ten_bit: true,
         master_volume_pct: 100,
         sound_3d: SOUND_3D_DEFAULT,
+        hrtf: HRTF_DEFAULT,
         reverb: ReverbPref::Auto,
         tfl_sound_rules: TflSoundRulesPref::Myth2,
+        status_bar_visible: true,
         control_bar: true,
         menu_art: MenuArtPref::Art800x600,
         cutscene_filter: CutsceneFilterPref::Fsr1,
@@ -533,15 +603,31 @@ fn parse_switch(item: Option<&toml_edit::Item>) -> Option<bool> {
     }
 }
 
-fn snap_ui_scale_pct(pct: i64) -> UiScalePref {
+pub const UI_ZOOM_LEVELS: [u16; 8] = [100, 125, 150, 175, 200, 250, 300, 400];
+
+pub const fn snap_zoom_pct(pct: i64) -> u16 {
     match pct {
-        ..=112 => UiScalePref::Pct100,
-        113..=137 => UiScalePref::Pct125,
-        138..=162 => UiScalePref::Pct150,
-        163..=187 => UiScalePref::Pct175,
-        188..=225 => UiScalePref::Pct200,
-        226..=275 => UiScalePref::Pct250,
-        _ => UiScalePref::Pct300,
+        ..=112 => 100,
+        113..=137 => 125,
+        138..=162 => 150,
+        163..=187 => 175,
+        188..=225 => 200,
+        226..=275 => 250,
+        276..=349 => 300,
+        _ => 400,
+    }
+}
+
+fn snap_ui_scale_pct(pct: i64) -> UiScalePref {
+    match snap_zoom_pct(pct) {
+        100 => UiScalePref::Pct100,
+        125 => UiScalePref::Pct125,
+        150 => UiScalePref::Pct150,
+        175 => UiScalePref::Pct175,
+        200 => UiScalePref::Pct200,
+        250 => UiScalePref::Pct250,
+        300 => UiScalePref::Pct300,
+        _ => UiScalePref::Pct400,
     }
 }
 
@@ -583,7 +669,8 @@ fn parse_fps_cap(item: Option<&toml_edit::Item>) -> Option<FpsCapPref> {
     let item = item?;
     if let Some(i) = item.as_integer() {
         return Some(match i {
-            ..=90 => FpsCapPref::Fps60,
+            ..=0 => FpsCapPref::Off,
+            1..=90 => FpsCapPref::Fps60,
             91..=132 => FpsCapPref::Fps120,
             133..=192 => FpsCapPref::Fps144,
             _ => FpsCapPref::Fps240,
@@ -594,7 +681,8 @@ fn parse_fps_cap(item: Option<&toml_edit::Item>) -> Option<FpsCapPref> {
         "auto" => Some(FpsCapPref::Auto),
         "off" => Some(FpsCapPref::Off),
         _ => s.parse::<i64>().ok().map(|i| match i {
-            ..=90 => FpsCapPref::Fps60,
+            ..=0 => FpsCapPref::Off,
+            1..=90 => FpsCapPref::Fps60,
             91..=132 => FpsCapPref::Fps120,
             133..=192 => FpsCapPref::Fps144,
             _ => FpsCapPref::Fps240,
@@ -662,6 +750,67 @@ pub fn read_resolution_scale(text: &str) -> u16 {
         .unwrap_or(RESOLUTION_SCALE_DEFAULT)
 }
 
+pub fn clamp_night_brightness(pct: i16) -> i16 {
+    pct.clamp(NIGHT_BRIGHTNESS_MIN, NIGHT_BRIGHTNESS_MAX)
+}
+
+pub fn step_night_brightness(current: i16, delta: i16) -> i16 {
+    clamp_night_brightness(current.saturating_add(delta))
+}
+
+pub fn format_night_brightness_label(pct: i16) -> String {
+    let pct = clamp_night_brightness(pct);
+    if pct == 0 {
+        "Default (0%)".to_owned()
+    } else if pct > 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
+pub fn parse_night_brightness_str(raw: &str) -> Option<i16> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("default") {
+        return Some(NIGHT_BRIGHTNESS_DEFAULT);
+    }
+    let body = s.strip_suffix('%').unwrap_or(s).trim();
+    let v = body.parse::<i64>().ok()?;
+    (i64::from(NIGHT_BRIGHTNESS_MIN)..=i64::from(NIGHT_BRIGHTNESS_MAX))
+        .contains(&v)
+        .then_some(v as i16)
+}
+
+pub fn parse_night_brightness_item(item: Option<&toml_edit::Item>) -> Option<i16> {
+    let item = item?;
+    if let Some(i) = item.as_integer() {
+        return (i64::from(NIGHT_BRIGHTNESS_MIN)..=i64::from(NIGHT_BRIGHTNESS_MAX))
+            .contains(&i)
+            .then_some(i as i16);
+    }
+    parse_night_brightness_str(item.as_str()?)
+}
+
+pub fn parse_stream_budget_tenths_item(item: Option<&toml_edit::Item>) -> Option<u16> {
+    let item = item?;
+    let raw = if let Some(f) = item.as_float() {
+        f
+    } else if let Some(i) = item.as_integer() {
+        i as f64
+    } else {
+        item.as_str()?.trim().parse::<f64>().ok()?
+    };
+    if !raw.is_finite() {
+        return None;
+    }
+    let min_mb = f64::from(STREAM_BUDGET_TENTHS_MIN) / 10.0;
+    let max_mb = f64::from(STREAM_BUDGET_TENTHS_MAX) / 10.0;
+    let clamped = raw.clamp(min_mb, max_mb);
+    Some(
+        ((clamped * 10.0).round() as u16).clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX),
+    )
+}
+
 pub fn write_resolution_scale(text: &str, pct: u16) -> Result<String, String> {
     let clamped = pct.clamp(RESOLUTION_SCALE_MIN, RESOLUTION_SCALE_MAX);
     with_values(
@@ -685,12 +834,14 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
                 _ => {}
             }
         }
-        // With linear landscape sampling, omitted sprite_filter and fog follow the engine defaults.
         if prefs.sampling == SamplingPref::Linear {
             prefs.sprite_filter = SpriteFilterPref::Linear;
             prefs.fog = FogPref::Engine;
+            prefs.ao = AoPref::Off;
         }
-        if let Some(scale) = parse_ui_scale(display.get("ui_scale")) {
+        if let Some(scale) = parse_ui_scale(display.get("ui_scale"))
+            .or_else(|| parse_ui_scale(display.get("ui_zoom")))
+        {
             prefs.ui_scale = scale;
         }
         if let Some(pct) = parse_resolution_scale_item(display.get("resolution_scale")) {
@@ -716,6 +867,9 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         }
         if let Some(v) = parse_switch(display.get("lighting")) {
             prefs.lighting = v;
+        }
+        if let Some(pct) = parse_night_brightness_item(display.get("night_brightness")) {
+            prefs.night_brightness = pct;
         }
         if let Some(item) = display.get("fog") {
             if let Some(b) = item.as_bool() {
@@ -750,6 +904,15 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         } else if display.contains_key("water") {
             prefs.enhanced_water = EnhancedWaterPref::Off;
         }
+        if let Some(item) = display.get("ao") {
+            if let Some(b) = item.as_bool() {
+                prefs.ao = if b { AoPref::Low } else { AoPref::Off };
+            } else if let Some(s) = item.as_str()
+                && let Some(parsed) = AoPref::parse(s)
+            {
+                prefs.ao = parsed;
+            }
+        }
         if let Some(item) = display.get("fire") {
             if let Some(b) = item.as_bool() {
                 prefs.fire = if b { FirePref::Enhanced } else { FirePref::Off };
@@ -764,6 +927,12 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         }
         if let Some(v) = parse_switch(display.get("hd_sprites")) {
             prefs.hd_sprites = v;
+        }
+        if let Some(v) = parse_switch(display.get("async_streaming")) {
+            prefs.async_streaming = v;
+        }
+        if let Some(tenths) = parse_stream_budget_tenths_item(display.get("stream_budget_mb")) {
+            prefs.stream_budget_mb_tenths = tenths;
         }
         if let Some(v) = parse_switch(display.get("detail_shadows")) {
             prefs.detail_shadows = v;
@@ -826,6 +995,16 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         }
         if let Some(v) = parse_switch(sound.get("sound_3d")) {
             prefs.sound_3d = v;
+        } else if sound
+            .get("sound_3d")
+            .and_then(|i| i.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("hrtf"))
+        {
+            prefs.sound_3d = true;
+            prefs.hrtf = true;
+        }
+        if let Some(v) = parse_switch(sound.get("hrtf")) {
+            prefs.hrtf = v;
         }
         if let Some(item) = sound.get("reverb") {
             if let Some(b) = item.as_bool() {
@@ -841,6 +1020,9 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
     if let Some(iface) = table_at(&doc, &["interface"]) {
         if let Some(v) = iface.get("fullscreen").and_then(|i| i.as_bool()) {
             prefs.fullscreen = v;
+        }
+        if let Some(v) = iface.get("status_bar_visible").and_then(|i| i.as_bool()) {
+            prefs.status_bar_visible = v;
         }
         if let Some(v) = iface.get("control_bar").and_then(|i| i.as_bool()) {
             prefs.control_bar = v;
@@ -969,6 +1151,7 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
         UiScalePref::Pct200 => (Value::Int(200), Some(200)),
         UiScalePref::Pct250 => (Value::Int(250), Some(250)),
         UiScalePref::Pct300 => (Value::Int(300), Some(300)),
+        UiScalePref::Pct400 => (Value::Int(400), Some(400)),
         UiScalePref::Fit768p => (Value::Str("768p".to_owned()), None),
     };
     let ui_filter_str = match prefs.ui_filter {
@@ -1030,12 +1213,28 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
             "lighting",
             Value::from(if prefs.lighting { "on" } else { "off" }),
         ),
+        (
+            "night_brightness",
+            Value::Int(i64::from(clamp_night_brightness(prefs.night_brightness))),
+        ),
         ("fog", Value::from(fog_str)),
+        ("ao", Value::from(prefs.ao.as_toml_str())),
         ("water", Value::from(water_str)),
         ("water_maps", water_maps_val),
         ("fire", Value::from(prefs.fire.as_toml_str())),
         ("detail_textures", Value::from(prefs.detail_textures)),
         ("hd_sprites", Value::from(prefs.hd_sprites)),
+        ("async_streaming", Value::Bool(prefs.async_streaming)),
+        (
+            "stream_budget_mb",
+            Value::Float(
+                f64::from(
+                    prefs
+                        .stream_budget_mb_tenths
+                        .clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX),
+                ) / 10.0,
+            ),
+        ),
         ("detail_shadows", Value::from(prefs.detail_shadows)),
         ("vsync", Value::from(prefs.vsync)),
         ("fps_cap", fps_cap_val),
@@ -1066,6 +1265,7 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
     let sound_values = [
         ("volume", Value::Float(vol)),
         ("sound_3d", Value::Bool(prefs.sound_3d)),
+        ("hrtf", Value::Bool(prefs.hrtf)),
         ("reverb", Value::from(prefs.reverb.as_toml_str())),
     ];
 
@@ -1087,6 +1287,7 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
     };
     let interface_values = [
         ("fullscreen", Value::from(prefs.fullscreen)),
+        ("status_bar_visible", Value::from(prefs.status_bar_visible)),
         ("control_bar", Value::from(prefs.control_bar)),
         ("menu_art", Value::from(menu_art_str)),
         ("cutscene_filter", Value::from(cutscene_filter_str)),
@@ -1251,6 +1452,22 @@ pub fn parse_custom_preset_filename(file_name: &str) -> Option<String> {
     validate_custom_name(inner).ok()
 }
 
+pub fn shipped_preset_for_path(path: &std::path::Path) -> Option<ShippedPreset> {
+    let parent_name = path.parent()?.file_name()?.to_str()?;
+    if !parent_name.eq_ignore_ascii_case("shipped") {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    let slug = file_name
+        .strip_prefix(CUSTOM_PREFIX)?
+        .strip_suffix(CUSTOM_SUFFIX)?;
+    ShippedPreset::from_slug(slug)
+}
+
+pub fn is_launcher_shipped_preset_path(path: &std::path::Path) -> bool {
+    shipped_preset_for_path(path).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,17 +1508,20 @@ fire = \"off\" # fire note
 # Keep volume comment
 volume = 0.85 # inline volume note
 sound_3d = true # inline 3d note
+hrtf = false # inline hrtf note
 reverb = \"auto\" # inline reverb note
 ";
         let mut prefs = read_preferences(initial).expect("read initial");
         assert_eq!(prefs.resolution_scale_pct, 75);
         assert_eq!(prefs.fire, FirePref::Off);
         assert!(prefs.sound_3d);
+        assert!(!prefs.hrtf);
         assert_eq!(prefs.reverb, ReverbPref::Auto);
 
         prefs.resolution_scale_pct = 150;
         prefs.fire = FirePref::Enhanced;
         prefs.sound_3d = false;
+        prefs.hrtf = true;
         prefs.reverb = ReverbPref::On;
         prefs.m3_ragdolls = true;
 
@@ -1311,10 +1531,57 @@ reverb = \"auto\" # inline reverb note
         assert!(patched.contains("fire = \"enhanced\" # fire note"));
         assert!(patched.contains("# Keep volume comment"));
         assert!(patched.contains("sound_3d = false # inline 3d note"));
+        assert!(patched.contains("hrtf = true # inline hrtf note"));
         assert!(patched.contains("reverb = \"on\" # inline reverb note"));
 
         let reloaded = read_preferences(&patched).expect("read back");
         assert_eq!(reloaded, prefs);
+
+        let shorthand = read_preferences("[sound]\nsound_3d = \"hrtf\"\n").expect("shorthand");
+        assert!(shorthand.sound_3d);
+        assert!(shorthand.hrtf);
+    }
+
+    #[test]
+    fn night_brightness_preferences_round_trip_clamp_and_format() {
+        let initial = "\
+# Display header
+[display]
+lighting = \"on\"
+night_brightness = -20 # OLED night
+";
+        let mut prefs = read_preferences(initial).expect("read initial");
+        assert_eq!(prefs.night_brightness, -20);
+        assert_eq!(format_night_brightness_label(-20), "-20%");
+        assert_eq!(format_night_brightness_label(0), "Default (0%)");
+        assert_eq!(format_night_brightness_label(40), "+40%");
+
+        prefs.night_brightness = step_night_brightness(prefs.night_brightness, 60);
+        assert_eq!(prefs.night_brightness, 40);
+        let patched = write_preferences(initial, &prefs).expect("write");
+        assert!(patched.contains("# Display header"));
+        assert!(patched.contains("night_brightness = 40 # OLED night"));
+        assert_eq!(read_preferences(&patched).unwrap().night_brightness, 40);
+
+        prefs.night_brightness = 999;
+        let hi = write_preferences(&patched, &prefs).expect("write hi");
+        assert_eq!(read_preferences(&hi).unwrap().night_brightness, 100);
+
+        prefs.night_brightness = -999;
+        let lo = write_preferences(&patched, &prefs).expect("write lo");
+        assert_eq!(read_preferences(&lo).unwrap().night_brightness, -50);
+
+        assert_eq!(parse_night_brightness_str("default"), Some(0));
+        assert_eq!(parse_night_brightness_str("+30%"), Some(30));
+        assert_eq!(parse_night_brightness_str("-50"), Some(-50));
+        assert_eq!(parse_night_brightness_str("-51"), None);
+        assert_eq!(parse_night_brightness_str("101"), None);
+        assert_eq!(parse_night_brightness_str("bright"), None);
+
+        for preset in ShippedPreset::ALL {
+            let p = read_preferences(&preset.template_toml()).unwrap();
+            assert_eq!(p.night_brightness, 0);
+        }
     }
 
     #[test]
@@ -1339,6 +1606,7 @@ reverb = \"auto\" # inline reverb note
     fn shipped_presets_parse_to_expected_preset_kind() {
         let orig = read_preferences(&ShippedPreset::Original.template_toml()).unwrap();
         assert_eq!(orig.preset(), PreferencesPreset::Original);
+        assert_eq!(orig.ao, AoPref::Off);
         assert_eq!(orig.fire, FirePref::Off);
         assert_eq!(orig.resolution_scale_pct, 100);
         assert!(orig.sound_3d);
@@ -1346,11 +1614,31 @@ reverb = \"auto\" # inline reverb note
 
         let mr = read_preferences(&ShippedPreset::ModernRetro.template_toml()).unwrap();
         assert_eq!(mr.preset(), PreferencesPreset::ModernRetro);
+        assert_eq!(mr.ao, AoPref::Off);
         assert_eq!(mr.fire, FirePref::Enhanced);
 
         let tb = read_preferences(&ShippedPreset::TwiceBornHd.template_toml()).unwrap();
         assert_eq!(tb.preset(), PreferencesPreset::TwiceBornHd);
+        assert_eq!(tb.ao, AoPref::Off);
         assert_eq!(tb.fire, FirePref::Enhanced);
+    }
+
+    #[test]
+    fn ao_pref_parses_aliases_and_ignores_invalid() {
+        assert_eq!(read_preferences("").unwrap().ao, AoPref::Off);
+        for (raw, expected) in [
+            ("\"off\"", AoPref::Off),
+            ("\"low\"", AoPref::Low),
+            ("\"HIGH\"", AoPref::High),
+            ("\"on\"", AoPref::Low),
+            ("true", AoPref::Low),
+            ("false", AoPref::Off),
+            ("123", AoPref::Off),
+            ("\"ultra\"", AoPref::Off),
+        ] {
+            let text = format!("[display]\nao = {raw}\n");
+            assert_eq!(read_preferences(&text).unwrap().ao, expected, "{raw}");
+        }
     }
 
     #[test]
@@ -1409,6 +1697,176 @@ reverb = \"auto\" # inline reverb note
                 "{cleared}"
             );
             assert!(cleared.contains("# header\n"), "{cleared}");
+        }
+    }
+
+    #[test]
+    fn ui_scale_400_snap_read_write_and_shipped_path_detection() {
+        assert_eq!(snap_zoom_pct(100), 100);
+        assert_eq!(snap_zoom_pct(130), 125);
+        assert_eq!(snap_zoom_pct(290), 300);
+        assert_eq!(snap_zoom_pct(360), 400);
+        assert_eq!(snap_zoom_pct(500), 400);
+
+        let p400 = read_preferences("[display]\nui_scale = 400\n").unwrap();
+        assert_eq!(p400.ui_scale, UiScalePref::Pct400);
+        let p400_str = read_preferences("[display]\nui_scale = \"400%\"\n").unwrap();
+        assert_eq!(p400_str.ui_scale, UiScalePref::Pct400);
+        let p_legacy = read_preferences("[display]\nui_zoom = 380\n").unwrap();
+        assert_eq!(p_legacy.ui_scale, UiScalePref::Pct400);
+
+        let written = write_preferences("[display]\nui_scale = 100\n", &p400).unwrap();
+        assert!(written.contains("ui_scale = 400\n"), "{written}");
+        assert_eq!(
+            read_preferences(&written).unwrap().ui_scale,
+            UiScalePref::Pct400
+        );
+
+        let shipped_path = std::path::Path::new("/tmp/cfg/shipped/mandrake.modernretro.toml");
+        assert_eq!(
+            shipped_preset_for_path(shipped_path),
+            Some(ShippedPreset::ModernRetro)
+        );
+        assert!(is_launcher_shipped_preset_path(shipped_path));
+        let custom_path = std::path::Path::new("/tmp/cfg/mandrake.modernretro.toml");
+        assert!(!is_launcher_shipped_preset_path(custom_path));
+    }
+
+    #[test]
+    fn parse_fps_cap_maps_zero_and_negative_to_off_and_preserves_auto() {
+        for raw in ["0", "-1", "\"0\"", "\"off\""] {
+            let text = format!("[display]\nfps_cap = {raw}\n");
+            assert_eq!(
+                read_preferences(&text).unwrap().fps_cap,
+                FpsCapPref::Off,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            read_preferences("[display]\nfps_cap = \"auto\"\n")
+                .unwrap()
+                .fps_cap,
+            FpsCapPref::Auto
+        );
+    }
+
+    #[test]
+    fn linear_sampling_defaults_ao_off_and_preset_detects_ao_and_fire_edits() {
+        let linear = read_preferences("[display]\nsampling = \"linear\"\n").unwrap();
+        assert_eq!(linear.ao, AoPref::Off);
+
+        let mut mr = read_preferences(&ShippedPreset::ModernRetro.template_toml()).unwrap();
+        assert_eq!(mr.preset(), PreferencesPreset::ModernRetro);
+        mr.ao = AoPref::High;
+        assert_eq!(mr.preset(), PreferencesPreset::Custom);
+
+        let mut tb = read_preferences(&ShippedPreset::TwiceBornHd.template_toml()).unwrap();
+        assert_eq!(tb.preset(), PreferencesPreset::TwiceBornHd);
+        tb.fire = FirePref::Off;
+        assert_eq!(tb.preset(), PreferencesPreset::Custom);
+
+        let mut orig = read_preferences(&ShippedPreset::Original.template_toml()).unwrap();
+        assert_eq!(orig.preset(), PreferencesPreset::Original);
+        orig.ao = AoPref::Low;
+        assert_eq!(orig.preset(), PreferencesPreset::Custom);
+    }
+
+    #[test]
+    fn async_streaming_and_stream_budget_round_trip_clamp_and_preserve_preset_kind() {
+        let base = read_preferences("").expect("empty prefs");
+        assert_eq!(base.async_streaming, ASYNC_STREAMING_DEFAULT);
+        assert_eq!(base.stream_budget_mb_tenths, STREAM_BUDGET_TENTHS_DEFAULT);
+
+        for (raw_async, expected_async) in [
+            ("true", true),
+            ("false", false),
+            ("\"on\"", true),
+            ("\"off\"", false),
+            ("\"ON\"", true),
+            ("\"OFF\"", false),
+            ("123", true),
+            ("\"invalid\"", true),
+        ] {
+            let text = format!("[display]\nasync_streaming = {raw_async}\n");
+            assert_eq!(
+                read_preferences(&text).unwrap().async_streaming,
+                expected_async,
+                "{raw_async}"
+            );
+        }
+
+        for (raw_budget, expected_tenths) in [
+            ("4.0", 40),
+            ("8", 80),
+            ("\"12.5\"", 125),
+            ("0.5", STREAM_BUDGET_TENTHS_MIN),
+            ("64.0", STREAM_BUDGET_TENTHS_MAX),
+            ("0.1", STREAM_BUDGET_TENTHS_MIN),
+            ("-4.0", STREAM_BUDGET_TENTHS_MIN),
+            ("128.0", STREAM_BUDGET_TENTHS_MAX),
+            ("\"999\"", STREAM_BUDGET_TENTHS_MAX),
+            ("\"NaN\"", STREAM_BUDGET_TENTHS_DEFAULT),
+            ("\"inf\"", STREAM_BUDGET_TENTHS_DEFAULT),
+            ("\"bogus\"", STREAM_BUDGET_TENTHS_DEFAULT),
+            ("true", STREAM_BUDGET_TENTHS_DEFAULT),
+        ] {
+            let text = format!("[display]\nstream_budget_mb = {raw_budget}\n");
+            assert_eq!(
+                read_preferences(&text).unwrap().stream_budget_mb_tenths,
+                expected_tenths,
+                "{raw_budget}"
+            );
+        }
+
+        let initial = "\
+# Display header
+[display]
+sampling = \"software\"
+async_streaming = true # streaming note
+stream_budget_mb = 4.0 # budget note
+";
+        let mut prefs = read_preferences(initial).expect("read initial");
+        assert!(prefs.async_streaming);
+        assert_eq!(prefs.stream_budget_mb_tenths, 40);
+
+        prefs.async_streaming = false;
+        prefs.stream_budget_mb_tenths = 125;
+        let patched = write_preferences(initial, &prefs).expect("write streaming");
+        assert!(patched.contains("# Display header"));
+        assert!(patched.contains("async_streaming = false # streaming note"));
+        assert!(patched.contains("stream_budget_mb = 12.50 # budget note"));
+        assert_eq!(read_preferences(&patched).expect("reload"), prefs);
+
+        prefs.stream_budget_mb_tenths = 0;
+        let clamped_lo = write_preferences(&patched, &prefs).expect("write lo");
+        assert_eq!(
+            read_preferences(&clamped_lo)
+                .unwrap()
+                .stream_budget_mb_tenths,
+            STREAM_BUDGET_TENTHS_MIN
+        );
+
+        prefs.stream_budget_mb_tenths = 5000;
+        let clamped_hi = write_preferences(&patched, &prefs).expect("write hi");
+        assert_eq!(
+            read_preferences(&clamped_hi)
+                .unwrap()
+                .stream_budget_mb_tenths,
+            STREAM_BUDGET_TENTHS_MAX
+        );
+
+        for (shipped, expected_kind) in [
+            (ShippedPreset::Original, PreferencesPreset::Original),
+            (ShippedPreset::ModernRetro, PreferencesPreset::ModernRetro),
+            (ShippedPreset::TwiceBornHd, PreferencesPreset::TwiceBornHd),
+        ] {
+            let mut p = read_preferences(&shipped.template_toml()).unwrap();
+            assert!(p.async_streaming);
+            assert_eq!(p.stream_budget_mb_tenths, STREAM_BUDGET_TENTHS_DEFAULT);
+            assert_eq!(p.preset(), expected_kind);
+            p.async_streaming = false;
+            p.stream_budget_mb_tenths = 160;
+            assert_eq!(p.preset(), expected_kind);
         }
     }
 }

@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use mandrake_common::{FourCC, MemoryVfs};
 use mandrake_tag::tag_files::{
     TflExternalPlugin, find_tfl_external_plugin_by_checksum,
-    find_tfl_external_plugin_by_checksum_in_vfs, open_tfl_tags, open_tfl_tags_with_plugin,
+    find_tfl_external_plugin_by_checksum_in_vfs, find_tfl_external_plugin_by_name,
+    find_tfl_external_plugin_by_name_in_vfs, open_tfl_tags, open_tfl_tags_with_plugin,
     open_tfl_tags_with_plugin_in_vfs, tfl_data_checksums, tfl_data_checksums_in_vfs,
     tfl_external_plugins, tfl_external_plugins_in_vfs, tfl_private_checksum,
     tfl_private_checksum_in_vfs, tfl_tag_files_with_plugin,
@@ -439,6 +440,34 @@ fn memory_vfs_supports_discovery_checksums_and_overlay() {
 
     let found = find_tfl_external_plugin_by_checksum_in_vfs(&vfs, root, 0x55aa_1234).unwrap();
     assert_eq!(found, plugins[0]);
+    assert_eq!(
+        find_tfl_external_plugin_by_name_in_vfs(&vfs, root, "custom.gor"),
+        Some(found.clone())
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name_in_vfs(&vfs, root, "CUSTOM"),
+        Some(found.clone())
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name_in_vfs(&vfs, root, "  custom pack  "),
+        Some(found.clone())
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name_in_vfs(&vfs, root, "/tfl/TAGS/PLUGINS/Custom.gor"),
+        Some(found.clone())
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name_in_vfs(&vfs, root, ""),
+        None
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name_in_vfs(&vfs, root, "   "),
+        None
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name_in_vfs(&vfs, root, "missing"),
+        None
+    );
 
     let merged = open_tfl_tags_with_plugin_in_vfs(&vfs, root, Some(&found.path)).unwrap();
     assert_eq!(
@@ -448,5 +477,96 @@ fn memory_vfs_supports_discovery_checksums_and_overlay() {
     assert_eq!(
         read_tag(&merged, b"stli", b"t002").as_deref(),
         Some(&b"local2"[..])
+    );
+}
+
+#[test]
+fn find_external_plugin_by_name_matches_filename_stem_header_and_path() {
+    let tmp = TempDir::new("find_by_name");
+    let plugins_dir = tmp.0.join("tags").join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+
+    let mod_path = plugins_dir.join("FallenCampaign.gor");
+    fs::write(
+        &mod_path,
+        build_gor(
+            1,
+            "The Fallen Campaign",
+            0x2468_1357,
+            &[(b"stli", b"fc01", b"hello")],
+        ),
+    )
+    .unwrap();
+
+    let extless_path = plugins_dir.join("ExtensionlessMod");
+    fs::write(
+        &extless_path,
+        build_gor(
+            1,
+            "Extensionless Header",
+            0x8642_7531,
+            &[(b"stli", b"ex01", b"world")],
+        ),
+    )
+    .unwrap();
+
+    let external_path = tmp.0.join("standalone.gor");
+    fs::write(
+        &external_path,
+        build_gor(
+            1,
+            "Standalone Pack",
+            0x1122_3344,
+            &[(b"stli", b"st01", b"ok")],
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, "FallenCampaign.gor")
+            .unwrap()
+            .checksum,
+        0x2468_1357
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, "FALLENCAMPAIGN.GOR")
+            .unwrap()
+            .checksum,
+        0x2468_1357
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, "fallencampaign")
+            .unwrap()
+            .checksum,
+        0x2468_1357
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, "  the fallen campaign ")
+            .unwrap()
+            .checksum,
+        0x2468_1357
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, "extensionlessmod")
+            .unwrap()
+            .checksum,
+        0x8642_7531
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, &mod_path.to_string_lossy())
+            .unwrap()
+            .checksum,
+        0x2468_1357
+    );
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, &external_path.to_string_lossy())
+            .unwrap()
+            .checksum,
+        0x1122_3344
+    );
+    assert_eq!(find_tfl_external_plugin_by_name(&tmp.0, "   "), None);
+    assert_eq!(
+        find_tfl_external_plugin_by_name(&tmp.0, "nonexistent"),
+        None
     );
 }

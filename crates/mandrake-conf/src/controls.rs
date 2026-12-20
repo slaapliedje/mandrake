@@ -474,11 +474,14 @@ control_actions! {
     ToggleFpsDisplay => ("toggle_fps_display", None, "Toggle FPS Display", GameAndClient);
     ToggleFullscreen => ("toggle_fullscreen", None, "Toggle Fullscreen", GameAndClient);
     Quicksave => ("quicksave", None, "Quicksave", GameAndClient);
+    ToggleStatusBar => ("toggle_status_bar", None, "Toggle Status Bar", GameAndClient);
     ToggleControlBar => ("toggle_control_bar", None, "Toggle Control Bar", GameAndClient);
     ShowScores => ("show_scores", None, "Show Scores (Held)", GameAndClient);
     ToggleScores => ("toggle_scores", None, "Toggle Scores", GameAndClient);
     ShowKeyBindings => ("show_key_bindings", None, "Show Key Bindings (Held)", GameAndClient);
     ToggleReplayHud => ("toggle_replay_hud", None, "Toggle Replay HUD", GameAndClient);
+    DarkenLighting => ("darken_lighting", None, "Darken Night Lighting", GameAndClient);
+    BrightenLighting => ("brighten_lighting", None, "Brighten Night Lighting", GameAndClient);
 }
 
 pub const LEFT_HANDED_CAMERA_BINDINGS: [(ControlAction, &str); 10] = [
@@ -633,6 +636,7 @@ pub struct ControlOptions {
     pub caps_lock: CapsLock,
     pub horiz_mouse_movement: HorizMouseMovement,
     pub enable_mouse_movement: bool,
+    pub confine_cursor: bool,
     pub top_corners_rotate_camera: bool,
     pub bottom_corners_orbit_camera: bool,
     pub reverse_axis: bool,
@@ -644,6 +648,7 @@ pub struct ControlOptions {
     pub tilde_ignores_inventory: bool,
     pub system_keyboard_layout: bool,
     pub alternate_unit_selection: bool,
+    pub modern_mouse_controls: bool,
 }
 
 impl Default for ControlOptions {
@@ -663,6 +668,7 @@ impl ControlOptions {
             caps_lock: CapsLock::SelectionBoxes,
             horiz_mouse_movement: HorizMouseMovement::Move,
             enable_mouse_movement: true,
+            confine_cursor: true,
             top_corners_rotate_camera: false,
             bottom_corners_orbit_camera: false,
             reverse_axis: false,
@@ -674,12 +680,14 @@ impl ControlOptions {
             tilde_ignores_inventory: false,
             system_keyboard_layout: true,
             alternate_unit_selection: false,
+            modern_mouse_controls: false,
         }
     }
 
     pub fn bool_mut(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
             "enable_mouse_movement" => &mut self.enable_mouse_movement,
+            "confine_cursor" => &mut self.confine_cursor,
             "top_corners_rotate_camera" => &mut self.top_corners_rotate_camera,
             "bottom_corners_orbit_camera" => &mut self.bottom_corners_orbit_camera,
             "reverse_axis" => &mut self.reverse_axis,
@@ -691,6 +699,7 @@ impl ControlOptions {
             "tilde_ignores_inventory" => &mut self.tilde_ignores_inventory,
             "system_keyboard_layout" => &mut self.system_keyboard_layout,
             "alternate_unit_selection" => &mut self.alternate_unit_selection,
+            "modern_mouse_controls" => &mut self.modern_mouse_controls,
             _ => return None,
         })
     }
@@ -732,7 +741,7 @@ impl ControlOptions {
         })
     }
 
-    pub fn toml_entries(&self) -> [(&'static str, Value); 16] {
+    pub fn toml_entries(&self) -> [(&'static str, Value); 18] {
         [
             ("right_click", Value::from(self.right_click.as_str())),
             ("mouse_wheel", Value::from(self.mouse_wheel.as_str())),
@@ -745,6 +754,7 @@ impl ControlOptions {
                 "enable_mouse_movement",
                 Value::from(self.enable_mouse_movement),
             ),
+            ("confine_cursor", Value::from(self.confine_cursor)),
             (
                 "top_corners_rotate_camera",
                 Value::from(self.top_corners_rotate_camera),
@@ -782,6 +792,10 @@ impl ControlOptions {
             (
                 "alternate_unit_selection",
                 Value::from(self.alternate_unit_selection),
+            ),
+            (
+                "modern_mouse_controls",
+                Value::from(self.modern_mouse_controls),
             ),
         ]
     }
@@ -1488,7 +1502,9 @@ sampling = \"software\"
             ],
         );
         set.myth2.options.reverse_axis = true;
+        set.myth2.options.modern_mouse_controls = true;
         set.tfl.options.right_click = RightClick::GestureMove;
+        set.tfl.options.modern_mouse_controls = true;
         set.tfl.unbind(ControlAction::GuardUnits);
 
         let written = write_controls_set(initial, &set).expect("write controls set");

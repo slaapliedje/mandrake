@@ -80,6 +80,7 @@ pub struct TagArchive {
     index_by_id: HashMap<(FourCC, FourCC), usize>,
     source: ArchiveSource,
     source_len: u64,
+    path: Option<String>,
     overrides: Vec<TagArchive>,
     format: ArchiveFormat,
 }
@@ -95,7 +96,9 @@ impl TagArchive {
 
     pub fn open(vfs: &dyn VirtualFileSystem, path: &str) -> Result<Self, M2Error> {
         let reader = vfs.open_reader(path)?;
-        Self::from_reader(reader)
+        let mut archive = Self::from_reader(reader)?;
+        archive.path = Some(path.to_owned());
+        Ok(archive)
     }
 
     pub fn open_lazy(vfs: &'static dyn VirtualFileSystem, path: &str) -> Result<Self, M2Error> {
@@ -114,6 +117,7 @@ impl TagArchive {
                 path: path.to_owned(),
             },
             source_len,
+            path: Some(path.to_owned()),
             overrides: Vec::new(),
             format,
         })
@@ -131,6 +135,7 @@ impl TagArchive {
             index_by_id,
             source: ArchiveSource::Memory(data),
             source_len,
+            path: None,
             overrides: Vec::new(),
             format,
         })
@@ -147,6 +152,7 @@ impl TagArchive {
             index_by_id,
             source: ArchiveSource::Reader(Mutex::new(reader)),
             source_len,
+            path: None,
             overrides: Vec::new(),
             format,
         })
@@ -208,6 +214,7 @@ impl TagArchive {
             index_by_id,
             source: ArchiveSource::Memory(data),
             source_len,
+            path: None,
             overrides: Vec::new(),
             format: ArchiveFormat::Myth2Monolith,
         })
@@ -233,6 +240,7 @@ impl TagArchive {
             index_by_id,
             source: ArchiveSource::Memory(data),
             source_len,
+            path: None,
             overrides: Vec::new(),
             format: ArchiveFormat::TflLoose,
         }
@@ -459,6 +467,14 @@ impl TagArchive {
 
     pub fn source_len(&self) -> u64 {
         self.source_len
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    pub fn layers(&self) -> impl Iterator<Item = &TagArchive> {
+        std::iter::once(self).chain(self.overrides.iter())
     }
 
     /// Find the first tag matching `tag_type` and `name`.
@@ -688,5 +704,38 @@ mod tests {
         assert_eq!(data(b".256", b"cccc"), b"patch c");
         assert_eq!(merged.tag_count(), 3, "the overridden tags are gone");
         assert_eq!(merged.find_tags_by_type(FourCC::new(*b"mesh")).len(), 2);
+    }
+
+    #[test]
+    fn layers_and_paths_preserve_mount_order() {
+        static VFS: std::sync::LazyLock<mandrake_common::MemoryVfs> =
+            std::sync::LazyLock::new(mandrake_common::MemoryVfs::new);
+        VFS.insert(
+            "tags/small.tag",
+            monolith_bytes(&[(b"mesh", b"aaaa", b"base")]),
+        );
+        VFS.insert(
+            "plugins/mod_a.tag",
+            monolith_bytes(&[(b"mesh", b"aaaa", b"mod a")]),
+        );
+        VFS.insert(
+            "plugins/mod_b.tag",
+            monolith_bytes(&[(b"mesh", b"bbbb", b"mod b")]),
+        );
+
+        let base = TagArchive::open(&*VFS, "tags/small.tag").unwrap();
+        let mod_a = TagArchive::open(&*VFS, "plugins/mod_a.tag").unwrap();
+        let mod_b = TagArchive::open_lazy(&*VFS, "plugins/mod_b.tag").unwrap();
+        let merged = base.with_overrides(vec![mod_a, mod_b]);
+
+        let paths: Vec<Option<&str>> = merged.layers().map(TagArchive::path).collect();
+        assert_eq!(
+            paths,
+            vec![
+                Some("tags/small.tag"),
+                Some("plugins/mod_a.tag"),
+                Some("plugins/mod_b.tag"),
+            ]
+        );
     }
 }

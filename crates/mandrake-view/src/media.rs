@@ -181,6 +181,45 @@ pub fn build_tinting_shader(
 ) -> [u8; 8] {
     const S16: f32 = 1.0 / 65536.0;
     const S8: f32 = 1.0 / 256.0;
+    if fraction == 0 {
+        let untinted = match slot.kind {
+            0 | 1 => slot.value == 0,
+            2 => slot.value == 0 && slot3.value == 0,
+            _ => true,
+        };
+        if untinted {
+            return SLOT0_IDENTITY;
+        }
+        if slot.kind == 1 {
+            let v = f32::from(slot.value) * S8;
+            let r = f32::from(slot.data[0]) * S16;
+            let g = f32::from(slot.data[1]) * S16;
+            let b = f32::from(slot.data[2]) * S16;
+            return [
+                tint_byte((1.0 - v) * 255.0),
+                tint_byte((r * v) * 255.0),
+                tint_byte((g * v) * 255.0),
+                tint_byte((v * b) * 255.0),
+                0,
+                0,
+                0,
+                0,
+            ];
+        }
+    }
+    if slot.kind < 0 || slot.kind > 2 || (slot.kind == 0 && slot.value == 0) {
+        let p = S8 * f32::from(fraction);
+        return [
+            tint_byte((1.0 - p) * 255.0),
+            0,
+            0,
+            0,
+            tint_byte((f32::from(color[0]) * S16) * p * 255.0),
+            tint_byte((f32::from(color[1]) * S16) * p * 255.0),
+            tint_byte(255.0 * (p * (f32::from(color[2]) * S16))),
+            0,
+        ];
+    }
     let (lr, lg, lb) = (0.4_f32, 0.6_f32, 0.2_f32);
     let (a0, a1, a2, v9) = if slot.kind == 0 || slot.kind == 2 {
         (
@@ -509,5 +548,139 @@ mod tests {
         sine[25] = -0x4000;
         assert_eq!(reflection_ripple(517, 1031, 3, 102, 2, &sine), -102);
         assert_eq!(reflection_ripple(517, 1031, 3, 0, 2, &sine), 0);
+    }
+
+    fn build_tinting_shader_full(
+        slot: ShadingSlot,
+        fraction: i16,
+        color: [u16; 3],
+        slot3: ShadingSlot,
+    ) -> [u8; 8] {
+        const S16: f32 = 1.0 / 65536.0;
+        const S8: f32 = 1.0 / 256.0;
+        let (lr, lg, lb) = (0.4_f32, 0.6_f32, 0.2_f32);
+        let (a0, a1, a2, v9) = if slot.kind == 0 || slot.kind == 2 {
+            (
+                f32::from(slot.data[0]) * S16,
+                f32::from(slot.data[1]) * S16,
+                f32::from(slot.data[2]) * S16,
+                f32::from(slot.value) * S8,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        let tinted = match slot.kind {
+            1 => Some(slot),
+            2 => Some(ShadingSlot { kind: 2, ..slot3 }),
+            _ => None,
+        };
+        let (v, r, g, b, lum, one_minus_v) = match tinted {
+            Some(t) => {
+                let v = f32::from(t.value) * S8;
+                let r = f32::from(t.data[0]) * S16;
+                let g = f32::from(t.data[1]) * S16;
+                let b = f32::from(t.data[2]) * S16;
+                let lum = (g * lg + r * lr) + b * lb;
+                (v, r, g, b, lum, 1.0 - v)
+            }
+            None => (0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        };
+        let p = S8 * f32::from(fraction);
+        let c0 = f32::from(color[0]) * S16;
+        let c1 = f32::from(color[1]) * S16;
+        let c2 = f32::from(color[2]) * S16;
+        let lum_a = (lr * a0 + lg * a1) + lb * a2;
+        let one_minus_p = 1.0 - p;
+        let pv = one_minus_p * v;
+        let vp = v * p;
+        let pv_bar = one_minus_p * one_minus_v;
+        let lum_vp = lum * vp;
+        let v9_term = v9 * pv_bar;
+        let k = (pv_bar * (1.0 - v9)) * 255.0;
+        let q = p * (lum_a * (v9 * one_minus_v) + one_minus_v * (1.0 - v9));
+        let kp = r * pv + c0 * lum_vp;
+        let kq = c1 * lum_vp + g * pv;
+        let kr = pv * b + lum_vp * c2;
+        let x = c0 * q + a0 * v9_term;
+        let y = c1 * q + a1 * v9_term;
+        let z = q * c2 + a2 * v9_term;
+        [
+            tint_byte(k),
+            tint_byte(kp * 255.0),
+            tint_byte(kq * 255.0),
+            tint_byte(kr * 255.0),
+            tint_byte(x * 255.0),
+            tint_byte(y * 255.0),
+            tint_byte(255.0 * z),
+            0,
+        ]
+    }
+
+    #[test]
+    fn fast_path_is_bit_exact_with_full_tinting_formula() {
+        let colors = [
+            [0, 0, 0],
+            [0xffff, 0x8000, 0x1234],
+            [10093, 21654, 22937],
+            [0x322c, 0x3d70, 0x3126],
+        ];
+        let fractions = [-256i16, -1, 0, 1, 0x40, 0x65, 0x80, 0xc0, 0xd9, 0x100, 512];
+        let values = [-128i16, 0, 0x80, 0xc0, 0xe0];
+        let slot_data = [0xbae0, 0xca3c, 0xbd6f, 0xffff];
+        for kind in -2i16..=4 {
+            for &value in &values {
+                let slot = ShadingSlot {
+                    kind,
+                    value,
+                    data: slot_data,
+                };
+                for &s3_val in &[0i16, 0x80] {
+                    let slot3 = ShadingSlot {
+                        kind: 1,
+                        value: s3_val,
+                        data: [0x1111, 0x2222, 0x8000, 0],
+                    };
+                    for &fraction in &fractions {
+                        for &color in &colors {
+                            assert_eq!(
+                                build_tinting_shader(slot, fraction, color, slot3),
+                                build_tinting_shader_full(slot, fraction, color, slot3),
+                                "mismatch for kind={kind} value={value} s3={s3_val} fraction={fraction} color={color:?}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kind1_zero_fraction_fast_path_matches_full_formula_across_slot_values() {
+        let data_samples = [
+            [0, 0, 0, 0],
+            [0, 0, 0x8000, 0],
+            [0xffff, 0x8000, 0x0001, 0],
+            [0x1234, 0x5678, 0x9abc, 0xdef0],
+            [0x7fff, 0xfffe, 0x4000, 0],
+            [10093, 21654, 22937, 0],
+        ];
+        let colors = [[0, 0, 0], [0xffff, 0xffff, 0xffff], [10093, 21654, 22937]];
+        let slot3 = ENGINE_SHADING_SLOTS[3];
+        for value in (-256i16..=512).step_by(3) {
+            for &data in &data_samples {
+                let slot = ShadingSlot {
+                    kind: 1,
+                    value,
+                    data,
+                };
+                for &color in &colors {
+                    assert_eq!(
+                        build_tinting_shader(slot, 0, color, slot3),
+                        build_tinting_shader_full(slot, 0, color, slot3),
+                        "mismatch for value={value} data={data:?} color={color:?}",
+                    );
+                }
+            }
+        }
     }
 }

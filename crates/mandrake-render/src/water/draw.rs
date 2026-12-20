@@ -7,6 +7,15 @@ pub(super) struct Draw<'a> {
     pub(super) texture_bind_group: Option<&'a wgpu::BindGroup>,
 }
 
+pub(super) struct CachedSurfaceDraw {
+    pub(super) uniform_bind_group: wgpu::BindGroup,
+    pub(super) texture_bind_group: wgpu::BindGroup,
+    pub(super) vertices: wgpu::Buffer,
+    pub(super) indices: wgpu::Buffer,
+    pub(super) range: std::ops::Range<u32>,
+    pub(super) has_media: bool,
+}
+
 impl WaterShading {
     /// `physical`: draw the category-4 billboards `instances` of `instance_buffer` as
     /// [`crate::billboard::BillboardRenderer::render_reflections`] does, but split: with
@@ -62,19 +71,27 @@ impl WaterShading {
         let Some(lowered) = &self.lowered else {
             return;
         };
+        self.cache_surface_draw(terrain, mesh, texture_bind_group);
         let draw = Draw {
             terrain,
             mesh,
             texture_bind_group,
         };
         let (media_buf, media_range) = self.media_draw(mesh);
-        self.draw(
+        let detail = self.detail_bindings(&draw);
+        let bed_media = if detail.is_some() {
+            &self.pipelines.bed_media_detail
+        } else {
+            &self.pipelines.bed_media
+        };
+        self.draw_with_detail(
             pass,
-            &self.pipelines.bed_media,
+            bed_media,
             &draw,
             lowered,
             media_buf,
             media_range,
+            detail,
         );
         let (dry_buf, dry_range) = self.near_dry_draw(mesh);
         self.draw(
@@ -100,47 +117,48 @@ impl WaterShading {
         let Some(lowered) = &self.lowered else {
             return;
         };
+        self.cache_surface_draw(terrain, mesh, texture_bind_group);
         let draw = Draw {
             terrain,
             mesh,
             texture_bind_group,
         };
         let (near_buf, near) = self.near_all_draw(mesh);
+        let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
         if self.physical {
             self.draw(
                 pass,
                 &self.pipelines.surface,
                 &draw,
-                &mesh.vertex_buffer,
-                near_buf,
-                near.clone(),
+                surf_verts,
+                surf_idx,
+                surf_range,
             );
         } else {
             self.draw(
                 pass,
                 &self.pipelines.keep,
                 &draw,
-                &mesh.vertex_buffer,
-                near_buf,
-                near.clone(),
+                surf_verts,
+                surf_idx,
+                surf_range.clone(),
             );
             self.draw(
                 pass,
                 &self.pipelines.surface_under,
                 &draw,
-                &mesh.vertex_buffer,
-                near_buf,
-                near.clone(),
+                surf_verts,
+                surf_idx,
+                surf_range,
             );
         }
-        self.draw(
-            pass,
-            &self.pipelines.bed_under,
-            &draw,
-            lowered,
-            near_buf,
-            near,
-        );
+        let detail = self.detail_bindings(&draw);
+        let bed_under = if detail.is_some() {
+            &self.pipelines.bed_under_detail
+        } else {
+            &self.pipelines.bed_under
+        };
+        self.draw_with_detail(pass, bed_under, &draw, lowered, near_buf, near, detail);
     }
 
     /// Wet sand, in the opaque pass right after the lowered dry triangles: the terrain just above
@@ -178,15 +196,92 @@ impl WaterShading {
             mesh,
             texture_bind_group,
         };
-        let (near_buf, near) = self.near_all_draw(mesh);
+        let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
         self.draw(
             pass,
             &self.pipelines.surface_depth,
             &draw,
-            &mesh.vertex_buffer,
-            near_buf,
-            near,
+            surf_verts,
+            surf_idx,
+            surf_range,
         );
+    }
+
+    pub(super) fn cache_surface_draw(
+        &self,
+        terrain: &TerrainRenderer,
+        mesh: &TerrainMesh,
+        texture_bind_group: Option<&wgpu::BindGroup>,
+    ) {
+        let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
+        if let Ok(mut guard) = self.cached_surface_draw.lock() {
+            *guard = Some(CachedSurfaceDraw {
+                uniform_bind_group: terrain.uniform_bind_group.clone(),
+                texture_bind_group: texture_bind_group
+                    .unwrap_or(&terrain.default_texture_bind_group)
+                    .clone(),
+                vertices: surf_verts.clone(),
+                indices: surf_idx.clone(),
+                range: surf_range,
+                has_media: mesh.num_media_indices > 0,
+            });
+        }
+    }
+
+    pub(super) fn encode_refl_half_pass(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.ssr_enabled {
+            return;
+        }
+        let Some((refl_view, (half_w, half_h))) = self.ssr.refl_half_target() else {
+            return;
+        };
+        let guard = self
+            .cached_surface_draw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Water SSR Half-Res Trace Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: refl_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, half_w as f32, half_h as f32, 0.0, 1.0);
+        if let Some(draw) = guard.as_ref()
+            && draw.has_media
+            && !draw.range.is_empty()
+        {
+            let state = self.ripples.as_ref().map_or(0, |r| r.current());
+            pass.set_pipeline(&self.pipelines.refl_half);
+            pass.set_bind_group(0, &draw.uniform_bind_group, &[]);
+            pass.set_bind_group(1, &draw.texture_bind_group, &[]);
+            pass.set_bind_group(2, &self.pipelines.empty_group, &[]);
+            pass.set_bind_group(3, &self.refl_half_bind_groups[state], &[]);
+            pass.set_vertex_buffer(0, draw.vertices.slice(..));
+            pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(draw.range.clone(), 0, 0..1);
+        }
+    }
+
+    fn detail_bindings<'a>(
+        &'a self,
+        draw: &Draw<'a>,
+    ) -> Option<(&'a wgpu::BindGroup, &'a wgpu::Buffer)> {
+        if self.full.is_some() {
+            return None;
+        }
+        let textures = draw.terrain.detail_textures.as_ref()?;
+        let buffer = draw.mesh.detail_buffer.as_ref()?;
+        Some((&textures.bind_group, buffer))
     }
 
     pub(super) fn draw<'a>(
@@ -197,6 +292,20 @@ impl WaterShading {
         vertices: &'a wgpu::Buffer,
         index_buffer: &'a wgpu::Buffer,
         indices: std::ops::Range<u32>,
+    ) {
+        self.draw_with_detail(pass, pipeline, draw, vertices, index_buffer, indices, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_detail<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        pipeline: &'a wgpu::RenderPipeline,
+        draw: &Draw<'a>,
+        vertices: &'a wgpu::Buffer,
+        index_buffer: &'a wgpu::Buffer,
+        indices: std::ops::Range<u32>,
+        detail: Option<(&'a wgpu::BindGroup, &'a wgpu::Buffer)>,
     ) {
         if draw.mesh.num_media_indices == 0 || indices.is_empty() {
             return;
@@ -209,7 +318,15 @@ impl WaterShading {
                 .unwrap_or(&draw.terrain.default_texture_bind_group),
             &[],
         );
-        pass.set_bind_group(2, &self.pipelines.empty_group, &[]);
+        match detail {
+            Some((detail_group, detail_buffer)) => {
+                pass.set_bind_group(2, detail_group, &[]);
+                pass.set_vertex_buffer(1, detail_buffer.slice(..));
+            }
+            None => {
+                pass.set_bind_group(2, &self.pipelines.empty_group, &[]);
+            }
+        }
         let state = self.ripples.as_ref().map_or(0, |r| r.current());
         pass.set_bind_group(3, &self.bind_groups[state], &[]);
         pass.set_vertex_buffer(0, vertices.slice(..));
@@ -235,6 +352,18 @@ impl WaterShading {
             (&water.indices, water.media..water.near)
         } else {
             (&mesh.index_buffer, mesh.num_media_indices..mesh.num_indices)
+        }
+    }
+
+    fn surface_draw<'a>(
+        &'a self,
+        mesh: &'a TerrainMesh,
+    ) -> (&'a wgpu::Buffer, &'a wgpu::Buffer, std::ops::Range<u32>) {
+        if let Some(sm) = &self.surface_mesh {
+            (&sm.vertices, &sm.indices, 0..sm.count)
+        } else {
+            let (buf, range) = self.near_all_draw(mesh);
+            (&mesh.vertex_buffer, buf, range)
         }
     }
 

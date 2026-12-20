@@ -286,7 +286,7 @@ impl M3Sim {
 
         let mut visual_events = M3ProjectileVisualEvents::default();
         for (x, y, z, facing, lpgr_tag, unit_tag) in map_actions.lpgr_spawns.drain(..) {
-            visual_events.emit_lpgr_spawn(0, [x, y, z], facing, lpgr_tag, unit_tag, None);
+            visual_events.emit_lpgr_spawn(0, [x, y, z], facing, lpgr_tag, None, unit_tag, None);
         }
         if !map_actions.touched_mesh_cells.is_empty() {
             visual_events
@@ -577,6 +577,7 @@ impl M3Sim {
                 [x, y, z],
                 facing,
                 lpgr_tag,
+                None,
                 unit_tag,
                 None,
             );

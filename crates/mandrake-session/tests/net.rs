@@ -805,6 +805,7 @@ fn a_lan_game_joins_at_its_address_and_keeps_the_last_address() {
         joiner,
         Action::JoinLanGame {
             address: text(ADDRESS),
+            password: Text::default(),
         },
     );
     assert!(pipe.net_requests(joiner).iter().any(|r| matches!(
@@ -817,6 +818,50 @@ fn a_lan_game_joins_at_its_address_and_keeps_the_last_address() {
         saved,
         "nothing saved"
     );
+}
+
+#[test]
+fn a_passworded_lan_game_joins_without_overwriting_saved_tcpip_address() {
+    let mut pipe = Pipe::default();
+    let host = pipe.add("Host", Vec::new());
+    let joiner = pipe.add("Joiner", Vec::new());
+    pipe.host(host, "secret");
+
+    pipe.open_host_or_join(joiner);
+    let prior = text("198.51.100.7:3453");
+    pipe.act(
+        joiner,
+        Action::JoinByAddress {
+            address: prior.clone(),
+            password: Text::default(),
+        },
+    );
+    pipe.act(joiner, Action::Cancel);
+    pipe.act(joiner, Action::Ok);
+    assert!(matches!(pipe.net(joiner), NetScreen::HostOrJoin(h) if h.address == prior));
+
+    let saved = pipe.peers[joiner].saved_settings.len();
+    pipe.act(
+        joiner,
+        Action::JoinLanGame {
+            address: text(ADDRESS),
+            password: text("secret"),
+        },
+    );
+    assert!(pipe.net_requests(joiner).iter().any(|r| matches!(
+        r,
+        NetRequest::Join { address, request } if *address == text(ADDRESS) && request.password == b"secret"
+    )));
+    pipe.lobby(joiner);
+    assert_eq!(
+        pipe.peers[joiner].saved_settings.len(),
+        saved,
+        "passworded LAN join must not save over the TCP/IP address"
+    );
+
+    pipe.act(joiner, Action::Leave);
+    pipe.open_host_or_join(joiner);
+    assert!(matches!(pipe.net(joiner), NetScreen::HostOrJoin(h) if h.address == prior));
 }
 
 #[test]
@@ -3024,4 +3069,308 @@ fn host_lost_during_download_cancels_download_and_owner_updates_postgame_restart
         panic!("expected postgame");
     };
     assert!(p.can_restart);
+}
+
+#[test]
+fn default_maps_in_base_mapset_attach_plugin_on_choose_describe_and_load() {
+    use mandrake_common::FourCC;
+    use mandrake_session::Catalog;
+    use mandrake_session::catalog::{DEFAULT_MAPS, ENTRY_NET_MASK};
+    use mandrake_session::films::{FilmTags, parse_game};
+    use mandrake_session::net::{choose_map, film_game, net_mapsets};
+    use mandrake_session::rules::ENTRY_LISTED;
+    use mandrake_tag::TagArchive;
+    use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
+    use mandrake_tag::mesh_links::{CampaignTags, MESH_HEADER_SIZE};
+    use mandrake_tag::tag_files::TYPE_PLUGIN;
+    use mandrake_tag::tagset::TYPE_FOUNDATION;
+
+    fn mesh_header(flags: u32, max_teams: i32) -> Vec<u8> {
+        let mut h = vec![0xff; MESH_HEADER_SIZE];
+        h[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+        h[0x54..0x58].copy_from_slice(&max_teams.to_be_bytes());
+        h[0x224..0x228].copy_from_slice(&0u32.to_be_bytes());
+        h
+    }
+
+    fn build_archive(
+        file_type: i16,
+        name: &str,
+        description: &str,
+        checksum: u32,
+        entries: &[(&[u8; 4], &str, &str, u32, i32)],
+    ) -> TagArchive {
+        let header = SBMonoHeader {
+            r#type: file_type,
+            version: 0,
+            name: encode_c_string(name),
+            description: encode_c_string(description),
+            entry_tag_count: entries.len() as u16,
+            tag_list_count: entries.len() as u16,
+            checksum: checksum.to_be_bytes(),
+            flags: 1,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let mut out = Vec::new();
+        header.write(&mut out).unwrap();
+        for (mesh, internal, display, _, _) in entries {
+            let mut display_name = [0u8; 32];
+            let bytes = display.as_bytes();
+            display_name[..bytes.len()].copy_from_slice(bytes);
+            SBEntryTag {
+                tag_id: FourCC(**mesh),
+                reserved1: [0; 12],
+                internal_name: encode_c_string(internal),
+                display_name,
+                description: [0; 32],
+            }
+            .write(&mut out)
+            .unwrap();
+        }
+        let payloads: Vec<(&[u8; 4], Vec<u8>)> = entries
+            .iter()
+            .map(|(mesh, _, _, flags, teams)| (*mesh, mesh_header(*flags, *teams)))
+            .collect();
+        let mut offset = SBMonoHeader::SIZE
+            + entries.len() * SBEntryTag::SIZE
+            + payloads.len() * SBTagHeader::SIZE;
+        for (mesh, data) in &payloads {
+            SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: file_type as i8,
+                name: encode_c_string("mesh"),
+                tag_type: FourCC(*b"mesh"),
+                tag_id: FourCC(**mesh),
+                tag_data_offset: offset as i32,
+                tag_data_size: data.len() as i32,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            }
+            .write(&mut out)
+            .unwrap();
+            offset += data.len();
+        }
+        for (_, data) in &payloads {
+            out.extend_from_slice(data);
+        }
+        TagArchive::from_bytes(out).unwrap()
+    }
+
+    let net_flags = 0x0001 | ENTRY_LISTED;
+    let default_maps_checksum: u32 = 0x7788_1122;
+    let default_maps_url = "www.projectmagma.net";
+    let foundation = build_archive(
+        TYPE_FOUNDATION,
+        "small install",
+        "",
+        0x1122_3344,
+        &[(b"85gi", "85 Gimble", "Gimble in the Wabe", net_flags, 6)],
+    );
+    let default_maps = build_archive(
+        TYPE_PLUGIN,
+        DEFAULT_MAPS,
+        default_maps_url,
+        default_maps_checksum,
+        &[
+            (b"50gu", "50 Going", "Going to Town", net_flags, 8),
+            (
+                b"80co",
+                "80 Creep",
+                "Creep On The Borderlands",
+                net_flags,
+                4,
+            ),
+        ],
+    );
+    let campaign_tags = CampaignTags::from_files(
+        vec![foundation],
+        vec![(DEFAULT_MAPS.to_owned(), default_maps)],
+    );
+    let catalog = Catalog::from_tags(&campaign_tags);
+    assert_eq!(catalog.net_mapsets.len(), 1);
+    let base_campaign = &catalog.net_mapsets[0];
+    assert_eq!(base_campaign.checksum, -1);
+    assert!(base_campaign.plugins.is_empty());
+    assert_eq!(
+        base_campaign
+            .entries
+            .iter()
+            .find(|e| e.mesh == FourCC(*b"85gi"))
+            .unwrap()
+            .plugin_checksum,
+        -1
+    );
+    assert_eq!(
+        base_campaign
+            .entries
+            .iter()
+            .find(|e| e.mesh == FourCC(*b"50gu"))
+            .unwrap()
+            .plugin_checksum,
+        default_maps_checksum as i32
+    );
+
+    let fallback_mapsets = net_mapsets(
+        &catalog.net_mapsets,
+        &[],
+        ENTRY_NET_MASK,
+        &catalog.net_max_teams,
+    );
+    let fallback_50gu = fallback_mapsets[0]
+        .maps
+        .iter()
+        .find(|m| m.mesh == FourCC(*b"50gu"))
+        .unwrap();
+    assert_eq!(fallback_50gu.max_teams, 8);
+    assert_eq!(
+        fallback_50gu.plugins,
+        vec![Plugin {
+            checksum: default_maps_checksum,
+            name: DEFAULT_MAPS.as_bytes().to_vec(),
+            url: Vec::new(),
+        }]
+    );
+
+    let installed_default_maps = Plugin {
+        checksum: default_maps_checksum,
+        name: DEFAULT_MAPS.as_bytes().to_vec(),
+        url: default_maps_url.as_bytes().to_vec(),
+    };
+    let host_ready_session = || {
+        let mut s = Session::new(catalog.clone(), Progress::default());
+        s.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+            settings: settings("Alric"),
+            plugins: vec![installed_default_maps.clone()],
+            foundation_checksum: 0x1122_3344,
+            allow_downloads: false,
+            server: None,
+        }))));
+        s.act(Action::Multiplayer);
+        s.act(Action::ChooseOther);
+        s.act(Action::Ok);
+        s.act(Action::HostGame {
+            name: text("Match"),
+            password: Text::default(),
+            port: 3453,
+        });
+        let _ = s.take_requests();
+        s.game_event(GameEvent::Net(NetEvent::Listening));
+        let _ = s.take_requests();
+        s
+    };
+
+    let mut stock_session = host_ready_session();
+    stock_session.act(Action::OpenOptions);
+    let (base_mapset, gimble_map, mut stock_desc) = match stock_session.screen() {
+        Screen::Net(NetScreen::GameOptions(opts)) => {
+            let ms = opts.mapsets[0].clone();
+            let map = ms
+                .maps
+                .iter()
+                .find(|m| m.mesh == FourCC(*b"85gi"))
+                .unwrap()
+                .clone();
+            (ms, map, opts.description.clone())
+        }
+        other => panic!("expected GameOptions: {other:?}"),
+    };
+    assert_eq!(gimble_map.max_teams, 6);
+    assert!(gimble_map.plugins.is_empty());
+    choose_map(&mut stock_desc, &base_mapset, &gimble_map);
+    assert_eq!(stock_desc.plugins.0.len(), 1);
+    stock_session.act(Action::SetGameOptions(Box::new(stock_desc)));
+    stock_session.act(Action::Ok);
+    let _ = stock_session.take_requests();
+    stock_session.act(Action::StartNetGame);
+    let _ = stock_session.take_requests();
+    stock_session.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
+    let stock_reqs = stock_session.take_requests();
+    let stock_start = stock_reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::LoadGame(g) => Some(g),
+            _ => None,
+        })
+        .expect("LoadGame for stock map");
+    assert_eq!(stock_start.mesh, FourCC(*b"85gi"));
+    assert!(stock_start.plugins.is_empty());
+
+    let mut default_session = host_ready_session();
+    default_session.act(Action::OpenOptions);
+    let (base_mapset, going_map, mut going_desc) = match default_session.screen() {
+        Screen::Net(NetScreen::GameOptions(opts)) => {
+            let ms = opts.mapsets[0].clone();
+            let map = ms
+                .maps
+                .iter()
+                .find(|m| m.mesh == FourCC(*b"50gu"))
+                .unwrap()
+                .clone();
+            (ms, map, opts.description.clone())
+        }
+        other => panic!("expected GameOptions: {other:?}"),
+    };
+    assert_eq!(going_map.max_teams, 8);
+    assert_eq!(going_map.plugins, vec![installed_default_maps.clone()]);
+    choose_map(&mut going_desc, &base_mapset, &going_map);
+    assert_eq!(going_desc.parameters.plugin_count, 2);
+    assert!(going_desc.plugins.0.contains(&installed_default_maps));
+    assert!(film_game(&going_desc).plugins.iter().any(|p| {
+        p.name == DEFAULT_MAPS
+            && p.checksum == default_maps_checksum as i32
+            && p.url == default_maps_url
+    }));
+
+    default_session.act(Action::SetGameOptions(Box::new(going_desc)));
+    let mut described = default_session
+        .take_requests()
+        .into_iter()
+        .find_map(|r| match r {
+            Request::DescribeNetGame(g) => Some(*g),
+            _ => None,
+        })
+        .expect("DescribeNetGame emitted on selecting Patch 1.8.5 Maps entry");
+    FilmTags::new(&campaign_tags).look_up(&mut described);
+    assert!(described.plugins_present);
+    assert!(!described.plugins_missing);
+    assert_eq!(described.map_name, Some(text("Going to Town")));
+    assert_eq!(described.starting_locations, 8);
+
+    default_session.act(Action::Ok);
+    let _ = default_session.take_requests();
+    default_session.act(Action::StartNetGame);
+    let _ = default_session.take_requests();
+    default_session.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
+    let reqs = default_session.take_requests();
+    let load_start = reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::LoadGame(g) => Some(g),
+            _ => None,
+        })
+        .expect("LoadGame for Patch 1.8.5 Maps entry");
+    assert_eq!(load_start.mesh, FourCC(*b"50gu"));
+    assert_eq!(load_start.plugins, vec![DEFAULT_MAPS.to_owned()]);
+    let film = mandrake_net::client::film(
+        load_start.net.as_ref().unwrap().new_game_data.clone(),
+        &[],
+        0,
+        b"Network Game",
+    );
+    let parsed = parse_game(mandrake_session::films::read_header(&film).unwrap());
+    assert_eq!(parsed.plugins.len(), 2);
+    let patch_plugin = parsed
+        .plugins
+        .iter()
+        .find(|p| p.name == DEFAULT_MAPS)
+        .expect("Patch 1.8.5 Maps recorded in film header");
+    assert_eq!(patch_plugin.checksum, default_maps_checksum as i32);
+    assert_eq!(patch_plugin.url, default_maps_url);
 }

@@ -2180,15 +2180,12 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
         ) else {
             continue;
         };
-        let netgame_flag = if is_network {
-            data.scenery_netgame_flag.get(&pal.tag_id).copied()
-        } else {
-            None
-        };
-        if let Some((flag_type, _)) = netgame_flag {
-            let pal_team = pal.team_index();
-            let team_ok = pal_team < 0 || mp_state.team_is_occupied(pal_team);
-            if flag_type != game_type || !team_ok {
+        if is_network {
+            let game_type_bit = u32::try_from(game_type)
+                .ok()
+                .and_then(|g| 1u32.checked_shl(g))
+                .unwrap_or(0);
+            if (pal.game_type_mask() & game_type_bit) == 0 {
                 continue;
             }
         }
@@ -2203,23 +2200,35 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
             marker.pitch,
             i16::from_be_bytes([marker.type_data[0x14], marker.type_data[0x15]]),
         ) {
-            if let Some(circle) = impassable {
-                impassable_scenery.push(circle);
-            }
             let obj_idx = datum_ids.alloc_object_slot_fast(&mut objects, obj);
             datum_ids.set_object_identifier_fast(&mut objects, obj_idx, shifted_id);
-            if let Some((_, flag_number)) = netgame_flag {
-                let proj_tag = data.scenery_projectile.get(&pal.tag_id).copied();
-                mp_state.flags.register_flag(
-                    obj_idx,
-                    proj_tag,
-                    pal.team_index(),
-                    flag_number,
-                    marker_idx,
-                    marker.flags,
-                    marker.x,
-                    marker.y,
-                );
+            if let Some((flag_type, flag_number)) =
+                data.scenery_netgame_flag.get(&pal.tag_id).copied()
+            {
+                let pal_team = pal.team_index();
+                let keep_flag = is_network
+                    && flag_type == game_type
+                    && (pal_team < 0 || mp_state.team_is_occupied(pal_team));
+                if keep_flag {
+                    if let Some(circle) = impassable {
+                        impassable_scenery.push(circle);
+                    }
+                    let proj_tag = data.scenery_projectile.get(&pal.tag_id).copied();
+                    mp_state.flags.register_flag(
+                        obj_idx,
+                        proj_tag,
+                        pal_team,
+                        flag_number,
+                        marker_idx,
+                        marker.flags,
+                        marker.x,
+                        marker.y,
+                    );
+                } else {
+                    datum_ids.delete_object_slot_fast(&mut objects, obj_idx);
+                }
+            } else if let Some(circle) = impassable {
+                impassable_scenery.push(circle);
             }
         }
     }
@@ -2511,5 +2520,320 @@ mod tests {
         assert!(datum_ids.verify_invariants(&objects).is_err());
         datum_ids.object_grid.update_object(&objects, i0);
         assert!(datum_ids.verify_invariants(&objects).is_ok());
+    }
+
+    fn synthetic_scenery_palette(
+        tag_id: FourCC,
+        team: i16,
+        game_type_mask: u32,
+    ) -> MarkerPaletteEntry {
+        let mut user_data = [0u8; 24];
+        user_data[0..2].copy_from_slice(&team.to_be_bytes());
+        user_data[4..8].copy_from_slice(&game_type_mask.to_be_bytes());
+        MarkerPaletteEntry {
+            marker_type: MARKER_TYPE_SCENERY,
+            flags: 0,
+            tag_id,
+            user_data,
+        }
+    }
+
+    fn synthetic_scenery_marker(
+        palette_index: i16,
+        marker_id: i16,
+        cell_x: i32,
+        cell_y: i32,
+    ) -> MarkerEntry {
+        MarkerEntry {
+            flags: 0,
+            marker_type: MARKER_TYPE_SCENERY,
+            palette_index,
+            marker_id,
+            difficulty_flags: 0,
+            x: (cell_x << 9) + 256,
+            y: (cell_y << 9) + 256,
+            z: 0,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            type_data: [0; 32],
+        }
+    }
+
+    fn synthetic_m3_data(
+        mode: i16,
+        game_type: i16,
+        players: Vec<mandrake_rec::m3::M3PlayerInfo>,
+    ) -> M3Data {
+        let mut raw_mesh = vec![0u8; mandrake_tag::m3::M3MeshTag::HEADER_SIZE + 32 * 32 * 32];
+        raw_mesh[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x18..0x1c]
+            .copy_from_slice(&(mandrake_tag::m3::M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+        raw_mesh[0x1c..0x20].copy_from_slice(&((32 * 32 * 32) as u32).to_be_bytes());
+        raw_mesh[0x54..0x58].copy_from_slice(&2i32.to_be_bytes());
+        let mesh_id = FourCC::new(*b"test");
+        let archive = mandrake_tag::TagArchive::from_monolith_tags(
+            "synthetic",
+            vec![mandrake_tag::archive_writer::MonolithTag {
+                header: mandrake_tag::header::SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: mandrake_tag::header::encode_c_string("test mesh"),
+                    tag_type: FourCC::new(*b"mesh"),
+                    tag_id: mesh_id,
+                    tag_data_offset: 0,
+                    tag_data_size: 0,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: mandrake_tag::header::SBTagHeader::SIGNATURE,
+                },
+                data: raw_mesh,
+            }],
+        )
+        .expect("synthetic archive");
+        let film = mandrake_rec::m3::M3Recording {
+            header: mandrake_rec::m3::M3RecordingHeader {
+                name: String::new(),
+                tag_type: mandrake_rec::m3::M3RecordingHeader::TAG_TYPE,
+                tag_id: mesh_id,
+                version: 3,
+                sub_version: 0,
+                commands_offset: mandrake_rec::m3::M3RecordingHeader::FIXED_HEADER_SIZE as u32,
+                end_tick: 100,
+                mode,
+                game_type,
+                game_options_flags: 0,
+                time_limit: 0,
+                mesh_tag_id: mesh_id,
+                difficulty: 2,
+                max_players: 16,
+                team_size: -1,
+                initial_seed: 1,
+                planning_time: 0,
+                local_player: 0,
+                timestamp: String::new(),
+                active_plugins: Vec::new(),
+                players,
+                thumbnail: None,
+                monster_initializers: Vec::new(),
+            },
+            tick_commands: Vec::new(),
+        };
+        M3Data::load_from_archive(&archive, film).expect("load synthetic m3 data")
+    }
+
+    #[test]
+    fn non_network_modes_spawn_and_delete_netgame_flag_scenery() {
+        for (mode, game_type) in [(2i16, 13i16), (3i16, 0i16)] {
+            let mut data = synthetic_m3_data(mode, game_type, crate::data::default_solo_players());
+            let flag_scen = FourCC::new(*b"flgs");
+            let flag_obj = FourCC::new(*b"flgo");
+            let tree_scen = FourCC::new(*b"tree");
+            let tree_obj = FourCC::new(*b"treo");
+
+            data.object_defs.insert(
+                flag_obj,
+                crate::data::ObjectDef {
+                    scale: 0x100,
+                    scale_range: 0x20,
+                    radius: 0x180,
+                    ..Default::default()
+                },
+            );
+            data.object_defs.insert(
+                tree_obj,
+                crate::data::ObjectDef {
+                    scale: 0x100,
+                    scale_range: 0,
+                    radius: 0x180,
+                    ..Default::default()
+                },
+            );
+            data.scenery_defs.insert(
+                flag_scen,
+                mandrake_tag::m3::M3SceneryTag {
+                    flags: SCENERY_FLAG_RANDOM_FACING | 0x8 | 0x80,
+                    sound_or_core_tag: None,
+                    object_tag: Some(flag_obj),
+                    destroyed_projectile_group: None,
+                    sequence_index: -1,
+                    destroyed_sequence_index: -1,
+                    intact_skmd: None,
+                    destroyed_skmd: None,
+                },
+            );
+            data.scenery_netgame_flag.insert(flag_scen, (0, 1));
+            data.scenery_defs.insert(
+                tree_scen,
+                mandrake_tag::m3::M3SceneryTag {
+                    flags: 0x80,
+                    sound_or_core_tag: None,
+                    object_tag: Some(tree_obj),
+                    destroyed_projectile_group: None,
+                    sequence_index: -1,
+                    destroyed_sequence_index: -1,
+                    intact_skmd: None,
+                    destroyed_skmd: None,
+                },
+            );
+
+            data.mesh
+                .mesh
+                .palettes
+                .push(synthetic_scenery_palette(flag_scen, 0, u32::MAX));
+            data.mesh
+                .mesh
+                .palettes
+                .push(synthetic_scenery_palette(tree_scen, -1, u32::MAX));
+            data.mesh
+                .mesh
+                .markers
+                .push(synthetic_scenery_marker(0, 10, 4, 5));
+            data.mesh
+                .mesh
+                .markers
+                .push(synthetic_scenery_marker(1, 20, 10, 11));
+
+            let mut rng = M3Rng::with_recording(0x4242_4242, true);
+            let res = set_up_map(&mut data, &mut rng);
+
+            let sites: Vec<u32> = rng.log.iter().map(|d| d.site).collect();
+            assert_eq!(sites, vec![SITE_SCENERY_SCALE, SITE_SCENERY_FACING]);
+            assert!(res.mp_state.flags.records.is_empty());
+            assert_eq!(res.objects.len(), 1);
+            assert_eq!(res.objects[0].scenery_tag, Some(tree_scen));
+            assert_eq!(res.objects[0].identifier, 20i16.wrapping_add(0x20f5));
+            assert_eq!(res.objects[0].generation, 3);
+            assert_eq!(data.mesh.mesh.cells[5 * 32 + 4].flags & 0x00ff, 0);
+            assert_eq!(data.mesh.mesh.cells[11 * 32 + 10].flags & 0x00ff, 0x00ee);
+            assert!(res.datum_ids.verify_invariants(&res.objects).is_ok());
+        }
+    }
+
+    #[test]
+    fn network_scenery_filters_game_type_mask_and_flag_teams() {
+        let players = vec![
+            mandrake_rec::m3::M3PlayerInfo {
+                slot: 0,
+                team: 0,
+                field_02: 0,
+                flags: 0,
+                captain: -1,
+                net_id: 1,
+                name: "Alpha".to_owned(),
+                team_name: String::new(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+            mandrake_rec::m3::M3PlayerInfo {
+                slot: 1,
+                team: 1,
+                field_02: 0,
+                flags: 0,
+                captain: -1,
+                net_id: 2,
+                name: "Bravo".to_owned(),
+                team_name: String::new(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+        ];
+        let mut data = synthetic_m3_data(1, 5, players);
+        let ctf_mask = 1u32 << 5;
+        let bc_mask = 1u32 << 0;
+
+        let prop_scen = FourCC::new(*b"prop");
+        let ctf_scen = FourCC::new(*b"ctff");
+        let koth_scen = FourCC::new(*b"koth");
+        let obj_tag = FourCC::new(*b"obje");
+
+        data.object_defs.insert(
+            obj_tag,
+            crate::data::ObjectDef {
+                scale: 0x100,
+                scale_range: 0,
+                radius: 0x180,
+                ..Default::default()
+            },
+        );
+        for scen_id in [prop_scen, ctf_scen, koth_scen] {
+            let is_flag = scen_id != prop_scen;
+            data.scenery_defs.insert(
+                scen_id,
+                mandrake_tag::m3::M3SceneryTag {
+                    flags: SCENERY_FLAG_RANDOM_FACING | 0x80 | if is_flag { 0x8 } else { 0 },
+                    sound_or_core_tag: None,
+                    object_tag: Some(obj_tag),
+                    destroyed_projectile_group: None,
+                    sequence_index: -1,
+                    destroyed_sequence_index: -1,
+                    intact_skmd: None,
+                    destroyed_skmd: None,
+                },
+            );
+        }
+        data.scenery_netgame_flag.insert(ctf_scen, (5, 0));
+        data.scenery_netgame_flag.insert(koth_scen, (9, 0));
+
+        data.mesh.mesh.palettes.extend([
+            synthetic_scenery_palette(prop_scen, -1, bc_mask),
+            synthetic_scenery_palette(ctf_scen, 0, bc_mask),
+            synthetic_scenery_palette(ctf_scen, -1, ctf_mask),
+            synthetic_scenery_palette(ctf_scen, 0, ctf_mask),
+            synthetic_scenery_palette(ctf_scen, 1, ctf_mask),
+            synthetic_scenery_palette(ctf_scen, 2, ctf_mask),
+            synthetic_scenery_palette(koth_scen, 0, ctf_mask),
+        ]);
+        data.mesh.mesh.markers.extend([
+            synthetic_scenery_marker(0, 1, 2, 2),
+            synthetic_scenery_marker(1, 2, 4, 2),
+            synthetic_scenery_marker(2, 3, 6, 2),
+            synthetic_scenery_marker(3, 4, 8, 2),
+            synthetic_scenery_marker(4, 5, 10, 2),
+            synthetic_scenery_marker(5, 6, 12, 2),
+            synthetic_scenery_marker(6, 7, 14, 2),
+        ]);
+
+        let mut rng = M3Rng::with_recording(0x9999_1111, true);
+        let res = set_up_map(&mut data, &mut rng);
+
+        let sites: Vec<u32> = rng.log.iter().map(|d| d.site).collect();
+        assert_eq!(sites, vec![SITE_SCENERY_FACING; 5]);
+
+        let registered_teams: Vec<i16> =
+            res.mp_state.flags.records.iter().map(|r| r.team).collect();
+        assert_eq!(registered_teams, vec![-1, 0, 1]);
+
+        let live_ids: Vec<i16> = res
+            .objects
+            .iter()
+            .filter(|o| o.identifier != 0)
+            .map(|o| o.identifier)
+            .collect();
+        assert_eq!(
+            live_ids,
+            vec![
+                3i16.wrapping_add(0x20f5),
+                4i16.wrapping_add(0x20f5),
+                5i16.wrapping_add(0x20f5),
+            ]
+        );
+        for kept_cx in [6usize, 8, 10] {
+            assert_eq!(
+                data.mesh.mesh.cells[2 * 32 + kept_cx].flags & 0x00ff,
+                0x00ee
+            );
+        }
+        for skipped_or_deleted_cx in [2usize, 4, 12, 14] {
+            assert_eq!(
+                data.mesh.mesh.cells[2 * 32 + skipped_or_deleted_cx].flags & 0x00ff,
+                0
+            );
+        }
+        assert!(res.datum_ids.verify_invariants(&res.objects).is_ok());
     }
 }

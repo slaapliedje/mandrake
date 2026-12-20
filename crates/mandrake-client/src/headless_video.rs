@@ -6,7 +6,10 @@ use crate::effects::{
 use crate::game_speed::NORMAL_SPEED;
 use crate::headless::{HeadlessInterface, UnitTickRecord, record_unit_tick};
 use crate::headless_render::{Offscreen, headless_device};
-use crate::interface_setup::{load_hud_with_metaserver, load_minimap_with_metaserver, world_frame};
+use crate::interface_setup::{
+    load_hud_with_metaserver_and_title, load_minimap_for_m3, load_minimap_with_metaserver,
+    world_frame,
+};
 use crate::model_instances::{follow_sim_model_animations, tick_model_animations};
 use crate::myth2_rig::{
     Myth2RenderRig, RigBuildMode, RigBuildSpec, RigFrame, RigLandscapeMode, RigTargets,
@@ -50,6 +53,7 @@ impl Myth2OfflineAudio {
         archive: &TagArchive,
         large_archive: Option<&TagArchive>,
         mesh_tag: &mandrake_tag::MeshTag,
+        m3_map: Option<&crate::m3_in_m2_adapter::LoadedM3InM2>,
         ambient_tag: Option<FourCC>,
         sim: &mandrake_sim::Simulation,
         particle_field: Option<&crate::particles::ParticleField>,
@@ -57,13 +61,15 @@ impl Myth2OfflineAudio {
         initial_distance: f32,
     ) -> anyhow::Result<Self> {
         let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        audio.set_hrtf(args.hrtf_enabled());
         let sound_archives = crate::app::sound::open_sound_archives(&args.archive);
         let archives: Vec<&TagArchive> = std::iter::once(archive)
             .chain(large_archive)
             .chain(sound_archives.iter())
             .collect();
-        let mut map_sound = map_sound::MapSound::load(
+        let mut map_sound = crate::app::sound::load_map_sound_for(
             mesh_tag,
+            m3_map,
             ambient_tag,
             &archives,
             initial_distance,
@@ -258,6 +264,7 @@ pub(crate) fn run_myth2_video_capture(
         connectors,
         ambient_tag,
         film_plugin_names,
+        film_active_plugins,
         film_names,
         initial_camera,
         start_state,
@@ -267,20 +274,58 @@ pub(crate) fn run_myth2_video_capture(
         engine_idle,
         map_load_seed,
         mut sim,
+        m3_map,
         ..
     } = start;
 
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
-    let map_fog = crate::fog::MapFog::at_map_load_headless(&args, &mesh_tag);
-    let lighting = crate::lighting::MapLighting::at_map_load_headless(&args, &mesh_tag, &mesh_name);
+    let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
+    let presets = crate::conf::presets::discover_for_run(
+        crate::fog_config::Game::Myth2,
+        args.conf.as_deref(),
+        true,
+        plugins_dir.as_deref(),
+        &film_active_plugins,
+    );
+    presets.log_diagnostics();
+    let map_fog = crate::fog::MapFog::at_map_load_headless_with_presets(
+        crate::fog_config::Game::Myth2,
+        &args,
+        &mesh_tag,
+        &presets,
+    );
+    let lighting = crate::lighting::MapLighting::at_map_load_headless_with_presets(
+        &args, &mesh_tag, &mesh_name, &presets,
+    );
     let view = crate::app::view_settings::ViewSettings::of(&args);
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
-    let water_settings = crate::headless_run::headless_water_settings(
-        &view,
-        args.conf.as_deref(),
-        mesh_tag.mesh_id.as_str(),
-    );
+    if lighting.tracks_blast_pulses() || fire_enhanced || args.conf.is_some() {
+        let (proj_lighting, _, proj_diags) =
+            crate::lighting::ProjectileLightingConfig::load_native_with_presets(
+                args.conf.as_deref(),
+                true,
+                &presets,
+                &film_active_plugins,
+            );
+        for d in &proj_diags {
+            eprintln!("projectile_lighting: {d}");
+        }
+        fire_state.set_projectile_lighting(std::sync::Arc::new(proj_lighting));
+    }
+    let mut water_settings = if m3_map.is_some() {
+        None
+    } else {
+        crate::headless_run::headless_water_settings_with_presets(
+            &view,
+            args.conf.as_deref(),
+            mesh_tag.mesh_id.as_str(),
+            &presets.water,
+        )
+    };
+    if let Some(settings) = water_settings.as_mut() {
+        crate::water_config::align_with_sun(settings, lighting.sun);
+    }
 
     if let Some(team) = args.select_team {
         for unit in sim.units.values_mut() {
@@ -305,16 +350,20 @@ pub(crate) fn run_myth2_video_capture(
 
     let metaserver = args.metaserver_plugin.as_deref();
     let mut headless_minimap = if args.hud {
-        load_minimap_with_metaserver(
-            &args.archive,
-            &film_plugins,
-            interface.menu_art.plugin_name(),
-            metaserver,
-            Some(&mesh_data),
-            &mesh_tag,
-            &sim,
-            (logical_w, logical_h),
-        )
+        if let Some(m3) = m3_map.as_ref() {
+            load_minimap_for_m3(m3, Some(&mesh_data), &sim, (logical_w, logical_h))
+        } else {
+            load_minimap_with_metaserver(
+                &args.archive,
+                &film_plugins,
+                interface.menu_art.plugin_name(),
+                metaserver,
+                Some(&mesh_data),
+                &mesh_tag,
+                &sim,
+                (logical_w, logical_h),
+            )
+        }
     } else {
         None
     };
@@ -326,12 +375,13 @@ pub(crate) fn run_myth2_video_capture(
         );
     }
     let mut headless_hud = if args.hud {
-        load_hud_with_metaserver(
+        load_hud_with_metaserver_and_title(
             &args.archive,
             &film_plugins,
             metaserver,
             Some(&mesh_data),
             &mesh_tag,
+            m3_map.as_ref().map(|m| m.map.mesh_name.as_str()),
             &sim,
             map_load_seed,
             ((logical_w, logical_h), interface),
@@ -412,11 +462,17 @@ pub(crate) fn run_myth2_video_capture(
                 resolution_scale: view.resolution_scale,
                 reflection_soft_edge: view.reflection_soft_edge,
                 fire_enhanced,
+                ao_config: view.ao_config(),
+                sun_shadow_strength: lighting.sun.map(|s| s.shadow_strength),
                 water: water_settings.as_ref(),
                 terrain_texture: terrain_texture.as_ref(),
                 landscape_detail: landscape_detail.as_deref(),
+                detail_textures: false,
+                detail_packs: &[],
                 hd_sprites: view.hd_sprites,
                 hd_sprite_packs: &hd_sprite_packs,
+                async_streaming: false,
+                stream_budget_mb: crate::args::DEFAULT_STREAM_BUDGET_MB,
                 archive: &archive,
                 large_archive: large_archive.as_ref(),
                 mesh_tag: &mesh_tag,
@@ -428,6 +484,7 @@ pub(crate) fn run_myth2_video_capture(
                 camera_eye: initial_camera.eye_position(),
                 mode: RigBuildMode::Incremental,
                 progress: None,
+                m3_map: m3_map.as_ref(),
             },
             None,
         );
@@ -487,6 +544,7 @@ pub(crate) fn run_myth2_video_capture(
                 &archive,
                 large_archive.as_ref(),
                 &mesh_tag,
+                m3_map.as_ref(),
                 ambient_tag,
                 &sim,
                 particle_field.as_ref(),
@@ -524,7 +582,7 @@ pub(crate) fn run_myth2_video_capture(
                         local.start_for_event(event);
                     }
                 }
-                if fire_enhanced {
+                if fire_enhanced || lighting.tracks_blast_pulses() {
                     fire_state.observe_tick(
                         &sim,
                         &combat_events,
@@ -867,6 +925,7 @@ pub(crate) fn run_myth2_video_capture(
                         landscape: RigLandscapeMode::Incremental {
                             edits: &landscape_edits,
                         },
+                        m3_lightmap: m3_map.as_ref().map(|m| &m.visuals.lightmap),
                     },
                     RigTargets {
                         fallback: target.views(),

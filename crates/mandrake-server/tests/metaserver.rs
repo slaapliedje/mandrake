@@ -248,6 +248,7 @@ fn login_cfg(addr: SocketAddr, user: &str, pass: &str, guest: bool) -> LoginConf
         update_appearance: false,
         player_data: player_data(user.as_bytes(), b"Legion"),
         language: 0,
+        game_kind: mandrake_net::game_kind::GameKind::Myth2,
     }
 }
 
@@ -996,7 +997,7 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
         },
         alric.now_ms,
     ));
-    assert!(alric.client.send_start_game(game_id, alric.now_ms));
+    assert!(alric.client.send_start_game(600, alric.now_ms));
     alric.flush_outgoing();
 
     alric.wait_for(|_, c| {
@@ -1008,8 +1009,6 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
     let mut score = GameScorePacket {
         game_id,
         game_type: 2,
-        options_or_flags: 0,
-        coop_flag: 0,
         time_limit: 18_000,
         elapsed_time: 6_000,
         host_player_id: 101,
@@ -1019,23 +1018,23 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
     };
     score.teams[0] = GameScoreTeam {
         place: 0,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 0,
+        valid: 1,
         eliminated: 0,
-        team_score: 100,
+        time_of_elimination: 0,
     };
     score.teams[1] = GameScoreTeam {
         place: 1,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 1,
+        valid: 1,
         eliminated: 1,
-        team_score: 20,
+        time_of_elimination: 0,
     };
     score.players = vec![
         GameScorePlayer {
             team_index: 0,
-            dropped: 0,
-            player_id: 0,
+            finished: 1,
+            time_played: 6_000,
             units_killed: 15,
             units_lost: 4,
             damage_given: 640,
@@ -1044,8 +1043,8 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
         },
         GameScorePlayer {
             team_index: 1,
-            dropped: 0,
-            player_id: 1,
+            finished: 1,
+            time_played: 6_000,
             units_killed: 4,
             units_lost: 15,
             damage_given: 180,
@@ -1142,7 +1141,7 @@ fn live_recording_stream_writes_valid_m2rec_to_disk() {
             .exists()
     );
 
-    assert!(host.client.send_start_game(game_id, host.now_ms));
+    assert!(host.client.send_start_game(600, host.now_ms));
     host.flush_outgoing();
     host.wait_for(|_, c| {
         c.games()
@@ -1307,8 +1306,6 @@ fn make_two_player_score(game_id: u32, host_id: u32, player_ids: &[u32]) -> Game
     let mut score = GameScorePacket {
         game_id,
         game_type: 2,
-        options_or_flags: 0,
-        coop_flag: 0,
         time_limit: 18_000,
         elapsed_time: 6_000,
         host_player_id: host_id as i32,
@@ -1318,25 +1315,25 @@ fn make_two_player_score(game_id: u32, host_id: u32, player_ids: &[u32]) -> Game
     };
     score.teams[0] = GameScoreTeam {
         place: 0,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 0,
+        valid: 1,
         eliminated: 0,
-        team_score: 100,
+        time_of_elimination: 0,
     };
     score.teams[1] = GameScoreTeam {
         place: 1,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 1,
+        valid: 1,
         eliminated: 1,
-        team_score: 20,
+        time_of_elimination: 0,
     };
     score.players = player_ids
         .iter()
         .enumerate()
         .map(|(i, &uid)| GameScorePlayer {
             team_index: if i == 0 { 0 } else { 1 },
-            dropped: 0,
-            player_id: i as u32,
+            finished: 1,
+            time_played: 6_000,
             units_killed: 10,
             units_lost: 2,
             damage_given: 300,
@@ -1402,7 +1399,7 @@ fn game_score_rejects_guests_non_hosts_unstarted_out_of_roster_and_replays() {
             .client
             .send_game_player_list(game_id, &[101, 303], alric.now_ms)
     );
-    assert!(alric.client.send_start_game(game_id, alric.now_ms));
+    assert!(alric.client.send_start_game(600, alric.now_ms));
     alric.flush_outgoing();
     alric.wait_for(|_, c| {
         c.games()
@@ -1754,6 +1751,721 @@ fn full_room_server_message_keeps_session_in_current_room() {
         Some(MetaserverScreen::Error(Some(_), e))
             if e.code == Some(message_code::ROOM_FULL) && e.return_to == ErrorReturn::Room
     ));
+
+    server.shutdown();
+}
+
+#[test]
+fn tfl_metaserver_login_room_game_list_no_greeting_join_and_reverse_connect() {
+    use mandrake_net::game_kind::TFL_GAMEPLAY_VERSION;
+    use mandrake_net::player_data::{APPEARANCE_SIZE, Appearance, TFL_PLAYER_VERSION};
+    use mandrake_net::tfl::{NO_PLUGIN, TflWireMode};
+
+    let server = MetaserverHandle::start(test_config(sample_accounts(), None)).unwrap();
+    let addr = server.login_addr();
+
+    let tfl_login_cfg = |user: &str, pass: &str| {
+        let mut appearance = Appearance::read(&[0u8; APPEARANCE_SIZE]);
+        appearance.name[..user.len()].copy_from_slice(user.as_bytes());
+        appearance.team_name[..6].copy_from_slice(b"Legion");
+        LoginConfig {
+            login_host: addr.ip().to_string(),
+            login_port: addr.port(),
+            login: user.as_bytes().to_vec(),
+            password: pass.as_bytes().to_vec(),
+            guest: false,
+            update_appearance: true,
+            player_data: MetaserverPlayerData::from_appearance_for_kind(
+                &appearance,
+                false,
+                GameKind::Tfl,
+            ),
+            language: 0,
+            game_kind: GameKind::Tfl,
+        }
+    };
+
+    let mut host_meta = TcpMetaClient::connect_login(addr, tfl_login_cfg("Alric", "sword"));
+    host_meta.complete_login();
+    assert_eq!(host_meta.client.user_id(), Some(101));
+    host_meta.enter_room(0);
+
+    let mut joiner_meta = TcpMetaClient::connect_login(addr, tfl_login_cfg("Shiver", "frost"));
+    joiner_meta.complete_login();
+    assert_eq!(joiner_meta.client.user_id(), Some(202));
+    joiner_meta.enter_room(0);
+
+    host_meta.wait_for(|_, c| c.players().contains_key(&202));
+    joiner_meta.wait_for(|_, c| c.players().contains_key(&101));
+    let seen_host = joiner_meta.client.players().get(&101).unwrap();
+    let seen_host_pd = seen_host.player_data().unwrap();
+    assert_eq!(seen_host_pd.version, TFL_PLAYER_VERSION);
+    assert_eq!(seen_host_pd.build, 0);
+
+    let checksums = [0x1234_5678, NO_PLUGIN];
+    let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
+    params.mesh = *b"01br";
+    params.game_type = 0;
+    params.time_limit = 18_000;
+    params.max_players = 8;
+    params.difficulty = 2;
+
+    let stock_desc = mandrake_net::tfl::description_with_mode(
+        &params,
+        checksums,
+        b"TFL Stock15",
+        b"Crow's Bridge",
+        false,
+        TflWireMode::Stock15,
+    );
+    assert_eq!(stock_desc.parameters.version, 0);
+    let stock_blob =
+        MetaserverGameBlob::from_game_description_for_kind(&stock_desc, 0, GameKind::Tfl);
+    assert_eq!(stock_blob.parameters.version, u32::from(TFL_PLAYER_VERSION));
+
+    let desc =
+        mandrake_net::tfl::description(&params, checksums, b"TFL Brawl", b"Crow's Bridge", false);
+    let mut host_player = PlayerData::new(b"Alric", b"The Nine", [0; 8]);
+    host_player.metaserver = 1;
+    host_player.metaserver_id = 101;
+    let mut host_ep = Endpoint::host_at_with_mode(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        HostOptions {
+            player: JoinRequest {
+                name: b"Alric".to_vec(),
+                password: Vec::new(),
+                player: host_player,
+            },
+            password: Vec::new(),
+            description: desc.clone(),
+        },
+        HostMode::tfl_metaserver(TflWireMode::Mandrake),
+        0,
+    )
+    .unwrap();
+    let game_port = host_ep.listen_addr().unwrap().port();
+    host_ep.poll(0);
+
+    let blob = MetaserverGameBlob::from_game_description(&desc, 0);
+    assert!(
+        host_meta
+            .client
+            .add_game(game_port, 0, &blob, host_meta.now_ms)
+    );
+    host_meta.flush_outgoing();
+
+    joiner_meta.wait_for(|_, c| !c.games().is_empty());
+    let (game_id, game_aux, listed_blob) = {
+        let (&gid, entry) = joiner_meta.client.games().iter().next().unwrap();
+        (gid, entry.aux, entry.game_blob().unwrap())
+    };
+    assert!(game_id > 0);
+    assert_eq!(game_aux.host_ip, u32::from(Ipv4Addr::LOCALHOST));
+    assert_eq!(game_aux.port, game_port);
+    assert_eq!(listed_blob.foundation_checksum, !checksums[0]);
+    assert_eq!(listed_blob.private_checksum, NO_PLUGIN);
+    assert_eq!(listed_blob.parameters.version, TFL_GAMEPLAY_VERSION);
+
+    let game_addr = SocketAddr::from((Ipv4Addr::from(game_aux.host_ip), game_aux.port));
+    let mut join_player = PlayerData::new(b"Shiver", b"The Nine", [0; 8]);
+    join_player.metaserver = 1;
+    join_player.metaserver_id = 202;
+    let mut joiner_ep = Endpoint::join_as_with_greeting(
+        GameKind::Tfl,
+        game_addr,
+        JoinRequest {
+            name: b"Shiver".to_vec(),
+            password: Vec::new(),
+            player: join_player,
+        },
+        0,
+        false,
+    )
+    .unwrap();
+
+    let mut joined_ok = false;
+    let mut host_saw_join = false;
+    for step in 1..=200 {
+        let now = step * 10;
+        host_ep.poll(now);
+        for ev in host_ep.as_host_mut().unwrap().take_events() {
+            if matches!(ev, HostEvent::Joined { name, .. } if name == b"Shiver") {
+                host_saw_join = true;
+            }
+        }
+        for ev in joiner_ep.poll(now) {
+            if matches!(ev, Event::Joined { .. }) {
+                joined_ok = true;
+            }
+        }
+        if joined_ok && host_saw_join {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        joined_ok,
+        "TFL metaserver joiner did not complete handshake"
+    );
+    assert!(host_saw_join, "TFL metaserver host did not accept joiner");
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    assert!(server.trigger_proxy_connect(game_id, "127.0.0.1", proxy_port));
+
+    let proxy_evs = host_meta.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::HostProxyConnect(_)))
+    });
+    let proxy = proxy_evs
+        .iter()
+        .find_map(|e| match e {
+            MetaserverEvent::HostProxyConnect(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(proxy.port, proxy_port);
+
+    let target_addr: SocketAddr =
+        format!("{}:{}", String::from_utf8_lossy(&proxy.host), proxy.port)
+            .parse()
+            .unwrap();
+    let outbound = Connection::connect_outbound_host_peer(target_addr, Duration::from_secs(2))
+        .expect("TFL outbound proxy connect");
+    let peer_id = host_ep.accept_outbound_peer(outbound).expect("peer slot");
+    let (nat_stream, _) = proxy_listener.accept().unwrap();
+    let mut nat_conn = Connection::accepted_with_greeting(nat_stream, 0, false).unwrap();
+
+    let mut nat_player = PlayerData::new(b"Balor", b"Fallen", [0; 8]);
+    nat_player.metaserver = 1;
+    nat_player.metaserver_id = 303;
+    let mut nat_joiner = Joiner::new_with_greeting(
+        GameKind::Tfl,
+        JoinRequest {
+            name: b"Balor".to_vec(),
+            password: Vec::new(),
+            player: nat_player,
+        },
+        0,
+        0,
+        false,
+    );
+    nat_conn.queue(&nat_joiner.take_outgoing());
+    nat_conn.flush();
+
+    let mut nat_joined = false;
+    let mut host_saw_nat = false;
+    for step in 1..=200 {
+        let now = 2500 + step * 10;
+        host_ep.poll(now);
+        for ev in host_ep.as_host_mut().unwrap().take_events() {
+            if matches!(ev, HostEvent::Joined { id, name } if id == peer_id && name == b"Balor") {
+                host_saw_nat = true;
+            }
+        }
+        let mut incoming = Vec::new();
+        nat_conn.read(&mut incoming);
+        if !incoming.is_empty() {
+            nat_joiner.receive(&incoming);
+        }
+        for ev in nat_joiner.poll(now) {
+            if matches!(ev, Event::Joined { id } if id == peer_id) {
+                nat_joined = true;
+            }
+        }
+        let out = nat_joiner.take_outgoing();
+        if !out.is_empty() {
+            nat_conn.queue(&out);
+            nat_conn.flush();
+        }
+        if nat_joined && host_saw_nat {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(nat_joined, "TFL reverse-connect joiner did not join");
+    assert!(
+        host_saw_nat,
+        "TFL metaserver host did not accept reverse-connect peer"
+    );
+
+    assert!(host_meta.client.remove_game(host_meta.now_ms));
+    host_meta.flush_outgoing();
+    joiner_meta.wait_for(|_, c| c.games().is_empty());
+
+    server.shutdown();
+}
+
+#[test]
+fn myth3_metaserver_login_chat_gameinfo_join_reverse_connect_scoring_and_isolation() {
+    use mandrake_net::game_kind::{M3_GAMEPLAY_VERSION, TFL_GAMEPLAY_VERSION};
+    use mandrake_net::player_data::{
+        APPEARANCE_SIZE, Appearance, M3_BUILD_NUMBER, M3_PLAYER_VERSION,
+    };
+    use mandrake_net::tfl::NO_PLUGIN;
+    use mandrake_session::metaserver::{GameIncompatibility, check_game_compatibility};
+
+    let server = MetaserverHandle::start(test_config(sample_accounts(), None)).unwrap();
+    let addr = server.login_addr();
+
+    let m3_login_cfg = |user: &str, pass: &str| {
+        let mut appearance = Appearance::read(&[0u8; APPEARANCE_SIZE]);
+        appearance.name[..user.len()].copy_from_slice(user.as_bytes());
+        appearance.team_name[..4].copy_from_slice(b"Wolf");
+        LoginConfig {
+            login_host: addr.ip().to_string(),
+            login_port: addr.port(),
+            login: user.as_bytes().to_vec(),
+            password: pass.as_bytes().to_vec(),
+            guest: false,
+            update_appearance: true,
+            player_data: MetaserverPlayerData::from_appearance_for_kind(
+                &appearance,
+                false,
+                GameKind::Myth3,
+            ),
+            language: 0,
+            ..LoginConfig::default()
+        }
+        .with_game_kind(GameKind::Myth3)
+    };
+
+    let mut host_meta = TcpMetaClient::connect_login(addr, m3_login_cfg("Alric", "sword"));
+    host_meta.complete_login();
+    assert_eq!(host_meta.client.user_id(), Some(101));
+    host_meta.enter_room(1);
+
+    let mut joiner_meta = TcpMetaClient::connect_login(addr, m3_login_cfg("Shiver", "frost"));
+    joiner_meta.complete_login();
+    assert_eq!(joiner_meta.client.user_id(), Some(202));
+    joiner_meta.enter_room(1);
+
+    host_meta.wait_for(|_, c| c.players().contains_key(&202));
+    joiner_meta.wait_for(|_, c| c.players().contains_key(&101));
+    let seen_host = joiner_meta.client.players().get(&101).unwrap();
+    let seen_host_pd = seen_host.player_data().unwrap();
+    assert_eq!(seen_host_pd.version, M3_PLAYER_VERSION);
+    assert_eq!(seen_host_pd.build, M3_BUILD_NUMBER);
+
+    let chat = ChatPacket::new(
+        [0; 4],
+        0,
+        101,
+        0,
+        b"Alric".to_vec(),
+        b"Wolf Age ready!".to_vec(),
+    );
+    assert!(host_meta.client.send_room_chat(&chat, host_meta.now_ms));
+    host_meta.flush_outgoing();
+    joiner_meta.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::RoomChat(c) if c.message == b"Wolf Age ready!"))
+    });
+
+    let m3_foundation = 0x8dd8_5b9c;
+    let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
+    params.mesh = *b"20ca";
+    params.game_type = 13;
+    params.time_limit = 18_000;
+    params.max_players = 8;
+    params.difficulty = 2;
+    let desc = mandrake_net::m3::description(
+        &params,
+        m3_foundation,
+        PluginList::default(),
+        b"Myth III Arena",
+        b"Trow Arena",
+        false,
+    );
+    let mut host_player = PlayerData::new(b"Alric", b"Wolf", [0; 8]);
+    host_player.version = M3_PLAYER_VERSION;
+    host_player.build = M3_BUILD_NUMBER;
+    host_player.metaserver = 1;
+    host_player.metaserver_id = 101;
+    let mut host_ep = Endpoint::host_at_with_mode(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        HostOptions {
+            player: JoinRequest {
+                name: b"Alric".to_vec(),
+                password: Vec::new(),
+                player: host_player,
+            },
+            password: Vec::new(),
+            description: desc.clone(),
+        },
+        HostMode::METASERVER.with_kind(GameKind::Myth3),
+        0,
+    )
+    .unwrap();
+    let game_port = host_ep.listen_addr().unwrap().port();
+    host_ep.poll(0);
+
+    let blob = MetaserverGameBlob::from_game_description_for_kind(&desc, 1, GameKind::Myth3);
+    assert_eq!(blob.game_kind(), GameKind::Myth3);
+    assert_eq!(blob.parameters.version, M3_GAMEPLAY_VERSION);
+    assert!(
+        host_meta
+            .client
+            .add_game(game_port, 0, &blob, host_meta.now_ms)
+    );
+    host_meta.flush_outgoing();
+
+    joiner_meta.wait_for(|_, c| !c.games().is_empty());
+    let (game_id, game_aux, listed_blob) = {
+        let (&gid, entry) = joiner_meta.client.games().iter().next().unwrap();
+        (gid, entry.aux, entry.game_blob().unwrap())
+    };
+    assert!(game_id > 0);
+    assert_eq!(game_aux.host_ip, u32::from(Ipv4Addr::LOCALHOST));
+    assert_eq!(game_aux.port, game_port);
+    assert_eq!(listed_blob.game_kind(), GameKind::Myth3);
+    assert_eq!(listed_blob.parameters.version, M3_GAMEPLAY_VERSION);
+    assert_eq!(listed_blob.foundation_checksum, m3_foundation);
+    assert_eq!(listed_blob.game_name, b"Myth III Arena");
+    assert_eq!(listed_blob.map_name, b"Trow Arena");
+
+    let gameinfo_cmd =
+        ChatPacket::new([0; 4], 0, 202, 0, b"Shiver".to_vec(), b".gameinfo".to_vec());
+    assert!(
+        joiner_meta
+            .client
+            .send_room_chat(&gameinfo_cmd, joiner_meta.now_ms)
+    );
+    joiner_meta.flush_outgoing();
+    joiner_meta.wait_for(|evs, _| {
+        evs.iter().any(|e| match e {
+            MetaserverEvent::Motd(m) => {
+                let s = String::from_utf8_lossy(m);
+                s.contains("Myth III Arena") && s.contains("Trow Arena")
+            }
+            _ => false,
+        })
+    });
+
+    let game_addr = SocketAddr::from((Ipv4Addr::from(game_aux.host_ip), game_aux.port));
+    let mut join_player = PlayerData::new(b"Shiver", b"Wolf", [0; 8]);
+    join_player.version = M3_PLAYER_VERSION;
+    join_player.build = M3_BUILD_NUMBER;
+    join_player.metaserver = 1;
+    join_player.metaserver_id = 202;
+    let mut joiner_ep = Endpoint::join_as_with_greeting(
+        GameKind::Myth3,
+        game_addr,
+        JoinRequest {
+            name: b"Shiver".to_vec(),
+            password: Vec::new(),
+            player: join_player,
+        },
+        0,
+        false,
+    )
+    .unwrap();
+
+    let mut joined_ok = false;
+    let mut host_saw_join = false;
+    for step in 1..=200 {
+        let now = step * 10;
+        host_ep.poll(now);
+        for ev in host_ep.as_host_mut().unwrap().take_events() {
+            if matches!(ev, HostEvent::Joined { name, .. } if name == b"Shiver") {
+                host_saw_join = true;
+            }
+        }
+        for ev in joiner_ep.poll(now) {
+            if matches!(ev, Event::Joined { .. }) {
+                joined_ok = true;
+            }
+        }
+        if joined_ok && host_saw_join {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        joined_ok,
+        "Myth III metaserver joiner did not complete no-greeting handshake"
+    );
+    assert!(
+        host_saw_join,
+        "Myth III metaserver host did not accept joiner"
+    );
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    assert!(server.trigger_proxy_connect(game_id, "127.0.0.1", proxy_port));
+
+    let proxy_evs = host_meta.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::HostProxyConnect(_)))
+    });
+    let proxy = proxy_evs
+        .iter()
+        .find_map(|e| match e {
+            MetaserverEvent::HostProxyConnect(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(proxy.port, proxy_port);
+
+    let target_addr: SocketAddr =
+        format!("{}:{}", String::from_utf8_lossy(&proxy.host), proxy.port)
+            .parse()
+            .unwrap();
+    let outbound = Connection::connect_outbound_host_peer(target_addr, Duration::from_secs(2))
+        .expect("Myth III outbound proxy connect");
+    let peer_id = host_ep.accept_outbound_peer(outbound).expect("peer slot");
+    let (nat_stream, _) = proxy_listener.accept().unwrap();
+    let mut nat_conn = Connection::accepted_with_greeting(nat_stream, 0, false).unwrap();
+
+    let mut nat_player = PlayerData::new(b"Balor", b"Fallen", [0; 8]);
+    nat_player.version = M3_PLAYER_VERSION;
+    nat_player.build = M3_BUILD_NUMBER;
+    nat_player.metaserver = 1;
+    nat_player.metaserver_id = 303;
+    let mut nat_joiner = Joiner::new_with_greeting(
+        GameKind::Myth3,
+        JoinRequest {
+            name: b"Balor".to_vec(),
+            password: Vec::new(),
+            player: nat_player,
+        },
+        0,
+        0,
+        false,
+    );
+    nat_conn.queue(&nat_joiner.take_outgoing());
+    nat_conn.flush();
+
+    let mut nat_joined = false;
+    let mut host_saw_nat = false;
+    for step in 1..=200 {
+        let now = 2500 + step * 10;
+        host_ep.poll(now);
+        for ev in host_ep.as_host_mut().unwrap().take_events() {
+            if matches!(ev, HostEvent::Joined { id, name } if id == peer_id && name == b"Balor") {
+                host_saw_nat = true;
+            }
+        }
+        let mut incoming = Vec::new();
+        nat_conn.read(&mut incoming);
+        if !incoming.is_empty() {
+            nat_joiner.receive(&incoming);
+        }
+        for ev in nat_joiner.poll(now) {
+            if matches!(ev, Event::Joined { id } if id == peer_id) {
+                nat_joined = true;
+            }
+        }
+        let out = nat_joiner.take_outgoing();
+        if !out.is_empty() {
+            nat_conn.queue(&out);
+            nat_conn.flush();
+        }
+        if nat_joined && host_saw_nat {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(nat_joined, "Myth III reverse-connect joiner did not join");
+    assert!(
+        host_saw_nat,
+        "Myth III metaserver host did not accept reverse-connect peer"
+    );
+
+    assert!(
+        host_meta
+            .client
+            .send_game_player_list(game_id, &[101, 202], host_meta.now_ms)
+    );
+    assert!(host_meta.client.send_game_player_teams(
+        GamePlayerTeams {
+            game_id,
+            flags: 0,
+            teams: vec![
+                GamePlayerTeamEntry {
+                    player_id: 101,
+                    team_index: 0,
+                    unused: 0,
+                },
+                GamePlayerTeamEntry {
+                    player_id: 202,
+                    team_index: 1,
+                    unused: 0,
+                },
+            ],
+        },
+        host_meta.now_ms,
+    ));
+    assert!(host_meta.client.send_start_game(600, host_meta.now_ms));
+    host_meta.flush_outgoing();
+    joiner_meta.wait_for(|_, c| {
+        c.games()
+            .get(&game_id)
+            .is_some_and(|g| g.aux.seconds_remaining > 0)
+    });
+
+    let mut score = GameScorePacket {
+        game_id,
+        game_type: 13,
+        time_limit: 18_000,
+        elapsed_time: 6_000,
+        host_player_id: 101,
+        team_count: 2,
+        player_count: 2,
+        players: vec![
+            GameScorePlayer {
+                team_index: 0,
+                finished: 1,
+                time_played: 6_000,
+                units_killed: 8,
+                units_lost: 2,
+                damage_given: 1000,
+                damage_taken: 300,
+                metaserver_id: 101,
+            },
+            GameScorePlayer {
+                team_index: 1,
+                finished: 1,
+                time_played: 6_000,
+                units_killed: 2,
+                units_lost: 8,
+                damage_given: 300,
+                damage_taken: 1000,
+                metaserver_id: 202,
+            },
+        ],
+        ..GameScorePacket::default()
+    };
+    score.teams[0] = GameScoreTeam {
+        place: 0,
+        captain_index: 0,
+        valid: 1,
+        eliminated: 0,
+        time_of_elimination: 0,
+    };
+    score.teams[1] = GameScoreTeam {
+        place: 1,
+        captain_index: 1,
+        valid: 1,
+        eliminated: 1,
+        time_of_elimination: 0,
+    };
+    assert!(host_meta.client.send_game_score(score, host_meta.now_ms));
+    assert!(host_meta.client.query_player_info(101, host_meta.now_ms));
+    host_meta.flush_outgoing();
+
+    let info_evs = host_meta.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::PlayerInfoReply(info) if info.user_id == 101))
+    });
+    let alric_info = info_evs
+        .iter()
+        .find_map(|e| match e {
+            MetaserverEvent::PlayerInfoReply(info) if info.user_id == 101 => Some(info),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(alric_info.scores[0].games_played, 1);
+    assert_eq!(alric_info.scores[0].wins, 1);
+    assert_eq!(alric_info.scores[1].wins, 1);
+    assert_eq!(alric_info.scores[2 + 13].wins, 1);
+    assert_eq!(alric_info.scores[2 + 13].damage_inflicted, 1000);
+
+    let mut m2_host = TcpMetaClient::connect_login(addr, login_cfg(addr, "Balor", "crown", false));
+    m2_host.complete_login();
+    m2_host.enter_room(1);
+    let m2_desc = sample_game_description(b"Myth II Brawl", b"Willow Creek");
+    let m2_blob = MetaserverGameBlob::from_game_description(&m2_desc, 1);
+    assert!(m2_host.client.add_game(3454, 0, &m2_blob, m2_host.now_ms));
+    m2_host.flush_outgoing();
+    joiner_meta.wait_for(|_, c| c.games().len() == 2);
+
+    let mut kinds_seen = Vec::new();
+    for entry in joiner_meta.client.games().values() {
+        let b = entry.game_blob().unwrap();
+        let (d, _) = b.to_game_description();
+        kinds_seen.push(b.game_kind());
+        match b.game_kind() {
+            GameKind::Myth3 => {
+                assert_eq!(
+                    check_game_compatibility(&d, GameKind::Myth3, &[], m3_foundation),
+                    None
+                );
+                assert_eq!(
+                    check_game_compatibility(&d, GameKind::Myth2, &[], m3_foundation),
+                    Some(GameIncompatibility::OtherGame(GameKind::Myth3))
+                );
+                assert_eq!(
+                    check_game_compatibility(&d, GameKind::Tfl, &[], m3_foundation),
+                    Some(GameIncompatibility::OtherGame(GameKind::Myth3))
+                );
+            }
+            GameKind::Myth2 => {
+                assert_eq!(
+                    check_game_compatibility(&d, GameKind::Myth3, &[], m3_foundation),
+                    Some(GameIncompatibility::OtherGame(GameKind::Myth2))
+                );
+            }
+            GameKind::Tfl => panic!("unexpected TFL game"),
+        }
+    }
+    assert!(kinds_seen.contains(&GameKind::Myth3));
+    assert!(kinds_seen.contains(&GameKind::Myth2));
+
+    let tfl_desc = mandrake_net::tfl::description(
+        &params,
+        [0x1234_5678, NO_PLUGIN],
+        b"TFL Match",
+        b"Crow's Bridge",
+        false,
+    );
+    let tfl_blob = MetaserverGameBlob::from_game_description_for_kind(&tfl_desc, 1, GameKind::Tfl);
+    assert_eq!(tfl_blob.parameters.version, TFL_GAMEPLAY_VERSION);
+    let (tfl_roundtrip, _) = tfl_blob.to_game_description();
+    assert_eq!(
+        check_game_compatibility(&tfl_roundtrip, GameKind::Myth3, &[], m3_foundation),
+        Some(GameIncompatibility::OtherGame(GameKind::Tfl))
+    );
+
+    assert!(host_meta.client.remove_game(host_meta.now_ms));
+    host_meta.flush_outgoing();
+    joiner_meta.wait_for(|_, c| c.games().len() == 1);
+
+    server.shutdown();
+}
+
+#[test]
+fn start_game_honors_time_limit_secs_and_negative_blob_time_limit_clamps_to_zero() {
+    let server = MetaserverHandle::start(test_config(sample_accounts(), None)).unwrap();
+    let addr = server.login_addr();
+
+    let mut host = TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    host.complete_login();
+    host.enter_room(1);
+
+    let mut observer =
+        TcpMetaClient::connect_login(addr, login_cfg(addr, "Shiver", "frost", false));
+    observer.complete_login();
+    observer.enter_room(1);
+
+    let mut desc = sample_game_description(b"Timed Match", b"Willow Creek");
+    desc.parameters.time_limit = -900;
+    let blob = MetaserverGameBlob::from_game_description(&desc, 1);
+    assert!(host.client.add_game(3453, 0, &blob, host.now_ms));
+    host.flush_outgoing();
+    observer.wait_for(|_, c| c.games().len() == 1);
+    let initial = observer.client.games().values().next().unwrap();
+    assert_eq!(initial.aux.seconds_remaining, 0);
+
+    assert!(host.client.send_start_game(600, host.now_ms));
+    host.flush_outgoing();
+    observer.wait_for(|_, c| c.games().values().any(|g| g.aux.seconds_remaining > 0));
+    let started = observer.client.games().values().next().unwrap();
+    assert!(
+        (595..=600).contains(&started.aux.seconds_remaining),
+        "StartGame time_limit_secs must populate live seconds_remaining, got {}",
+        started.aux.seconds_remaining
+    );
 
     server.shutdown();
 }

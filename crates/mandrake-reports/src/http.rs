@@ -313,13 +313,15 @@ pub fn write_response(stream: &mut TcpStream, resp: &HttpResponse, timeout: Dura
     // Drain any buffered unread client bytes briefly before closing so peers
     // (especially on Windows/Winsock) do not receive a TCP RST that discards
     // the response before they finish reading it.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let mut drain = [0u8; 1024];
     let mut drained = 0usize;
     while drained < 16 * 1024 {
         match stream.read(&mut drain) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => drained += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
 }
@@ -336,6 +338,16 @@ pub fn write_response_nonblocking(stream: &mut TcpStream, bytes: &[u8]) {
         }
     }
     let _ = stream.shutdown(Shutdown::Write);
+    let mut drain = [0u8; 1024];
+    let mut drained = 0usize;
+    while drained < 16 * 1024 {
+        match stream.read(&mut drain) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 #[cfg(test)]

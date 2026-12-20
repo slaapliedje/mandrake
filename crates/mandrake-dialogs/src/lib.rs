@@ -16,12 +16,14 @@ pub use mandrake_view::interface_picture::{
 };
 
 use mandrake_session::net::DEFAULT_PORT;
+use std::sync::Arc;
+
 use mandrake_session::{
     FrameInput, FrameOutput, FrontEnd, MetaserverAction, MetaserverScreen, MetaserverSettings,
-    Screen, Text, UiEvent,
+    PluginFetchModal, Screen, Text, UiEvent,
 };
 use mandrake_tag::TagLookup;
-use mandrake_tag::font::Bitmap32;
+use mandrake_tag::font::{Bitmap32, FontFamily, TextLocale};
 
 use crate::canvas::CanvasFit;
 use crate::core::{CANVAS_BLACK, DialogCanvasHost, DialogStack};
@@ -46,6 +48,7 @@ pub struct EngineDialogs {
     menu_filter: InterfaceFilter,
     last_full_art: Option<(Bitmap32, (u32, u32))>,
     loading_dialog_shown: bool,
+    plugin_fetch: Option<screens::plugin_fetch::PluginFetchOverlay>,
 }
 
 impl EngineDialogs {
@@ -78,6 +81,7 @@ impl EngineDialogs {
             menu_filter: InterfaceFilter::default(),
             last_full_art: None,
             loading_dialog_shown: false,
+            plugin_fetch: None,
         }
     }
 
@@ -136,8 +140,22 @@ impl EngineDialogs {
         self.stack.clear();
         self.kind = None;
         self.open = None;
+        self.plugin_fetch = None;
         self.metaserver.clear();
         self.host.mark_dirty(true, true);
+    }
+
+    pub fn invalidate_plugin_art_cache(&mut self) {
+        self.res.invalidate_plugin_art_cache();
+        self.host.mark_dirty(true, true);
+    }
+
+    pub fn font(&self, index: usize) -> Option<&Arc<FontFamily>> {
+        self.res.font(index)
+    }
+
+    pub fn locale(&self) -> &TextLocale {
+        self.res.locale()
     }
 
     pub fn drain_metaserver_actions(&mut self) -> Vec<MetaserverAction> {
@@ -359,18 +377,44 @@ impl EngineDialogs {
         metaserver: &MetaserverScreen<'_>,
         input: &FrameInput<'_>,
     ) -> MetaserverFrameOutput {
+        self.frame_metaserver_with_fetch(metaserver, None, input)
+    }
+
+    pub fn frame_metaserver_with_fetch(
+        &mut self,
+        metaserver: &MetaserverScreen<'_>,
+        fetch_modal: Option<&PluginFetchModal>,
+        input: &FrameInput<'_>,
+    ) -> MetaserverFrameOutput {
         let mut out = MetaserverFrameOutput::default();
         self.host.set_window_invalidating(input.size);
         if self.open.is_some() || self.kind.is_some() {
+            screens::plugin_fetch::pop_if_open(&mut self.plugin_fetch, &mut self.stack);
             self.open = None;
             self.kind = None;
         }
+        let preserved_fetch =
+            screens::plugin_fetch::detach_if_open(&mut self.plugin_fetch, &mut self.stack);
         if self
             .metaserver
             .ensure_open(metaserver, &mut self.res, &mut self.stack)
         {
             self.host.mark_dirty(true, true);
             self.last_full_art = None;
+        } else {
+            screens::plugin_fetch::reattach(
+                &mut self.plugin_fetch,
+                preserved_fetch,
+                &mut self.stack,
+            );
+        }
+        if screens::plugin_fetch::sync_open(
+            &mut self.plugin_fetch,
+            fetch_modal,
+            &mut self.res,
+            &mut self.stack,
+        ) {
+            self.host.mark_dirty(true, true);
         }
         let screen_size = self.active_menu_canvas(input.size);
         self.stack
@@ -390,6 +434,11 @@ impl EngineDialogs {
         }
         let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
         self.stack.tick(ticks, now_tick, &mut hits);
+        let active_hits = if self.plugin_fetch.is_some() {
+            &[][..]
+        } else {
+            hits.as_slice()
+        };
         self.metaserver.frame(
             metaserver,
             &mut MetaserverFrame {
@@ -398,12 +447,13 @@ impl EngineDialogs {
                 input,
                 now_tick,
                 ticks,
-                hits: &hits,
+                hits: active_hits,
                 host_port: self.metaserver_host_port,
                 host_game_name: &self.metaserver_game_name,
                 out: &mut out,
             },
         );
+        screens::plugin_fetch::handle_hits(&self.plugin_fetch, &hits, &mut out.actions);
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
         self.host.mark_dirty(any_dirty, static_dirty);
         out
@@ -415,10 +465,20 @@ impl EngineDialogs {
         metaserver: Option<&MetaserverScreen<'_>>,
         input: &FrameInput<'_>,
     ) -> MetaserverFrameOutput {
+        self.frame_with_metaserver_and_fetch(screen, metaserver, None, input)
+    }
+
+    pub fn frame_with_metaserver_and_fetch(
+        &mut self,
+        screen: &Screen<'_>,
+        metaserver: Option<&MetaserverScreen<'_>>,
+        fetch_modal: Option<&PluginFetchModal>,
+        input: &FrameInput<'_>,
+    ) -> MetaserverFrameOutput {
         if let Some(ms) = metaserver {
-            return self.frame_metaserver(ms, input);
+            return self.frame_metaserver_with_fetch(ms, fetch_modal, input);
         }
-        let base = self.frame(screen, input);
+        let base = self.frame_with_fetch(screen, fetch_modal, input);
         MetaserverFrameOutput {
             actions: base.actions,
             metaserver_actions: self.drain_metaserver_actions(),
@@ -426,10 +486,13 @@ impl EngineDialogs {
             clicked_urls: self.drain_clicked_urls(),
         }
     }
-}
 
-impl FrontEnd for EngineDialogs {
-    fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
+    pub fn frame_with_fetch(
+        &mut self,
+        screen: &Screen<'_>,
+        fetch_modal: Option<&PluginFetchModal>,
+        input: &FrameInput<'_>,
+    ) -> FrameOutput {
         let mut out = FrameOutput::default();
         self.host.set_window_invalidating(input.size);
         if self.metaserver.is_active() {
@@ -437,11 +500,13 @@ impl FrontEnd for EngineDialogs {
             self.stack.clear();
             self.kind = None;
             self.open = None;
+            self.plugin_fetch = None;
             self.host.mark_dirty(true, true);
         }
         let kind = ScreenKind::of(screen);
         let over_the_game = kind.over_the_game();
         if self.kind != Some(kind) {
+            screens::plugin_fetch::pop_if_open(&mut self.plugin_fetch, &mut self.stack);
             if kind == ScreenKind::Loading {
                 if let Some(d) = self.full_art_dialog() {
                     let bounds = d.bounds();
@@ -460,6 +525,7 @@ impl FrontEnd for EngineDialogs {
                 self.host.compose_static(base, &self.stack);
             }
             self.stack.clear();
+            self.plugin_fetch = None;
             self.loading_dialog_shown = false;
             self.open = screens::open(screen, &mut self.res, &mut self.stack);
             self.kind = Some(kind);
@@ -471,6 +537,14 @@ impl FrontEnd for EngineDialogs {
                 self.host.mark_dirty(true, true);
                 self.last_full_art = None;
             }
+        }
+        if screens::plugin_fetch::sync_open(
+            &mut self.plugin_fetch,
+            fetch_modal,
+            &mut self.res,
+            &mut self.stack,
+        ) {
+            self.host.mark_dirty(true, true);
         }
         let screen_size = if over_the_game {
             input.size
@@ -513,6 +587,11 @@ impl FrontEnd for EngineDialogs {
         let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
         self.stack.tick(ticks, now_tick, &mut hits);
         let had_dialog = !self.stack.is_empty();
+        let active_hits = if self.plugin_fetch.is_some() {
+            &[][..]
+        } else {
+            hits.as_slice()
+        };
         if let Some(open) = &mut self.open {
             open.sync_metaserver_settings(
                 self.metaserver_settings.as_ref(),
@@ -527,13 +606,14 @@ impl FrontEnd for EngineDialogs {
                     input,
                     now_tick,
                     ticks,
-                    hits: &hits,
+                    hits: active_hits,
                     out: &mut out,
                 },
             );
             open.drain_metaserver_actions(&mut self.pending_metaserver_actions);
             open.drain_clicked_urls(&mut self.pending_clicked_urls);
         }
+        screens::plugin_fetch::handle_hits(&self.plugin_fetch, &hits, &mut out.actions);
         let has_dialog = !self.stack.is_empty();
         if self.kind == Some(ScreenKind::Loading) && has_dialog {
             self.loading_dialog_shown = true;
@@ -549,6 +629,12 @@ impl FrontEnd for EngineDialogs {
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
         self.host.mark_dirty(any_dirty, static_dirty);
         out
+    }
+}
+
+impl FrontEnd for EngineDialogs {
+    fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
+        self.frame_with_fetch(screen, None, input)
     }
 
     fn modeless_rect(&self) -> Option<[i32; 4]> {

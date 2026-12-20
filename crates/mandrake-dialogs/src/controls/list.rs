@@ -130,6 +130,7 @@ pub struct List {
     last_row: Option<usize>,
     double_click_item: Option<i16>,
     line_height: i32,
+    player_name_padding: i32,
     locale: std::sync::Arc<font::TextLocale>,
     family: Option<Arc<FontFamily>>,
     baie: Option<Arc<InterfaceArt>>,
@@ -199,7 +200,7 @@ fn starts_with_fuzzy(name: &[u8], typed: &[u8]) -> bool {
 impl List {
     pub fn new(item: &DialogItem, res: &mut Resources) -> Self {
         let kind = match &item.kind.0 {
-            b"slst" => Kind::Strings,
+            b"slst" | b"roli" => Kind::Strings,
             b"lstm" => Kind::Entries,
             b"lstp" => Kind::Plugins,
             b"lstg" => Kind::Tags,
@@ -279,6 +280,7 @@ impl List {
             last_row: None,
             double_click_item: None,
             line_height,
+            player_name_padding: 0,
             locale: std::sync::Arc::new(res.locale().clone()),
             family,
             baie: res.art(BAIE),
@@ -292,11 +294,80 @@ impl List {
     }
 
     pub fn set_flag(&mut self, flag: u16, on: bool) {
+        let prev = self.flags;
         if on {
             self.flags |= flag;
         } else {
             self.flags &= !flag;
         }
+        if (prev ^ self.flags) & lf::ROW_STYLE != 0 {
+            self.recompute_row_heights();
+        }
+    }
+
+    fn font_line_height(&self) -> i32 {
+        self.family
+            .as_ref()
+            .map_or(0, |f| f.font(font::STYLE_PLAIN).line_height())
+    }
+
+    fn player_row_height(&self) -> i32 {
+        let lh = self.font_line_height();
+        if self.player_name_padding == 0 && lh <= lobby_rows::ICON_HEIGHT {
+            0x15
+        } else {
+            (lh + 2 * self.player_name_padding).max(lobby_rows::ICON_HEIGHT) + 4
+        }
+    }
+
+    fn recompute_row_heights(&mut self) {
+        let lh = self.font_line_height();
+        self.line_height = match self.kind {
+            Kind::Players | Kind::Buddies | Kind::Order => self.player_row_height(),
+            Kind::Games => game_list::row_height_for_font(self.negi.as_ref(), lh),
+            Kind::Chat => {
+                if lh > 0 {
+                    lh + 2
+                } else {
+                    self.line_height
+                }
+            }
+            Kind::Carnage => 0x15,
+            Kind::MissingPlugins => mpll::line_height(self.sba.as_ref()),
+            _ => {
+                if lh > 0 {
+                    lh
+                } else {
+                    self.line_height
+                }
+            }
+        };
+        if self.kind == Kind::Strings {
+            for i in 0..self.rows.len() {
+                let h = self.string_row_height(&self.rows[i].name);
+                self.rows[i].height = h;
+            }
+        } else {
+            for row in &mut self.rows {
+                row.height = self.line_height;
+            }
+        }
+        self.layout();
+    }
+
+    pub fn set_player_name_padding(&mut self, padding: i32) {
+        self.player_name_padding = padding.max(0);
+        if matches!(self.kind, Kind::Players | Kind::Buddies | Kind::Order) {
+            self.recompute_row_heights();
+        }
+    }
+
+    pub const fn player_name_padding(&self) -> i32 {
+        self.player_name_padding
+    }
+
+    pub const fn line_height(&self) -> i32 {
+        self.line_height
     }
 
     pub fn set_font(&mut self, family: Option<Arc<FontFamily>>) {
@@ -304,11 +375,7 @@ impl List {
             let lh = f.font(font::STYLE_PLAIN).line_height();
             self.family = Some(f);
             if lh > 0 {
-                self.line_height = lh;
-                for row in &mut self.rows {
-                    row.height = lh;
-                }
-                self.layout();
+                self.recompute_row_heights();
             }
         }
     }
@@ -346,9 +413,10 @@ impl List {
     pub fn set_player_rows(&mut self, rows: Vec<PlayerRow>, nepi: Option<Arc<InterfaceArt>>) {
         let chosen = self.selected_value();
         let (first, within) = (self.first, self.within);
+        self.line_height = self.player_row_height();
         self.rows.clear();
         for row in &rows {
-            self.add_row(&row.name, row.id, true);
+            self.add_row(&row.name, row.id, !row.dimmed);
         }
         self.players = rows;
         self.nepi = nepi;
@@ -370,18 +438,16 @@ impl List {
     ) {
         let chosen = self.selected_value();
         let (first, within) = (self.first, self.within);
+        if let Some(art) = negi {
+            self.negi = Some(art);
+        }
+        self.line_height =
+            game_list::row_height_for_font(self.negi.as_ref(), self.font_line_height());
         self.rows.clear();
         for row in &rows {
             self.add_row(&row.name, row.game_id as i32, true);
         }
         self.games = rows;
-        if let Some(art) = negi {
-            self.line_height = game_list::row_height(Some(&art));
-            for r in &mut self.rows {
-                r.height = self.line_height;
-            }
-            self.negi = Some(art);
-        }
         self.last_countdown_tick = Some(now_tick);
         if let Some(id) = chosen {
             self.select_value(id);
@@ -456,7 +522,7 @@ impl List {
         let Some(family) = self.family.clone() else {
             return;
         };
-        let width = self.bounds.width() - lobby_rows::CHAT_WRAP_MARGIN;
+        let width = self.bounds.width() - lobby_rows::chat_wrap_margin(&family);
         for piece in lobby_rows::wrap_chat(&family, &self.locale, text, width) {
             let value = (self.chat_base + self.chat.len()) as i32;
             self.chat.push_back(ChatRow {
@@ -530,6 +596,9 @@ impl List {
     }
 
     fn string_row_height(&self, text: &[u8]) -> i32 {
+        if self.flags & lf::ROW_STYLE == 0 {
+            return self.line_height;
+        }
         let Some(family) = &self.family else {
             return self.line_height;
         };
@@ -1017,6 +1086,7 @@ impl List {
                     family,
                     locale: ctx.res.locale(),
                     nepi: self.nepi.as_ref(),
+                    name_padding: self.player_name_padding,
                 };
                 let index = usize::try_from(row.value).unwrap_or(usize::MAX);
                 if matches!(self.kind, Kind::Players | Kind::Buddies | Kind::Order) {
@@ -1388,5 +1458,121 @@ mod tests {
             list.add_row(b"item", i, true);
         }
         list.drag_thumb(Rect::new(0, 84, 20, 100), 10);
+    }
+
+    fn make_family(line_height: i16) -> Arc<FontFamily> {
+        let ascent = line_height - 2;
+        let descent: i16 = 2;
+        let mut data = Vec::new();
+        for ch in *b" A" {
+            for v in [i16::from(ch), 8, 4, 4, 0, 4, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            data.extend(std::iter::repeat_n(0u8, 16));
+        }
+        let mut header = vec![0u8; 64];
+        header[4..6].copy_from_slice(&ascent.to_be_bytes());
+        header[6..8].copy_from_slice(&descent.to_be_bytes());
+        header[8..10].copy_from_slice(&0i16.to_be_bytes());
+        header[0x0c..0x10].copy_from_slice(&2i32.to_be_bytes());
+        header[0x10..0x14].copy_from_slice(&64u32.to_be_bytes());
+        header[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        header.extend_from_slice(&data);
+        let base = font::FontTag::from_bytes(&header).expect("synthetic font");
+        Arc::new(FontFamily {
+            id: FourCC(*b"test"),
+            base,
+            styles: [None, None, None, None],
+        })
+    }
+
+    #[test]
+    fn player_row_height_preserves_default_and_scales_with_padding_and_font() {
+        let mut list = make_list(b"plli", Rect::new(0, 0, 200, 300));
+        assert_eq!(list.player_name_padding(), 0);
+        assert_eq!(list.line_height(), 0x15);
+
+        list.set_font(Some(make_family(13)));
+        assert_eq!(list.line_height(), 0x15);
+
+        list.set_font(Some(make_family(24)));
+        list.set_player_name_padding(4);
+        assert_eq!(list.player_name_padding(), 4);
+        assert_eq!(list.line_height(), 36);
+
+        let mut list_rev = make_list(b"pbli", Rect::new(0, 0, 200, 300));
+        list_rev.set_player_name_padding(4);
+        list_rev.set_font(Some(make_family(24)));
+        assert_eq!(list_rev.line_height(), 36);
+
+        list_rev.set_player_rows(
+            vec![PlayerRow {
+                id: 1,
+                name: b"Connacht".to_vec(),
+                ..PlayerRow::default()
+            }],
+            None,
+        );
+        assert_eq!(list_rev.line_height(), 36);
+        assert_eq!(list_rev.rows[0].height, 36);
+    }
+
+    #[test]
+    fn game_and_chat_lists_preserve_height_rules_across_set_font() {
+        let mut games = make_list(b"gaml", Rect::new(0, 0, 300, 400));
+        games.set_font(Some(make_family(12)));
+        assert_eq!(games.line_height(), game_list::DEFAULT_ROW_HEIGHT);
+
+        games.set_font(Some(make_family(22)));
+        assert_eq!(games.line_height(), 52);
+        games.set_game_rows(
+            vec![GameRow {
+                game_id: 1,
+                name: b"Match".to_vec(),
+                map_name: b"Map".to_vec(),
+                scoring_type: 0,
+                scoring_name: b"BC".to_vec(),
+                player_count: 2,
+                max_players: 8,
+                has_password: false,
+                in_progress: false,
+                allows_midgame: false,
+                is_closed: false,
+                seconds_remaining: 0,
+                time_limit_minutes: 10,
+                version_text: Vec::new(),
+                incompatible_reason: None,
+                options_summary: Vec::new(),
+            }],
+            None,
+            0,
+        );
+        assert_eq!(games.line_height(), 52);
+        assert_eq!(games.rows[0].height, 52);
+
+        let mut chat = make_list(b"chat", Rect::new(0, 0, 300, 400));
+        chat.set_font(Some(make_family(24)));
+        assert_eq!(chat.line_height(), 26);
+    }
+
+    #[test]
+    fn string_rows_stay_single_line_unless_row_style_is_enabled() {
+        let mut strings = make_list(b"slst", Rect::new(0, 0, 200, 80));
+        strings.set_font(Some(make_family(30)));
+        assert_eq!(strings.line_height(), 30);
+
+        strings.add_row(b"AAAA AAAA AAAA AAAA", 10, true);
+        strings.add_row(b"AAAA AAAA AAAA AAAA", 20, true);
+        assert_eq!(strings.rows[0].height, 30);
+        assert_eq!(strings.rows[1].top, 30);
+        assert_eq!(strings.rows[1].height, 30);
+
+        strings.set_flag(lf::ROW_STYLE, true);
+        assert!(strings.rows[0].height > 30);
+        assert_eq!(strings.rows[1].top, strings.rows[0].height);
+
+        strings.set_flag(lf::ROW_STYLE, false);
+        assert_eq!(strings.rows[0].height, 30);
+        assert_eq!(strings.rows[1].top, 30);
     }
 }

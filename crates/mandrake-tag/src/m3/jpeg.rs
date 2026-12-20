@@ -1,6 +1,7 @@
 use jpeg_encoder::{ColorType, Encoder};
 use mandrake_common::M2Error;
 use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
@@ -38,8 +39,10 @@ impl M3JpegTag {
     }
 
     pub fn dimensions(&self) -> Result<(u16, u16), M2Error> {
-        let mut decoder =
-            JpegDecoder::new_with_options(self.raw_jfif.as_slice(), base_decoder_options());
+        let mut decoder = JpegDecoder::new_with_options(
+            ZCursor::new(self.raw_jfif.as_slice()),
+            base_decoder_options(),
+        );
         decoder
             .decode_headers()
             .map_err(|e| M2Error::TagParse(format!("jpeg header decode failed: {e}")))?;
@@ -134,7 +137,7 @@ pub fn encode_jfif_luma(
 
 fn decode_with_colorspace(data: &[u8], colorspace: ColorSpace) -> Result<DecodedJpeg, M2Error> {
     let options = base_decoder_options().jpeg_set_out_colorspace(colorspace);
-    let mut decoder = JpegDecoder::new_with_options(data, options);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     let pixels = decoder
         .decode()
         .map_err(|e| M2Error::TagParse(format!("jpeg decode failed: {e}")))?;

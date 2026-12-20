@@ -28,6 +28,9 @@ pub const MAX_PENDING_REPORTS: usize = 5;
 pub const ENV_LAUNCHED_BY_LAUNCHER: &str = "MANDRAKE_LAUNCHED_BY_LAUNCHER";
 pub const ENV_NO_CRASH_LAUNCHER: &str = "MANDRAKE_NO_CRASH_LAUNCHER";
 
+const FRAME_TIME_RING_CAP: usize = 600;
+const PAUSE_THRESHOLD_MS: f32 = 2000.0;
+
 const NO_TICK: u32 = u32::MAX;
 const F12_MYTH_KEY: u8 = 0x0c;
 
@@ -286,6 +289,272 @@ pub fn log_tail_snapshot() -> String {
     let ctx = RedactionContext::from_env();
     let sink = log_sink().lock().unwrap_or_else(|e| e.into_inner());
     sink.snapshot_redacted(&ctx)
+}
+
+struct FrameTimeTracker {
+    samples: [f32; FRAME_TIME_RING_CAP],
+    len: usize,
+    next: usize,
+    last_present: Option<crate::clock::Instant>,
+    total_frames: u64,
+    total_ms: f64,
+    session_spikes_33: u64,
+    session_spikes_50: u64,
+    session_spikes_100: u64,
+    session_spikes_250: u64,
+    session_max_ms: f32,
+    pauses: u64,
+}
+
+impl FrameTimeTracker {
+    const fn new() -> Self {
+        Self {
+            samples: [0.0; FRAME_TIME_RING_CAP],
+            len: 0,
+            next: 0,
+            last_present: None,
+            total_frames: 0,
+            total_ms: 0.0,
+            session_spikes_33: 0,
+            session_spikes_50: 0,
+            session_spikes_100: 0,
+            session_spikes_250: 0,
+            session_max_ms: 0.0,
+            pauses: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.next = 0;
+        self.last_present = None;
+        self.total_frames = 0;
+        self.total_ms = 0.0;
+        self.session_spikes_33 = 0;
+        self.session_spikes_50 = 0;
+        self.session_spikes_100 = 0;
+        self.session_spikes_250 = 0;
+        self.session_max_ms = 0.0;
+        self.pauses = 0;
+    }
+
+    fn record_present(&mut self, now: crate::clock::Instant) {
+        if let Some(prev) = self.last_present {
+            let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+            self.record_interval_ms(dt_ms);
+        }
+        self.last_present = Some(now);
+    }
+
+    fn record_interval_ms(&mut self, dt_ms: f32) {
+        if !dt_ms.is_finite() || dt_ms < 0.0 {
+            return;
+        }
+        if dt_ms > PAUSE_THRESHOLD_MS {
+            self.pauses += 1;
+            return;
+        }
+        self.samples[self.next] = dt_ms;
+        self.next = (self.next + 1) % FRAME_TIME_RING_CAP;
+        if self.len < FRAME_TIME_RING_CAP {
+            self.len += 1;
+        }
+        self.total_frames += 1;
+        self.total_ms += f64::from(dt_ms);
+        if dt_ms > self.session_max_ms {
+            self.session_max_ms = dt_ms;
+        }
+        if dt_ms > 33.0 {
+            self.session_spikes_33 += 1;
+        }
+        if dt_ms > 50.0 {
+            self.session_spikes_50 += 1;
+        }
+        if dt_ms > 100.0 {
+            self.session_spikes_100 += 1;
+        }
+        if dt_ms > 250.0 {
+            self.session_spikes_250 += 1;
+        }
+    }
+
+    fn format_summary(&self) -> Option<String> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut recent = Vec::with_capacity(self.len);
+        let mut r33 = 0u64;
+        let mut r50 = 0u64;
+        let mut r100 = 0u64;
+        let mut r250 = 0u64;
+        for &ms in &self.samples[..self.len] {
+            recent.push(ms);
+            if ms > 33.0 {
+                r33 += 1;
+            }
+            if ms > 50.0 {
+                r50 += 1;
+            }
+            if ms > 100.0 {
+                r100 += 1;
+            }
+            if ms > 250.0 {
+                r250 += 1;
+            }
+        }
+        recent.sort_by(f32::total_cmp);
+        let p50 = nearest_rank_percentile(&recent, 50);
+        let p95 = nearest_rank_percentile(&recent, 95);
+        let p99 = nearest_rank_percentile(&recent, 99);
+        let recent_max = *recent.last().unwrap_or(&0.0);
+        let avg_fps = if self.total_ms > 0.0 {
+            (self.total_frames as f64) * 1000.0 / self.total_ms
+        } else {
+            0.0
+        };
+        Some(format!(
+            "[perf] frames={} avg_fps={:.1} recent(n={}): p50={:.1}ms p95={:.1}ms p99={:.1}ms max={:.1}ms session_max={:.1}ms | spikes(recent/session): >33ms={}/{} >50ms={}/{} >100ms={}/{} >250ms={}/{} pauses(>2s)={}",
+            self.total_frames,
+            avg_fps,
+            self.len,
+            p50,
+            p95,
+            p99,
+            recent_max,
+            self.session_max_ms,
+            r33,
+            self.session_spikes_33,
+            r50,
+            self.session_spikes_50,
+            r100,
+            self.session_spikes_100,
+            r250,
+            self.session_spikes_250,
+            self.pauses,
+        ))
+    }
+}
+
+fn nearest_rank_percentile(sorted: &[f32], pct: usize) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (sorted.len() * pct).div_ceil(100).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+static FRAME_TIMES: OnceLock<Mutex<FrameTimeTracker>> = OnceLock::new();
+
+fn frame_time_tracker() -> &'static Mutex<FrameTimeTracker> {
+    FRAME_TIMES.get_or_init(|| Mutex::new(FrameTimeTracker::new()))
+}
+
+pub fn record_frame_present(now: crate::clock::Instant) {
+    if let Ok(mut tracker) = frame_time_tracker().try_lock() {
+        tracker.record_present(now);
+    }
+}
+
+pub fn record_frame_interval_ms(dt_ms: f32) {
+    if let Ok(mut tracker) = frame_time_tracker().try_lock() {
+        tracker.record_interval_ms(dt_ms);
+    }
+}
+
+pub fn reset_frame_timings() {
+    match frame_time_tracker().try_lock() {
+        Ok(mut tracker) => tracker.reset(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().reset(),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+}
+
+pub fn frame_time_summary() -> Option<String> {
+    match frame_time_tracker().try_lock() {
+        Ok(tracker) => tracker.format_summary(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().format_summary(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn append_perf_line(mut base: String, perf: Option<String>, max_bytes: usize) -> String {
+    let Some(perf) = perf else {
+        return base;
+    };
+    if base.is_empty() {
+        return truncate_utf8_tail(&perf, max_bytes);
+    }
+    if !base.ends_with('\n') {
+        base.push('\n');
+    }
+    base.push_str(&perf);
+    truncate_utf8_tail(&base, max_bytes)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct LiveWebRecording {
+    recorder: mandrake_rec::writer::Recorder,
+    synced_commands: usize,
+    tick: u32,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+static WEB_LIVE_RECORDING: OnceLock<Mutex<Option<LiveWebRecording>>> = OnceLock::new();
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_live_recording() -> &'static Mutex<Option<LiveWebRecording>> {
+    WEB_LIVE_RECORDING.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn init_web_live_recording(recorder: mandrake_rec::writer::Recorder, tick: u32) {
+    if let Ok(mut slot) = web_live_recording().try_lock() {
+        *slot = Some(LiveWebRecording {
+            recorder,
+            synced_commands: 0,
+            tick,
+        });
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn sync_web_live_recording(commands: &[mandrake_rec::CommandPacket], tick: u32) {
+    if let Ok(mut slot) = web_live_recording().try_lock()
+        && let Some(live) = slot.as_mut()
+    {
+        if let Some(new_commands) = commands.get(live.synced_commands..) {
+            for cmd in new_commands {
+                live.recorder.record_packet(cmd);
+            }
+            live.synced_commands = commands.len();
+        }
+        live.tick = tick;
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn finish_web_live_recording(commands: &[mandrake_rec::CommandPacket], tick: u32) {
+    sync_web_live_recording(commands, tick);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn clear_web_live_recording() {
+    if let Ok(mut slot) = web_live_recording().try_lock() {
+        *slot = None;
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn snapshot_web_live_recording_bytes() -> Option<Vec<u8>> {
+    let cloned = match web_live_recording().try_lock() {
+        Ok(slot) => slot.as_ref().map(|live| (live.recorder.clone(), live.tick)),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned
+            .into_inner()
+            .as_ref()
+            .map(|live| (live.recorder.clone(), live.tick)),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    cloned.map(|(recorder, tick)| recorder.finish(tick))
 }
 
 struct LiveState {
@@ -608,6 +877,7 @@ pub fn set_audio_info(backend: Option<String>, sample_rate: Option<u32>) {
 }
 
 pub fn enter_menu(game: &str) {
+    reset_frame_timings();
     update_tick_atomic(None);
     clear_camera_atomic();
     {
@@ -636,6 +906,11 @@ pub fn enter_map(
     is_paused: bool,
     active_plugins: &[String],
 ) {
+    reset_frame_timings();
+    #[cfg(any(target_arch = "wasm32", test))]
+    if game != "myth2" {
+        clear_web_live_recording();
+    }
     update_tick_atomic(Some(0));
     {
         let mut state = live_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -725,10 +1000,12 @@ pub fn build_web_report_submission(
     build.surface = ReportSurface::Web;
 
     let failure = failure.map(|f| redact_failure_info(f, &ctx));
-    let log_tail_text = match log_tail_override {
-        Some(raw) => truncate_utf8_tail(&redact_text(&raw, &ctx), WEB_LOG_RING_BYTES),
+    let max_log_bytes = WEB_LOG_RING_BYTES.min(MAX_LOG_TAIL_BYTES);
+    let base_log = match log_tail_override {
+        Some(raw) => truncate_utf8_tail(&redact_text(&raw, &ctx), max_log_bytes),
         None => web_log_tail_snapshot(),
     };
+    let log_tail_text = append_perf_line(base_log, frame_time_summary(), max_log_bytes);
     let log_tail = (!log_tail_text.is_empty()).then_some(log_tail_text);
 
     let config_toml = config_file
@@ -933,7 +1210,7 @@ pub fn record_fatal_error(err: &anyhow::Error) {
 #[cfg(target_arch = "wasm32")]
 pub fn record_fatal_error(_err: &anyhow::Error) {}
 
-pub fn record_hang(tick: Option<u32>, silent_ms: u64) {
+pub fn record_hang(tick: Option<u32>, silent_ms: u64, phase: Option<&str>) {
     if let Some(t) = tick {
         update_tick_atomic(Some(t));
     }
@@ -941,24 +1218,33 @@ pub fn record_hang(tick: Option<u32>, silent_ms: u64) {
     if !cfg!(test)
         && let Some(config_dir) = crate::user_dirs::config_dir()
     {
-        let _ = record_hang_in(&config_dir, tick, silent_ms);
+        let _ = record_hang_in(&config_dir, tick, silent_ms, phase);
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = silent_ms;
+    let _ = (silent_ms, phase);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn record_hang_in(config_dir: &Path, tick: Option<u32>, silent_ms: u64) -> io::Result<PathBuf> {
+pub fn record_hang_in(
+    config_dir: &Path,
+    tick: Option<u32>,
+    silent_ms: u64,
+    phase: Option<&str>,
+) -> io::Result<PathBuf> {
     if let Some(t) = tick {
         update_tick_atomic(Some(t));
     }
+    let phase_suffix = phase
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" (phase: {p})"))
+        .unwrap_or_default();
     let detail = match tick {
         Some(t) => format!(
-            "Window unresponsive for {} s at game tick {t}",
+            "Window unresponsive for {} s at game tick {t}{phase_suffix}",
             silent_ms / 1000
         ),
         None => format!(
-            "Window unresponsive for {} s with no active map",
+            "Window unresponsive for {} s with no active map{phase_suffix}",
             silent_ms / 1000
         ),
     };
@@ -2146,17 +2432,26 @@ mod tests {
     fn hang_sim_stop_and_manual_bundle_write_valid_pending_reports() {
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = unique_temp_dir("hang-manual");
-        let hang_path = record_hang_in(&dir, Some(900), 21_000).unwrap();
+        let hang_path = record_hang_in(&dir, Some(900), 21_000, Some("queue_present")).unwrap();
         let hang = read_pending_report(&hang_path).unwrap();
         assert_eq!(hang.kind, ReportKind::Hang);
         assert_eq!(hang.session.tick, Some(900));
-        assert!(
-            hang.failure
-                .as_ref()
-                .and_then(|f| f.message.as_deref())
-                .is_some_and(|m| m.contains("21 s") && m.contains("900"))
+        assert_eq!(
+            hang.failure.as_ref().and_then(|f| f.message.as_deref()),
+            Some("Window unresponsive for 21 s at game tick 900 (phase: queue_present)")
         );
         assert!(validate_submission(&hang.into_submission(None, None, None)).is_ok());
+
+        let idle_hang_path = record_hang_in(&dir, None, 20_000, None).unwrap();
+        let idle_hang = read_pending_report(&idle_hang_path).unwrap();
+        assert_eq!(
+            idle_hang
+                .failure
+                .as_ref()
+                .and_then(|f| f.message.as_deref()),
+            Some("Window unresponsive for 20 s with no active map")
+        );
+        assert!(validate_submission(&idle_hang.into_submission(None, None, None)).is_ok());
 
         let stop_path =
             record_sim_stop_in(&dir, "out_of_sync", "tick 1024 mismatch", None).unwrap();
@@ -2554,5 +2849,172 @@ mod tests {
         assert!(corrupt.entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_time_tracker_percentiles_wraparound_spikes_and_pauses() {
+        let mut tracker = FrameTimeTracker::new();
+        assert!(tracker.format_summary().is_none());
+
+        let t0 = crate::clock::Instant::now();
+        tracker.record_present(t0);
+        assert!(tracker.format_summary().is_none());
+        tracker.record_present(t0 + std::time::Duration::from_millis(20));
+        assert!(tracker.format_summary().is_some());
+
+        tracker.reset();
+        assert!(tracker.format_summary().is_none());
+
+        for i in 1..=100 {
+            tracker.record_interval_ms(i as f32);
+        }
+        tracker.record_interval_ms(f32::NAN);
+        tracker.record_interval_ms(-5.0);
+        tracker.record_interval_ms(2500.0);
+
+        let line = tracker.format_summary().unwrap();
+        assert!(line.contains("frames=100 "), "{line}");
+        assert!(line.contains("recent(n=100): "), "{line}");
+        assert!(
+            line.contains("p50=50.0ms p95=95.0ms p99=99.0ms max=100.0ms session_max=100.0ms"),
+            "{line}"
+        );
+        assert!(
+            line.contains(">33ms=67/67 >50ms=50/50 >100ms=0/0 >250ms=0/0 pauses(>2s)=1"),
+            "{line}"
+        );
+
+        for _ in 0..FRAME_TIME_RING_CAP {
+            tracker.record_interval_ms(16.0);
+        }
+        let wrapped = tracker.format_summary().unwrap();
+        assert!(wrapped.contains("frames=700 "), "{wrapped}");
+        assert!(wrapped.contains("recent(n=600): "), "{wrapped}");
+        assert!(
+            wrapped.contains("p50=16.0ms p95=16.0ms p99=16.0ms max=16.0ms session_max=100.0ms"),
+            "{wrapped}"
+        );
+        assert!(
+            wrapped.contains(">33ms=0/67 >50ms=0/50 >100ms=0/0 >250ms=0/0 pauses(>2s)=1"),
+            "{wrapped}"
+        );
+
+        tracker.record_interval_ms(300.0);
+        let spiked = tracker.format_summary().unwrap();
+        assert!(spiked.contains("frames=701 "), "{spiked}");
+        assert!(
+            spiked.contains("max=300.0ms session_max=300.0ms"),
+            "{spiked}"
+        );
+        assert!(
+            spiked.contains(">33ms=1/68 >50ms=1/51 >100ms=1/1 >250ms=1/1 pauses(>2s)=1"),
+            "{spiked}"
+        );
+
+        tracker.reset();
+        assert!(tracker.format_summary().is_none());
+    }
+
+    #[test]
+    fn web_report_submission_preserves_perf_line_at_tail() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enter_map(
+            "myth2",
+            "solo",
+            "Willow Creek",
+            "02wi",
+            Some(2),
+            Some(1.0),
+            false,
+            &[],
+        );
+        for _ in 0..20 {
+            record_frame_interval_ms(16.5);
+        }
+        record_frame_interval_ms(60.0);
+
+        let huge_log = "x".repeat(WEB_LOG_RING_BYTES + 4096);
+        let sub = build_web_report_submission(ReportKind::Manual, None, Some(huge_log));
+        let log_tail = sub.log_tail.as_deref().unwrap();
+        assert!(log_tail.len() <= MAX_LOG_TAIL_BYTES);
+        let last_line = log_tail.lines().last().unwrap();
+        assert!(last_line.starts_with("[perf] frames=21 "), "{last_line}");
+        assert!(last_line.contains(">50ms=1/1"), "{last_line}");
+        validate_submission(&sub).unwrap();
+
+        enter_menu("myth2");
+        assert!(frame_time_summary().is_none());
+    }
+
+    #[test]
+    fn web_live_recording_syncs_incrementally_and_snapshots_valid_myth2_film() {
+        use mandrake_common::FourCC;
+        use mandrake_common::report::validate_film_bytes;
+        use mandrake_rec::command::{CommandPacket, CommandPayload, CommandType, GeneralCommand};
+        use mandrake_rec::writer::{NewGameData, Recorder, SoloNewGame};
+
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_web_live_recording();
+        assert!(snapshot_web_live_recording_bytes().is_none());
+
+        let game = NewGameData::solo(&SoloNewGame {
+            mesh: FourCC(*b"02wi"),
+            difficulty: 2,
+            seed: 0x1234_5678,
+            options: 0,
+            plugins: Vec::new(),
+        });
+        init_web_live_recording(Recorder::new(game, &[]), 0);
+
+        let commands = vec![
+            CommandPacket {
+                tick: 10,
+                player_index: 0,
+                command_type: CommandType::General,
+                payload: CommandPayload::General(GeneralCommand {
+                    action: 1,
+                    unit_ids: vec![1, 2],
+                }),
+                raw_payload: Vec::new(),
+            },
+            CommandPacket {
+                tick: 30,
+                player_index: 0,
+                command_type: CommandType::General,
+                payload: CommandPayload::General(GeneralCommand {
+                    action: 2,
+                    unit_ids: vec![3],
+                }),
+                raw_payload: Vec::new(),
+            },
+        ];
+
+        sync_web_live_recording(&commands[..1], 15);
+        sync_web_live_recording(&commands, 40);
+        sync_web_live_recording(&commands, 40);
+        finish_web_live_recording(&commands, 60);
+
+        let bytes = snapshot_web_live_recording_bytes().expect("live recording bytes");
+        validate_film_bytes("myth2", &bytes).unwrap();
+        let parsed = mandrake_rec::Recording::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.iter_commands().count(), 2);
+
+        enter_menu("myth2");
+        assert!(
+            snapshot_web_live_recording_bytes().is_some(),
+            "finished recording must remain available from postgame/menu"
+        );
+
+        enter_map(
+            "tfl",
+            "solo",
+            "Crow's Bridge",
+            "01cb",
+            Some(2),
+            Some(1.0),
+            false,
+            &[],
+        );
+        assert!(snapshot_web_live_recording_bytes().is_none());
     }
 }

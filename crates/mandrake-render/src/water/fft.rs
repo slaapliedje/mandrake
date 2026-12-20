@@ -1,32 +1,22 @@
-//! `--water enhanced` wind waves (`wind_ripples`; the developer's named exception to Zero
-//! Procedural Art for the wave pattern only): Tessendorf's ocean spectrum in
-//! [`CASCADES`] periodic tiles of [`N`]² ([`TILE_METERS`], not commensurate), each holding one band
-//! of wavenumbers, so together they cover the wavelengths without repeating visibly.
-//!
-//! - At the load: per cascade and wavenumber a complex Gaussian `xi` from a fixed seed
-//!   ([`SEED`], a small xorshift: deterministic, no dependency).
-//! - Per wind ([`super::wind`]): amplitudes `A(k) = c sqrt(P(k)) xi` with a Phillips-like shape,
-//!   `exp(-1 / (k L)^2) / k^4` (`L = U^2 / g`), spread `((1 + cos)/2)^2` around
-//!   the wind blended toward isotropic in calm, soft cuts at `ripple_max_wavelength` and
-//!   `ripple_min_wavelength`; `c` so that the mean-square slope is Cox & Munk's for `U`.
-//! - Per update (at most [`UPDATE_HZ`]): `h(k, t) = A(k) e^(i w t) + conj(A(-k)) e^(-i w t)` with
-//!   deep-water `w = sqrt(g k)` (phases in f64), the slopes `i k h` packed as one complex field
-//!   (`sx + i sz`), one inverse FFT per cascade on the CPU (64² is a few tens of microseconds),
-//!   and the mip chain of `(sx, sz, sx^2 + sz^2)` so the shader's filtered sample gives the
-//!   pixel's mean slope and its variance (Toksvig) for free. The shallows are handled in the
-//!   shader (amplitude `sqrt(tanh(k h))` per cascade).
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Cascades and their tile sizes (metres).
+use bytemuck::{Pod, Zeroable};
+
 pub const CASCADES: usize = 3;
-pub const TILE_METERS: [f32; CASCADES] = [31.0, 7.3, 1.7];
-/// Tile side in texels.
-pub const N: usize = 64;
-const LOG_N: u32 = 6;
+pub const LAYERS: u32 = (CASCADES * 2) as u32;
+pub const TILE_METERS: [f32; CASCADES] = [43.0, 9.7, 2.1];
+pub const N: usize = 128;
+const LOG_N: u32 = 7;
 pub const MIPS: u32 = LOG_N + 1;
 pub const SEED: u64 = 0x5eed_2b17_0b1d_a7e5;
 pub const UPDATE_HZ: f64 = 60.0;
 const GRAVITY: f64 = 9.81;
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const SHADER_SRC: &str = include_str!("../../shaders/water_fft.wgsl");
+
+const ATLAS_W: u32 = (CASCADES * N) as u32;
+const ATLAS_H: u32 = N as u32;
+const BUTTERFLY_PASSES: usize = (LOG_N as usize) * 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct C {
@@ -34,104 +24,19 @@ struct C {
     im: f32,
 }
 
-impl C {
-    fn mul(self, o: C) -> C {
-        C {
-            re: self.re * o.re - self.im * o.im,
-            im: self.re * o.im + self.im * o.re,
-        }
-    }
-    fn add(self, o: C) -> C {
-        C {
-            re: self.re + o.re,
-            im: self.im + o.im,
-        }
-    }
-    fn sub(self, o: C) -> C {
-        C {
-            re: self.re - o.re,
-            im: self.im - o.im,
-        }
-    }
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct FftUniforms {
+    time: [f32; 4],
+    tiles: [f32; 4],
+    stage: [u32; 4],
 }
 
-/// In-place radix-2 inverse DFT (no scaling) of the `N` values of `line`, `reverse` the
-/// bit-reversal permutation.
-fn ifft_line(line: &mut [C; N], twiddle: &[C], reverse: &[usize; N]) {
-    for (i, &j) in reverse.iter().enumerate() {
-        if j > i {
-            line.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= N {
-        let half = len / 2;
-        let step = N / len;
-        for base in (0..N).step_by(len) {
-            for k in 0..half {
-                let w = twiddle[k * step];
-                let a = line[base + k];
-                let b = line[base + k + half].mul(w);
-                line[base + k] = a.add(b);
-                line[base + k + half] = a.sub(b);
-            }
-        }
-        len *= 2;
-    }
-}
-
-/// The rows, then the columns, of `data` (`N x N`, row-major).
-fn ifft_2d(data: &mut [C], twiddle: &[C], reverse: &[usize; N]) {
-    let mut line = [C::default(); N];
-    for row in data.as_chunks_mut::<N>().0 {
-        line = *row;
-        ifft_line(&mut line, twiddle, reverse);
-        *row = line;
-    }
-    for i in 0..N {
-        for (j, v) in line.iter_mut().enumerate() {
-            *v = data[j * N + i];
-        }
-        ifft_line(&mut line, twiddle, reverse);
-        for (j, v) in line.iter().enumerate() {
-            data[j * N + i] = *v;
-        }
-    }
-}
-
-fn bit_reversal() -> [usize; N] {
-    std::array::from_fn(|i| ((i as u32).reverse_bits() >> (32 - LOG_N)) as usize)
-}
-
-/// IEEE half from f32 (round to nearest, flush tiny values to 0).
-fn f16_bits(v: f32) -> u16 {
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = b & 0x7f_ffff;
-    if exp <= 0 {
-        return sign;
-    }
-    if exp >= 31 {
-        return sign | 0x7c00;
-    }
-    let half = sign | ((exp as u16) << 10) | ((mant >> 13) as u16);
-    // Round to nearest.
-    if mant & 0x1000 != 0 { half + 1 } else { half }
-}
-
-/// The directional spread (mean 1 over the circle) of a wave travelling `delta` radians from the
-/// wind, `windiness` of it from the wind: `cos^8(delta / 2) * 128 / 35`, so the waves run with
-/// the wind (none against it, which reads as standing, boiling water), blended toward isotropic
-/// for the share that is calm.
 pub fn spread(delta: f64, windiness: f64) -> f64 {
     let c = ((1.0 + delta.cos()) * 0.5).powi(4);
     (1.0 - windiness) + windiness * c * 128.0 / 35.0
 }
 
-/// `int exp(-(k_p / k)^2) exp(-(k_lo / k)^4) exp(-(k / k_hi)^2) d ln k` from `a` to `b` (per
-/// metre), 48 steps: the slope variance per unit of the saturation constant over a band, for a
-/// peak at `k_p`, with the wavelength cuts.
 pub fn log_integral(k_p: f64, a: f64, b: f64, k_lo: f64, k_hi: f64) -> f64 {
     if !(b > a && a > 0.0) {
         return 0.0;
@@ -149,45 +54,23 @@ pub fn log_integral(k_p: f64, a: f64, b: f64, k_lo: f64, k_hi: f64) -> f64 {
         .sum()
 }
 
-/// The fully developed peak wavenumber (per metre) at ripple wind `u` (Phillips' `1 / L`,
-/// `L = u^2 / g`).
 pub fn developed_peak(u: f64) -> f64 {
     GRAVITY / (u * u).max(1e-6)
 }
 
-/// The saturation constant `B` (slope variance per unit `ln k`): Cox & Munk's mean-square slope
-/// at `u` over every wavelength the settings keep, for the developed peak.
 pub fn saturation(u: f64, k_lo: f64, k_hi: f64) -> f64 {
     let mss = 0.003 + 0.00512 * u;
     let all = log_integral(developed_peak(u), k_lo * 0.05, k_hi * 4.0, k_lo, k_hi);
     if all > 0.0 { mss / all } else { 0.0 }
 }
 
-/// The settings the spectrum is made from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FftSettings {
     pub min_wavelength: f32,
     pub max_wavelength: f32,
+    pub choppiness: f32,
 }
 
-/// The cascades' spectrum on the CPU (on [`FftWaves`]' worker thread natively).
-struct Spectrum {
-    settings: FftSettings,
-    /// Per cascade, per texel of the spectrum: the Gaussian draw.
-    xi: Vec<C>,
-    /// Per cascade, per texel: the amplitude for the current wind (`A(k)`), and `w`.
-    amplitude: Vec<f32>,
-    omega: Vec<f64>,
-    twiddle: Vec<C>,
-    reverse: [usize; N],
-    wind_key: Option<(i64, i64)>,
-    work: Vec<C>,
-    /// The cascade's heights, transformed alongside.
-    heights: Vec<C>,
-    logged: bool,
-}
-
-/// Wavenumber (per metre) of spectrum texel `(i, j)` of a tile `tile` metres.
 fn wave_vector(i: usize, j: usize, tile: f64) -> (f64, f64) {
     let n = |v: usize| {
         if v < N / 2 {
@@ -200,8 +83,6 @@ fn wave_vector(i: usize, j: usize, tile: f64) -> (f64, f64) {
     (n(i) * d, n(j) * d)
 }
 
-/// The band of wavenumbers (per metre) cascade `c` holds: from half the next-coarser tile's
-/// Nyquist to half its own (the finest up to its own Nyquist).
 pub fn band(c: usize) -> (f64, f64) {
     let nyquist = |c: usize| std::f64::consts::PI * N as f64 / f64::from(TILE_METERS[c]);
     let lo = if c == 0 { 0.0 } else { 0.5 * nyquist(c - 1) };
@@ -213,8 +94,16 @@ pub fn band(c: usize) -> (f64, f64) {
     (lo, hi)
 }
 
+pub(crate) struct Spectrum {
+    settings: FftSettings,
+    xi: Vec<C>,
+    amplitude: Vec<f32>,
+    freq_hz: Vec<f32>,
+    wind_key: Option<(i64, i64)>,
+}
+
 impl Spectrum {
-    fn new(settings: FftSettings) -> Self {
+    pub(crate) fn new(settings: FftSettings) -> Self {
         let mut state = SEED;
         let mut uniform = move || {
             state ^= state << 13;
@@ -222,7 +111,6 @@ impl Spectrum {
             state ^= state << 17;
             ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
         };
-        // Box-Muller.
         let xi = (0..CASCADES * N * N)
             .map(|_| {
                 let (u, v) = (uniform(), uniform());
@@ -234,43 +122,27 @@ impl Spectrum {
                 }
             })
             .collect();
-        let mut omega = vec![0.0; CASCADES * N * N];
+        let mut freq_hz = vec![0.0; CASCADES * N * N];
         for c in 0..CASCADES {
             for j in 0..N {
                 for i in 0..N {
                     let (kx, kz) = wave_vector(i, j, f64::from(TILE_METERS[c]));
-                    omega[(c * N + j) * N + i] = (GRAVITY * (kx * kx + kz * kz).sqrt()).sqrt();
+                    let omega = (GRAVITY * (kx * kx + kz * kz).sqrt()).sqrt();
+                    freq_hz[(c * N + j) * N + i] = (omega / std::f64::consts::TAU) as f32;
                 }
             }
         }
-        let twiddle = (0..N / 2)
-            .map(|k| {
-                // Inverse transform: e^(+i 2 pi k / N).
-                let a = std::f64::consts::TAU * k as f64 / N as f64;
-                C {
-                    re: a.cos() as f32,
-                    im: a.sin() as f32,
-                }
-            })
-            .collect();
         Self {
             settings,
             xi,
             amplitude: vec![0.0; CASCADES * N * N],
-            omega,
-            twiddle,
-            reverse: bit_reversal(),
+            freq_hz,
             wind_key: None,
-            work: vec![C::default(); N * N],
-            heights: vec![C::default(); N * N],
-            logged: false,
         }
     }
 
-    /// The amplitudes for ripple wind `u` (m/s), `windiness` (0 isotropic .. 1 all from the wind)
-    /// toward `direction` (radians, render x/z).
     #[allow(clippy::needless_range_loop)]
-    fn weigh(&mut self, u: f64, windiness: f64, direction: f64) {
+    pub(crate) fn weigh(&mut self, u: f64, windiness: f64, direction: f64) {
         let peak = u * u / GRAVITY;
         let k_lo = std::f64::consts::TAU / f64::from(self.settings.max_wavelength.max(1e-3));
         let k_hi = std::f64::consts::TAU / f64::from(self.settings.min_wavelength.max(1e-3));
@@ -292,16 +164,14 @@ impl Spectrum {
                     } else {
                         0.0
                     };
-                    let spread = spread(kz.atan2(kx) - direction, windiness);
+                    let sp = spread(kz.atan2(kx) - direction, windiness);
                     let cuts = (-(k_lo / k).powi(4)).exp() * (-(k / k_hi).powi(2)).exp();
-                    let p = phillips * spread * cuts * dk * dk;
+                    let p = phillips * sp * cuts * dk * dk;
                     shape[(c * N + j) * N + i] = p;
                     slope_sum += 2.0 * k * k * p;
                 }
             }
         }
-        // The cascades hold the share of Cox & Munk's slope up to the finest one's Nyquist; the
-        // shorter ripples are the shader's sheen roughness (`water.wgsl` `sub_band_variance`).
         let mss = saturation(u, k_lo, k_hi)
             * log_integral(
                 developed_peak(u),
@@ -320,123 +190,20 @@ impl Spectrum {
         }
     }
 
-    /// The texels of every cascade's mip chain (cascade-major, then mip; RGBA16F) for
-    /// `seconds` of the client's clock and ripple wind `u` m/s (`windiness`, `direction` as
-    /// [`Self::weigh`]).
-    #[allow(clippy::needless_range_loop)]
-    fn compute(&mut self, seconds: f64, u: f64, windiness: f64, direction: f64) -> Vec<u16> {
-        let key = (
-            (u * 1000.0) as i64,
-            ((windiness * 100.0) as i64) << 16 | (direction.to_degrees() as i64 & 0xffff),
-        );
-        if self.wind_key != Some(key) {
-            self.weigh(u, windiness, direction);
-            if self.wind_key.is_none() {
-                tracing::info!(
-                    "--water enhanced fft cascades: mean-square slope {:.4} (of Cox & Munk's {:.4} at {u:.2} m/s; the rest is shorter than the finest cascade)",
-                    self.mean_square_slope(),
-                    0.003 + 0.00512 * u
-                );
-            }
-            self.wind_key = Some(key);
-        }
-        let mut upload = Vec::with_capacity(CASCADES * N * N * 4 * 4 / 3 + 64);
-        for c in 0..CASCADES {
-            let tile = f64::from(TILE_METERS[c]);
-            for j in 0..N {
+    pub(crate) fn pack_atlas(&self, out: &mut [[f32; 4]]) {
+        debug_assert_eq!(out.len(), CASCADES * N * N);
+        for j in 0..N {
+            for c in 0..CASCADES {
                 for i in 0..N {
-                    let at = (c * N + j) * N + i;
-                    let (mi, mj) = ((N - i) % N, (N - j) % N);
-                    let neg = (c * N + mj) * N + mi;
-                    let (amp, amp_neg) = (self.amplitude[at], self.amplitude[neg]);
-                    if amp == 0.0 && amp_neg == 0.0 {
-                        self.work[j * N + i] = C::default();
-                        self.heights[j * N + i] = C::default();
-                        continue;
-                    }
-                    // `-k` has the same `w`: one phase for both terms.
-                    let turns = self.omega[at] * seconds / std::f64::consts::TAU;
-                    let phase = ((turns - turns.floor()) * std::f64::consts::TAU) as f32;
-                    let (sin, cos) = phase.sin_cos();
-                    let e = C { re: cos, im: sin };
-                    let e_conj = C { re: cos, im: -sin };
-                    let a = self.xi[at];
-                    let a = C {
-                        re: a.re * amp,
-                        im: a.im * amp,
-                    };
-                    let b = self.xi[neg];
-                    let b_conj = C {
-                        re: b.re * amp_neg,
-                        im: -b.im * amp_neg,
-                    };
-                    let h = a.mul(e).add(b_conj.mul(e_conj));
-                    let (kx, kz) = wave_vector(i, j, tile);
-                    // i kx h - kz h: real part the x slope, imaginary the z slope.
-                    let (kx, kz) = (kx as f32, kz as f32);
-                    self.work[j * N + i] = C {
-                        re: -kx * h.im - kz * h.re,
-                        im: kx * h.re - kz * h.im,
-                    };
-                    self.heights[j * N + i] = h;
+                    let src = (c * N + j) * N + i;
+                    let dst = j * (CASCADES * N) + c * N + i;
+                    let xi = self.xi[src];
+                    out[dst] = [xi.re, xi.im, self.amplitude[src], self.freq_hz[src]];
                 }
-            }
-            ifft_2d(&mut self.work, &self.twiddle, &self.reverse);
-            // The height (metres; `h` is Hermitian, so its transform is real): `shore_swash`.
-            ifft_2d(&mut self.heights, &self.twiddle, &self.reverse);
-            if !self.logged {
-                let mss = self
-                    .work
-                    .iter()
-                    .map(|v| v.re * v.re + v.im * v.im)
-                    .sum::<f32>()
-                    / (N * N) as f32;
-                tracing::info!(
-                    "--water enhanced fft cascade {c}: field mean-square slope {mss:.4}"
-                );
-            }
-            // The mip chain of (sx, sz, sx^2 + sz^2, height).
-            let mut level: Vec<[f32; 4]> = self
-                .work
-                .iter()
-                .zip(&self.heights)
-                .map(|(v, h)| [v.re, v.im, v.re * v.re + v.im * v.im, h.re])
-                .collect();
-            let mut side = N;
-            for _ in 0..MIPS {
-                for v in &level {
-                    upload.extend([
-                        f16_bits(v[0]),
-                        f16_bits(v[1]),
-                        f16_bits(v[2]),
-                        f16_bits(v[3]),
-                    ]);
-                }
-                if side == 1 {
-                    break;
-                }
-                let half = side / 2;
-                level = (0..half * half)
-                    .map(|n| {
-                        let (x, y) = (n % half * 2, n / half * 2);
-                        let mut s = [0.0f32; 4];
-                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                            let v = level[(y + dy) * side + x + dx];
-                            for k in 0..4 {
-                                s[k] += v[k] * 0.25;
-                            }
-                        }
-                        s
-                    })
-                    .collect();
-                side = half;
             }
         }
-        self.logged = true;
-        upload
     }
 
-    /// The mean-square slope the current amplitudes give (for tests and the log).
     #[allow(clippy::needless_range_loop)]
     pub fn mean_square_slope(&self) -> f64 {
         let mut sum = 0.0;
@@ -454,82 +221,274 @@ impl Spectrum {
     }
 }
 
-/// A finished [`Spectrum::compute`].
-#[cfg(not(target_arch = "wasm32"))]
-type Texels = Vec<u16>;
-
-/// The worker's job queue (seconds, ripple wind, windiness, direction) and its results.
-#[cfg(not(target_arch = "wasm32"))]
-type Worker = (
-    std::sync::mpsc::Sender<(f64, f64, f64, f64)>,
-    std::sync::mpsc::Receiver<Texels>,
-);
-
-/// The cascades' texture and who computes it: a worker thread natively (the FFTs are about half a
-/// millisecond of CPU per update, kept off the frame), inline on the web.
 pub struct FftWaves {
+    device: wgpu::Device,
     texture: wgpu::Texture,
+    spectrum: Spectrum,
+    spectrum_tex: wgpu::Texture,
+    atlas_staging: Vec<[f32; 4]>,
+    work_a: [wgpu::Texture; 2],
+    work_b: [wgpu::Texture; 2],
+    work_a_views: [wgpu::TextureView; 2],
+    work_b_views: [wgpu::TextureView; 2],
+    init_uniform: wgpu::Buffer,
+    bg_read: [wgpu::BindGroup; 2],
+    stage_bgs: [wgpu::BindGroup; BUTTERFLY_PASSES],
+    init_pipeline: wgpu::RenderPipeline,
+    butterfly_pipeline: wgpu::RenderPipeline,
+    pack_pipeline: wgpu::RenderPipeline,
+    downsample_pipeline: wgpu::RenderPipeline,
+    choppiness: f32,
     last_update: Option<f64>,
-    #[cfg(not(target_arch = "wasm32"))]
-    worker: Option<Worker>,
-    /// A job sent and not yet received.
-    busy: bool,
-    inline: Option<Box<Spectrum>>,
+    pending_encode: AtomicBool,
+}
+
+impl Drop for FftWaves {
+    fn drop(&mut self) {
+        self.texture.destroy();
+        self.spectrum_tex.destroy();
+        for tex in &self.work_a {
+            tex.destroy();
+        }
+        for tex in &self.work_b {
+            tex.destroy();
+        }
+    }
 }
 
 impl FftWaves {
     pub fn new(device: &wgpu::Device, settings: FftSettings) -> Self {
+        use wgpu::util::DeviceExt;
+
+        let mut tex_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if cfg!(test) {
+            tex_usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Water FFT Waves"),
             size: wgpu::Extent3d {
                 width: N as u32,
                 height: N as u32,
-                depth_or_array_layers: CASCADES as u32,
+                depth_or_array_layers: LAYERS,
             },
             mip_level_count: MIPS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
+            usage: tex_usage,
+            view_formats: &[],
+        });
+
+        let spectrum_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Water FFT Spectrum Atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_W,
+                height: ATLAS_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (job_tx, job_rx) = std::sync::mpsc::channel::<(f64, f64, f64, f64)>();
-            let (out_tx, out_rx) = std::sync::mpsc::channel::<Texels>();
-            let spawned = std::thread::Builder::new()
-                .name("water-fft".into())
-                .spawn(move || {
-                    let mut spectrum = Spectrum::new(settings);
-                    while let Ok((seconds, u, windiness, direction)) = job_rx.recv() {
-                        let started = std::time::Instant::now();
-                        let texels = spectrum.compute(seconds, u, windiness, direction);
-                        tracing::trace!(
-                            "water fft update {:.3} ms",
-                            started.elapsed().as_secs_f64() * 1000.0
-                        );
-                        if out_tx.send(texels).is_err() {
-                            break;
-                        }
-                    }
-                });
-            if spawned.is_ok() {
-                return Self {
-                    texture,
-                    last_update: None,
-                    worker: Some((job_tx, out_rx)),
-                    busy: false,
-                    inline: None,
-                };
-            }
-        }
+        let spectrum_view = spectrum_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let make_work = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: ATLAS_W,
+                    height: ATLAS_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let work_a = [
+            make_work("Water FFT Work A0"),
+            make_work("Water FFT Work A1"),
+        ];
+        let work_b = [
+            make_work("Water FFT Work B0"),
+            make_work("Water FFT Work B1"),
+        ];
+        let work_a_views = [
+            work_a[0].create_view(&wgpu::TextureViewDescriptor::default()),
+            work_a[1].create_view(&wgpu::TextureViewDescriptor::default()),
+        ];
+        let work_b_views = [
+            work_b[0].create_view(&wgpu::TextureViewDescriptor::default()),
+            work_b[1].create_view(&wgpu::TextureViewDescriptor::default()),
+        ];
+
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Water FFT Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+            ],
+        });
+
+        let tiles = [TILE_METERS[0], TILE_METERS[1], TILE_METERS[2], 0.0];
+        let choppiness = settings.choppiness.max(0.0);
+        let base_uniforms = FftUniforms {
+            time: [0.0, 0.0, choppiness, 0.0],
+            tiles,
+            stage: [0; 4],
+        };
+        let init_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Water FFT Init Uniforms"),
+            contents: bytemuck::bytes_of(&base_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let make_bg = |label: &str, ubuf: &wgpu::Buffer, src: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ubuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&spectrum_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&work_a_views[src]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&work_b_views[src]),
+                    },
+                ],
+            })
+        };
+
+        let bg_read = [
+            make_bg("Water FFT Read 0", &init_uniform, 0),
+            make_bg("Water FFT Read 1", &init_uniform, 1),
+        ];
+
+        let stage_bgs: [wgpu::BindGroup; BUTTERFLY_PASSES] = std::array::from_fn(|p| {
+            let axis = (p / LOG_N as usize) as u32;
+            let s = (p % LOG_N as usize) as u32;
+            let u = FftUniforms {
+                time: [0.0, 0.0, choppiness, 0.0],
+                tiles,
+                stage: [axis, s, 0, 0],
+            };
+            let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Water FFT Stage Uniform"),
+                contents: bytemuck::bytes_of(&u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            make_bg("Water FFT Stage BG", &ubuf, p & 1)
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Water FFT WGSL"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Water FFT Pipeline Layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let targets = [
+            Some(wgpu::ColorTargetState {
+                format: FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            Some(wgpu::ColorTargetState {
+                format: FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
+        let make_pipeline = |label: &str, fs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fft"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    targets: &targets,
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let init_pipeline = make_pipeline("Water FFT Init Pipeline", "fs_fft_init");
+        let butterfly_pipeline = make_pipeline("Water FFT Butterfly Pipeline", "fs_fft_butterfly");
+        let pack_pipeline = make_pipeline("Water FFT Pack Pipeline", "fs_fft_pack");
+        let downsample_pipeline =
+            make_pipeline("Water FFT Downsample Pipeline", "fs_fft_downsample");
+
         Self {
+            device: device.clone(),
             texture,
+            spectrum: Spectrum::new(settings),
+            spectrum_tex,
+            atlas_staging: vec![[0.0; 4]; CASCADES * N * N],
+            work_a,
+            work_b,
+            work_a_views,
+            work_b_views,
+            init_uniform,
+            bg_read,
+            stage_bgs,
+            init_pipeline,
+            butterfly_pipeline,
+            pack_pipeline,
+            downsample_pipeline,
+            choppiness,
             last_update: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            worker: None,
-            busy: false,
-            inline: Some(Box::new(Spectrum::new(settings))),
+            pending_encode: AtomicBool::new(false),
         }
     }
 
@@ -537,10 +496,183 @@ impl FftWaves {
         &self.texture
     }
 
-    /// Upload the cascades the worker finished, and ask for the ones at `seconds` of the client's
-    /// clock (at most [`UPDATE_HZ`]) with ripple wind `u` m/s, `windiness` (0 isotropic .. 1 all
-    /// from the wind) toward `direction` (radians, render x/z). The worker's result shows a frame
-    /// later.
+    pub fn set_choppiness(&mut self, choppiness: f32) {
+        let clamped = choppiness.max(0.0);
+        if (self.choppiness - clamped).abs() > 1e-4 {
+            self.choppiness = clamped;
+            self.last_update = None;
+        }
+    }
+
+    fn prepare_update(
+        &mut self,
+        queue: &wgpu::Queue,
+        seconds: f64,
+        u: f64,
+        windiness: f64,
+        direction: f64,
+    ) -> bool {
+        let key = (
+            (u * 1000.0) as i64,
+            ((windiness * 100.0) as i64) << 16 | (direction.to_degrees() as i64 & 0xffff),
+        );
+        let wind_changed = self.spectrum.wind_key != Some(key);
+        if !wind_changed
+            && self
+                .last_update
+                .is_some_and(|t| (seconds - t).abs() < 1.0 / UPDATE_HZ)
+        {
+            return false;
+        }
+
+        if wind_changed {
+            let first = self.spectrum.wind_key.is_none();
+            self.spectrum.weigh(u, windiness, direction);
+            self.spectrum.wind_key = Some(key);
+            self.spectrum.pack_atlas(&mut self.atlas_staging);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.spectrum_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&self.atlas_staging),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ATLAS_W * 16),
+                    rows_per_image: Some(ATLAS_H),
+                },
+                wgpu::Extent3d {
+                    width: ATLAS_W,
+                    height: ATLAS_H,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if first {
+                tracing::info!(
+                    "--water enhanced fft cascades: mean-square slope {:.4} (of Cox & Munk's {:.4} at {u:.2} m/s; the rest is shorter than the finest cascade)",
+                    self.spectrum.mean_square_slope(),
+                    0.003 + 0.00512 * u
+                );
+            }
+        }
+
+        self.last_update = Some(seconds);
+        let wrapped = seconds.rem_euclid(16384.0);
+        let uniforms = FftUniforms {
+            time: [
+                wrapped.floor() as f32,
+                wrapped.fract() as f32,
+                self.choppiness,
+                0.0,
+            ],
+            tiles: [TILE_METERS[0], TILE_METERS[1], TILE_METERS[2], 0.0],
+            stage: [0; 4],
+        };
+        queue.write_buffer(&self.init_uniform, 0, bytemuck::bytes_of(&uniforms));
+        true
+    }
+
+    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.run_pass(
+            encoder,
+            "Water FFT Init",
+            &self.init_pipeline,
+            &self.bg_read[1],
+            0,
+            (ATLAS_W, ATLAS_H),
+        );
+
+        for p in 0..BUTTERFLY_PASSES {
+            let dst = (p + 1) & 1;
+            self.run_pass(
+                encoder,
+                "Water FFT Butterfly",
+                &self.butterfly_pipeline,
+                &self.stage_bgs[p],
+                dst,
+                (ATLAS_W, ATLAS_H),
+            );
+        }
+
+        self.run_pass(
+            encoder,
+            "Water FFT Pack",
+            &self.pack_pipeline,
+            &self.bg_read[0],
+            1,
+            (ATLAS_W, ATLAS_H),
+        );
+        self.copy_mip_layers(encoder, 1, 0, N as u32);
+
+        let mut side = (N as u32) / 2;
+        for mip in 1..MIPS {
+            let src = (mip as usize) & 1;
+            let dst = 1 - src;
+            self.run_pass(
+                encoder,
+                "Water FFT Mip Downsample",
+                &self.downsample_pipeline,
+                &self.bg_read[src],
+                dst,
+                (side * CASCADES as u32, side),
+            );
+            self.copy_mip_layers(encoder, dst, mip, side);
+            side = (side / 2).max(1);
+        }
+    }
+
+    pub fn encode_update(
+        &mut self,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+        queue: &wgpu::Queue,
+        seconds: f64,
+        u: f64,
+        windiness: f64,
+        direction: f64,
+    ) {
+        if !self.prepare_update(queue, seconds, u, windiness, direction) {
+            return;
+        }
+        self.pending_encode.store(false, Ordering::Release);
+        match encoder {
+            Some(enc) => self.encode_passes(enc),
+            None => {
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("Water FFT Encoder"),
+                    });
+                self.encode_passes(&mut enc);
+                queue.submit(std::iter::once(enc.finish()));
+            }
+        }
+    }
+
+    pub(super) fn schedule_update(
+        &mut self,
+        queue: &wgpu::Queue,
+        seconds: f64,
+        u: f64,
+        windiness: f64,
+        direction: f64,
+    ) {
+        if self.last_update.is_none() {
+            self.encode_update(None, queue, seconds, u, windiness, direction);
+            return;
+        }
+        if self.prepare_update(queue, seconds, u, windiness, direction) {
+            self.pending_encode.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn encode_pending(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.pending_encode.swap(false, Ordering::AcqRel) {
+            self.encode_passes(encoder);
+        }
+    }
+
     pub fn update(
         &mut self,
         queue: &wgpu::Queue,
@@ -549,80 +681,112 @@ impl FftWaves {
         windiness: f64,
         direction: f64,
     ) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((_, rx)) = &self.worker
-            && let Ok(texels) = rx.try_recv()
-        {
-            self.busy = false;
-            self.upload(queue, &texels);
-        }
-        if self.busy
-            || self
-                .last_update
-                .is_some_and(|t| (seconds - t).abs() < 1.0 / UPDATE_HZ)
-        {
-            return;
-        }
-        self.last_update = Some(seconds);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((tx, _)) = &self.worker {
-            self.busy = tx.send((seconds, u, windiness, direction)).is_ok();
-            return;
-        }
-        if let Some(spectrum) = self.inline.as_deref_mut() {
-            let texels = spectrum.compute(seconds, u, windiness, direction);
-            self.upload(queue, &texels);
-        }
+        self.encode_update(None, queue, seconds, u, windiness, direction);
     }
 
-    /// Wait for the job in flight and upload it (tests and the timing hook).
     pub fn flush(&mut self, queue: &wgpu::Queue) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.busy
-            && let Some((_, rx)) = &self.worker
-            && let Ok(texels) = rx.recv()
-        {
-            self.busy = false;
-            self.upload(queue, &texels);
+        if self.pending_encode.swap(false, Ordering::AcqRel) {
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Water FFT Flush Encoder"),
+                });
+            self.encode_passes(&mut enc);
+            queue.submit(std::iter::once(enc.finish()));
         }
-        let _ = queue;
     }
 
-    fn upload(&self, queue: &wgpu::Queue, texels: &[u16]) {
-        let mut at = 0;
-        for c in 0..CASCADES {
-            let mut side = N;
-            for mip in 0..MIPS {
-                let len = side * side * 4;
-                let Some(data) = texels.get(at..at + len) else {
-                    return;
-                };
-                at += len;
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.texture,
-                        mip_level: mip,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: c as u32,
-                        },
-                        aspect: wgpu::TextureAspect::All,
+    fn run_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        pipeline: &wgpu::RenderPipeline,
+        bind_group: &wgpu::BindGroup,
+        dst: usize,
+        (vp_w, vp_h): (u32, u32),
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.work_a_views[dst],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
                     },
-                    bytemuck::cast_slice(data),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(side as u32 * 8),
-                        rows_per_image: Some(side as u32),
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.work_b_views[dst],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
                     },
-                    wgpu::Extent3d {
-                        width: side as u32,
-                        height: side as u32,
-                        depth_or_array_layers: 1,
+                }),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn copy_mip_layers(&self, encoder: &mut wgpu::CommandEncoder, src: usize, mip: u32, side: u32) {
+        let extent = wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        };
+        for c in 0..CASCADES as u32 {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.work_a[src],
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: c * side,
+                        y: 0,
+                        z: 0,
                     },
-                );
-                side = (side / 2).max(1);
-            }
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: c },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                extent,
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.work_b[src],
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: c * side,
+                        y: 0,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: c + CASCADES as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                extent,
+            );
         }
     }
 }
@@ -631,43 +795,54 @@ impl FftWaves {
 mod tests {
     use super::*;
 
+    fn stockham_ifft_1d(input: &[C; N]) -> [C; N] {
+        let mut src = *input;
+        let mut dst = [C::default(); N];
+        for stage in 0..LOG_N {
+            let half_m = 1usize << stage;
+            let m = half_m << 1;
+            for (idx, out) in dst.iter_mut().enumerate() {
+                let q = idx / m;
+                let r = idx & (m - 1);
+                let k = r & (half_m - 1);
+                let i0 = q * half_m + k;
+                let i1 = i0 + N / 2;
+                let angle = std::f64::consts::TAU * (k as f64) / (m as f64);
+                let (sn, cs) = angle.sin_cos();
+                let a = src[i0];
+                let b = src[i1];
+                let wb = C {
+                    re: b.re * (cs as f32) - b.im * (sn as f32),
+                    im: b.re * (sn as f32) + b.im * (cs as f32),
+                };
+                let sign = if r >= half_m { -1.0 } else { 1.0 };
+                *out = C {
+                    re: a.re + sign * wb.re,
+                    im: a.im + sign * wb.im,
+                };
+            }
+            src = dst;
+        }
+        src
+    }
+
     #[test]
-    fn inverse_fft_matches_the_sum() {
-        let twiddle: Vec<C> = (0..N / 2)
-            .map(|k| {
-                let a = std::f64::consts::TAU * k as f64 / N as f64;
-                C {
-                    re: a.cos() as f32,
-                    im: a.sin() as f32,
-                }
-            })
-            .collect();
-        let input: Vec<C> = (0..N)
-            .map(|i| C {
-                re: ((i * 7) % 5) as f32 - 2.0,
-                im: ((i * 3) % 4) as f32 - 1.5,
-            })
-            .collect();
-        let mut data: [C; N] = std::array::from_fn(|i| input[i]);
-        ifft_line(&mut data, &twiddle, &bit_reversal());
-        for x in [0usize, 1, 17, 63] {
+    fn stockham_128_ifft_matches_the_dft_sum() {
+        let input: [C; N] = std::array::from_fn(|i| C {
+            re: ((i * 7) % 5) as f32 - 2.0,
+            im: ((i * 3) % 4) as f32 - 1.5,
+        });
+        let data = stockham_ifft_1d(&input);
+        for x in [0usize, 1, 17, 63, 64, 99, 127] {
             let mut want = (0.0f64, 0.0f64);
             for (k, v) in input.iter().enumerate() {
                 let a = std::f64::consts::TAU * (k * x) as f64 / N as f64;
                 want.0 += f64::from(v.re) * a.cos() - f64::from(v.im) * a.sin();
                 want.1 += f64::from(v.re) * a.sin() + f64::from(v.im) * a.cos();
             }
-            assert!((f64::from(data[x].re) - want.0).abs() < 1e-3);
-            assert!((f64::from(data[x].im) - want.1).abs() < 1e-3);
+            assert!((f64::from(data[x].re) - want.0).abs() < 2e-3);
+            assert!((f64::from(data[x].im) - want.1).abs() < 2e-3);
         }
-    }
-
-    #[test]
-    fn halves_round_trip() {
-        assert_eq!(f16_bits(1.0), 0x3c00);
-        assert_eq!(f16_bits(-2.0), 0xc000);
-        assert_eq!(f16_bits(0.0), 0);
-        assert_eq!(f16_bits(0.5), 0x3800);
     }
 
     #[test]

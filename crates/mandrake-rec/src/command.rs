@@ -30,6 +30,8 @@ pub enum CommandType {
     SyncFormation = 16,
     Inventory = 17,
     InventoryDrop = 18,
+    InventoryPrev = 19,
+    InventoryNext = 20,
     Unknown(u8),
 }
 
@@ -55,6 +57,8 @@ impl CommandType {
             16 => Self::SyncFormation,
             17 => Self::Inventory,
             18 => Self::InventoryDrop,
+            19 => Self::InventoryPrev,
+            20 => Self::InventoryNext,
             other => Self::Unknown(other),
         }
     }
@@ -80,6 +84,8 @@ impl CommandType {
             Self::SyncFormation => 16,
             Self::Inventory => 17,
             Self::InventoryDrop => 18,
+            Self::InventoryPrev => 19,
+            Self::InventoryNext => 20,
             Self::Unknown(v) => v,
         }
     }
@@ -105,6 +111,8 @@ impl CommandType {
             Self::SyncFormation => "SYNC_FORMATION",
             Self::Inventory => "INVENTORY",
             Self::InventoryDrop => "INVENTORY_DROP",
+            Self::InventoryPrev => "INVENTORY_PREV",
+            Self::InventoryNext => "INVENTORY_NEXT",
             Self::Unknown(_) => "UNKNOWN",
         }
     }
@@ -302,6 +310,22 @@ pub struct InventoryDropCommand {
     pub unit_ids: Vec<u16>,
 }
 
+/// Unit inventory previous item command.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InventoryPrevCommand {
+    pub projectile_definition: i16,
+    pub slot: i16,
+    pub unit_ids: Vec<u16>,
+}
+
+/// Unit inventory next item command.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InventoryNextCommand {
+    pub projectile_definition: i16,
+    pub slot: i16,
+    pub unit_ids: Vec<u16>,
+}
+
 /// Unparsed or fallback command payload.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RawCommand {
@@ -331,6 +355,8 @@ pub enum CommandPayload {
     SyncFormation(SyncFormationCommand),
     Inventory(InventoryCommand),
     InventoryDrop(InventoryDropCommand),
+    InventoryPrev(InventoryPrevCommand),
+    InventoryNext(InventoryNextCommand),
     Unknown(RawCommand),
 }
 
@@ -544,6 +570,26 @@ fn parse_payload(command_type: CommandType, payload_bytes: &[u8]) -> Option<Comm
             let slot = r.i16()?;
             let count = r.i16()?;
             CommandPayload::InventoryDrop(InventoryDropCommand {
+                projectile_definition,
+                slot,
+                unit_ids: r.u16_vec(count),
+            })
+        }
+        CommandType::InventoryPrev => {
+            let projectile_definition = r.i16()?;
+            let slot = r.i16()?;
+            let count = r.i16()?;
+            CommandPayload::InventoryPrev(InventoryPrevCommand {
+                projectile_definition,
+                slot,
+                unit_ids: r.u16_vec(count),
+            })
+        }
+        CommandType::InventoryNext => {
+            let projectile_definition = r.i16()?;
+            let slot = r.i16()?;
+            let count = r.i16()?;
+            CommandPayload::InventoryNext(InventoryNextCommand {
                 projectile_definition,
                 slot,
                 unit_ids: r.u16_vec(count),
@@ -844,6 +890,8 @@ mod tests {
             (CommandType::PresetSelection, 2),
             (CommandType::Inventory, 4),
             (CommandType::InventoryDrop, 4),
+            (CommandType::InventoryPrev, 4),
+            (CommandType::InventoryNext, 4),
         ];
         for &(kind, prefix_len) in cases {
             let mut raw = vec![0u8; prefix_len];
@@ -859,6 +907,8 @@ mod tests {
                 CommandPayload::PresetSelection(c) => c.unit_ids,
                 CommandPayload::Inventory(c) => c.unit_ids,
                 CommandPayload::InventoryDrop(c) => c.unit_ids,
+                CommandPayload::InventoryPrev(c) => c.unit_ids,
+                CommandPayload::InventoryNext(c) => c.unit_ids,
                 other => panic!("unexpected {other:?}"),
             };
             assert_eq!(ids, vec![0x1234], "{kind:?}");
@@ -886,5 +936,31 @@ mod tests {
                 unit_ids: vec![0x2712],
             })
         );
+    }
+
+    #[test]
+    fn inventory_prev_and_next_decode_header_and_units() {
+        let prev_raw = [0x00, 0x00, 0xff, 0xff, 0x00, 0x02, 0x27, 0x10, 0x27, 0x11];
+        assert_eq!(
+            CommandPacket::parse(12, 0, CommandType::InventoryPrev.to_u8(), &prev_raw).payload,
+            CommandPayload::InventoryPrev(InventoryPrevCommand {
+                projectile_definition: 0,
+                slot: -1,
+                unit_ids: vec![0x2710, 0x2711],
+            })
+        );
+        let next_raw = [0x00, 0x03, 0x00, 0x01, 0x00, 0x01, 0x27, 0x15];
+        assert_eq!(
+            CommandPacket::parse(13, 0, CommandType::InventoryNext.to_u8(), &next_raw).payload,
+            CommandPayload::InventoryNext(InventoryNextCommand {
+                projectile_definition: 3,
+                slot: 1,
+                unit_ids: vec![0x2715],
+            })
+        );
+        for kind in [CommandType::InventoryPrev, CommandType::InventoryNext] {
+            let short = CommandPacket::parse(14, 0, kind.to_u8(), &[0, 0, 0, 0]);
+            assert!(matches!(short.payload, CommandPayload::Unknown(_)));
+        }
     }
 }

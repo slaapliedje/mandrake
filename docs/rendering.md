@@ -4,8 +4,8 @@ The client draws the world with wgpu: Vulkan, Metal or DX12 natively, and WebGPU
 The default look reproduces the original 1.8.5 engine's **software renderer**. `--sampling linear`
 gives its **OpenGL renderer** instead. Every picture comes from the game's own tags: `.256`
 collections, `mesh`, `geom`/`mode`, `scen`, `unit`. Generated art is not allowed, with three named
-exceptions: the height fog's shader noise, the enhanced water's generated waves and a fixed
-dither on the water's output against colour banding.
+exceptions: the height fog's shader noise, the enhanced water's generated waves and surface
+effects, and a fixed dither on the water's output against colour banding.
 
 **Frame budget (a project goal):** 240 fps, which is **4 ms for a whole frame** (simulation, CPU
 build, GPU, present). Give new rendering work its frame time as a share of that, and measure it with
@@ -52,8 +52,11 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `TerrainRenderer` | `pipeline.rs` | Landscape and occluder pipelines, scene uniforms, detail textures. `render_terrain_media`, `render_terrain_dry`, `render_terrain_occluders`, `update_uniforms` |
 | `TerrainMesh` | `mesh.rs` | Landscape mesh from the `mesh` tag (`from_mesh_tag`), LOD blocks, water vertices (`update_media`). `mesh_ripple.rs` rebuilds LOD blocks when cell heights change |
 | `ModelRenderer`, `ModelMesh` | `model.rs` | 3D models from `geom`/`mode`: `render`, `render_depth_only`, `render_category2`, `render_reflection_triangles`, `render_sprite_triangles`, plus translucent batches (`TranslucentBatch`) |
-| `BillboardRenderer`, `TextureAtlas` | `billboard.rs` | Instanced sprite quads from one atlas: `upload_instances`, `render_range`, `render_reflections`, `render_interface_range` |
-| `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers, heat-haze shimmer, 4-level Dual-Kawase bloom, and filmic composite |
+| `BillboardRenderer`, `TextureAtlas` | `billboard.rs` | Instanced sprite quads from one atlas (`upload_instances`, `render_range`, `render_reflections`, `render_interface_range`), plus `replace_frames_from_cell` for incremental HD atlas upgrades across shards without disturbing earlier shards |
+| `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers/colored sparks, heat-haze shimmer, refractive shockwave ripples, 4-level color-preserving Dual-Kawase bloom, and filmic composite |
+| `PointLightShadowAtlas`, `PointShadowPipelines`, `PointLightShadowUniforms` | `point_shadow.rs` | Shared 4-face point-light shadow atlas (`POINT_SHADOW_FACE_SIZE = 256`, up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights) casting real-time shadows from terrain, models, and alpha-tested billboards |
+| `SunShadowMap`, `SunShadowFrustum`, `SunShadowConfig`, `SunShadowBounds`, `SunShadowUniforms` | `sun_shadow.rs` | Camera-fitted orthographic directional sun shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native / `2048` wasm32, clamped to device limits) with contact-hardening PCSS soft shadows (`sun_softness`) and off-screen caster stability |
+| `GtaoPass`, `GtaoConfig`, `GtaoUniforms`, `AoQuality` | `gtao.rs` | Opt-in half-resolution depth-only Ground-Truth Ambient Occlusion (`--ao off|low|high`, default `off`, unified via `GtaoPass::prepare_slot`) with cross-bilateral depth-aware blur and multiplicative scene composite (`Off` allocates zero GPU targets) |
 | `OverlayRenderer` | `overlay.rs` | HUD and dialog bitmaps (`OverlayImage`, `OverlayLayer`) |
 | `InterfaceScaler` | `interface_scale.rs` | Draws the interface into a logical-size layer and scales it to the window (`composite`, `composite_content`, `composite_into`). Holds the FSR1 and Lanczos-2 passes |
 | `InterfacePresenter`, `MenuCanvasGpu` | `interface_present.rs` | Draws an `InterfacePicture` from the dialogs |
@@ -63,7 +66,8 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `ScreenFade` | `screen_fade.rs` | The fade to and from black |
 | `ReflectionEdge` | `reflection_edge.rs` | Mask for `--reflection-soft-edge` |
 | `SceneUniforms` | `uniforms.rs` | The shared uniform block, group 0 binding 0 in every shader |
-| `detail::LandscapeDetail` | `detail.rs` | A plugin's detail textures (`dmap`/`dtex`) |
+| `detail::LandscapeDetail`, `detail::DetailTextures` | `detail.rs` | A plugin's detail textures (`dmap`/`dtex`), plus `allocate_empty` and `upload_layer` for per-layer GPU array streaming |
+| `upload_budget` | `upload_budget.rs` | Priority-bucketed GPU upload scheduler (`UploadPriority`, `UploadBudgetConfig`, `BudgetedUploadQueue`, `StreamingStats`, `DrainReport`, `drain_within_budget`, `drain_all`; defaults `4.0 MiB` / `32` uploads / `0.75 ms` per frame) |
 | `water::WaterShading` | `water/` | Enhanced water (below) |
 | `rife46` | `rife46.rs` | GPU compute pipeline for TFL locomotion sprite interpolation (RIFE v4.6) |
 
@@ -73,7 +77,8 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 - `render_params`: `[sampling mode, sprite filter mode, viewport w,
   viewport h]`;
 - `fog`, `fog_height` and `fog_motion` (the height fog);
-- `ambient_tint`, `light_params` and `lights` (prototype point lights; at most 8 are used).
+- `ambient_tint`, `light_params` and `lights` (real-time point lights; up to `MAX_LIGHTS = 16`
+  active lights, supporting positive emitters and negative/subtractive darkness lights).
 
 It is built with `SceneUniforms::from_camera(..)` followed by the `with_*` builders.
 
@@ -98,8 +103,10 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `interface_scale.wgsl` | | Sharp, nearest, linear and Lanczos-2 scaling of the interface layer |
 | `fsr1.wgsl` | `fs_easu`, `fs_rcas` | AMD FidelityFX Super Resolution 1 (MIT), for cutscenes |
 | `reflection_edge.wgsl`, `reflection_edge_fade.wgsl` | | Dry-shore mask and edge fade for soft reflection edges |
-| `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire billboards, velocity-stretched embers, heat-haze distortion, Dual-Kawase bloom and filmic composite |
-| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl` | | Enhanced water |
+| `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire/magic billboards, velocity-stretched embers and sparks, heat-haze and shockwave distortion, color-preserving Dual-Kawase bloom and filmic composite |
+| `point_shadow_depth.wgsl` | | Depth-only shadow-caster shader shared by `PointLightShadowAtlas` and `SunShadowMap` (terrain, models, and alpha-tested billboards) |
+| `gtao.wgsl`, `gtao_blur.wgsl`, `gtao_apply.wgsl` | `fs_main`, `fs_blur_h`, `fs_blur_v` | Half-resolution horizon-based GTAO using `textureLoad` on scene depth + analytical Interleaved Gradient Noise, separable 5-tap depth-aware blur, and full-resolution bilateral upsample composite |
+| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_refl_half.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl`, `water_fft.wgsl`, `water_ssr.wgsl` | | Enhanced water (3D FFT + Gerstner displaced surface, bed optics & flow-advected precomputed-divergence caustics, 128x128 GPU Stockham choppy FFT cascades, half-resolution SSR + fast heightfield reflection trace, velocity-dipole Kelvin wakes & churn, and stochastic surf/wake/whitecap foam) |
 | `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
 The world is drawn into an **sRGB view** of the surface texture. The terrain shaders convert the
@@ -150,12 +157,19 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
    (`category4_steps`) with no depth test. With `--reflection-soft-edge`, the `ReflectionEdge` mask
    is drawn first. With enhanced water, the reflections go into the water's reflection layer and
    the submerged copies into a second layer.
-3. **Enhanced water only**: the surface seen from below (`render_under`).
-4. **Opaque**: the water's dry, wet and surface-depth draws, the opaque models, and the dry
-   landscape (`render_terrain_dry`).
-5. **Sprite occluder pass** (clears depth): model depth (`render_depth_only`) and the landscape
+3. **Enhanced water only**: when `physical` is active, the dry and wet terrain draws run first and
+   half-resolution `(linear_rgb, ndc_depth)` scene colour/depth is packed (`capture_ssr_scene`),
+   followed by the surface and bed seen from below (`render_under`).
+4. **Opaque**: the water's surface-depth draw (plus dry and wet terrain when `physical` is off),
+   the opaque models, and the dry landscape (`render_terrain_dry`).
+5. **GTAO (optional, `--ao low|high`)**: `GtaoPass` reads opaque scene depth at half resolution,
+   applies a separable bilateral depth blur, and darkens terrain crevices and opaque model bases
+   (including TFL opaque 3D model surfaces + `category2` bridge depth and M3-in-M2 `"M3-in-M2 Main Pass"`
+   terrain/models) before any billboards, translucent models, enhanced fire, or Myth III water
+   render (preventing dark halos on sprites and particles). Zero passes or targets run when `--ao off`.
+6. **Sprite occluder pass** (clears depth): model depth (`render_depth_only`) and the landscape
    occluders.
-6. **Sprite display pass**: billboard runs (split by atlas and team-colour cache), translucent
+7. **Sprite display pass**: billboard runs (split by atlas and team-colour cache), translucent
    model triangles and interface rectangles, in `SpriteStep` order.
 
 `PassRule` selects the Myth II or The Fallen Lords variant of these passes.
@@ -167,12 +181,26 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
 
 - the terrain mesh (`map_load::build_terrain_mesh`);
 - the sprite atlas (`sprite_manager::ClientSpriteManager::build`, which decodes every sprite the
-  map needs, plus optional `d256` high-res sprites when `--hd-sprites on`);
+  map needs, plus optional `d256` high-res sprites when `--hd-sprites on`; with `--async-streaming on`,
+  base `.256` frames are ready immediately while HD `d256` collections decode in background chunks
+  and replace frames shard-by-shard within the per-frame upload budget);
 - optional landscape detail textures (`map_load::load_landscape_detail` with automatic detail-pack
-  conflict resolution via `map_load::enhancement_packs_for_plugins` or `--enhancement-packs`);
+  conflict resolution via `map_load::enhancement_packs_for_plugins` or `--enhancement-packs`;
+  with `--async-streaming on`, `DetailTextures::allocate_empty` stages the array texture and
+  `AssetStreamer` decodes/uploads one layer at a time before attaching to `TerrainRenderer`);
 - the static scenery billboards and static torch lights (`lighting::extract_static_torch_lights`);
 - the shaded landscape texels with static shadows;
 - the enhanced water (and its river bed if on) and `FireShading` (if `--fire enhanced`).
+
+When `--async-streaming` is disabled (`off`) or in `--headless` / screenshot runs, pending
+streaming decodes and GPU uploads are drained synchronously before rendering so headless captures
+always reflect every detail texture and HD sprite on frame 1. When enabled in interactive windows,
+background worker threads (`crates/mandrake-client/src/asset_stream/{mod,detail,hd_sprites,m3}.rs`,
+with chunked frame-stepped fallback on `wasm32`) decode `LandscapeDetail`, `d256` HD sprite
+collections, and Myth III
+`M3DetailTextures` / `TxstBindGroupCache` entries with generation-token cancellation on map transitions,
+while `BudgetedUploadQueue` bounds each interactive frame's GPU writes to `stream_budget_mb`
+(`0.5..=64.0 MiB`, default `4.0 MiB`) within the 4 ms frame budget without procedural placeholders.
 
 `window_surface::create_window_surface` tries the backends in order. `handle_surface_error`
 reconfigures the surface when it is lost or outdated.
@@ -216,18 +244,60 @@ the change persists across restarts).
   given frame is reproducible.
 - `--fog off` draws no fog.
 
-## Lighting
+## Lighting, point-light shadows & directional sun
 
-`lighting.rs`, on by default (`--lighting off` disables it). The original maps are lit in their
-textures, so maps listed in `[lighting]` (or forced with `--lighting-darkness` /
-`--lighting-ambient-color`) get an ambient tint and real-time point lights from:
+`lighting.rs` + `lighting/projectiles.rs`, on by default (`--lighting off` disables it). The
+original maps are lit in their textures, so maps listed in `[lighting]` (shipped, unified plugin
+preset sidecars, or `mandrake.toml`) or forced with `--lighting-darkness` /
+`--lighting-ambient-color` get an ambient tint and real-time lighting:
 
-- fire projectiles and explosions (`lighting::collect_scene_lights`, `fire_light`);
-- static torches and braziers (`lighting::extract_static_torch_lights`);
-- dynamic animating scenery objects with lighten overlays (`lighting::extract_torch_lights_into`).
+- **Dynamic point lights (`MAX_ACTIVE_LIGHTS = 16`):** prioritized around the camera focus from
+  fire/magic projectiles and lightning (`lighting/projectiles.rs`, `ProjectileLightingConfig`),
+  explosions and detonations, static torches and braziers (`lighting::extract_static_torch_lights`),
+  and dynamic animating scenery (`lighting::extract_torch_lights_into`). Supports daytime colored
+  bounce (`DAYTIME_BOUNCE_SCALE`), negative/subtractive darkness lights (void/shadow spells draining
+  light in their RGB channels), and transient global ambient darkening/tinting pulses on major magic
+  blasts (`blast_ambient_darkness`, `blast_ambient_color`, `blast_ambient_lifetime`).
+- **Real-time point-light shadows (`mandrake_render::point_shadow`, `point_shadow_depth.wgsl`):**
+  up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights render 4 horizontal shadow faces
+  (`POINT_SHADOW_FACE_SIZE = 256`) per frame into `PointLightShadowAtlas`, with sphere/frustum
+  culling (`sphere_intersects_point_light`, `sphere_intersects_point_shadow_face`) and self-shadow
+  skip masks (`BILLBOARD_SHADOW_SKIP_MASK`). Myth III shares the same atlas architecture via
+  `mandrake_m3_render::point_shadow::M3PointShadowRenderer`.
+- **Directional sun lighting & cast shadows (`mandrake_render::sun_shadow`, `lighting::DirectionalSun`):**
+  per-map or preset `sun_elevation`, `sun_azimuth`, `sun_color`, `sun_intensity`,
+  `sun_shadow_strength`, and `sun_softness` activate `SunShadowMap` — a high-resolution
+  orthographic shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native, `2048` wasm32, clamped by
+  `clamped_sun_shadow_map_size`) whose frustum (`SunShadowFrustum`, `SunShadowBounds`) fits the
+  visible camera ground region while extending along the sun direction so off-screen casters remain
+  stable. Terrain, models, and sprites filter shadows with contact-hardening PCSS (9-tap Golden-Angle
+  Vogel blocker/umbra search with early-outs for both open sunlit terrain and deep interior umbra +
+  24-tap Gaussian-tapered Vogel PCF scaled by world blocker distance, or fast 9-tap contact PCF when
+  `sun_softness = 0.0`), Rayleigh sky-tinted shadow fill (`sun_sky_shadow_tint`), gentle daylight
+  highlight compression, broadside sun irradiance + two-lobe zenith sky-dome and warm ground-bounce
+  fill on 3D architectural models, and smoothstep contact-AO attenuation of duplicate baked
+  `OverlayMode::Darken` sprite drop-shadows in both Myth II and TFL.
+- **Night Brightness (`lighting::apply_night_brightness`):** live ambient brightness adjustment
+  (`-50%` to `+100%`, `[` / `]` hotkeys, `--night-brightness`, or launcher Display tab controls) that
+  brightens or darkens night-map ambient light while keeping dynamic point lights and cast shadows
+  active.
 
-At most 8 active lights are uploaded per frame (`MAX_ACTIVE_LIGHTS`), prioritized around the camera
-focus.
+## Ambient occlusion (`--ao`)
+
+`mandrake_render::gtao::GtaoPass` adds opt-in depth-only half-resolution Ground-Truth Ambient Occlusion
+(`--ao off|low|high`, or `[display] ao`, default `off`) across Myth II, TFL, and Myth III:
+
+- **Zero procedural art:** horizon integration samples only the rendered scene `Depth32Float`
+  buffer via `inv_proj`, reconstructing minimum-depth-difference view normals and using analytical
+  Interleaved Gradient Noise for per-pixel slice/step jitter (`Low`: 2 directions × 2 steps;
+  `High`: 4 directions × 3 steps).
+- **Clean pass placement:** executes immediately after opaque terrain and opaque 3D models and
+  before sprite occluders, billboards, translucent skeletal models, enhanced fire, and Myth III
+  water/effects so sprites never acquire dark halos. When `AoQuality::Off`, half-resolution `R8Unorm`
+  targets are unallocated/released and no passes run.
+- **Target encoding & live tuning:** handles both hardware sRGB scene targets and non-sRGB
+  10-bit/HDR targets via `SCENE_ENCODE_SRGB`, smooth-fading toward the horizon and configurable live
+  via the in-game console (`render.ao`, `render.ao_radius`, `render.ao_strength`).
 
 ## Enhanced fire (`--fire enhanced`)
 
@@ -235,18 +305,20 @@ Opt-in (`--fire enhanced` or `[display] fire = "enhanced"`, default `off`). Appl
 and Myth III:
 
 - **Myth II (`mandrake_render::fire::FireShading` + `crates/mandrake-client/src/fire_fx.rs`):**
-  Classified fire, torch, and explosion `.256` billboards (`fire_fx::FireKind`) render into an
-  `Rgba16Float` HDR buffer with soft depth feathering against terrain/model occluders, selective
-  hot-core HDR lift, bottom-anchored UV heat ripple on persistent flames, velocity-stretched embers
-  and explosion sparks (`FireEmber`), half-resolution screen-space heat-haze distortion
-  (`FireDistortion`), a 4-level Dual-Kawase bloom chain, and a warm filmic composite onto the scene
-  target.
+  Classified fire, torch, magic, lightning, and explosion `.256` billboards (`fire_fx::FireKind`,
+  `GlowMode`) render into an `Rgba16Float` HDR buffer with soft depth feathering against
+  terrain/model occluders, selective hot-core HDR lift, bottom-anchored UV heat ripple on persistent
+  flames, velocity-stretched embers and colored magic/electric/arcane sparks (`FireEmber`,
+  `SparkStyle`), half-resolution screen-space heat-haze and blast shockwave ripples
+  (`FireDistortion`), a 4-level color-preserving Dual-Kawase bloom chain, and a filmic composite
+  onto the scene target.
 - **Darkness-scaled world firelight:** `fire_fx::FireLightEnvironment::from_scene` combines the
   active `[lighting]` ambient darkness with the map's baked landscape darkness
-  (`fire_fx::baked_map_darkness`) so torches, campfires, flames, and explosions cast subtle warm
-  highlights on daylight maps and strong, wide pools of light on dark/night maps, integrated with
-  `--lighting` and deduplicated against legacy scene lights (`deduplicate_legacy_scene_lights`).
-- **Myth III (`mandrake_m3_render::M3EnhancedFireRenderer` + `crates/mandrake-client/src/m3/enhanced_fire.rs`):**
+  (`fire_fx::baked_map_darkness`) so torches, campfires, flames, magic, and explosions cast subtle
+  colored bounce highlights on daylight maps and strong, wide pools of light on dark/night maps,
+  integrated with `--lighting` and deduplicated against legacy scene lights
+  (`deduplicate_legacy_scene_lights`).
+- **Myth III (`mandrake_m3_render::M3EnhancedFireRenderer` + `crates/mandrake-client/src/m3/enhanced_fire/`):**
   Uses the same `--fire enhanced` flag for Myth III's ground fire cells (`M3FireCellSnapshot`),
   volumetric flames/fireballs/explosions/smoke/magic blasts, sparks, and 4-level HDR bloom. See
   [myth3.md](myth3.md).
@@ -259,35 +331,76 @@ when the water is the original's: a textured, wobbling surface with reflections.
 [configuration.md](configuration.md#enhanced-water-water).
 
 - **The bed.** The landscape under the water is drawn at its real height and seen through the
-  surface. It is refracted (Snell's law), absorbed and in-scattered by the water's depth, and
-  blurred with path length.
+  surface. Eye rays and submerged wading/media sprites (`t_submerged`) are refracted (Snell's law,
+  with alpha-safe fallback at dry/clip edges), sunlit shallow beds are filtered by dual-path
+  downward spectral absorption plus upward column extinction and Henyey-Greenberg forward/subsurface
+  in-scattering (`subsurface_scattering`), focused ray-divergence caustics (`caustics`,
+  `caustics_strength`) sampled from precomputed mip-filtered FFT slope divergence dance across
+  sunlit shallows, and the bed blurs smoothly with path length.
 - **The river bed repaint** (`water::bed::repaint_water_paint`, `crates/mandrake-client/src/water_bed.rs`).
   The original maps paint their water into the colour map. At load, the painted water is replaced
   by patches of the map's own dry ground. Only the map's own colour indices are used, so no new art
   is involved. The result is cached on disk.
-- **The surface.** It moves with the original wobble (scaled by `swell`), plus three things:
-  - interactive ripples: a wave-equation height field driven by moving units and splashes
-    (`water::ripples::RippleField`, `crates/mandrake-client/src/water_ripples_input.rs`);
-  - wind waves: three FFT cascades of a Tessendorf spectrum driven by the game's wind
-    (`water::fft::FftWaves`);
+- **The surface.** Wet water surface triangles are adaptively subdivided and displaced in 3D by
+  choppy FFT wind waves, fetch- and depth-gated 3-wave 3D Gerstner open-water swells, interactive
+  ripples, and the original wobble (scaled by `swell` and tapered cleanly to zero at dry banks):
+  - interactive ripples and Kelvin wakes: an `Rgba16Float` wave-equation height and turbulent-churn
+    field driven by velocity-dipole impulses from moving units and radial ring impulses from
+    splashes and explosions (`water::ripples::RippleField`,
+    `crates/mandrake-client/src/water_ripples_input.rs`), shedding V-shaped propagating wakes and
+    diffused, decaying churn trails;
+  - wind waves and 3D open-water swell: three incommensurate `128x128` GPU Stockham 2D IFFT cascades
+    (`43.0`, `9.7`, and `2.1` m) of a Tessendorf spectrum driven by the game's wind and a prevailing
+    calm-breeze travel direction (`water::fft::FftWaves`, `RippleWind::with_calm_breeze`), packing
+    slopes, heights, horizontal choppy displacements (`choppiness`), crest-folding Jacobians, and
+    physical slope divergence across 8 mip levels without compute shaders, paired with a 3-component
+    trochoidal 3D Gerstner swell (`swell_height`, `swell_wavelength`, `swell_steepness`) that rolls
+    across deep, high-fetch lakes while shoaling to zero in streams, sheltered coves, and shorelines;
+  - channel flow advection: a smooth, downstream-oriented 2D flow vector packed into the `.ba`
+    channels of `t_fetch` (`water::grid::flow_field`, parting around islands and in-water
+    `model_index` piers while passing unobstructed beneath overhead bridge spans), driving
+    two-phase half-cycle crossfaded UV advection (`flow`, `flow_speed`) on fine ripples, shallow
+    caustics, and surface foam without UV stretching;
+  - physical foam and stochastic bubble dissipation (`foam`, `foam_strength`): fetch-scaled
+    shoaling shoreline surf, steep emergent-rock and pier collars, high-fetch gust-gated Jacobian
+    crest whitecaps, and `RippleField` wake/splash churn, dissolved against a footprint-filtered
+    2-octave analytical cellular bubble-cluster web;
   - gust patches and fetch-limited shelter.
 
-  The wind waves, gusts, shore swash and glint points are generated, and are the second named
-  exception to the art rule.
-- **Lighting the water.** Reflections are drawn into their own layer and distorted by the wave
-  slope, with Fresnel. The light direction for the sun glint is fitted from the map's baked shading
-  (`water::fit_light`), because the original data has no light direction.
+  The wind waves, gusts, shore swash, caustics, channel flow advection, stochastic foam and glint
+  points are generated, and are the second named exception to the art rule.
+- **Lighting the water.** With `physical = true`, reflections combine three tiers over an
+  atmospheric Rayleigh/Mie sky dome via 2-point Gauss-Hermite microfacet Fresnel integration over
+  unresolved wave-slope variance: a dedicated half-resolution reflection trace (`water_refl_half.wgsl`,
+  `t_refl_half`) combining jittered screen-space terrain raymarching with binary refinement against
+  half-resolution pre-water scene colour/depth (`ssr`, `ssr_strength`) and a hardware-bilinear
+  `t_floor_fast` heightfield fallback march (with 42-cell Chebyshev `local_max_dry_y` early-out) for
+  off-screen opposite shores and cliffs, plus mirrored Category-4 unit/scenery billboards and 3D
+  model reflections (`t_reflections`). Sun glint
+  uses Trowbridge-Reitz GGX microfacet specular with Cox-Munk Gaussian fringe sparkles
+  (`glint_points`) and filmic highlight rolloff, coupled to the active `DirectionalSun` and gated by
+  `SunShadowMap` visibility (or fitted from the map's baked shading via `water::fit_light` when no
+  directional sun or explicit `light_direction` is active), alongside shadowed GGX specular and
+  local volume scatter from dynamic point lights (`scene.lights`). Surface foam attenuates mirror
+  Fresnel reflections and sharp sun glint underneath it and is shaded as diffuse micro-bubbles by
+  `DirectionalSun` + `SunShadowMap`, `scene.ambient_tint`, shadowed `scene.lights`, and height fog.
+- **Live preset preview.** `mandrake-ballistic`'s Myth II viewport (`m2_studio::M2ViewportScene`) reuses
+  `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `SunShadowMap`, `WaterShading`,
+  `GtaoPass`, and `SceneUniforms` directly inside its `wgpu` viewport (`WaterShading::update_settings`
+  updates live water uniforms without reallocating FFT cascades when resolution-affecting flags are
+  unchanged).
 
 ## Measuring: `--frame-budget`
 
 `app/frame_budget.rs`. Run it as `mandrake --replay FILM --frame-budget 10` (window only). It
-turns vsync and the frame cap off, warms up for 2 s, measures, prints a table and quits:
+turns vsync and the frame cap off, warms up for 2 s, measures, prints a table and quits (stopping
+early with the final report if a `--replay` film ends before the timer expires):
 
 - **CPU stages** (`Lap`): sim, acquire, billboards, landscape upload, prepare, encode, submit,
   present.
 - **GPU spans** come from timestamp queries (`GpuTimer`), one per pass.
-- **For each stage**: average, 99th percentile and maximum, plus the number of frames over
-  `BUDGET_MS` (4.0).
+- **For each stage**: p50 (median), average, 99th percentile and maximum, plus a whole-frame FPS
+  summary (`p50 | p99 | p100`) and the number of frames over `BUDGET_MS` (4.0).
 
 Related options:
 
@@ -296,6 +409,10 @@ Related options:
 - `--frame-budget-wait`: wait for the GPU after each submit.
 - `--frame-budget-overlay DIALOG`: measure with a dialog open.
 - `--frame-budget-follow [UNIT]`: keep the camera on a unit, so runs can be compared.
+- `--frame-budget-focus X,Y`: hold the camera on fixed world coordinates (engine world units, 512
+  per cell); conflicts with `--frame-budget-follow`.
+- `--frame-budget-csv PATH`: write per-frame `tick,frame_ms` rows to a CSV file when the report
+  finishes.
 
 When water is enhanced, some GPU labels hold more than their names say. For example, the
 category-4 span includes `render_under`.

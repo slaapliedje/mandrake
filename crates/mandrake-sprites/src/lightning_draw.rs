@@ -429,6 +429,17 @@ impl SegmentScreen<'_> {
     }
 }
 
+fn apply_lightning_glow(
+    instance: &mut BillboardInstance,
+    reflection: bool,
+    definition: FourCC,
+    glow_flag: &dyn Fn(FourCC) -> u32,
+) {
+    if !reflection {
+        instance.flags |= glow_flag(definition);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn instances(
     draw: &LightningDraw,
@@ -439,7 +450,34 @@ pub fn instances(
     axes: ([f32; 3], [f32; 3], [f32; 3]),
     screen: &SegmentScreen<'_>,
     permuted: &dyn Fn(FourCC, usize) -> usize,
+    tints: (media::CoreTint, &dyn Fn(CoreRef) -> [u8; 8]),
+) -> Vec<BillboardInstance> {
+    instances_with_glow(
+        draw,
+        segments,
+        sprites,
+        atlas,
+        frame,
+        axes,
+        screen,
+        permuted,
+        tints,
+        &|_| 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn instances_with_glow(
+    draw: &LightningDraw,
+    segments: &[LightningSegment],
+    sprites: &LocalSprites,
+    atlas: &dyn SpriteFrames,
+    frame: WorldFrame,
+    axes: ([f32; 3], [f32; 3], [f32; 3]),
+    screen: &SegmentScreen<'_>,
+    permuted: &dyn Fn(FourCC, usize) -> usize,
     (global_tint, reflection_tint): (media::CoreTint, &dyn Fn(CoreRef) -> [u8; 8]),
+    glow_flag: &dyn Fn(FourCC) -> u32,
 ) -> Vec<BillboardInstance> {
     let rows = EngineViewRows::from_camera_axes(axes.0, axes.1, axes.2);
     let mut out = Vec::with_capacity(segments.len());
@@ -487,6 +525,8 @@ pub fn instances(
         }
         if reflection {
             instance = instance.with_shade(reflection_tint(core));
+        } else {
+            apply_lightning_glow(&mut instance, false, s.definition, glow_flag);
         }
         out.push(instance);
     }
@@ -796,5 +836,25 @@ mod tests {
         };
         let (d, mut random) = draw();
         assert!(d.surfaces(&[r], &view, &mut random).segments.is_empty());
+    }
+
+    #[test]
+    fn glow_flag_applies_to_bolts_and_skips_reflections() {
+        use mandrake_view::billboard::{BILLBOARD_FLAG_LIGHTNING_GLOW, BILLBOARD_FLAG_REFLECTION};
+        let glow = |_def| BILLBOARD_FLAG_LIGHTNING_GLOW;
+
+        let mut bolt = BillboardInstance::default();
+        apply_lightning_glow(&mut bolt, false, FourCC(*b"feli"), &glow);
+        assert_eq!(
+            bolt.flags & BILLBOARD_FLAG_LIGHTNING_GLOW,
+            BILLBOARD_FLAG_LIGHTNING_GLOW
+        );
+
+        let mut refl = BillboardInstance {
+            flags: BILLBOARD_FLAG_REFLECTION,
+            ..Default::default()
+        };
+        apply_lightning_glow(&mut refl, true, FourCC(*b"feli"), &glow);
+        assert_eq!(refl.flags & BILLBOARD_FLAG_LIGHTNING_GLOW, 0);
     }
 }

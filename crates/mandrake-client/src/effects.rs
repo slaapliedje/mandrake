@@ -311,6 +311,8 @@ pub(crate) fn lightning_billboards(
     camera: &Camera,
     mesh_tag: &MeshTag,
     aspect: f32,
+    fire_enhanced: bool,
+    proj_config: &crate::lighting::projectiles::ProjectileLightingConfig,
 ) -> Vec<BillboardInstance> {
     if surfaces.segments.is_empty() {
         return Vec::new();
@@ -319,7 +321,7 @@ pub(crate) fn lightning_billboards(
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
     let map = sprite_mgr.scenery_objects.media.as_deref();
     crate::lightning_draw::SegmentScreen::with_camera(frame, camera, aspect, |screen, axes| {
-        crate::lightning_draw::instances(
+        crate::lightning_draw::instances_with_glow(
             &sprite_mgr.lightning,
             &surfaces.segments,
             &sprite_mgr.local_projectile_sprites,
@@ -332,6 +334,13 @@ pub(crate) fn lightning_billboards(
                 map.map_or_else(Default::default, |m| m.global_tint),
                 &|core| map.map_or([0; 8], |m| m.reflection_tint(core)),
             ),
+            &|definition| {
+                if fire_enhanced {
+                    crate::fire_fx::lightning_glow_flag(definition, proj_config)
+                } else {
+                    0
+                }
+            },
         )
     })
 }

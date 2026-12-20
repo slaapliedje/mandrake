@@ -19,6 +19,8 @@ fn controls_map_plig_to_list_and_logo_to_inline_icon_popup() {
     };
     let plig = Control::new(&make(b"plig", 4010, Rect::new(0, 0, 500, 308)), &mut res);
     assert!(matches!(plig.behaviour, Behaviour::List(_)));
+    let roli = Control::new(&make(b"roli", 777, Rect::new(0, 0, 921, 570)), &mut res);
+    assert!(matches!(roli.behaviour, Behaviour::List(_)));
     let logo = Control::new(
         &make(b"logo", 4000, Rect::new(665, 780, 929, 1552)),
         &mut res,

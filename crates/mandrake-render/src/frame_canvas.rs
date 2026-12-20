@@ -62,6 +62,12 @@ pub struct FrameCanvas {
     pipeline: wgpu::RenderPipeline,
 }
 
+impl Drop for FrameCanvas {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 impl FrameCanvas {
     pub fn new(
         device: &wgpu::Device,
@@ -193,6 +199,7 @@ impl FrameCanvas {
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         if (self.texture.width(), self.texture.height()) != (size.0.max(1), size.1.max(1)) {
+            self.texture.destroy();
             (self.texture, self.bind_group) =
                 Self::target(device, &self.layout, &self.params_buffer, size);
         }

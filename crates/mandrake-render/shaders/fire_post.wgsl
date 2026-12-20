@@ -101,8 +101,9 @@ fn warm_shoulder(c: vec3<f32>) -> vec3<f32> {
     let compressed = knee + (1.0 - knee) * (excess / (excess + (1.0 - knee)));
     let scaled = c * (compressed / peak);
     let desat = clamp(excess / (excess + 4.2), 0.0, 0.14);
-    let warm_gold = vec3<f32>(1.0, 0.68, 0.22) * compressed;
-    return mix(scaled, warm_gold, desat);
+    let warmth = smoothstep(0.0, 0.25, (c.r - c.b) / max(peak, 1.0e-4));
+    let shoulder_tint = mix(vec3<f32>(compressed), vec3<f32>(1.0, 0.68, 0.22) * compressed, warmth);
+    return mix(scaled, shoulder_tint, desat);
 }
 
 fn decode_srgb_if_needed(c: vec3<f32>) -> vec3<f32> {
@@ -128,10 +129,16 @@ fn encode_srgb_if_needed(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
     let hdr = textureSampleLevel(t_src, s_linear, in.uv, 0.0);
-    let bloom_raw = max(textureSampleLevel(t_bloom, s_linear, in.uv, 0.0).rgb, vec3<f32>(0.0));
     let bloom_strength = bloom_u.extra.y;
-    let bloom_tinted = bloom_raw * vec3<f32>(1.12, 0.80, 0.48) * bloom_strength;
-    let bloom = bloom_tinted / (vec3<f32>(1.0) + bloom_tinted * 0.42);
+    var bloom = vec3<f32>(0.0);
+    if (bloom_strength > 0.0) {
+        let bloom_raw = max(textureSampleLevel(t_bloom, s_linear, in.uv, 0.0).rgb, vec3<f32>(0.0));
+        let bloom_peak = max(bloom_raw.r, max(bloom_raw.g, bloom_raw.b));
+        let bloom_warm = smoothstep(0.0, 0.25, (bloom_raw.r - bloom_raw.b) / max(bloom_peak, 1.0e-4));
+        let bloom_tint = mix(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(1.12, 0.80, 0.48), bloom_warm);
+        let bloom_tinted = bloom_raw * bloom_tint * bloom_strength;
+        bloom = bloom_tinted / (vec3<f32>(1.0) + bloom_tinted * 0.42);
+    }
 
     let has_scene_copy = bloom_u.extra.x > 0.5;
     let has_distort = bloom_u.extra.z > 0.5;
@@ -150,12 +157,14 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
         discard;
     }
 
+    let rgb = max(hdr.rgb, vec3<f32>(0.0));
+    let norm_a = max(a, clamp(max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0));
     var fire_premul = vec3<f32>(0.0);
-    if (a > 0.001) {
-        let straight = max(hdr.rgb / a, vec3<f32>(0.0));
-        fire_premul = warm_shoulder(straight) * a;
+    if (norm_a > 0.001) {
+        let straight = rgb / norm_a;
+        fire_premul = warm_shoulder(straight) * norm_a;
     } else {
-        fire_premul = warm_shoulder(max(hdr.rgb, vec3<f32>(0.0)));
+        fire_premul = warm_shoulder(rgb);
     }
 
     let halo_weight = mix(1.0, 0.65, a);

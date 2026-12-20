@@ -1168,6 +1168,26 @@ impl CollectionTag {
     pub fn has_hue_changes(&self) -> bool {
         !self.hue_changes.is_empty()
     }
+
+    pub fn bitmap0_rgba(&self) -> Result<(u16, u16, Vec<u8>), M2Error> {
+        let frame = self
+            .frames
+            .first()
+            .ok_or_else(|| M2Error::TagParse("Collection has no bitmap 0".into()))?;
+        if frame.width == 0 || frame.height == 0 {
+            return Err(M2Error::TagParse(
+                "Collection bitmap 0 has empty dimensions".into(),
+            ));
+        }
+        let rgba = if (frame.flags & 0x0010) != 0 {
+            frame.to_rgba_wide(&self.palette)
+        } else if (frame.flags & BITMAP_FLAG_COLOR_ALPHA) != 0 {
+            frame.to_rgba_color_alpha(&self.palette, &self.color_table)
+        } else {
+            frame.to_rgba(&self.palette)
+        };
+        Ok((frame.width, frame.height, rgba))
+    }
 }
 
 pub const BITMAP_FLAG_RAW_COLOR_TABLE: u16 = 0x2000;
@@ -1491,7 +1511,33 @@ impl TerrainTexture {
         table[(shade as usize) << 8 | index as usize]
     }
 
-    pub fn shaded_rgba(&self, table: &[[u8; 3]]) -> Vec<u8> {
+    pub fn albedo_rgba(&self) -> Vec<u8> {
+        let mut out = vec![255u8; self.color_index.len() * 4];
+        for (px, &i) in out.as_chunks_mut::<4>().0.iter_mut().zip(&self.color_index) {
+            let idx = i as usize;
+            if idx < self.color_count {
+                let p = self.palette16[idx];
+                px[0] = (p[0] >> 8) as u8;
+                px[1] = (p[1] >> 8) as u8;
+                px[2] = (p[2] >> 8) as u8;
+            } else {
+                px[..3].fill(0);
+            }
+        }
+        out
+    }
+
+    pub fn shaded_rgba(&self) -> Vec<u8> {
+        let table = crate::tfl::landscape_shading_table(
+            &self.palette16,
+            self.color_count,
+            crate::tfl::TFL_SHADING_LEVELS,
+        )
+        .rgb8();
+        self.shaded_rgba_with_table(&table)
+    }
+
+    pub fn shaded_rgba_with_table(&self, table: &[[u8; 3]]) -> Vec<u8> {
         let mut out = vec![255u8; self.color_index.len() * 4];
         for ((px, &i), &s) in out
             .as_chunks_mut::<4>()
@@ -1504,6 +1550,660 @@ impl TerrainTexture {
         }
         out
     }
+
+    pub fn palette_rgb8_from_dot256(data: &[u8]) -> Result<Vec<[u8; 3]>, M2Error> {
+        let pal_pos = 0x160;
+        if data.len() < Self::HDR + 32 {
+            return Err(M2Error::TagParse("Palette offset exceeds file size".into()));
+        }
+        let color_count = (crate::parse::be_u32(data, Self::HDR).unwrap_or(0) as usize).min(256);
+        if pal_pos + color_count * 8 > data.len() {
+            return Err(M2Error::TagParse("Palette entries exceed file size".into()));
+        }
+        let mut out = Vec::with_capacity(color_count);
+        for i in 0..color_count {
+            let off = pal_pos + i * 8;
+            out.push([data[off], data[off + 2], data[off + 4]]);
+        }
+        Ok(out)
+    }
+
+    pub fn template_palette_capacity(template_dot256: &[u8]) -> Result<usize, M2Error> {
+        let pal_pos = 0x160usize;
+        if template_dot256.len() < Self::HDR + 1024 {
+            return Err(M2Error::TagParse(".256 template too small".into()));
+        }
+        let mut first_after = template_dot256.len();
+        for (cnt_off, rel_off) in [
+            (0x50usize, 0x54usize),
+            (0x60, 0x64),
+            (0x70, 0x74),
+            (0x80, 0x84),
+            (0x90, 0x94),
+            (0xa0, 0xa4),
+            (0xb0, 0xb4),
+        ] {
+            if crate::parse::be_i32(template_dot256, cnt_off).unwrap_or(0) > 0
+                && let Some(rel) = crate::parse::nonneg_i32(template_dot256, rel_off)
+                && let Some(abs) = Self::HDR.checked_add(rel)
+                && abs >= pal_pos
+            {
+                first_after = first_after.min(abs);
+            }
+        }
+        Ok(((first_after - pal_pos) / 8).min(256))
+    }
+
+    pub fn encode_into_dot256(
+        &self,
+        template_dot256: &[u8],
+        submesh_w: u32,
+        submesh_h: u32,
+    ) -> Result<Vec<u8>, M2Error> {
+        let expected_w = submesh_w
+            .checked_mul(256)
+            .ok_or_else(|| M2Error::TagParse("landscape width overflow".into()))?;
+        let expected_h = submesh_h
+            .checked_mul(256)
+            .ok_or_else(|| M2Error::TagParse("landscape height overflow".into()))?;
+        if self.width != expected_w || self.height != expected_h {
+            return Err(M2Error::TagParse(format!(
+                "TerrainTexture is {}x{}, expected {}x{} for {}x{} submeshes",
+                self.width, self.height, expected_w, expected_h, submesh_w, submesh_h
+            )));
+        }
+        let expected_pixels = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| M2Error::TagParse("landscape pixel count overflow".into()))?;
+        if self.color_index.len() != expected_pixels || self.shadow_map.len() != expected_pixels {
+            return Err(M2Error::TagParse(format!(
+                "TerrainTexture plane lengths ({}, {}) do not match {} pixels",
+                self.color_index.len(),
+                self.shadow_map.len(),
+                expected_pixels
+            )));
+        }
+        if self.color_count > 256 {
+            return Err(M2Error::TagParse(format!(
+                "TerrainTexture color_count {} exceeds 256",
+                self.color_count
+            )));
+        }
+        let pal_pos = 0x160;
+        let capacity = Self::template_palette_capacity(template_dot256)?;
+        let mut out = template_dot256.to_vec();
+
+        if self.color_count > capacity {
+            let split_abs = pal_pos + capacity * 8;
+            let split_rel = (split_abs - Self::HDR) as i32;
+            let extra_bytes = (self.color_count - capacity) * 8;
+            let delta = extra_bytes as i32;
+            out.splice(split_abs..split_abs, std::iter::repeat_n(0u8, extra_bytes));
+
+            for (cnt_off, rel_off) in [
+                (0x50usize, 0x54usize),
+                (0x60, 0x64),
+                (0x70, 0x74),
+                (0x80, 0x84),
+                (0x90, 0x94),
+                (0xa0, 0xa4),
+                (0xb0, 0xb4),
+            ] {
+                if crate::parse::be_i32(&out, cnt_off).unwrap_or(0) > 0
+                    && let Some(rel) = crate::parse::be_i32(&out, rel_off)
+                    && rel >= split_rel
+                {
+                    out[rel_off..rel_off + 4].copy_from_slice(&(rel + delta).to_be_bytes());
+                }
+            }
+            if let Some(clut_bytes) = crate::parse::be_i32(&out, 0x48)
+                && clut_bytes > 0
+            {
+                out[0x48..0x4c].copy_from_slice(&(clut_bytes + delta).to_be_bytes());
+            }
+            if crate::parse::be_u32(&out, 0xc0) == Some(Self::HDR as u32)
+                && let Some(data_sz) = crate::parse::be_i32(&out, 0xc4)
+                && data_sz > 0
+            {
+                out[0xc4..0xc8].copy_from_slice(&(data_sz + delta).to_be_bytes());
+            }
+            for (cnt_off, rel_off) in [(0x60usize, 0x64usize), (0x80, 0x84)] {
+                if let Some(count) = crate::parse::nonneg_i32(&out, cnt_off)
+                    && let Some(table_rel) = crate::parse::nonneg_i32(&out, rel_off)
+                    && let Some(range) = crate::parse::checked_table_range(
+                        Self::HDR,
+                        table_rel,
+                        count,
+                        128,
+                        out.len(),
+                    )
+                {
+                    for i in 0..count {
+                        let e_off = range.start + i * 128 + 64;
+                        if let Some(target_rel) = crate::parse::be_i32(&out, e_off)
+                            && target_rel >= split_rel
+                        {
+                            out[e_off..e_off + 4]
+                                .copy_from_slice(&(target_rel + delta).to_be_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        let sections = crate::parse::nonneg_i32(&out, 96)
+            .filter(|s| (1..=4000).contains(s))
+            .ok_or_else(|| M2Error::TagParse("Invalid section count in .256 tag".into()))?;
+        let sec_off = crate::parse::nonneg_i32(&out, 100)
+            .ok_or_else(|| M2Error::TagParse("Invalid section offset in .256 tag".into()))?;
+        let sec_offsets = Self::section_pixel_offsets(&out, sections, sec_off)?;
+        let needed_sections = (submesh_w as usize)
+            .checked_mul(submesh_h as usize)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| M2Error::TagParse("submesh section count overflow".into()))?;
+        if sec_offsets.len() < needed_sections {
+            return Err(M2Error::TagParse(format!(
+                ".256 template has {} sections, need at least {needed_sections}",
+                sec_offsets.len()
+            )));
+        }
+
+        let clear_slots = capacity.max(self.color_count);
+        out[Self::HDR..Self::HDR + 4].copy_from_slice(&(self.color_count as u32).to_be_bytes());
+        out[pal_pos..pal_pos + clear_slots * 8].fill(0);
+        for (i, entry) in self.palette16.iter().enumerate().take(self.color_count) {
+            let off = pal_pos + i * 8;
+            out[off..off + 2].copy_from_slice(&entry[0].to_be_bytes());
+            out[off + 2..off + 4].copy_from_slice(&entry[1].to_be_bytes());
+            out[off + 4..off + 6].copy_from_slice(&entry[2].to_be_bytes());
+        }
+
+        if let Some(ref remap) = self.blood_remap
+            && crate::parse::be_i32(&out, 0xb0).unwrap_or(0) != 0
+            && let Some(remap_off) = crate::parse::nonneg_i32(&out, 0xb4)
+            && let Some(start) = Self::HDR.checked_add(remap_off)
+            && let Some(end) = start.checked_add(256)
+            && end <= out.len()
+        {
+            out[start..end].copy_from_slice(&remap[..]);
+        }
+
+        let out_w = self.width as usize;
+        for r in 0..submesh_h as usize {
+            for c in 0..submesh_w as usize {
+                let k = r * submesh_w as usize + c;
+                for (sec_idx, plane) in [(2 * k, &self.color_index), (2 * k + 1, &self.shadow_map)]
+                {
+                    let base = sec_offsets[sec_idx];
+                    let end = base.checked_add(256 * 256).ok_or_else(|| {
+                        M2Error::TagParse(format!(".256 section {sec_idx} offset overflow"))
+                    })?;
+                    if end > out.len() {
+                        return Err(M2Error::TagParse(format!(
+                            ".256 section {sec_idx} exceeds template size"
+                        )));
+                    }
+                    for y in 0..256 {
+                        let s0 = (r * 256 + y) * out_w + c * 256;
+                        out[base + y * 256..base + y * 256 + 256]
+                            .copy_from_slice(&plane[s0..s0 + 256]);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub const OVERHEAD_MAX_OPAQUE_COLORS: usize = 233;
+
+fn rgb_dist2(a: [u8; 3], b: [u8; 3]) -> u32 {
+    let dr = i32::from(a[0]) - i32::from(b[0]);
+    let dg = i32::from(a[1]) - i32::from(b[1]);
+    let db = i32::from(a[2]) - i32::from(b[2]);
+    (dr * dr + dg * dg + db * db) as u32
+}
+
+fn pack_rgb(c: [u8; 3]) -> u32 {
+    (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2])
+}
+
+fn unpack_rgb(k: u32) -> [u8; 3] {
+    [
+        ((k >> 16) & 0xff) as u8,
+        ((k >> 8) & 0xff) as u8,
+        (k & 0xff) as u8,
+    ]
+}
+
+fn nearest_palette_index(c: [u8; 3], palette: &[[u8; 3]]) -> u8 {
+    let mut best_idx = 0usize;
+    let mut best_d = u32::MAX;
+    for (i, &p) in palette.iter().enumerate() {
+        let d = rgb_dist2(c, p);
+        if d < best_d {
+            best_d = d;
+            best_idx = i;
+            if d == 0 {
+                break;
+            }
+        }
+    }
+    best_idx as u8
+}
+
+#[derive(Clone)]
+struct MedianBox {
+    items: Vec<([u8; 3], u32)>,
+}
+
+impl MedianBox {
+    fn stats(&self) -> (u8, usize, u64) {
+        let (mut r_min, mut r_max) = (255u8, 0u8);
+        let (mut g_min, mut g_max) = (255u8, 0u8);
+        let (mut b_min, mut b_max) = (255u8, 0u8);
+        let mut weight = 0u64;
+        for &(c, w) in &self.items {
+            r_min = r_min.min(c[0]);
+            r_max = r_max.max(c[0]);
+            g_min = g_min.min(c[1]);
+            g_max = g_max.max(c[1]);
+            b_min = b_min.min(c[2]);
+            b_max = b_max.max(c[2]);
+            weight += u64::from(w);
+        }
+        let rs = r_max - r_min;
+        let gs = g_max - g_min;
+        let bs = b_max - b_min;
+        if rs >= gs && rs >= bs {
+            (rs, 0, weight)
+        } else if gs >= bs {
+            (gs, 1, weight)
+        } else {
+            (bs, 2, weight)
+        }
+    }
+
+    fn centroid(&self) -> [u8; 3] {
+        let (mut sr, mut sg, mut sb, mut wsum) = (0u64, 0u64, 0u64, 0u64);
+        for &(c, w) in &self.items {
+            let wu = u64::from(w);
+            sr += u64::from(c[0]) * wu;
+            sg += u64::from(c[1]) * wu;
+            sb += u64::from(c[2]) * wu;
+            wsum += wu;
+        }
+        if wsum == 0 {
+            return [0, 0, 0];
+        }
+        let half = wsum / 2;
+        [
+            ((sr + half) / wsum) as u8,
+            ((sg + half) / wsum) as u8,
+            ((sb + half) / wsum) as u8,
+        ]
+    }
+}
+
+pub fn quantize_albedo_to_palette(
+    albedo_rgb: &[u8],
+    max_colors: usize,
+    seed_palette: &[[u8; 3]],
+) -> (Vec<[u16; 3]>, Vec<u8>) {
+    let pixels = albedo_rgb.as_chunks::<3>().0;
+    let cap = max_colors.min(256);
+    if cap == 0 {
+        return (Vec::new(), vec![0u8; pixels.len()]);
+    }
+
+    let mut dedup_seeds: Vec<[u8; 3]> = Vec::new();
+    for &s in seed_palette {
+        if !dedup_seeds.contains(&s) {
+            dedup_seeds.push(s);
+        }
+    }
+
+    if pixels.is_empty() {
+        let pal16 = dedup_seeds
+            .into_iter()
+            .take(cap)
+            .map(|[r, g, b]| [u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257])
+            .collect();
+        return (pal16, Vec::new());
+    }
+
+    let mut packed: Vec<u32> = pixels.iter().map(|&c| pack_rgb(c)).collect();
+    packed.sort_unstable();
+
+    let mut unique_keys: Vec<u32> = Vec::new();
+    let mut unique: Vec<([u8; 3], u32)> = Vec::new();
+    for k in packed {
+        if unique_keys.last() == Some(&k) {
+            unique.last_mut().unwrap().1 += 1;
+        } else {
+            unique_keys.push(k);
+            unique.push((unpack_rgb(k), 1));
+        }
+    }
+
+    let mut chosen: Vec<[u8; 3]> = Vec::with_capacity(cap);
+    if unique.len() <= cap {
+        for &s in &dedup_seeds {
+            if unique_keys.binary_search(&pack_rgb(s)).is_ok() && !chosen.contains(&s) {
+                chosen.push(s);
+            }
+        }
+        for &(c, _) in &unique {
+            if chosen.len() >= cap {
+                break;
+            }
+            if !chosen.contains(&c) {
+                chosen.push(c);
+            }
+        }
+    } else {
+        if !dedup_seeds.is_empty() {
+            let mut weights = vec![0u64; dedup_seeds.len()];
+            for &(c, count) in &unique {
+                let mut best_si = 0usize;
+                let mut best_d = u32::MAX;
+                for (si, &s) in dedup_seeds.iter().enumerate() {
+                    let d = rgb_dist2(c, s);
+                    if d < best_d {
+                        best_d = d;
+                        best_si = si;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                }
+                if best_d <= 144 {
+                    weights[best_si] += u64::from(count);
+                }
+            }
+            let mut used_seeds: Vec<(usize, u64)> = weights
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, w)| w > 0)
+                .collect();
+            if used_seeds.len() > cap {
+                used_seeds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                used_seeds.truncate(cap);
+                used_seeds.sort_by_key(|a| a.0);
+            }
+            for (si, _) in used_seeds {
+                chosen.push(dedup_seeds[si]);
+            }
+        }
+
+        let pinned_count = chosen.len();
+        if chosen.len() < cap {
+            let remaining: Vec<([u8; 3], u32)> = unique
+                .iter()
+                .copied()
+                .filter(|&(c, _)| !chosen.contains(&c))
+                .collect();
+            if !remaining.is_empty() {
+                let target_boxes = cap - chosen.len();
+                let mut boxes = vec![MedianBox { items: remaining }];
+                while boxes.len() < target_boxes {
+                    let mut best_box = None;
+                    let mut best_score = 0.0f64;
+                    let mut best_axis = 0usize;
+                    let mut best_weight = 0u64;
+                    for (bi, b) in boxes.iter().enumerate() {
+                        if b.items.len() <= 1 {
+                            continue;
+                        }
+                        let (span, axis, weight) = b.stats();
+                        if span == 0 {
+                            continue;
+                        }
+                        let score = f64::from(span) * (weight as f64).sqrt();
+                        if best_box.is_none() || score > best_score {
+                            best_box = Some(bi);
+                            best_score = score;
+                            best_axis = axis;
+                            best_weight = weight;
+                        }
+                    }
+                    let Some(bi) = best_box else {
+                        break;
+                    };
+                    let mut items = std::mem::take(&mut boxes[bi].items);
+                    items.sort_by_key(|&(c, _)| (c[best_axis], c[0], c[1], c[2]));
+                    let half = best_weight.div_ceil(2);
+                    let mut acc = 0u64;
+                    let mut split = 1usize;
+                    for (idx, &(_, w)) in items.iter().enumerate() {
+                        acc += u64::from(w);
+                        if acc >= half {
+                            split = idx.clamp(1, items.len() - 1);
+                            break;
+                        }
+                    }
+                    let right = items.split_off(split);
+                    boxes[bi] = MedianBox { items };
+                    boxes.push(MedianBox { items: right });
+                }
+
+                for b in &boxes {
+                    if chosen.len() >= cap {
+                        break;
+                    }
+                    let c = b.centroid();
+                    if !chosen.contains(&c) {
+                        chosen.push(c);
+                    }
+                }
+
+                for _ in 0..2 {
+                    if chosen.len() <= pinned_count {
+                        break;
+                    }
+                    let mut sums = vec![[0u64; 4]; chosen.len()];
+                    for &(c, w) in &unique {
+                        let idx = nearest_palette_index(c, &chosen) as usize;
+                        let wu = u64::from(w);
+                        sums[idx][0] += u64::from(c[0]) * wu;
+                        sums[idx][1] += u64::from(c[1]) * wu;
+                        sums[idx][2] += u64::from(c[2]) * wu;
+                        sums[idx][3] += wu;
+                    }
+                    for k in pinned_count..chosen.len() {
+                        let wsum = sums[k][3];
+                        if wsum > 0 {
+                            let half = wsum / 2;
+                            chosen[k] = [
+                                ((sums[k][0] + half) / wsum) as u8,
+                                ((sums[k][1] + half) / wsum) as u8,
+                                ((sums[k][2] + half) / wsum) as u8,
+                            ];
+                        }
+                    }
+                }
+
+                let mut deduped = Vec::with_capacity(chosen.len());
+                for c in chosen {
+                    if !deduped.contains(&c) {
+                        deduped.push(c);
+                    }
+                }
+                chosen = deduped;
+            }
+        }
+    }
+
+    if chosen.is_empty() {
+        chosen.push([0, 0, 0]);
+    }
+
+    let unique_map: Vec<u8> = unique
+        .iter()
+        .map(|&(c, _)| nearest_palette_index(c, &chosen))
+        .collect();
+    let indices: Vec<u8> = pixels
+        .iter()
+        .map(|&c| {
+            let pos = unique_keys
+                .binary_search(&pack_rgb(c))
+                .expect("unique_keys built from pixels");
+            unique_map[pos]
+        })
+        .collect();
+    let palette16: Vec<[u16; 3]> = chosen
+        .into_iter()
+        .map(|[r, g, b]| [u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257])
+        .collect();
+    (palette16, indices)
+}
+
+pub fn export_overhead_dot256_rgba(dot256: &[u8]) -> Result<(u16, u16, Vec<u8>), M2Error> {
+    let coll = CollectionTag::from_bytes_tfl(dot256)?;
+    coll.bitmap0_rgba()
+}
+
+pub fn replace_overhead_dot256_rgba(
+    template_dot256: &[u8],
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+) -> Result<Vec<u8>, M2Error> {
+    let w_i16 = i16::try_from(width)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| M2Error::TagParse(format!("invalid overhead bitmap width {width}")))?;
+    let h_i16 = i16::try_from(height)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| M2Error::TagParse(format!("invalid overhead bitmap height {height}")))?;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&n| n <= MAX_BITMAP_PIXELS)
+        .ok_or_else(|| M2Error::TagParse("overhead bitmap dimensions overflow".into()))?;
+    if rgba.len() != pixel_count * 4 {
+        return Err(M2Error::TagParse(format!(
+            "overhead RGBA buffer length {} does not match {}x{}x4",
+            rgba.len(),
+            width,
+            height
+        )));
+    }
+    let _ = CollectionTag::from_bytes_tfl(template_dot256)?;
+    let bref_count = crate::parse::nonneg_i32(template_dot256, 0x60)
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| M2Error::TagParse("overhead .256 has no bitmap references".into()))?;
+    let bref_offset = crate::parse::nonneg_i32(template_dot256, 0x64)
+        .ok_or_else(|| M2Error::TagParse("overhead .256 has invalid bref offset".into()))?;
+    let bref_range = crate::parse::checked_table_range(
+        CollectionTag::HEADER_SIZE,
+        bref_offset,
+        bref_count,
+        128,
+        template_dot256.len(),
+    )
+    .ok_or_else(|| M2Error::TagParse("overhead .256 bref table out of bounds".into()))?;
+
+    let mut opaque_rgb = Vec::with_capacity(pixel_count * 3);
+    let mut is_opaque = Vec::with_capacity(pixel_count);
+    for px in rgba.as_chunks::<4>().0 {
+        if px[3] >= 128 {
+            is_opaque.push(true);
+            opaque_rgb.extend_from_slice(&px[..3]);
+        } else {
+            is_opaque.push(false);
+        }
+    }
+
+    let (pal16, opaque_indices) =
+        quantize_albedo_to_palette(&opaque_rgb, OVERHEAD_MAX_OPAQUE_COLORS, &[]);
+    let mut pixels = Vec::with_capacity(pixel_count);
+    let mut oi = 0usize;
+    for opaque in is_opaque {
+        if opaque {
+            pixels.push(opaque_indices[oi] + 1);
+            oi += 1;
+        } else {
+            pixels.push(0);
+        }
+    }
+
+    let mut out = template_dot256.to_vec();
+    let clut_size = 32 + 256 * 8;
+    let clut_count = crate::parse::be_u32(&out, 0x40).unwrap_or(0) as usize;
+    let clut_off = crate::parse::nonneg_i32(&out, 0x44);
+    let clut_pos = if let Some(off) = clut_off
+        && clut_count >= 1
+        && CollectionTag::HEADER_SIZE
+            .checked_add(off)
+            .and_then(|p| p.checked_add(clut_size))
+            .is_some_and(|end| end <= out.len())
+    {
+        CollectionTag::HEADER_SIZE + off
+    } else {
+        let new_pos = out.len();
+        let rel = i32::try_from(new_pos - CollectionTag::HEADER_SIZE)
+            .map_err(|_| M2Error::TagParse("overhead .256 CLUT offset overflow".into()))?;
+        out.resize(new_pos + clut_size, 0);
+        out[0x40..0x44].copy_from_slice(&1u32.to_be_bytes());
+        out[0x44..0x48].copy_from_slice(&rel.to_be_bytes());
+        out[0x48..0x4c].copy_from_slice(&(clut_size as u32).to_be_bytes());
+        new_pos
+    };
+
+    out[clut_pos..clut_pos + 4].copy_from_slice(&256u32.to_be_bytes());
+    let pal_entries = clut_pos + 32;
+    out[pal_entries..pal_entries + 256 * 8].fill(0);
+    for (i, entry) in pal16.iter().enumerate() {
+        let off = pal_entries + (i + 1) * 8;
+        out[off..off + 2].copy_from_slice(&entry[0].to_be_bytes());
+        out[off + 2..off + 4].copy_from_slice(&entry[1].to_be_bytes());
+        out[off + 4..off + 6].copy_from_slice(&entry[2].to_be_bytes());
+    }
+
+    let ro = bref_range.start;
+    let mut bmp_header = [0u8; 48];
+    if let Some(old_off) = crate::parse::nonneg_i32(&out, ro + 64)
+        && let Some(old_pos) = CollectionTag::HEADER_SIZE.checked_add(old_off)
+        && let Some(old_end) = old_pos.checked_add(48)
+        && old_end <= out.len()
+    {
+        bmp_header.copy_from_slice(&out[old_pos..old_end]);
+    } else {
+        bmp_header[8..10].copy_from_slice(&8i16.to_be_bytes());
+    }
+    bmp_header[0..2].copy_from_slice(&w_i16.to_be_bytes());
+    bmp_header[2..4].copy_from_slice(&h_i16.to_be_bytes());
+    bmp_header[4..6].copy_from_slice(&w_i16.to_be_bytes());
+    bmp_header[6..8].copy_from_slice(&0x0002u16.to_be_bytes());
+
+    let new_bmp_pos = out.len();
+    let new_bmp_rel = i32::try_from(new_bmp_pos - CollectionTag::HEADER_SIZE)
+        .map_err(|_| M2Error::TagParse("overhead .256 bitmap offset overflow".into()))?;
+    let row_table_bytes = (height as usize) * 4;
+    let new_bmp_size = 48usize
+        .checked_add(row_table_bytes)
+        .and_then(|n| n.checked_add(pixel_count))
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| M2Error::TagParse("overhead .256 bitmap size overflow".into()))?;
+
+    out.extend_from_slice(&bmp_header);
+    out.resize(out.len() + row_table_bytes, 0);
+    out.extend_from_slice(&pixels);
+
+    out[ro + 64..ro + 68].copy_from_slice(&new_bmp_rel.to_be_bytes());
+    out[ro + 68..ro + 72].copy_from_slice(&new_bmp_size.to_be_bytes());
+    out[ro + 72..ro + 74].copy_from_slice(&0x0002u16.to_be_bytes());
+    out[ro + 76..ro + 78].copy_from_slice(&w_i16.to_be_bytes());
+    out[ro + 78..ro + 80].copy_from_slice(&h_i16.to_be_bytes());
+
+    if crate::parse::be_u32(&out, 0xc0) == Some(CollectionTag::HEADER_SIZE as u32)
+        && let Ok(data_block_len) = u32::try_from(out.len() - CollectionTag::HEADER_SIZE)
+    {
+        out[0xc4..0xc8].copy_from_slice(&data_block_len.to_be_bytes());
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1680,7 +2380,7 @@ mod tests {
         d[o..o + 4].copy_from_slice(&v.to_be_bytes());
     }
 
-    fn shared_bitmap_collection() -> Vec<u8> {
+    pub(super) fn shared_bitmap_collection() -> Vec<u8> {
         const H: usize = CollectionTag::HEADER_SIZE;
         let (bref, bmp, inst, sref, sdata) = (0usize, 128usize, 188usize, 316usize, 444usize);
         let mut d = vec![0u8; H + sdata + 64 + 2 * 48];
@@ -2031,5 +2731,95 @@ mod sequence_tests {
         assert_eq!(after.palette16, tex.palette16);
         assert!(TerrainTexture::write_color_index(&mut data, 3, 2, &painted[1..]).is_err());
         assert!(TerrainTexture::write_color_index(&mut data, 4, 2, &[0; 4 * 2 * 65536]).is_err());
+    }
+
+    #[test]
+    fn terrain_texture_albedo_shaded_and_encode_into_dot256_round_trip() {
+        let template = synthetic_dot256(2, 1);
+        let mut palette16 = [[0u16; 3]; 256];
+        palette16[0] = [0x2020, 0x4040, 0x6060];
+        palette16[1] = [0xffff, 0x8080, 0x0000];
+        palette16[2] = [0x1010, 0x9090, 0x3030];
+        let total = 512 * 256;
+        let color_index: Vec<u8> = (0..total).map(|i| (i % 3) as u8).collect();
+        let shadow_map: Vec<u8> = (0..total).map(|i| ((i * 7) % 256) as u8).collect();
+        let tex = TerrainTexture {
+            width: 512,
+            height: 256,
+            color_index: color_index.clone(),
+            shadow_map: shadow_map.clone(),
+            palette16,
+            color_count: 3,
+            blood_remap: None,
+        };
+
+        let albedo = tex.albedo_rgba();
+        assert_eq!(&albedo[0..4], &[0x20, 0x40, 0x60, 255]);
+        assert_eq!(&albedo[4..8], &[0xff, 0x80, 0x00, 255]);
+
+        let shaded = tex.shaded_rgba();
+        let s1 = shadow_map[1] as u32;
+        let want_r = (((0xffff * s1 + 127) / 255) >> 8) as u8;
+        let want_g = (((0x8080 * s1 + 127) / 255) >> 8) as u8;
+        assert_eq!(&shaded[4..8], &[want_r, want_g, 0, 255]);
+
+        let encoded = tex.encode_into_dot256(&template, 2, 1).unwrap();
+        let decoded = TerrainTexture::from_dot256(&encoded, 2, 1).unwrap();
+        assert_eq!(decoded.color_count, 3);
+        assert_eq!(decoded.palette16[..3], palette16[..3]);
+        assert_eq!(decoded.color_index, color_index);
+        assert_eq!(decoded.shadow_map, shadow_map);
+        assert_eq!(
+            TerrainTexture::palette_rgb8_from_dot256(&encoded).unwrap(),
+            vec![[0x20, 0x40, 0x60], [0xff, 0x80, 0x00], [0x10, 0x90, 0x30]]
+        );
+    }
+
+    #[test]
+    fn quantize_albedo_preserves_exact_and_seeded_swatches_deterministically() {
+        let mut rgb = Vec::new();
+        for r in 0..24u8 {
+            for g in 0..24u8 {
+                let c = [r * 10, g * 10, (r ^ g) * 8];
+                rgb.extend_from_slice(&c);
+            }
+        }
+        let donor = [[100u8, 150, 120], [10, 20, 24], [250, 251, 252]];
+        rgb.extend_from_slice(&[100, 150, 120]);
+        let (pal_a, idx_a) = quantize_albedo_to_palette(&rgb, 32, &donor);
+        let (pal_b, idx_b) = quantize_albedo_to_palette(&rgb, 32, &donor);
+        assert_eq!(pal_a, pal_b);
+        assert_eq!(idx_a, idx_b);
+        assert!(pal_a.len() <= 32);
+        assert!(pal_a.contains(&[100 * 257, 150 * 257, 120 * 257]));
+        assert!(!pal_a.contains(&[250 * 257, 251 * 257, 252 * 257]));
+    }
+
+    #[test]
+    fn overhead_dot256_export_and_replace_round_trip_losslessly() {
+        let template = super::tests::shared_bitmap_collection();
+        let (w, h) = (16u16, 12u16);
+        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                if x == 0 && y == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[
+                        (x as u8) * 15 + 10,
+                        (y as u8) * 18 + 5,
+                        ((x + y) as u8) * 7 + 30,
+                        255,
+                    ]);
+                }
+            }
+        }
+        let replaced = replace_overhead_dot256_rgba(&template, w, h, &rgba).unwrap();
+        let (got_w, got_h, got_rgba) = export_overhead_dot256_rgba(&replaced).unwrap();
+        assert_eq!((got_w, got_h), (w, h));
+        assert_eq!(got_rgba, rgba);
+        let coll = CollectionTag::from_bytes(&replaced).unwrap();
+        let used_max = coll.frames[0].pixels.iter().copied().max().unwrap_or(0);
+        assert!(used_max as usize <= OVERHEAD_MAX_OPAQUE_COLORS);
     }
 }

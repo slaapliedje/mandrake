@@ -140,6 +140,7 @@ pub(super) struct VisualPropRenderItem {
     pub(super) skmd_id: FourCC,
     pub(super) req_part: i16,
     pub(super) unit_tag: Option<FourCC>,
+    pub(super) team_colors: Option<([u8; 3], [u8; 3])>,
     pub(super) world_matrix: Mat4Cols,
     pub(super) world_pos: [f32; 3],
     pub(super) contrail_lpgr: Option<FourCC>,
@@ -153,6 +154,7 @@ pub(super) struct PendingVisualLpgr {
     pub(super) facing: u16,
     pub(super) lpgr_tag: FourCC,
     pub(super) unit_tag: Option<FourCC>,
+    pub(super) team_colors: Option<([u8; 3], [u8; 3])>,
     pub(super) seed: u32,
 }
 
@@ -195,6 +197,7 @@ struct VisualPropSpawn {
     skmd_id: FourCC,
     req_part: i16,
     unit_tag: Option<FourCC>,
+    team_colors: Option<([u8; 3], [u8; 3])>,
     prop: DetachedProp,
     contrail_lpgr: Option<FourCC>,
     blood_mark: Option<[u8; 4]>,
@@ -207,6 +210,7 @@ struct VisualPropEntry {
     skmd_id: FourCC,
     req_part: i16,
     unit_tag: Option<FourCC>,
+    team_colors: Option<([u8; 3], [u8; 3])>,
     prop: DetachedProp,
     contrail_lpgr: Option<FourCC>,
     blood_mark: Option<[u8; 4]>,
@@ -266,6 +270,7 @@ struct RagdollEntry {
     monster_index: Option<usize>,
     monster_tag: FourCC,
     unit_tag: Option<FourCC>,
+    team_colors: Option<([u8; 3], [u8; 3])>,
     skmd_id: FourCC,
     primary_part_idx: usize,
     death_tick: u32,
@@ -599,6 +604,7 @@ impl M3RagdollManager {
             skmd_id: vp.skmd_id,
             req_part: vp.req_part,
             unit_tag: vp.unit_tag,
+            team_colors: vp.team_colors,
             world_matrix: vp.prop.world_matrix(),
             world_pos: vp.prop.pos,
             contrail_lpgr: vp.contrail_lpgr,
@@ -724,6 +730,7 @@ impl M3RagdollManager {
             skmd_id: spec.skmd_id,
             req_part: spec.req_part,
             unit_tag: spec.unit_tag,
+            team_colors: spec.team_colors,
             prop: spec.prop,
             contrail_lpgr: spec.contrail_lpgr,
             blood_mark: spec.blood_mark,
@@ -847,6 +854,7 @@ impl M3RagdollManager {
             facing: (seed as u16).wrapping_mul(257),
             lpgr_tag,
             unit_tag: None,
+            team_colors: None,
             seed,
         });
     }
@@ -1005,6 +1013,7 @@ impl M3RagdollManager {
         roll: f32,
         scale: f32,
         unit_tag: Option<FourCC>,
+        team_colors: Option<([u8; 3], [u8; 3])>,
         attached_skmds: &[M3AttachedSkmdSnapshot],
         ev: M3DeathVisualEvent,
     ) {
@@ -1118,6 +1127,7 @@ impl M3RagdollManager {
                 skmd_id: child_skmd,
                 req_part: child_req_part,
                 unit_tag,
+                team_colors,
                 prop,
                 contrail_lpgr: None,
                 blood_mark: None,
@@ -1138,6 +1148,7 @@ impl M3RagdollManager {
                 monster_index: None,
                 monster_tag: ev.monster_tag,
                 unit_tag,
+                team_colors,
                 skmd_id,
                 primary_part_idx: part_idx,
                 death_tick: ev.tick,
@@ -1484,6 +1495,7 @@ impl M3RagdollManager {
                             xform.roll,
                             scale,
                             p.unit_tag,
+                            p.team_colors,
                             &p.attached_skmds,
                             ev,
                         );
@@ -1589,6 +1601,11 @@ impl M3RagdollManager {
                             let pose = self.build_live_obj_pose(archive, skmd_id, obj);
                             let unit_tag =
                                 live_sim_proj_unit_tag(sim, obj, owner_monster, visual_owner);
+                            let team_colors = sim.projectile_team_color_override(
+                                obj,
+                                owner_monster,
+                                visual_owner,
+                            );
                             let mut attached = std::mem::take(&mut self.scratch_attached_skmds);
                             attached.clear();
                             attached.extend(obj.attached_skmds.iter().map(|a| {
@@ -1612,6 +1629,7 @@ impl M3RagdollManager {
                                 roll,
                                 scale,
                                 unit_tag,
+                                team_colors,
                                 &attached,
                                 ev,
                             );

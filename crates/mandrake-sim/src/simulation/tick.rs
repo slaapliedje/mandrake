@@ -35,8 +35,12 @@ impl Simulation {
         let n = self.execute_monster_commands(body_tick);
         self.total_dispatched_commands += n;
         let live = self.engine.mode != 0;
-        if std::mem::take(&mut self.first_body) && live {
-            self.broadcast_formation_definition();
+        if std::mem::take(&mut self.first_body) {
+            // Original 1.8.5 unmutes sound here on the first tick, discarding earlier requests.
+            self.engine.game.game_sound_requests.clear();
+            if live {
+                self.broadcast_formation_definition();
+            }
         }
         n
     }
@@ -77,6 +81,7 @@ impl Simulation {
         let had_explosions = !self.combat.explosions.is_empty();
         self.update_explosions(body_tick);
         if had_explosions {
+            self.take_cells_change(None);
             self.sync_solid_objects();
         }
         self.update_engine_fire_and_wind(body_tick);
@@ -150,6 +155,8 @@ impl Simulation {
         let mut sites = std::mem::take(&mut self.engine_sites);
         world.projectile_records = std::mem::take(&mut self.combat.flight.flights);
         world.dormant_objects = std::mem::take(&mut self.combat.flight.dormant);
+        world.explosions = std::mem::take(&mut self.combat.explosions);
+        world.current_time = time as i32;
         world.solid_elsewhere.clear();
         let result = {
             let mut rng = engine_rng::EngineRng {
@@ -165,11 +172,11 @@ impl Simulation {
         }
         self.combat.flight.flights = std::mem::take(&mut world.projectile_records);
         self.combat.flight.dormant = std::mem::take(&mut world.dormant_objects);
-        for i in std::mem::take(&mut world.scenery_taken) {
-            self.combat.flight.scenery.retain(|c| c.object != i);
-        }
+        self.combat.explosions = std::mem::take(&mut world.explosions);
         self.engine_terrain = terrain;
         self.engine = world;
+        self.sync_scenery_changes();
+        self.take_cells_change(None);
         self.drain_engine_launched_groups(time);
         self.sync_solid_objects();
         self.return_movers_and_publish();
@@ -194,6 +201,38 @@ impl Simulation {
             p.id = self.combat.next_projectile_id;
             p.launched_tick = time;
         }
+        let mut kept = Vec::new();
+        for mut e in std::mem::take(&mut self.engine.group_events) {
+            match &mut e {
+                combat::CombatEvent::StainMesh { tick, stain } => {
+                    *tick = time;
+                    self.combat.flight.stains.push(*stain);
+                    self.combat.events.push(e);
+                }
+                combat::CombatEvent::UnitDamaged {
+                    tick,
+                    unit_id,
+                    hp_after,
+                    lethal,
+                    ..
+                } => {
+                    *tick = time;
+                    if (*lethal || *hp_after > 0)
+                        && let Some(u) = self.units.get_mut(unit_id)
+                    {
+                        u.health = Fixed16::from_i32(*hp_after);
+                    }
+                    self.combat.events.push(e);
+                }
+                combat::CombatEvent::UnitKilled { tick, .. }
+                | combat::CombatEvent::HitReaction { tick, .. } => {
+                    *tick = time;
+                    self.combat.events.push(e);
+                }
+                _ => kept.push(e),
+            }
+        }
+        self.engine.group_events = kept;
     }
 
     fn update_engine_mesh_effects(&mut self) {
@@ -267,12 +306,20 @@ impl Simulation {
             return;
         }
         self.sync_engine_positions();
+        let before_ids = self.snapshot_live_monster_ids();
+        self.lend_movers();
+        self.lend_objects();
         let world = &mut self.engine;
         let mut rng = engine_rng::EngineRng {
             rng: &mut self.rng,
             sites: &mut self.engine_sites,
         };
-        if let Err(e) = world.update_model_effects(body_tick as i32, &mut rng) {
+        let r = world.update_model_effects(body_tick as i32, &mut rng);
+        self.return_objects();
+        self.drain_engine_launched_groups(body_tick);
+        self.return_movers();
+        self.prune_deleted_units(&before_ids);
+        if let Err(e) = r {
             self.engine_stop = Some(e);
         }
         self.apply_engine_orders();
@@ -316,6 +363,8 @@ impl Simulation {
             let world = &mut self.engine;
             world.projectile_records = std::mem::take(&mut self.combat.flight.flights);
             world.dormant_objects = std::mem::take(&mut self.combat.flight.dormant);
+            world.explosions = std::mem::take(&mut self.combat.explosions);
+            world.current_time = self.current_tick as i32;
             world.solid_elsewhere.clear();
         }
     }
@@ -333,15 +382,32 @@ impl Simulation {
         self.engine.solid_elsewhere = v;
     }
 
+    pub(crate) fn sync_scenery_changes(&mut self) {
+        let world = &mut self.engine;
+        for i in std::mem::take(&mut world.scenery_taken) {
+            self.combat.flight.scenery.retain(|c| c.object != i);
+        }
+        for (index, x, y, z) in std::mem::take(&mut world.scenery_moved) {
+            for c in self
+                .combat
+                .flight
+                .scenery
+                .iter_mut()
+                .filter(|c| c.object == index)
+            {
+                (c.x, c.y, c.z) = (x, y, z);
+            }
+        }
+    }
+
     pub(crate) fn return_objects(&mut self) {
         {
             let world = &mut self.engine;
             self.combat.flight.flights = std::mem::take(&mut world.projectile_records);
             self.combat.flight.dormant = std::mem::take(&mut world.dormant_objects);
-            for i in std::mem::take(&mut world.scenery_taken) {
-                self.combat.flight.scenery.retain(|c| c.object != i);
-            }
+            self.combat.explosions = std::mem::take(&mut world.explosions);
         }
+        self.sync_scenery_changes();
         self.sync_solid_objects();
     }
 
@@ -660,6 +726,24 @@ mod formation_broadcast_tests {
                 parameters: asmo.fields.to_vec(),
             })
         );
+    }
+
+    #[test]
+    fn a_plugins_formation_tag_does_not_reach_scripted_orders() {
+        let asmo = FormationDefinition::from_tag(&ASMO_FORM_BYTES).unwrap();
+        let mut world = minimal_world(2);
+        world.formation_definition = asmo;
+        world.set_formation_definition_for_player(1, asmo);
+
+        assert_eq!(
+            world.player_formation(-1),
+            FormationDefinition::STATIC_DEFAULT
+        );
+        assert_eq!(
+            world.player_formation(0),
+            FormationDefinition::STATIC_DEFAULT
+        );
+        assert_eq!(world.player_formation(1), asmo);
     }
 
     #[test]

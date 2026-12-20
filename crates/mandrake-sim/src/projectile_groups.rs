@@ -51,6 +51,7 @@ pub struct RecordSnapshot {
     pub word_36: i16,
     pub flags: u16,
     pub target: Option<u32>,
+    pub target_monster: i16,
 }
 
 impl RecordSnapshot {
@@ -62,6 +63,7 @@ impl RecordSnapshot {
             word_36: p.record_36,
             flags: p.record_flags,
             target: p.target,
+            target_monster: p.target_monster,
         }
     }
 }
@@ -127,10 +129,19 @@ pub struct ProjectileCatalog {
 
 impl ProjectileCatalog {
     pub fn insert_projectile(&mut self, id: FourCC, def: ProjectileDefinition) {
-        if !self.projectiles.contains_key(&id) {
+        if !self.projectile_order.contains(&id) {
             self.projectile_order.push(id);
         }
         self.projectiles.insert(id, def);
+    }
+
+    /// Puts the definitions in the original's load order. Commands name a projectile definition by
+    /// its index there. Definitions the original doesn't load come last.
+    pub(crate) fn order_projectiles(&mut self, mut order: Vec<FourCC>) {
+        let known: std::collections::HashSet<FourCC> = order.iter().copied().collect();
+        let rest = std::mem::take(&mut self.projectile_order).into_iter();
+        order.extend(rest.filter(|p| !known.contains(p)));
+        self.projectile_order = order;
     }
 
     pub fn table0_core(&self, collection: FourCC) -> Option<FourCC> {
@@ -405,7 +416,7 @@ pub trait ProjectileWorld {
     fn object(&self, index: i32) -> Option<ObjectSnapshot>;
     fn monster(&self, index: i16) -> Option<MonsterSnapshot>;
     fn monster_middle(&self, index: i16) -> Option<[i32; 3]>;
-    fn mark_target_object(&mut self, identifier: u32);
+    fn mark_target_object(&mut self, monster_index: i16);
     fn cell_monsters(&self, x: i32, y: i32) -> Vec<CellMonster>;
     fn mesh_size(&self) -> (i32, i32);
     fn record(&self, index: i16) -> Option<RecordSnapshot>;
@@ -824,7 +835,11 @@ impl NewProjectileDef {
             countdown: p.countdown,
             countdown_delta: p.countdown_delta,
             shape_speed: p.shape_speed(),
-            sequence_0: p.sequences[0],
+            sequence_0: if p.collection.is_some() {
+                p.sequences[0]
+            } else {
+                -1
+            },
             class: p.class(),
             lightning: lightning_tag(p),
             word_54: p.word_54(),
@@ -864,15 +879,13 @@ pub fn new_projectile(
         if t == -1 {
             return Ok(None);
         }
-        let m = w.monster(t).ok_or_else(|| {
+        let _m = w.monster(t).ok_or_else(|| {
             Unmodelled::new(
                 draw_site::NEW_PROJECTILE_TARGET_MISSING,
                 format!("target monster {t} not modelled"),
             )
         })?;
-        if let Some(id) = crate::engine_rng::unit_key(m.identifier as i16) {
-            w.mark_target_object(id);
-        }
+        w.mark_target_object(t);
         searched.target = t;
     }
     let desc = &searched;
@@ -897,12 +910,7 @@ pub fn new_projectile(
             format!("obje {obje_tag} not loaded"),
         )
     })?;
-    let collection = proj.collection.ok_or_else(|| {
-        Unmodelled::new(
-            draw_site::NEW_PROJECTILE_NO_COLLECTION,
-            format!("proj {tag} has no collection"),
-        )
-    })?;
+    let collection = proj.collection.unwrap_or(FourCC::new([0xff; 4]));
     let mut scale = i32::from(obje.scale);
     if obje.scale_delta > 0 {
         scale += (i32::from(w.rng().draw(draw_site::NEW_PROJECTILE_SCALE))
@@ -1075,6 +1083,7 @@ pub fn new_projectile(
             obj.view = o.view;
         }
     }
+    let mut target_monster = desc.target;
     let mut target = if desc.target == -1 {
         None
     } else {
@@ -1101,13 +1110,12 @@ pub fn new_projectile(
         record_36 = r.word_36;
         record_flags |= r.flags & 0xe0;
         if desc.target == -1 {
+            target_monster = r.target_monster;
             target = r.target;
         }
     }
-    if flags & 0x4000_0000 != 0
-        && let Some(id) = target
-    {
-        w.mark_target_object(id);
+    if flags & 0x4000_0000 != 0 && target_monster != -1 {
+        w.mark_target_object(target_monster);
     }
     if desc.flags & 4 != 0 {
         obj.shading_slot = 1;
@@ -1126,20 +1134,16 @@ pub fn new_projectile(
         } else {
             w.monster(owner_monster).map_or(-1, |m| m.object as i16)
         };
-        let target_object = match target {
-            Some(u) => {
-                let m = w
-                    .monster_index(u)
-                    .and_then(|i| w.monster(i))
-                    .ok_or_else(|| {
-                        Unmodelled::new(
-                            draw_site::LIGHTNING_TARGET_MISSING,
-                            format!("lightning target {u} not modelled"),
-                        )
-                    })?;
-                Some(m.object as i16)
-            }
-            None => None,
+        let target_object = if target_monster != -1 {
+            let m = w.monster(target_monster).ok_or_else(|| {
+                Unmodelled::new(
+                    draw_site::LIGHTNING_TARGET_MISSING,
+                    format!("lightning target monster {target_monster} not modelled"),
+                )
+            })?;
+            Some(m.object as i16)
+        } else {
+            None
         };
         let end = match target_object {
             Some(_) => Some(desc_point),
@@ -1177,6 +1181,7 @@ pub fn new_projectile(
         shape_flags,
         flag_8000: obj.flags & 0x8000 != 0,
         flag_1000: obj.flags & 0x1000 != 0,
+        flag_2000: obj.flags & 0x2000 != 0,
         ignore_object: ignore,
         radius,
         bottom,
@@ -1195,6 +1200,7 @@ pub fn new_projectile(
         definition: tag,
         owner: 0,
         target,
+        target_monster,
         object,
         record_flags,
         lifetime: lifetime as u16,
@@ -1231,7 +1237,7 @@ pub fn new_projectile(
         return Ok(None);
     }
     if flags & 0x2000 != 0 || flags & 0x8000_0000 != 0 {
-        if flags & 0x8000_0000 != 0 || target.is_some() {
+        if flags & 0x8000_0000 != 0 || target_monster != -1 || target.is_some() {
             w.detonate_at_creation(index)?;
         }
         w.delete_record(index);
@@ -1252,35 +1258,52 @@ pub(crate) fn detonate_engine_record(
     rng: &mut EngineRng,
     index: i32,
 ) -> Result<(), Unmodelled> {
+    detonate_engine_record_at(world, rng, index, None)
+}
+
+pub(crate) fn detonate_engine_record_at(
+    world: &mut crate::engine_rng::EngineWorld,
+    rng: &mut EngineRng,
+    index: i32,
+    at: Option<([i32; 3], i32)>,
+) -> Result<(), Unmodelled> {
     let Some(p) = world.projectile_records.iter().find(|p| p.index == index) else {
         return Ok(());
     };
+    let definition = p.definition;
     let Some((
         proj_flags,
         impact_frequency,
-        has_group_0,
-        has_proj_5c,
+        group_0,
+        projectile_5c,
         raw_90,
         stain_sequence,
         collection,
-        deals_damage,
+        damage,
         detonation_group,
         group_scale,
-    )) = world.catalog.projectiles.get(&p.definition).map(|proj| {
+    )) = world.catalog.projectiles.get(&definition).map(|proj| {
         let raw_at = |at: usize| {
             proj.raw
                 .get(at..at + 4)
                 .map_or([0; 4], |b| [b[0], b[1], b[2], b[3]])
         };
+        let next_5c = (raw_at(0x5c) != [0; 4])
+            .then_some(proj.projectile_5c)
+            .flatten();
         (
             proj.flags,
             proj.impact_frequency,
-            proj.groups[0].is_some(),
-            raw_at(0x5c) != [0; 4] && proj.projectile_5c.is_some(),
+            proj.groups[0],
+            next_5c,
             raw_at(0x90),
-            proj.sequences[1],
+            if proj.collection.is_some() {
+                proj.sequences[1]
+            } else {
+                -1
+            },
             proj.collection,
-            proj.damage.deals_damage(),
+            proj.damage,
             proj.detonation_group,
             proj.group_scale(),
         )
@@ -1288,7 +1311,7 @@ pub(crate) fn detonate_engine_record(
     else {
         return Err(Unmodelled::new(
             draw_site::DETONATE_PROJECTILE_MISSING,
-            format!("proj {} not loaded", p.definition),
+            format!("proj {} not loaded", definition),
         ));
     };
     if p.record_flags & 2 != 0 && proj_flags & 0xa000 == 0 {
@@ -1302,20 +1325,20 @@ pub(crate) fn detonate_engine_record(
         r < threshold || (crate::combat::MINIMUM_GAMEPLAY_VERSION > 0x70d && threshold > 0xfffe)
     };
     if replaced {
-        if has_group_0 || has_proj_5c {
-            return Err(Unmodelled::new(
-                draw_site::ENGINE_RECORD_REPLACEMENT,
-                "the replacement of an engine-model record without a simulation",
-            ));
-        }
-        let p = p.clone();
-        world.replacement_monster(raw_90, &p, rng)?;
+        replace_engine_record(world, rng, index, group_0, projectile_5c, raw_90)?;
+        delete_engine_record(world, index);
         return Ok(());
     }
     let record_flags = p.record_flags;
     let point = [p.object.x, p.object.y, p.object.z];
+    let velocity = [p.object.vx, p.object.vy, p.object.vz];
     let above_ground = p.object.above_ground;
-    let owner = p.owner_monster;
+    let owner_monster = p.owner_monster;
+    let owner_unit = p.owner;
+    let record_0a = p.record_0a;
+    let record_0e = p.record_0e;
+    let target_monster = if at.is_some() { -1 } else { p.target_monster };
+    let source = crate::explosions::ExplosionSource::of(p);
     if let Some(p) = world
         .projectile_records
         .iter_mut()
@@ -1335,65 +1358,255 @@ pub(crate) fn detonate_engine_record(
             .group_events
             .push(crate::CombatEvent::StainMesh { tick: 0, stain });
     }
-    if record_flags & 2 == 0 && deals_damage {
-        return Err(Unmodelled::new(
-            draw_site::ENGINE_RECORD_DAMAGE,
-            "cause_damage of an engine-model record without a simulation",
-        ));
-    }
-    if let Some(group) = detonation_group {
+    let impact = if record_flags & 2 == 0 && damage.deals_damage() {
+        let mana = world.take_detonation_mana(owner_monster, damage.flags, proj_flags);
+        let attacker_id = usize::try_from(owner_monster)
+            .ok()
+            .and_then(|a| world.monsters.get(a))
+            .map_or(0, |m| m.identifier);
+        let info = crate::explosions::ExplosionInfo {
+            unit: record_0a,
+            attacker: owner_monster,
+            attacker_id,
+            velocity,
+            flags: if proj_flags & 0x400_0000 != 0 { 2 } else { 0 },
+            mana: mana.0,
+            factor_bits: mana.1.to_bits(),
+            source,
+        };
+        world.cause_damage_engine(
+            rng,
+            definition,
+            &damage,
+            owner_unit,
+            point,
+            target_monster,
+            record_0e,
+            info,
+        )?
+    } else {
+        None
+    };
+    let group = match impact {
+        Some(g) => g,
+        None => detonation_group,
+    };
+    if let Some(group) = group {
         let Some(p) = world.projectile_records.iter().find(|p| p.index == index) else {
             return Ok(());
         };
-        let src = record_object(p).ok_or_else(|| {
+        let record_src = record_object(p).ok_or_else(|| {
             Unmodelled::new(
                 draw_site::ENGINE_RECORD_GROUP_NO_OBJECT,
                 "detonation group without an object",
             )
         })?;
+        let owner = p.owner_monster;
+        let victim_src = if impact.is_some() && target_monster != -1 {
+            usize::try_from(target_monster)
+                .ok()
+                .filter(|&v| world.monsters.get(v).is_some_and(|m| m.identifier != 0))
+                .map(|v| {
+                    let (pos, facing) = world.movers.get(v).and_then(|mv| mv.as_ref()).map_or_else(
+                        || (world.monsters[v].position, world.monsters[v].facing),
+                        |mv| ((mv.x, mv.y), mv.facing),
+                    );
+                    EngineSpawn::monster_object(world, v, pos, facing)
+                })
+        } else {
+            None
+        };
+        let src = victim_src.unwrap_or(record_src);
+        let scale = at.map_or(0, |a| a.1);
         let (flags, magnitude) = if record_flags & 2 != 0 {
-            (if record_flags & 4 != 0 { 0x14 } else { 0x10 }, 0)
+            (if record_flags & 4 != 0 { 0x14 } else { 0x10 }, scale)
         } else {
             (
                 if record_flags & 4 != 0 { 4 } else { 0 },
-                i32::from(group_scale.max(0)),
+                i32::from(group_scale.max(scale as i16)),
+            )
+        };
+        let group_point = if victim_src.is_some() {
+            [
+                src.position[0],
+                src.position[1],
+                src.position[2] + ((i32::from(src.bottom) + i32::from(src.top)) >> 1),
+            ]
+        } else {
+            at.map_or(
+                [
+                    src.position[0],
+                    src.position[1],
+                    src.position[2] + ((i32::from(src.bottom) + i32::from(src.top)) >> 1),
+                ],
+                |a| a.0,
             )
         };
         let desc = GroupDescriptor {
             flags,
             group,
             shading_object: src.index,
-            object: src.index,
+            object: record_src.index,
             owner,
-            point: [
-                src.position[0],
-                src.position[1],
-                src.position[2] + ((i32::from(src.bottom) + i32::from(src.top)) >> 1),
-            ],
+            point: group_point,
             magnitude,
             velocity: [0; 3],
         };
-        let mut w = EngineSpawn {
-            world: &mut *world,
-            rng: &mut *rng,
-            source: Some(src),
-            host: None,
-        };
-        new_projectile_group(&mut w, &desc)?;
+        let depth = world.detonate_depth;
+        let run = depth < 0x100 && !world.detonate_overflow;
+        if depth >= 0x100 {
+            world.detonate_overflow = true;
+        }
+        if run {
+            world.detonate_depth = depth + 1;
+            let mut w = EngineSpawn {
+                world: &mut *world,
+                rng: &mut *rng,
+                source: Some(record_src),
+                host: None,
+            };
+            let res = new_projectile_group(&mut w, &desc);
+            world.detonate_depth = depth;
+            if depth == 0 {
+                world.detonate_overflow = false;
+            }
+            res?;
+        } else if depth == 0 {
+            world.detonate_overflow = false;
+        }
     }
-    if proj_flags & 0x1000_0000 != 0 && world.fire_timer.is_some() {
-        return Err(Unmodelled::new(
-            draw_site::ENGINE_RECORD_FIRE,
-            "try_to_start_fire of an engine-model record without a simulation",
-        ));
+    if proj_flags & 0x1000_0000 != 0
+        && world.fire_timer.is_some()
+        && let Some((record_0a, owner, x, y)) = world
+            .projectile_records
+            .iter()
+            .find(|p| p.index == index)
+            .map(|p| (p.record_0a, p.owner_monster, p.object.x, p.object.y))
+    {
+        let owner_id = usize::try_from(owner)
+            .ok()
+            .and_then(|m| world.monsters.get(m))
+            .map_or(-1, |m| m.identifier);
+        world.try_to_start_fire(rng, (record_0a, owner, owner_id), x >> 9, y >> 9)?;
     }
-    if proj_flags & 0x800_0000 != 0 && owner != -1 {
-        return Err(Unmodelled::new(
-            draw_site::ENGINE_RECORD_SHOWS_OWNER,
-            "an engine-model record without a simulation shows its owner again",
-        ));
+    if proj_flags & 0x0800_0000 != 0 {
+        let owner = world
+            .projectile_records
+            .iter()
+            .find(|p| p.index == index)
+            .map_or(-1, |p| p.owner_monster);
+        world.release_owner_monster(owner);
+    }
+    delete_engine_record(world, index);
+    Ok(())
+}
+
+fn replace_engine_record(
+    world: &mut crate::engine_rng::EngineWorld,
+    rng: &mut EngineRng,
+    index: i32,
+    group_0: Option<FourCC>,
+    projectile_5c: Option<FourCC>,
+    raw_90: [u8; 4],
+) -> Result<(), Unmodelled> {
+    let depth = world.detonate_depth;
+    let run = depth < 0x100 && !world.detonate_overflow;
+    if depth >= 0x100 {
+        world.detonate_overflow = true;
+    }
+    if run {
+        world.detonate_depth = depth + 1;
+        let res = (|| -> Result<(), Unmodelled> {
+            let Some(p) = world
+                .projectile_records
+                .iter()
+                .find(|p| p.index == index)
+                .cloned()
+            else {
+                return Ok(());
+            };
+            let src = record_object(&p);
+            let pos = [p.object.x, p.object.y, p.object.z];
+            let v = [p.object.vx, p.object.vy, p.object.vz];
+            let object = src.map_or(-1, |s| s.index);
+            if let Some(group) = group_0 {
+                let speed = crate::projectiles::isqrt(v.iter().fold(0u32, |s, &c| {
+                    s.wrapping_add((i32::from(c) * i32::from(c)) as u32)
+                }));
+                let desc = GroupDescriptor {
+                    flags: 1,
+                    group,
+                    shading_object: object,
+                    object,
+                    owner: p.owner_monster,
+                    point: pos,
+                    magnitude: i32::from(speed as i16),
+                    velocity: v,
+                };
+                let mut w = EngineSpawn {
+                    world: &mut *world,
+                    rng: &mut *rng,
+                    source: src,
+                    host: None,
+                };
+                new_projectile_group(&mut w, &desc)?;
+            }
+            if let Some(next) = projectile_5c {
+                let target = world
+                    .projectile_records
+                    .iter()
+                    .find(|q| q.index == index)
+                    .map_or(p.target_monster, |q| q.target_monster);
+                let desc = ProjectileDescriptor {
+                    definition: next,
+                    flags: 0,
+                    position: pos,
+                    velocity: v,
+                    facing: p.facing,
+                    elevation: p.elevation,
+                    word_1c: 0x100,
+                    owner_monster: -1,
+                    parent: p.index as i16,
+                    owner_object: object,
+                    target,
+                    target_point: [0; 3],
+                };
+                let mut w = EngineSpawn {
+                    world: &mut *world,
+                    rng: &mut *rng,
+                    source: src,
+                    host: None,
+                };
+                new_projectile(&mut w, &desc)?;
+            }
+            let current = world
+                .projectile_records
+                .iter()
+                .find(|q| q.index == index)
+                .cloned()
+                .unwrap_or(p);
+            world.replacement_monster(raw_90, &current, rng)?;
+            Ok(())
+        })();
+        world.detonate_depth = depth;
+        if depth == 0 {
+            world.detonate_overflow = false;
+        }
+        res?;
+    } else if depth == 0 {
+        world.detonate_overflow = false;
     }
     Ok(())
+}
+
+fn delete_engine_record(world: &mut crate::engine_rng::EngineWorld, index: i32) {
+    let records = &mut world.projectile_records;
+    if let Some(at) = records.iter().position(|p| p.index == index) {
+        let p = records.remove(at);
+        if let Some(s) = p.shape {
+            world.free_objects.insert(s.index);
+        }
+    }
 }
 
 pub struct StageHost<'a> {
@@ -1443,8 +1656,8 @@ impl ProjectileWorld for EngineSpawn<'_, '_> {
     fn monster_middle(&self, index: i16) -> Option<[i32; 3]> {
         self.world.monster_middle(index)
     }
-    fn mark_target_object(&mut self, identifier: u32) {
-        self.world.mark_target_object(identifier);
+    fn mark_target_object(&mut self, monster_index: i16) {
+        self.world.mark_target_object(monster_index);
     }
     fn cell_monsters(&self, x: i32, y: i32) -> Vec<CellMonster> {
         self.world.cell_monster_objects(x, y)
@@ -1824,6 +2037,65 @@ fn resting_object(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<Obje
     })
 }
 
+fn scenery_object(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<ObjectSnapshot> {
+    let s = w
+        .scenery
+        .iter()
+        .find(|s| !s.deleted && s.object.index == index)?;
+    let o = &s.object;
+    let headers = w.collections.get(&o.collection).map_or(&[][..], |v| v);
+    let (radius, bottom, top) = o.bounds(headers).unwrap_or((0, 0, 0));
+    Some(ObjectSnapshot {
+        index,
+        position: [s.position.0, s.position.1, o.z],
+        velocity: [0; 3],
+        facing: s.facing,
+        elevation: 0,
+        radius,
+        bottom,
+        top,
+        kind: o.kind,
+        owner: o.owner,
+        collection: o.collection,
+        sequence: o.sequence,
+        frame: o.frame,
+        view: o.view,
+        shading: o.permutation,
+        shading_slot: o.shading_slot,
+        core: o.core,
+    })
+}
+
+fn dormant_object(
+    w: &crate::engine_rng::EngineWorld,
+    dormant: &[crate::flight::DormantObject],
+    index: i32,
+) -> Option<ObjectSnapshot> {
+    let d = dormant.iter().find(|d| d.object.index == index)?;
+    let o = &d.object;
+    let headers = w.collections.get(&o.collection).map_or(&[][..], |v| v);
+    let (radius, bottom, top) = o.bounds(headers).unwrap_or((0, 0, 0));
+    Some(ObjectSnapshot {
+        index,
+        position: d.position,
+        velocity: o.velocity,
+        facing: d.facing,
+        elevation: d.elevation,
+        radius,
+        bottom,
+        top,
+        kind: o.kind,
+        owner: o.owner,
+        collection: o.collection,
+        sequence: o.sequence,
+        frame: o.frame,
+        view: o.view,
+        shading: o.permutation,
+        shading_slot: o.shading_slot,
+        core: o.core,
+    })
+}
+
 fn resting_identifier(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<i16> {
     w.projectiles
         .iter()
@@ -1863,8 +2135,8 @@ impl ProjectileWorld for SimSpawn<'_> {
     fn monster_middle(&self, index: i16) -> Option<[i32; 3]> {
         self.sim.engine.monster_middle(index)
     }
-    fn mark_target_object(&mut self, identifier: u32) {
-        self.sim.engine.mark_target_object(identifier);
+    fn mark_target_object(&mut self, monster_index: i16) {
+        self.sim.engine.mark_target_object(monster_index);
     }
     fn cell_monsters(&self, x: i32, y: i32) -> Vec<CellMonster> {
         self.sim.engine.cell_monster_objects(x, y)
@@ -1900,6 +2172,8 @@ impl ProjectileWorld for SimSpawn<'_> {
             .iter()
             .find(|p| p.shape.as_ref().is_some_and(|s| s.index == index))
             .and_then(|p| record_object(p))
+            .or_else(|| scenery_object(w, index))
+            .or_else(|| dormant_object(w, &self.sim.combat.flight.dormant, index))
             .or_else(|| resting_object(w, index))
     }
     fn monster(&self, index: i16) -> Option<MonsterSnapshot> {
@@ -2028,7 +2302,16 @@ impl ProjectileWorld for SimSpawn<'_> {
         if was_solid {
             self.sim.sync_solid_objects();
         }
-        let target = p.target;
+        let target = if p.target_monster != -1 {
+            self.sim
+                .engine
+                .monsters
+                .get(p.target_monster as usize)
+                .and_then(|m| m.unit_key())
+                .or(p.target)
+        } else {
+            p.target
+        };
         if self
             .sim
             .detonate_record(&mut p, false, target.is_some(), target, self.tick)?
@@ -2211,5 +2494,33 @@ mod tests {
             [0, -6, -8]
         );
         assert_eq!(line_segment_to_vector([5, 5, 5], [5, 5, 5], 7), [0, 0, 0]);
+    }
+
+    #[test]
+    fn record_snapshot_preserves_target_monster_index() {
+        let proj =
+            mandrake_tag::ProjectileDefinition::from_bytes(FourCC::new(*b"maeb"), &vec![0u8; 256])
+                .unwrap();
+        let def = FlightDefinition::new(
+            &proj,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        let desc = crate::projectiles::LaunchDescriptor {
+            flags: 0,
+            position: [0, 0, 0],
+            velocity: [0, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p =
+            FlightProjectile::launch(1, &def, 0, Some(32768), &desc, 0, &mut |_| 0).unwrap();
+        p.owner_monster = 3;
+        p.target_monster = 7;
+        let snap = RecordSnapshot::of(&p);
+        assert_eq!(snap.owner_monster, 3);
+        assert_eq!(snap.target_monster, 7);
+        assert_eq!(snap.target, Some(32768));
     }
 }

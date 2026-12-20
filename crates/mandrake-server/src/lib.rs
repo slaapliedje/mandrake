@@ -1,11 +1,14 @@
 pub mod autohost;
 pub mod config;
 pub mod game;
+pub mod http;
 pub mod m3_game;
 mod match_loop;
 pub mod metaserver;
+pub mod metaserver_host;
 pub mod owner;
 pub mod proxy;
+pub mod rooms;
 pub mod site;
 pub mod tfl_game;
 pub mod ws;

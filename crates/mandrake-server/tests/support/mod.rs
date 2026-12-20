@@ -41,7 +41,7 @@ pub fn fresh_films(name: &str) -> PathBuf {
 pub fn config(data: &Path, films: &Path, title: &str, map: &str) -> Config {
     Config::parse(
         &format!(
-            "data_dir = \"{}\"\nname = \"{title}\"\nfilms_dir = \"{}\"\n[game]\n\
+            "data_dir = {:?}\nname = \"{title}\"\nfilms_dir = {:?}\n[game]\n\
              map = \"{map}\"\ntime_limit_minutes = 5\n",
             data.display(),
             films.display()

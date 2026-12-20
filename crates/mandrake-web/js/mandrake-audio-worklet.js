@@ -5,32 +5,53 @@ class M2MixerOutput extends AudioWorkletProcessor {
   constructor() {
     super();
     this.blocks = [];
-    this.offset = 0; // frames already read from blocks[0]
-    this.port.onmessage = (ev) => this.blocks.push(ev.data);
+    this.head = 0;
+    this.offset = 0;
+    this.port.onmessage = (ev) => {
+      const block = ev.data;
+      if (block && block.length >= 2) this.blocks.push(block);
+    };
   }
 
   process(_inputs, outputs) {
     const out = outputs[0];
     const left = out[0];
     const right = out[1] || out[0];
-    let consumed = 0;
-    for (let i = 0; i < left.length; i++) {
-      const block = this.blocks[0];
-      if (!block) {
-        left[i] = 0;
-        right[i] = 0;
-        continue;
+    const frames = left.length;
+    let i = 0;
+    while (i < frames) {
+      if (this.head >= this.blocks.length) {
+        left.fill(0, i);
+        if (right !== left) right.fill(0, i);
+        break;
       }
-      left[i] = block[2 * this.offset];
-      right[i] = block[2 * this.offset + 1];
-      this.offset++;
-      consumed++;
-      if (this.offset * 2 >= block.length) {
-        this.blocks.shift();
+      const block = this.blocks[this.head];
+      const blockFrames = block.length >>> 1;
+      const take = Math.min(frames - i, blockFrames - this.offset);
+      let src = this.offset * 2;
+      for (let n = 0; n < take; n++) {
+        left[i] = block[src];
+        right[i] = block[src + 1];
+        i++;
+        src += 2;
+      }
+      this.offset += take;
+      if (this.offset >= blockFrames) {
+        this.blocks[this.head] = null;
+        this.head++;
         this.offset = 0;
+        this.port.postMessage(block, [block.buffer]);
       }
     }
-    if (consumed > 0) this.port.postMessage({ consumed });
+    if (this.head > 0) {
+      if (this.head >= this.blocks.length) {
+        this.blocks.length = 0;
+        this.head = 0;
+      } else if (this.head >= 8 && this.head * 2 >= this.blocks.length) {
+        this.blocks = this.blocks.slice(this.head);
+        this.head = 0;
+      }
+    }
     return true;
   }
 }

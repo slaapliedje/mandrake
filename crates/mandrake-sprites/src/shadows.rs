@@ -8,6 +8,29 @@ use mandrake_view::landscape::{
     OverlayMode, ShadeOverlay, map_overlay_intensity, map_overlay_intensity_of,
 };
 
+pub const DEFAULT_BAKED_SHADOW_SCALE_256: u16 = 256;
+pub const SUN_BAKED_SHADOW_MAX_ATTENUATION: f32 = 0.84;
+pub const SUN_BAKED_SHADOW_FULL_AT_STRENGTH: f32 = 0.32;
+
+pub fn baked_shadow_scale_for_sun(sun_shadow_strength: Option<f32>) -> u16 {
+    let s = sun_shadow_strength
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let t = (s / SUN_BAKED_SHADOW_FULL_AT_STRENGTH).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    ((1.0 - SUN_BAKED_SHADOW_MAX_ATTENUATION * smooth) * 256.0)
+        .round()
+        .clamp(0.0, 256.0) as u16
+}
+
+pub fn scale_darken_overlay(mut ov: ShadeOverlay<'_>, darken_scale_256: u16) -> ShadeOverlay<'_> {
+    if ov.mode == OverlayMode::Darken && darken_scale_256 < DEFAULT_BAKED_SHADOW_SCALE_256 {
+        ov.intensity = ((u32::from(ov.intensity) * u32::from(darken_scale_256)) >> 8) as u16;
+    }
+    ov
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectShadow {
     pub x: i32,
@@ -17,6 +40,27 @@ pub struct ObjectShadow {
 }
 
 impl ObjectShadow {
+    pub fn same_shadow(&self, other: &Self) -> bool {
+        self.x == other.x
+            && self.y == other.y
+            && self.intensity == other.intensity
+            && self.shadow.flags == other.shadow.flags
+            && self.shadow.offset_x == other.shadow.offset_x
+            && self.shadow.offset_y == other.shadow.offset_y
+            && self.shadow.width == other.shadow.width
+            && self.shadow.height == other.shadow.height
+            && (std::sync::Arc::ptr_eq(&self.shadow.pixels, &other.shadow.pixels)
+                || self.shadow.pixels == other.shadow.pixels)
+    }
+
+    pub fn is_lighten(&self) -> bool {
+        OverlayMode::from_descriptor_flags(self.shadow.flags) == OverlayMode::Lighten
+    }
+
+    pub fn overlay_scaled(&self, darken_scale_256: u16) -> ShadeOverlay<'_> {
+        scale_darken_overlay(self.overlay(), darken_scale_256)
+    }
+
     /// The `--sprite-log` record: every field, the pixels included.
     pub fn log_bytes(&self, b: &mut Vec<u8>) {
         let s = &self.shadow;

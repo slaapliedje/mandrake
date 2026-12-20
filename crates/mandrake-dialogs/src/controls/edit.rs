@@ -491,7 +491,13 @@ impl ControlProc for Edit {
                 inner.right
             };
             let height = family.font(font::STYLE_PLAIN).line_height();
-            let bar = Rect::new(inner.top, x.max(inner.left), inner.top + height, right);
+            let top = inner.top + (inner.height() - height) / 2;
+            let bar = Rect::new(
+                top.max(inner.top),
+                x.max(inner.left),
+                (top + height).min(inner.bottom),
+                right,
+            );
             fill_rect(bitmap, WHITE, bar, 0x4000);
             let flags = TEXT_FLAGS & !(text_flags::WRAP | text_flags::SHADOW);
             pen = draw(bitmap, pen, style_at_start, &text[start..end], BLACK, flags);

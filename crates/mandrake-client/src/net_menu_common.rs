@@ -1,13 +1,15 @@
 use std::net::SocketAddr;
 
+use mandrake_net::endpoint::Joiner;
 #[cfg(not(target_arch = "wasm32"))]
-use mandrake_net::endpoint::Endpoint;
-use mandrake_net::endpoint::{HostOptions, Joiner};
+use mandrake_net::endpoint::{Endpoint, HostOptions};
+#[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::game_description::GameDescription;
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::{BarrierKind, ChatTo, code};
 use mandrake_net::ours::Ours;
+#[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::player_data::{JoinRequest, PlayerData, until_nul};
 use mandrake_session::Request;
 use mandrake_session::net::{NetEvent, NetRequest};
@@ -40,15 +42,6 @@ pub(crate) fn normalize_join_address(raw: &str, default_port: u16) -> String {
     trimmed.to_owned()
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn web_ws_address(host: &str, path: &str) -> String {
-    if host.contains('/') {
-        host.to_owned()
-    } else {
-        format!("{host}{path}")
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum ConnectError {
     Unresolved(String),
@@ -62,12 +55,13 @@ pub(crate) struct AsyncConnect {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl AsyncConnect {
-    pub(crate) fn start(
+    pub(crate) fn start_with_greeting(
         kind: GameKind,
         raw_address: String,
         request: JoinRequest,
         waker: Option<mandrake_net::transport::Waker>,
         log_prefix: &'static str,
+        use_greeting: bool,
     ) -> Self {
         let (send, result) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -78,7 +72,8 @@ impl AsyncConnect {
                 let outcome = match crate::net_game::resolve(&normalized) {
                     Ok(host) => {
                         info!("{log_prefix}: connecting to {host}");
-                        Endpoint::join_as(kind, host, request, 0).map_err(ConnectError::Connect)
+                        Endpoint::join_as_with_greeting(kind, host, request, 0, use_greeting)
+                            .map_err(ConnectError::Connect)
                     }
                     Err(e) => Err(ConnectError::Unresolved(e.to_string())),
                 };
@@ -225,6 +220,7 @@ pub(crate) fn poll_barrier_waiting(core: &NetLoop, last: &mut Option<i32>) -> Op
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_host_options(
     player: PlayerData,
     password: Vec<u8>,

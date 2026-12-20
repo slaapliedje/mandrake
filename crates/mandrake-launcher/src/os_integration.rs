@@ -14,6 +14,13 @@ pub fn open_in_os(path: &Path) -> Result<(), String> {
     mandrake_common::desktop::open_in_os(path)
 }
 
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!("Refusing to open non-HTTP URL: {url}"));
+    }
+    open_in_os(Path::new(url))
+}
+
 pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
     if cfg!(test) {
         return None;

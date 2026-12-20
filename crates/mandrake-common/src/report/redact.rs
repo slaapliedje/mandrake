@@ -220,7 +220,12 @@ enum TomlRedaction {
 }
 
 fn classify_toml_key(full_key: &str) -> Option<TomlRedaction> {
-    if let Some(leaf) = full_key.strip_prefix("net.metaserver.") {
+    let rest = full_key.strip_prefix("net.")?;
+    let scoped = rest
+        .strip_prefix("tfl.")
+        .or_else(|| rest.strip_prefix("m3."))
+        .unwrap_or(rest);
+    if let Some(leaf) = scoped.strip_prefix("metaserver.") {
         return match leaf {
             "login" => Some(TomlRedaction::Literal("<LOGIN>")),
             "password" => Some(TomlRedaction::Literal("<REDACTED>")),
@@ -228,12 +233,7 @@ fn classify_toml_key(full_key: &str) -> Option<TomlRedaction> {
             _ => None,
         };
     }
-    let rest = full_key.strip_prefix("net.")?;
-    let leaf = rest
-        .strip_prefix("tfl.")
-        .or_else(|| rest.strip_prefix("m3."))
-        .unwrap_or(rest);
-    match leaf {
+    match scoped {
         "name" | "player_name" => Some(TomlRedaction::Literal("<PLAYER>")),
         "team" => Some(TomlRedaction::Literal("<TEAM>")),
         "address" => Some(TomlRedaction::HostOrIp),
@@ -896,5 +896,82 @@ fn parse_unbracketed_ipv6_at(input: &str, start: usize) -> Option<(usize, Ipv6Ad
         } else {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_config_toml_redacts_tfl_and_m3_metaserver_sections() {
+        let ctx = RedactionContext::default();
+        let cfg = "\
+[net.metaserver]\n\
+login = \"m2_acct\"\n\
+password = \"m2_secret\"\n\
+host_override = \"meta.example.invalid:6321\"\n\
+\n\
+[net.tfl.metaserver]\n\
+login = \"tfl_acct\"\n\
+password = \"tfl_secret\"\n\
+host_override = \"198.51.100.42:6321\" # custom server\n\
+port = 6321\n\
+\n\
+[net.m3.metaserver]\n\
+login = \"m3_acct\"\n\
+password = \"m3_secret\"\n\
+host_override = \"private-m3.example.invalid:6321\"\n\
+enabled = true\n";
+
+        let redacted = redact_config_toml(cfg, &ctx);
+
+        for secret in [
+            "m2_acct",
+            "m2_secret",
+            "tfl_acct",
+            "tfl_secret",
+            "m3_acct",
+            "m3_secret",
+            "meta.example.invalid",
+            "198.51.100.42",
+            "private-m3.example.invalid",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "leaked secret {secret:?} in:\n{redacted}"
+            );
+        }
+
+        assert!(redacted.contains("[net.tfl.metaserver]\nlogin = \"<LOGIN>\"\npassword = \"<REDACTED>\"\nhost_override = \"<IP>\" # custom server\nport = 6321"));
+        assert!(redacted.contains("[net.m3.metaserver]\nlogin = \"<LOGIN>\"\npassword = \"<REDACTED>\"\nhost_override = \"<IP>\"\nenabled = true"));
+    }
+
+    #[test]
+    fn redact_config_toml_redacts_dotted_tfl_and_m3_metaserver_keys_and_preserves_safe_hosts() {
+        let ctx = RedactionContext::default();
+        let cfg = "\
+net.tfl.metaserver.login = \"dotted_tfl_user\"\n\
+net.tfl.metaserver.password = \"dotted_tfl_pass\"\n\
+net.tfl.metaserver.host_override = \"myth.beaz.dev:6321\"\n\
+net.m3.metaserver.login = \"dotted_m3_user\"\n\
+net.m3.metaserver.password = \"dotted_m3_pass\"\n\
+net.m3.metaserver.host_override = \"localhost:6321\"\n\
+[net.tfl]\n\
+metaserver.host_override = \"\"\n";
+
+        let redacted = redact_config_toml(cfg, &ctx);
+
+        assert!(redacted.contains("net.tfl.metaserver.login = \"<LOGIN>\""));
+        assert!(redacted.contains("net.tfl.metaserver.password = \"<REDACTED>\""));
+        assert!(redacted.contains("net.tfl.metaserver.host_override = \"myth.beaz.dev:6321\""));
+        assert!(redacted.contains("net.m3.metaserver.login = \"<LOGIN>\""));
+        assert!(redacted.contains("net.m3.metaserver.password = \"<REDACTED>\""));
+        assert!(redacted.contains("net.m3.metaserver.host_override = \"localhost:6321\""));
+        assert!(redacted.contains("metaserver.host_override = \"\""));
+        assert!(!redacted.contains("dotted_tfl_user"));
+        assert!(!redacted.contains("dotted_tfl_pass"));
+        assert!(!redacted.contains("dotted_m3_user"));
+        assert!(!redacted.contains("dotted_m3_pass"));
     }
 }

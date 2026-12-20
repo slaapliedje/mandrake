@@ -390,7 +390,7 @@ impl Server {
             .filter(|c| c.tick < end_tick)
             .cloned()
             .collect();
-        let name = format!("Server Game {}", self.games);
+        let name = self.film_name();
         let data = film(game, words, name.as_bytes(), end_tick, veterans, &ran);
         self.save_film("tflrec", &data, end_tick, ran.len())
     }

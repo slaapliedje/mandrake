@@ -15,10 +15,24 @@ use super::model::{
     MapActionsCache, action_id_to_param_value, add_default_element, angle_deg_to_raw,
     angle_raw_to_deg, append_selected_marker_pos_to_param, append_selected_markers_to_param,
     decode_string_param, encode_string_param, format_action_tag_code, format_fourcc_editable,
-    format_marker_entry_label, param_value_to_action_id, parameter_marker_type,
+    format_marker_entry_label, formation_label, param_value_to_action_id, parameter_marker_type,
     parameter_tag_group, remove_element_at, resolve_marker_labels_batch,
 };
+use super::presets::KNOWN_FORMATIONS;
 use super::{FIXED_SCALE, MapActionsPointPick, WORLD_UNITS_SCALE};
+
+const FORMATION_TOOLTIP: &str = "Myth III formations:\n\
+0 — Short Line\n\
+1 — Long Line\n\
+2 — Loose Line\n\
+3 — Staggered Line\n\
+4 — Tight Box\n\
+5 — Rabble\n\
+6 — Shallow Encirclement\n\
+7 — Deep Encirclement\n\
+8 — Vanguard\n\
+9 — Circle\n\
+Other values fall back to Short Line.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FourccEditBuffer {
@@ -397,6 +411,8 @@ impl MeshEditorSession {
                         ))
                         .selected_text("+ Add Action Ref...")
                         .width(190.0)
+                        .height(260.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut ref_filter)
@@ -426,6 +442,7 @@ impl MeshEditorSession {
                                         };
                                         if ui.selectable_label(false, display).clicked() {
                                             add_ref = Some(entry.id);
+                                            ui.close();
                                         }
                                     }
                                 });
@@ -528,18 +545,68 @@ impl MeshEditorSession {
             5 => {
                 let param =
                     &mut self.editable.map_actions.actions[action_idx].parameters[param_idx];
-                changed_label = render_scalar_param_list(
-                    ui,
-                    param,
-                    is_read_only,
-                    true,
-                    "Integer",
-                    None,
-                    |ui, _, val| {
-                        ui.add_enabled(!is_read_only, egui::DragValue::new(val).speed(1.0))
-                            .changed()
-                    },
-                );
+                if matches!(&param.name.0, b"form" | b"grfo") {
+                    changed_label = render_scalar_param_list(
+                        ui,
+                        param,
+                        is_read_only,
+                        true,
+                        "Formation",
+                        None,
+                        |ui, ei, val| {
+                            let mut elem_changed = false;
+                            let selected = formation_label(*val);
+                            ui.add_enabled_ui(!is_read_only, |ui| {
+                                let combo = egui::ComboBox::from_id_salt((
+                                    "ma_formation_combo",
+                                    mesh_key.id.0,
+                                    action_id,
+                                    param_idx,
+                                    ei,
+                                ))
+                                .selected_text(&selected)
+                                .width(198.0)
+                                .height(310.0)
+                                .show_ui(ui, |ui| {
+                                    for &(id, name) in KNOWN_FORMATIONS {
+                                        let label = format!("{id} — {name}");
+                                        if ui.selectable_label(*val == id, label).clicked()
+                                            && *val != id
+                                        {
+                                            *val = id;
+                                            elem_changed = true;
+                                        }
+                                    }
+                                });
+                                combo
+                                    .response
+                                    .on_hover_text(FORMATION_TOOLTIP)
+                                    .on_disabled_hover_text(FORMATION_TOOLTIP);
+                            });
+                            let drag = ui
+                                .add_enabled(!is_read_only, egui::DragValue::new(val).speed(1.0))
+                                .on_hover_text(FORMATION_TOOLTIP)
+                                .on_disabled_hover_text(FORMATION_TOOLTIP);
+                            if drag.changed() {
+                                elem_changed = true;
+                            }
+                            elem_changed
+                        },
+                    );
+                } else {
+                    changed_label = render_scalar_param_list(
+                        ui,
+                        param,
+                        is_read_only,
+                        true,
+                        "Integer",
+                        None,
+                        |ui, _, val| {
+                            ui.add_enabled(!is_read_only, egui::DragValue::new(val).speed(1.0))
+                                .changed()
+                        },
+                    );
+                }
             }
             6 => {
                 let param =

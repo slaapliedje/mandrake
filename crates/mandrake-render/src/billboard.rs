@@ -153,9 +153,18 @@ impl VertexLayout for BillboardInstance {
     }
 }
 
+struct OwnedTextureGuard(wgpu::Texture);
+
+impl Drop for OwnedTextureGuard {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 #[derive(Clone)]
 pub struct AtlasShard {
     pub texture: wgpu::Texture,
+    _texture_guard: std::sync::Arc<OwnedTextureGuard>,
     pub view: wgpu::TextureView,
     pub bind_group: wgpu::BindGroup,
     pub width: u32,
@@ -198,6 +207,58 @@ pub struct TextureAtlas {
     pub layers: u32,
     pub frames: Vec<AtlasFrame>,
     append_cursor: Option<AtlasAppendCursor>,
+    streaming_cursor: Option<AtlasAppendCursor>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedAtlasCell {
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub cell_rgba: Vec<u8>,
+}
+
+impl PreparedAtlasCell {
+    pub fn scale_offset(&self, offset_x: i16, offset_y: i16) -> (i16, i16) {
+        (
+            scale_offset_i16(offset_x, self.orig_w, self.frame_w),
+            scale_offset_i16(offset_y, self.orig_h, self.frame_h),
+        )
+    }
+}
+
+pub fn atlas_max_cell_dim(device: &wgpu::Device) -> u32 {
+    atlas_max_dim(device)
+}
+
+pub fn build_atlas_cell_rgba(img: &image::RgbaImage, max_dim: u32) -> PreparedAtlasCell {
+    let orig_w = img.width().max(1);
+    let orig_h = img.height().max(1);
+    let limit = max_dim.max(1);
+    let (frame_w, frame_h) = fit_frame_size_to_cell_limit(orig_w, orig_h, limit);
+    let fitted_owned;
+    let fitted = if (frame_w, frame_h) != (orig_w, orig_h) {
+        fitted_owned = downsample_mip_level(img, frame_w, frame_h);
+        &fitted_owned
+    } else {
+        img
+    };
+    let (cell_w, cell_h) = frame_cell_size(frame_w, frame_h);
+    let mut cell_rgba = vec![0u8; (cell_w as usize) * (cell_h as usize) * 4];
+    let mut col_scratch = Vec::new();
+    blit_atlas_cell_into_page(&mut cell_rgba, cell_w, 0, 0, 0, fitted, &mut col_scratch);
+    PreparedAtlasCell {
+        orig_w,
+        orig_h,
+        frame_w,
+        frame_h,
+        cell_w,
+        cell_h,
+        cell_rgba,
+    }
 }
 
 impl mandrake_view::billboard::SpriteAtlas for TextureAtlas {}
@@ -274,6 +335,144 @@ impl TextureAtlas {
         Some(BillboardInstance::from_atlas_frame(
             frame, position, size, flip_x,
         ))
+    }
+
+    pub fn replace_frames_from_cell(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        cell: &PreparedAtlasCell,
+        targets: &[(usize, (i16, i16))],
+    ) -> usize {
+        if targets.is_empty()
+            || cell.cell_w == 0
+            || cell.cell_h == 0
+            || cell.cell_rgba.len() != (cell.cell_w as usize) * (cell.cell_h as usize) * 4
+        {
+            return 0;
+        }
+        let max_dim = atlas_max_dim(device);
+        let max_layers = atlas_max_layers(device);
+        let (cw, ch) = (cell.cell_w, cell.cell_h);
+        if cw > max_dim || ch > max_dim {
+            return 0;
+        }
+
+        let placed = if let Some(mut c) = self.streaming_cursor {
+            let spec = self.shards[c.shard].spec();
+            if c.x > 0 && c.x.saturating_add(cw) > spec.width {
+                c.x = 0;
+                c.y = c.y.saturating_add(c.row_h);
+                c.row_h = 0;
+            }
+            if c.y.saturating_add(ch) > spec.height {
+                c.layer = c.layer.saturating_add(1);
+                c.x = 0;
+                c.y = 0;
+                c.row_h = 0;
+            }
+            if c.layer < spec.layers && cw <= spec.width && ch <= spec.height {
+                let pos = (c.shard, c.layer, c.x, c.y, spec);
+                c.x = c.x.saturating_add(cw);
+                c.row_h = c.row_h.max(ch);
+                self.streaming_cursor = Some(c);
+                Some(pos)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (shard_idx, layer, px, py, spec) = match placed {
+            Some(p) => p,
+            None => {
+                const STREAMING_SHARD_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+                let base_dim = 2048u32.min(max_dim);
+                let shard_w = base_dim.max(cw).min(max_dim);
+                let shard_h = base_dim.max(ch).min(max_dim);
+                let layer_bytes = u64::from(shard_w)
+                    .saturating_mul(u64::from(shard_h))
+                    .saturating_mul(4);
+                let layers = (STREAMING_SHARD_TARGET_BYTES / layer_bytes.max(1))
+                    .clamp(1, u64::from(max_layers.min(8))) as u32;
+                let spec = AtlasShardSpec {
+                    width: shard_w,
+                    height: shard_h,
+                    layers,
+                };
+                let new_shard_idx = self.shards.len();
+                let texture = create_atlas_texture(
+                    device,
+                    new_shard_idx,
+                    spec.width,
+                    spec.height,
+                    spec.layers,
+                );
+                let shard = atlas_shard_from_texture(device, layout, &self.sampler, texture, spec);
+                self.shards.push(shard);
+                self.layers = self.layers.saturating_add(spec.layers);
+                self.append_cursor = None;
+                self.streaming_cursor = Some(AtlasAppendCursor {
+                    shard: new_shard_idx,
+                    layer: 0,
+                    x: cw,
+                    y: 0,
+                    row_h: ch,
+                });
+                (new_shard_idx, 0, 0, 0, spec)
+            }
+        };
+
+        let shard = &self.shards[shard_idx];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &shard.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: px,
+                    y: py,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cell.cell_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cw * 4),
+                rows_per_image: Some(ch),
+            },
+            wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let (ux, uy) = (px + 1, py + 1);
+        let uv_min = [
+            ux as f32 / spec.width as f32,
+            uy as f32 / spec.height as f32,
+        ];
+        let uv_max = [
+            (ux + cell.frame_w) as f32 / spec.width as f32,
+            (uy + cell.frame_h) as f32 / spec.height as f32,
+        ];
+        for &(frame_idx, (off_x, off_y)) in targets {
+            if let Some(frame) = self.frames.get_mut(frame_idx) {
+                let (scaled_ox, scaled_oy) = cell.scale_offset(off_x, off_y);
+                frame.uv_min = uv_min;
+                frame.uv_max = uv_max;
+                frame.width = cell.frame_w;
+                frame.height = cell.frame_h;
+                frame.offset_x = scaled_ox;
+                frame.offset_y = scaled_oy;
+                frame.layer = layer;
+                frame.shard = shard_idx as u32;
+            }
+        }
+        cell.cell_rgba.len()
     }
 }
 
@@ -1388,8 +1587,11 @@ fn atlas_shard_from_texture(
             },
         ],
     });
+    #[allow(clippy::arc_with_non_send_sync)]
+    let texture_guard = std::sync::Arc::new(OwnedTextureGuard(texture.clone()));
     AtlasShard {
         texture,
+        _texture_guard: texture_guard,
         view,
         bind_group,
         width: spec.width.max(1),
@@ -1418,6 +1620,7 @@ fn atlas_from_shards(
         shards,
         frames,
         append_cursor,
+        streaming_cursor: None,
     }
 }
 
@@ -1565,8 +1768,11 @@ fn empty_texture_atlas(
     let (texture, view, bind_group) =
         create_texture_from_rgba(device, queue, layout, &img, Some("Empty Atlas"));
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    #[allow(clippy::arc_with_non_send_sync)]
+    let texture_guard = std::sync::Arc::new(OwnedTextureGuard(texture.clone()));
     let shard = AtlasShard {
         texture: texture.clone(),
+        _texture_guard: texture_guard,
         view: view.clone(),
         bind_group: bind_group.clone(),
         width: 1,
@@ -1585,6 +1791,7 @@ fn empty_texture_atlas(
         layers: 1,
         frames: Vec::new(),
         append_cursor: None,
+        streaming_cursor: None,
     }
 }
 

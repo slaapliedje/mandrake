@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::M3ModelUniforms;
 use mandrake_m3_render::tree_sway::TreeSwayInstance;
+use mandrake_m3_render::{M3ModelUniforms, M3ShadowMapUniforms};
 use mandrake_m3_sim::{M3ProjectileSnapshot, M3ScenerySnapshot};
 use mandrake_render::PointLight;
-use mandrake_view::m3::{m3_bone_matrix_yup, m3_mat4_mul};
+use mandrake_view::m3::{M3GlobalLight, m3_bone_matrix_yup, m3_mat4_mul};
 
 use super::super::effects::{DynamicBoneEffect, DynamicEffectOwner, LpgrChainInfo};
 use super::super::skmd::SkmdPoseKey;
@@ -435,6 +435,12 @@ pub(in crate::m3) fn deduplicate_point_shadow_dynamic_entries(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::m3) struct ShadowPerturbAnchor {
+    pub(in crate::m3) eval_pos: [f32; 3],
+    pub(in crate::m3) ground_y: f32,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::m3) struct VisibleModelEntry {
     pub(in crate::m3) skmd_idx: usize,
@@ -442,6 +448,7 @@ pub(in crate::m3) struct VisibleModelEntry {
     pub(in crate::m3) pose_ref: PoseBufferRef,
     pub(in crate::m3) alpha_tested: bool,
     pub(in crate::m3) uniforms: M3ModelUniforms,
+    pub(in crate::m3) shadow_anchor: Option<ShadowPerturbAnchor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,6 +497,7 @@ pub(in crate::m3) struct CachedProjectileTransform {
     pub(in crate::m3) skmd_tag: FourCC,
     pub(in crate::m3) skmd_part: u16,
     pub(in crate::m3) unit_tag: Option<FourCC>,
+    pub(in crate::m3) team_colors: Option<([u8; 3], [u8; 3])>,
     pub(in crate::m3) skelmodel_id: u64,
     pub(in crate::m3) stable_tick: u32,
     pub(in crate::m3) skmd_idx: usize,
@@ -521,6 +529,49 @@ pub(in crate::m3) fn pack_instanced_batches(
     for entry in entries.iter() {
         let idx = uniforms_out.len() as u32;
         uniforms_out.push(entry.uniforms);
+        if let Some(last) = batches_out.last_mut()
+            && last.skmd_idx == entry.skmd_idx
+            && last.part_idx == entry.part_idx
+            && last.pose_ref == entry.pose_ref
+            && last.end == idx
+        {
+            last.end = idx + 1;
+        } else {
+            batches_out.push(InstancedBatchSpec {
+                skmd_idx: entry.skmd_idx,
+                part_idx: entry.part_idx,
+                pose_ref: entry.pose_ref,
+                start: idx,
+                end: idx + 1,
+            });
+        }
+    }
+}
+
+pub(in crate::m3) fn pack_shadow_instanced_batches(
+    entries: &mut [VisibleModelEntry],
+    light: &M3GlobalLight,
+    local_lights: &[PointLight],
+    uniforms_out: &mut Vec<M3ModelUniforms>,
+    batches_out: &mut Vec<InstancedBatchSpec>,
+) {
+    entries.sort_by_key(|e| (e.alpha_tested, e.skmd_idx, e.part_idx, e.pose_ref));
+    let global_slope =
+        (!local_lights.is_empty()).then(|| M3ShadowMapUniforms::global_shadow_slope(light));
+    for entry in entries.iter() {
+        let idx = uniforms_out.len() as u32;
+        let mut uniforms = entry.uniforms;
+        if let (Some(global_slope), Some(anchor)) = (global_slope, entry.shadow_anchor) {
+            uniforms.model_matrix = M3ShadowMapUniforms::shear_model_matrix_for_local_lights(
+                uniforms.model_matrix,
+                anchor.eval_pos,
+                anchor.ground_y,
+                global_slope,
+                light,
+                local_lights,
+            );
+        }
+        uniforms_out.push(uniforms);
         if let Some(last) = batches_out.last_mut()
             && last.skmd_idx == entry.skmd_idx
             && last.part_idx == entry.part_idx
@@ -876,6 +927,7 @@ mod tests {
                 pose_ref,
                 alpha_tested: false,
                 uniforms,
+                shadow_anchor: None,
             }
         };
         let pose_a = PoseBufferRef::DynamicArena(64);
@@ -989,5 +1041,69 @@ mod tests {
             let actual_sigs: Vec<_> = actual.iter().map(sig).collect();
             assert_eq!(actual_sigs, expected_sigs);
         }
+    }
+
+    #[test]
+    fn pack_shadow_instanced_batches_shears_only_anchored_entries_without_mutating_inputs() {
+        let len = (2.0f32 * 2.0 + 2.0 * 2.0 + 3.0 * 3.0).sqrt();
+        let light = M3GlobalLight {
+            sun_dir: [2.0 / len, 3.0 / len, -2.0 / len],
+            ..M3GlobalLight::default()
+        };
+        let torch = PointLight {
+            pos: [10.0, 1.0, 2.0, 7.0],
+            color: [1.0, 1.0, 0.25, 1.0],
+        };
+        let unit_mat = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 0.0, -1.0, 1.0],
+        ];
+        let tree_mat = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 0.0, -1.0, 1.0],
+        ];
+        let mut entries = vec![
+            VisibleModelEntry {
+                skmd_idx: 0,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::DynamicArena(0),
+                alpha_tested: false,
+                uniforms: M3ModelUniforms::from_matrix(unit_mat),
+                shadow_anchor: Some(ShadowPerturbAnchor {
+                    eval_pos: [10.0, 0.0, -1.0],
+                    ground_y: 0.0,
+                }),
+            },
+            VisibleModelEntry {
+                skmd_idx: 1,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::DynamicArena(64),
+                alpha_tested: false,
+                uniforms: M3ModelUniforms::from_matrix(tree_mat),
+                shadow_anchor: None,
+            },
+        ];
+
+        let mut uniforms_out = Vec::new();
+        let mut batches_out = Vec::new();
+        pack_shadow_instanced_batches(
+            &mut entries,
+            &light,
+            &[torch],
+            &mut uniforms_out,
+            &mut batches_out,
+        );
+
+        assert_eq!(uniforms_out.len(), 2);
+        // Input entries stay unsheared for downstream point-light shadow cubemaps.
+        assert_eq!(entries[0].uniforms.model_matrix, unit_mat);
+        assert_eq!(entries[1].uniforms.model_matrix, tree_mat);
+        // Anchored unit receives horizontal shear in column 1 (Y -> X/Z); unanchored tree does not.
+        assert!(uniforms_out[0].model_matrix[1][2].abs() > 0.5);
+        assert_eq!(uniforms_out[1].model_matrix, tree_mat);
     }
 }

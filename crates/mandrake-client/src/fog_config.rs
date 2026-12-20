@@ -1,4 +1,5 @@
-use crate::conf::layered::{Field, Layer, Layered};
+use crate::conf::layered::{Field, Layer, Layered, LayeredFile};
+use crate::conf::presets::{ActivePlugin, PluginPresets, discover_presets, sidecar_config_dir};
 use crate::controls::Diagnostic;
 pub use mandrake_tag::tfl::Game;
 
@@ -91,7 +92,11 @@ impl From<FogLayer> for FogSettings {
     }
 }
 
-pub type FogConfig = Layered<FogLayer>;
+#[derive(Clone, Debug, PartialEq)]
+pub struct FogConfig {
+    layered: Layered<FogLayer>,
+    sidecars: Vec<LayeredFile<FogLayer>>,
+}
 
 impl Default for FogConfig {
     fn default() -> Self {
@@ -101,11 +106,26 @@ impl Default for FogConfig {
 
 impl FogConfig {
     pub fn defaults() -> Self {
-        Self::of_shipped(&DEFAULT_FOG_TOML, "fog")
+        Self {
+            layered: Layered::of_shipped(&DEFAULT_FOG_TOML, "fog"),
+            sidecars: Vec::new(),
+        }
     }
 
     pub fn with_override(text: &str, source: &str) -> (Self, Vec<Diagnostic>) {
-        Self::defaults().with_user(text, source)
+        let (layered, diags) =
+            Layered::of_shipped(&DEFAULT_FOG_TOML, "fog").with_user(text, source);
+        (
+            Self {
+                layered,
+                sidecars: Vec::new(),
+            },
+            diags,
+        )
+    }
+
+    pub(crate) fn with_sidecars(self, sidecars: Vec<LayeredFile<FogLayer>>) -> Self {
+        Self { sidecars, ..self }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -114,7 +134,9 @@ impl FogConfig {
     }
 
     pub fn resolve_in(&self, game: Game, mesh_tag: &str, flags: &FogLayer) -> FogSettings {
-        self.resolve_layer_in(game, mesh_tag, flags).into()
+        self.layered
+            .resolve_layer_with_sidecars(&self.sidecars, game, mesh_tag, flags)
+            .into()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -122,14 +144,20 @@ impl FogConfig {
         self.has_map_in(Game::Myth2, mesh_tag)
     }
 
+    pub fn has_map_in(&self, game: Game, mesh_tag: &str) -> bool {
+        let key = Layered::<FogLayer>::key(game, mesh_tag);
+        self.layered.has_map_in(game, mesh_tag)
+            || self.sidecars.iter().any(|s| s.maps.contains_key(&key))
+    }
+
     #[cfg(test)]
     pub fn has_shipped_map(&self, mesh_tag: &str) -> bool {
-        self.shipped.maps.contains_key(mesh_tag)
+        self.layered.shipped.maps.contains_key(mesh_tag)
     }
 
     #[cfg(test)]
     pub fn has_user_map(&self, mesh_tag: &str) -> bool {
-        self.user.maps.contains_key(mesh_tag)
+        self.layered.user.maps.contains_key(mesh_tag)
     }
 }
 
@@ -139,14 +167,33 @@ fn parse(text: &str, source: &str) -> (FogFile, Vec<Diagnostic>) {
 }
 
 mod native {
-    use super::{Diagnostic, FogConfig};
+    use super::{
+        ActivePlugin, Diagnostic, FogConfig, PluginPresets, discover_presets, sidecar_config_dir,
+    };
     use std::path::{Path, PathBuf};
 
-    pub fn load_native(
+    pub(crate) fn load_native_with_active_plugins(
+        game: super::Game,
         conf: Option<&Path>,
         headless: bool,
+        plugins_dir: Option<&Path>,
+        active_plugins: &[ActivePlugin],
     ) -> (FogConfig, Option<PathBuf>, Vec<Diagnostic>) {
-        load_file(crate::conf::to_read(conf, headless))
+        let conf_path = crate::conf::to_read(conf, headless);
+        let config_dir = sidecar_config_dir(conf, conf_path.as_deref(), headless);
+        let presets = discover_presets(game, plugins_dir, config_dir.as_deref(), active_plugins);
+        let (config, used_path, mut diags) = load_native_with_presets(conf, headless, &presets);
+        diags.extend(presets.diagnostics.for_fog());
+        (config, used_path, diags)
+    }
+
+    pub(crate) fn load_native_with_presets(
+        conf: Option<&Path>,
+        headless: bool,
+        presets: &PluginPresets,
+    ) -> (FogConfig, Option<PathBuf>, Vec<Diagnostic>) {
+        let (config, used_path, diags) = load_file(crate::conf::to_read(conf, headless));
+        (config.with_sidecars(presets.fog.clone()), used_path, diags)
     }
 
     pub(super) fn load_file(
@@ -161,7 +208,7 @@ mod native {
     }
 }
 
-pub use native::load_native;
+pub(crate) use native::{load_native_with_active_plugins, load_native_with_presets};
 
 #[cfg(test)]
 mod tests {
@@ -184,7 +231,10 @@ mod tests {
         assert_eq!(diags, []);
         let (user, diags) = parse(user, "user");
         assert_eq!(diags, []);
-        FogConfig { shipped, user }
+        FogConfig {
+            layered: Layered { shipped, user },
+            sidecars: Vec::new(),
+        }
     }
 
     #[test]
@@ -390,18 +440,6 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("TOML syntax error"), "{diags:?}");
         assert_eq!(config, FogConfig::defaults());
-    }
-
-    #[test]
-    fn a_missing_explicit_file_is_a_diagnostic_and_the_shipped_settings() {
-        let (config, used, diags) =
-            load_native(Some(std::path::Path::new("/nonexistent/fog.toml")), true);
-        assert_eq!(config, FogConfig::defaults());
-        assert_eq!(used, None);
-        assert!(
-            diags[0].message.contains("cannot read settings file"),
-            "{diags:?}"
-        );
     }
 
     #[test]

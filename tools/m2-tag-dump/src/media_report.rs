@@ -1,4 +1,5 @@
 use mandrake_common::FourCC;
+use mandrake_tag::tfl::{TFL_MESH_VERSION, TflMesh, decode_tfl_media_coverage_rows};
 use mandrake_tag::{MeshTag, TagArchive, TagEntry};
 use std::collections::BTreeMap;
 
@@ -72,12 +73,21 @@ pub fn media_report(archives: &[(String, TagArchive)]) -> anyhow::Result<()> {
 
     let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut mesh_rows = Vec::new();
+    let mut tfl_mesh_rows = Vec::new();
     for (id, (src, a, e)) in &meshes {
         let data = a.get_tag_data(e)?;
-        let mesh = MeshTag::from_bytes(&data)?;
-        let medi = mesh.media_tag.to_string();
-        users.entry(medi.clone()).or_default().push(id.clone());
-        mesh_rows.push((id.clone(), src.to_string(), e.name.clone(), data, mesh));
+        if e.header.version as u16 == TFL_MESH_VERSION {
+            let mesh = TflMesh::from_bytes(&data)?;
+            if let Some(medi) = mesh.media_tag {
+                users.entry(medi.to_string()).or_default().push(id.clone());
+            }
+            tfl_mesh_rows.push((id.clone(), src.to_string(), e.name.clone(), data, mesh));
+        } else {
+            let mesh = MeshTag::from_bytes(&data)?;
+            let medi = mesh.media_tag.to_string();
+            users.entry(medi.clone()).or_default().push(id.clone());
+            mesh_rows.push((id.clone(), src.to_string(), e.name.clone(), data, mesh));
+        }
     }
 
     println!(
@@ -240,6 +250,48 @@ pub fn media_report(archives: &[(String, TagArchive)]) -> anyhow::Result<()> {
         "fullCo = those with no edge subdivided (drawn as 2 triangles); lodBad = blocks whose LOD"
     );
     println!("media bits differ from the cell flags (media_bits_from_cells).");
+    if !tfl_mesh_rows.is_empty() {
+        println!();
+        println!("# TFL v7 meshes with media cells");
+        println!(
+            "{:4} | {:28} | {:4} | {:>8} | {:>6} | {:>6} | {:>6} | {:>6} | {:>8}",
+            "mesh",
+            "name (archive)",
+            "medi",
+            "+4c flg",
+            "water",
+            "waves",
+            "refl",
+            "first",
+            "covBytes"
+        );
+        for (id, src, name, data, mesh) in &tfl_mesh_rows {
+            let water = mesh.cells.iter().filter(|c| c.flags & 0x01 != 0).count();
+            let cov_bytes = be32(data, 0xc4);
+            if water == 0 && cov_bytes == 0 {
+                continue;
+            }
+            let flags = be32(data, MESH_HEADER_FLAGS);
+            let waves = mesh.cells.iter().filter(|c| c.flags & 0x04 != 0).count();
+            let refl = mesh.cells.iter().filter(|c| c.flags & 0x38 != 0).count();
+            let first = mesh.cells.iter().filter(|c| c.flags & 0x10 != 0).count();
+            let medi = mesh
+                .media_tag
+                .map_or_else(|| "-".to_string(), |m| m.to_string());
+            println!(
+                "{:4} | {:28} | {:4} | {:08x} | {:6} | {:6} | {:6} | {:6} | {:8}",
+                id,
+                format!("{name} ({src})"),
+                medi,
+                flags,
+                water,
+                waves,
+                refl,
+                first,
+                cov_bytes
+            );
+        }
+    }
     Ok(())
 }
 
@@ -296,6 +348,78 @@ pub fn media_lod(
 
 pub fn media_objects(archive: &TagArchive, entry: &TagEntry) -> anyhow::Result<()> {
     let data = archive.get_tag_data(entry)?;
+    if entry.header.version as u16 == TFL_MESH_VERSION {
+        let mesh = TflMesh::from_bytes(&data)?;
+        let (cov_data, cov_rows) =
+            decode_tfl_media_coverage_rows(&data, mesh.cell_width, mesh.cell_height)?;
+        let (w, h) = (mesh.cell_width as i32, mesh.cell_height as i32);
+        let flags_at = |cx: i32, cy: i32| -> u8 {
+            if (0..w).contains(&cx) && (0..h).contains(&cy) {
+                mesh.cells[(cy * w + cx) as usize].flags
+            } else {
+                0
+            }
+        };
+        let point_is_media = |x: i32, y: i32| -> bool {
+            let (px, py) = (x >> 6, y >> 6);
+            let Some(&row) = usize::try_from(py).ok().and_then(|r| cov_rows.get(r)) else {
+                return false;
+            };
+            let mut inside = false;
+            for &b in &cov_data[row..] {
+                if i32::from(b) >= px {
+                    break;
+                }
+                inside = !inside;
+            }
+            inside
+        };
+        println!(
+            "{} ({}): TFL v7 markers on or within 2 cells of water cells",
+            entry.tag_id, entry.name
+        );
+        println!("type tag  id     x      y      z | cell    flags   phys | refl cov dist");
+        for m in &mesh.markers {
+            if m.marker_type != 1 && m.marker_type != 3 {
+                continue;
+            }
+            let tag = mesh
+                .palettes
+                .iter()
+                .filter(|p| p.marker_type == m.marker_type)
+                .nth(m.palette_index.max(0) as usize)
+                .map_or("?".to_string(), |p| p.tag_id.to_string());
+            let (cx, cy) = ((m.x >> 10).clamp(0, w - 1), (m.y >> 10).clamp(0, h - 1));
+            let f = flags_at(cx, cy);
+            let dist = (-2..=2)
+                .flat_map(|dy| (-2..=2).map(move |dx| (dx, dy)))
+                .filter(|&(dx, dy)| flags_at(cx + dx, cy + dy) & 0x01 != 0)
+                .map(|(dx, dy): (i32, i32)| dx.abs().max(dy.abs()))
+                .min();
+            if f & 0x39 == 0 && dist.is_none() {
+                continue;
+            }
+            let c = mesh.cells[(cy * w + cx) as usize];
+            let cov = point_is_media(m.x, m.y);
+            println!(
+                "{:4} {:4} {:5} {:6} {:6} {:6} | {:3},{:3} {:#04x} {:6} | {:4} {:3} {:4}",
+                if m.marker_type == 1 { "scen" } else { "unit" },
+                tag,
+                m.marker_id,
+                m.x,
+                m.y,
+                m.z,
+                cx,
+                cy,
+                f,
+                c.physical_height,
+                if f & 0x38 != 0 { "yes" } else { "-" },
+                if cov { "yes" } else { "-" },
+                dist.map_or("-".to_string(), |d| d.to_string()),
+            );
+        }
+        return Ok(());
+    }
     let mesh = MeshTag::from_bytes(&data)?;
     let coverage = mandrake_tag::mesh::MediaCoverage::from_mesh_bytes(
         &data,

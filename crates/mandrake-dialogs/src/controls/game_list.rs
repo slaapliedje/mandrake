@@ -90,6 +90,10 @@ pub fn row_height(negi: Option<&Arc<InterfaceArt>>) -> i32 {
         .map_or(DEFAULT_ROW_HEIGHT, |(b, _)| b.height.max(1))
 }
 
+pub fn row_height_for_font(negi: Option<&Arc<InterfaceArt>>, font_line_height: i32) -> i32 {
+    row_height(negi).max(font_line_height.saturating_mul(2) + 8)
+}
+
 fn clip_to(a: Rect, b: Rect) -> Rect {
     Rect::new(
         a.top.max(b.top),
@@ -116,8 +120,27 @@ pub fn draw_game(
     if selected {
         if let Some(negi) = art.negi
             && let Some((src, _)) = negi.bitmap(SEQ_HIGHLIGHT, -1, 0)
+            && src.width > 0
+            && src.height > 0
         {
-            copy_bitmap(bitmap, src, negi.palette(), rect.left, rect.top, visible, 0);
+            if rect.height() <= src.height {
+                let mut x = rect.left;
+                while x < rect.right {
+                    copy_bitmap(bitmap, src, negi.palette(), x, rect.top, visible, 0);
+                    x += src.width;
+                }
+            } else {
+                let mid = rect.top + rect.height() / 2;
+                let top_clip = clip_to(Rect::new(rect.top, rect.left, mid, rect.right), visible);
+                let bot_clip = clip_to(Rect::new(mid, rect.left, rect.bottom, rect.right), visible);
+                let bot_y = rect.bottom - src.height;
+                let mut x = rect.left;
+                while x < rect.right {
+                    copy_bitmap(bitmap, src, negi.palette(), x, rect.top, top_clip, 0);
+                    copy_bitmap(bitmap, src, negi.palette(), x, bot_y, bot_clip, 0);
+                    x += src.width;
+                }
+            }
         } else {
             fill_rect(bitmap, SELECTED_FALLBACK, visible, 0x4000);
         }
@@ -330,5 +353,12 @@ mod tests {
         assert_eq!(row.seconds_remaining, 0);
         assert_eq!(row.formatted_timer(), b"In Progress");
         assert!(!row.tick_second(1));
+    }
+
+    #[test]
+    fn row_height_for_font_preserves_default_and_expands_for_larger_fonts() {
+        assert_eq!(row_height_for_font(None, 12), DEFAULT_ROW_HEIGHT);
+        assert_eq!(row_height_for_font(None, 16), DEFAULT_ROW_HEIGHT);
+        assert_eq!(row_height_for_font(None, 22), 52);
     }
 }

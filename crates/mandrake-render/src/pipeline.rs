@@ -27,6 +27,12 @@ pub struct LandscapeTexture {
     staging: crate::gpu_buf::GrowableGpuBuffer<u8>,
 }
 
+impl Drop for LandscapeTexture {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 impl LandscapeTexture {
     pub fn staging_buffer_mut(&mut self) -> &mut crate::gpu_buf::GrowableGpuBuffer<u8> {
         &mut self.staging
@@ -98,7 +104,9 @@ impl LandscapeTexture {
 struct TerrainPipelines {
     terrain_pipeline: wgpu::RenderPipeline,
     occluder_pipeline: wgpu::RenderPipeline,
+    interface_occluder_pipeline: Option<wgpu::RenderPipeline>,
     tfl_occluder_pipeline: SharedOccluderPipeline,
+    tfl_interface_occluder_pipeline: SharedOccluderPipeline,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     default_texture_bind_group: wgpu::BindGroup,
@@ -118,13 +126,17 @@ pub struct DetailPipeline {
 pub struct TerrainRenderer {
     pub terrain_pipeline: wgpu::RenderPipeline,
     pub occluder_pipeline: wgpu::RenderPipeline,
+    interface_occluder_pipeline: Option<wgpu::RenderPipeline>,
     tfl_occluder_pipeline: SharedOccluderPipeline,
+    tfl_interface_occluder_pipeline: SharedOccluderPipeline,
     pub uniform_buffer: wgpu::Buffer,
     pub uniform_bind_group: wgpu::BindGroup,
     pub uniform_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub default_texture_bind_group: wgpu::BindGroup,
     default_point_shadows: crate::point_shadow::DefaultPointShadowBindings,
+    attached_point_shadows: Option<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler)>,
+    attached_sun_shadow: Option<(wgpu::Buffer, wgpu::TextureView)>,
     pub config: RenderPipelineConfig,
     detail_pipeline: SharedDetailPipeline,
     pub detail_textures: Option<crate::detail::DetailTextures>,
@@ -238,13 +250,31 @@ impl TerrainRenderer {
             cache: None,
         });
 
+        let occluder_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Occluder WGSL Shader"),
+            source: wgpu::ShaderSource::Wgsl(Self::OCCLUDER_SHADER_SRC.into()),
+        });
         let occluder_pipeline = Self::occluder_pipeline(
             device,
-            config,
+            &occluder_shader,
+            config.target_format,
+            config.depth_format,
             &occluder_pipeline_layout,
             "Sprite Occluder Depth Pipeline",
             "vs_main",
         );
+        let interface_format = config.target_format.remove_srgb_suffix();
+        let interface_occluder_pipeline = (interface_format != config.target_format).then(|| {
+            Self::occluder_pipeline(
+                device,
+                &occluder_shader,
+                interface_format,
+                config.depth_format,
+                &occluder_pipeline_layout,
+                "Sprite Interface Occluder Depth Pipeline",
+                "vs_main",
+            )
+        });
 
         let default_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Default 1x1 White Texture"),
@@ -313,7 +343,9 @@ impl TerrainRenderer {
             TerrainPipelines {
                 terrain_pipeline,
                 occluder_pipeline,
+                interface_occluder_pipeline,
                 tfl_occluder_pipeline: SharedOccluderPipeline::default(),
+                tfl_interface_occluder_pipeline: SharedOccluderPipeline::default(),
                 uniform_bind_group_layout,
                 texture_bind_group_layout,
                 default_texture_bind_group,
@@ -325,16 +357,14 @@ impl TerrainRenderer {
 
     fn occluder_pipeline(
         device: &wgpu::Device,
-        config: &RenderPipelineConfig,
+        occluder_shader: &wgpu::ShaderModule,
+        target_format: wgpu::TextureFormat,
+        depth_format: Option<wgpu::TextureFormat>,
         layout: &wgpu::PipelineLayout,
         label: &str,
         vertex_entry: &str,
     ) -> wgpu::RenderPipeline {
-        let occluder_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Occluder WGSL Shader"),
-            source: wgpu::ShaderSource::Wgsl(Self::OCCLUDER_SHADER_SRC.into()),
-        });
-        let occluder_depth_stencil = config.depth_format.map(|format| wgpu::DepthStencilState {
+        let occluder_depth_stencil = depth_format.map(|format| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
@@ -345,16 +375,16 @@ impl TerrainRenderer {
             label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
-                module: &occluder_shader,
+                module: occluder_shader,
                 entry_point: Some(vertex_entry),
                 buffers: &[Some(OccluderVertex::desc())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &occluder_shader,
+                module: occluder_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: config.target_format,
+                    format: target_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::empty(),
                 })],
@@ -385,14 +415,33 @@ impl TerrainRenderer {
             bind_group_layouts: &[Some(&self.uniform_bind_group_layout)],
             immediate_size: 0,
         });
+        let occluder_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("TFL Occluder WGSL Shader"),
+            source: wgpu::ShaderSource::Wgsl(Self::OCCLUDER_SHADER_SRC.into()),
+        });
         let pipeline = Self::occluder_pipeline(
             device,
-            &self.config,
+            &occluder_shader,
+            self.config.target_format,
+            self.config.depth_format,
             &layout,
             "TFL Bucket Occluder Pipeline",
             "vs_tfl_bucket",
         );
         let _ = self.tfl_occluder_pipeline.set(pipeline);
+        let interface_format = self.config.target_format.remove_srgb_suffix();
+        if interface_format != self.config.target_format {
+            let interface_pipeline = Self::occluder_pipeline(
+                device,
+                &occluder_shader,
+                interface_format,
+                self.config.depth_format,
+                &layout,
+                "TFL Bucket Interface Occluder Pipeline",
+                "vs_tfl_bucket",
+            );
+            let _ = self.tfl_interface_occluder_pipeline.set(interface_pipeline);
+        }
     }
 
     pub fn enable_detail(&mut self, device: &wgpu::Device) {
@@ -468,6 +517,19 @@ impl TerrainRenderer {
         });
     }
 
+    pub fn detail_bind_group_layout(&mut self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
+        self.enable_detail(device);
+        &self
+            .detail_pipeline
+            .get()
+            .expect("enabled")
+            .texture_bind_group_layout
+    }
+
+    pub fn attach_detail_textures(&mut self, detail: Option<crate::detail::DetailTextures>) {
+        self.detail_textures = detail;
+    }
+
     pub fn set_detail(
         &mut self,
         device: &wgpu::Device,
@@ -502,7 +564,9 @@ impl TerrainRenderer {
             TerrainPipelines {
                 terrain_pipeline: self.terrain_pipeline.clone(),
                 occluder_pipeline: self.occluder_pipeline.clone(),
+                interface_occluder_pipeline: self.interface_occluder_pipeline.clone(),
                 tfl_occluder_pipeline: self.tfl_occluder_pipeline.clone(),
+                tfl_interface_occluder_pipeline: self.tfl_interface_occluder_pipeline.clone(),
                 uniform_bind_group_layout: self.uniform_bind_group_layout.clone(),
                 texture_bind_group_layout: self.texture_bind_group_layout.clone(),
                 default_texture_bind_group: self.default_texture_bind_group.clone(),
@@ -521,7 +585,9 @@ impl TerrainRenderer {
         let TerrainPipelines {
             terrain_pipeline,
             occluder_pipeline,
+            interface_occluder_pipeline,
             tfl_occluder_pipeline,
+            tfl_interface_occluder_pipeline,
             uniform_bind_group_layout,
             texture_bind_group_layout,
             default_texture_bind_group,
@@ -543,18 +609,24 @@ impl TerrainRenderer {
             &default_point_shadows.uniform_buffer,
             &default_point_shadows.depth_view,
             &default_point_shadows.comparison_sampler,
+            &default_point_shadows.sun_uniform_buffer,
+            &default_point_shadows.depth_view,
         );
 
         let renderer = Self {
             terrain_pipeline,
             occluder_pipeline,
+            interface_occluder_pipeline,
             tfl_occluder_pipeline,
+            tfl_interface_occluder_pipeline,
             uniform_buffer,
             uniform_bind_group,
             uniform_bind_group_layout,
             texture_bind_group_layout,
             default_texture_bind_group,
             default_point_shadows,
+            attached_point_shadows: None,
+            attached_sun_shadow: None,
             config: config.clone(),
             detail_pipeline,
             detail_textures: None,
@@ -570,31 +642,69 @@ impl TerrainRenderer {
         renderer
     }
 
+    fn rebuild_uniform_bind_group(&mut self, device: &wgpu::Device) {
+        let (pt_buf, pt_view, pt_cmp) = match &self.attached_point_shadows {
+            Some((buf, view, cmp)) => (buf, view, cmp),
+            None => (
+                &self.default_point_shadows.uniform_buffer,
+                &self.default_point_shadows.depth_view,
+                &self.default_point_shadows.comparison_sampler,
+            ),
+        };
+        let (sun_buf, sun_view) = match &self.attached_sun_shadow {
+            Some((buf, view)) => (buf, view),
+            None => (
+                &self.default_point_shadows.sun_uniform_buffer,
+                &self.default_point_shadows.depth_view,
+            ),
+        };
+        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
+            device,
+            &self.uniform_bind_group_layout,
+            &self.uniform_buffer,
+            pt_buf,
+            pt_view,
+            pt_cmp,
+            sun_buf,
+            sun_view,
+        );
+    }
+
     pub fn attach_point_shadow_atlas(
         &mut self,
         device: &wgpu::Device,
         atlas: &crate::point_shadow::PointLightShadowAtlas,
     ) {
         atlas.ensure_allocated(device);
-        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
-            device,
-            &self.uniform_bind_group_layout,
-            &self.uniform_buffer,
-            atlas.uniform_buffer(),
-            atlas.depth_view(),
-            atlas.comparison_sampler(),
-        );
+        self.attached_point_shadows = Some((
+            atlas.uniform_buffer().clone(),
+            atlas.depth_view().clone(),
+            atlas.comparison_sampler().clone(),
+        ));
+        self.rebuild_uniform_bind_group(device);
     }
 
     pub fn detach_point_shadow_atlas(&mut self, device: &wgpu::Device) {
-        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
-            device,
-            &self.uniform_bind_group_layout,
-            &self.uniform_buffer,
-            &self.default_point_shadows.uniform_buffer,
-            &self.default_point_shadows.depth_view,
-            &self.default_point_shadows.comparison_sampler,
-        );
+        self.attached_point_shadows = None;
+        self.rebuild_uniform_bind_group(device);
+    }
+
+    pub fn attach_sun_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        sun_map: &crate::sun_shadow::SunShadowMap,
+    ) {
+        sun_map.ensure_allocated(device);
+        self.attached_sun_shadow = Some((
+            sun_map.uniform_buffer().clone(),
+            sun_map.depth_view().clone(),
+        ));
+        self.rebuild_uniform_bind_group(device);
+    }
+
+    pub fn detach_sun_shadow_map(&mut self, device: &wgpu::Device) {
+        self.attached_sun_shadow = None;
+        self.rebuild_uniform_bind_group(device);
     }
 
     pub fn create_texture_bind_group(
@@ -605,8 +715,8 @@ impl TerrainRenderer {
         height: u32,
         rgba: &[u8],
     ) -> wgpu::BindGroup {
-        self.create_landscape_texture(device, queue, width, height, rgba)
-            .bind_group
+        self.create_landscape_texture_parts(device, queue, width, height, rgba)
+            .1
     }
 
     pub fn create_landscape_texture(
@@ -617,6 +727,27 @@ impl TerrainRenderer {
         height: u32,
         rgba: &[u8],
     ) -> LandscapeTexture {
+        let (texture, bind_group) =
+            self.create_landscape_texture_parts(device, queue, width, height, rgba);
+        LandscapeTexture {
+            texture,
+            bind_group,
+            staging: crate::gpu_buf::GrowableGpuBuffer::new(
+                wgpu::BufferUsages::COPY_SRC,
+                4096,
+                "Landscape Rectangles",
+            ),
+        }
+    }
+
+    fn create_landscape_texture_parts(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let (upload_w, upload_h, pixels): (u32, u32, std::borrow::Cow<'_, [u8]>) =
             if crate::gpu_buf::validate_rgba_texture(device, width, height, rgba) {
@@ -663,52 +794,53 @@ impl TerrainRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let landscape = LandscapeTexture {
-            bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Landscape Bind Group"),
-                layout: &self.texture_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&device.create_sampler(
-                            &wgpu::SamplerDescriptor {
-                                label: Some("Landscape Linear Sampler"),
-                                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                                mag_filter: wgpu::FilterMode::Linear,
-                                min_filter: wgpu::FilterMode::Linear,
-                                mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                                anisotropy_clamp: crate::model::MODEL_TEXTURE_ANISOTROPY,
-                                ..Default::default()
-                            },
-                        )),
-                    },
-                ],
-            }),
-            texture,
-            staging: crate::gpu_buf::GrowableGpuBuffer::new(
-                wgpu::BufferUsages::COPY_SRC,
-                4096,
-                "Landscape Rectangles",
-            ),
-        };
-        landscape.write_region(
-            queue,
-            crate::landscape::PixelRect {
-                x: 0,
-                y: 0,
-                width: upload_w,
-                height: upload_h,
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Landscape Bind Group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&device.create_sampler(
+                        &wgpu::SamplerDescriptor {
+                            label: Some("Landscape Linear Sampler"),
+                            address_mode_u: wgpu::AddressMode::ClampToEdge,
+                            address_mode_v: wgpu::AddressMode::ClampToEdge,
+                            mag_filter: wgpu::FilterMode::Linear,
+                            min_filter: wgpu::FilterMode::Linear,
+                            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                            anisotropy_clamp: crate::model::MODEL_TEXTURE_ANISOTROPY,
+                            ..Default::default()
+                        },
+                    )),
+                },
+            ],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
             },
             &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * upload_w),
+                rows_per_image: Some(upload_h),
+            },
+            wgpu::Extent3d {
+                width: upload_w,
+                height: upload_h,
+                depth_or_array_layers: 1,
+            },
         );
-        landscape
+        (texture, bind_group)
     }
 
     pub fn update_uniforms(&self, queue: &wgpu::Queue, uniforms: &SceneUniforms) {
@@ -860,17 +992,46 @@ impl TerrainRenderer {
         render_pass.draw_indexed(indices, 0, 0..1);
     }
 
+    pub fn supports_occluder_format(&self, target_format: wgpu::TextureFormat) -> bool {
+        target_format == self.config.target_format
+            || (target_format == self.config.target_format.remove_srgb_suffix()
+                && self.interface_occluder_pipeline.is_some())
+    }
+
     pub fn render_terrain_occluders<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
         mesh: &'a TerrainMesh,
     ) {
+        self.render_terrain_occluders_for_format(render_pass, mesh, self.config.target_format);
+    }
+
+    pub fn render_terrain_occluders_for_format<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a TerrainMesh,
+        target_format: wgpu::TextureFormat,
+    ) {
         if mesh.num_occluder_vertices == 0 {
             return;
         }
-        let pipeline = match (mesh.occluder_rule, self.tfl_occluder_pipeline.get()) {
-            (OccluderRule::TflBuckets, Some(tfl)) => tfl,
-            _ => &self.occluder_pipeline,
+        let pipeline = if target_format == self.config.target_format {
+            match (mesh.occluder_rule, self.tfl_occluder_pipeline.get()) {
+                (OccluderRule::TflBuckets, Some(tfl)) => tfl,
+                _ => &self.occluder_pipeline,
+            }
+        } else if target_format == self.config.target_format.remove_srgb_suffix() {
+            match (
+                mesh.occluder_rule,
+                self.tfl_interface_occluder_pipeline.get(),
+                self.interface_occluder_pipeline.as_ref(),
+            ) {
+                (OccluderRule::TflBuckets, Some(tfl), _) => tfl,
+                (_, _, Some(iface)) => iface,
+                _ => &self.occluder_pipeline,
+            }
+        } else {
+            &self.occluder_pipeline
         };
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);

@@ -494,16 +494,18 @@ impl LauncherApp {
         let is_succeeded = matches!(modal.upload_state, UploadState::Success(_));
         let editable = !is_uploading && !is_succeeded;
 
-        let body_max_height = (screen_rect.height() - 185.0).clamp(260.0, 620.0);
+        let modal_width = (screen_rect.width() - 24.0).clamp(280.0, 640.0);
+        let body_max_height = (screen_rect.height() - 185.0).clamp(220.0, 620.0);
 
         egui::Window::new(title)
             .id(egui::Id::unique("bug_report_modal_window"))
             .order(egui::Order::Foreground)
             .collapsible(false)
+            .max_width(modal_width)
             .auto_sized()
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(640.0);
+                ui.set_width(modal_width);
                 let palette = LauncherPalette::for_ui(ui);
 
                 ui.label(
@@ -546,7 +548,7 @@ impl LauncherApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let preparing = modal.preparing_attachments_rx.is_some()
                         || modal.image_picker_rx.is_some();
                     let save_enabled = modal.save_picker_rx.is_none() && !preparing;
@@ -563,28 +565,30 @@ impl LauncherApp {
                         trigger_save_bundle = true;
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send_enabled = modal.endpoint.is_some()
-                            && !is_uploading
-                            && !is_succeeded
-                            && !preparing;
-                        let (fill, text_color) = if send_enabled {
-                            (palette.play_enabled_bg, palette.play_enabled_text)
-                        } else {
-                            (palette.play_disabled_bg, palette.body_text)
-                        };
-                        let send_label = if is_uploading {
-                            "Sending..."
-                        } else if is_succeeded {
-                            "Sent"
-                        } else {
-                            "Send Report"
-                        };
+                    let send_enabled = modal.endpoint.is_some()
+                        && !is_uploading
+                        && !is_succeeded
+                        && !preparing;
+                    let (fill, text_color) = if send_enabled {
+                        (palette.play_enabled_bg, palette.play_enabled_text)
+                    } else {
+                        (palette.play_disabled_bg, palette.body_text)
+                    };
+                    let send_label = if is_uploading {
+                        "Sending..."
+                    } else if is_succeeded {
+                        "Sent"
+                    } else {
+                        "Send Report"
+                    };
+                    let close_label = if is_succeeded { "Close" } else { "Cancel" };
+
+                    let mut render_send_and_close = |ui: &mut egui::Ui| {
                         let send_btn = egui::Button::new(
                             RichText::new(send_label).strong().color(text_color),
                         )
                         .fill(fill)
-                        .min_size(Vec2::new(124.0, 30.0));
+                        .min_size(Vec2::new(118.0, 30.0));
                         let send_resp = ui.add_enabled(send_enabled, send_btn);
                         if !send_enabled {
                             let reason = if is_succeeded {
@@ -602,14 +606,22 @@ impl LauncherApp {
                             trigger_upload = true;
                         }
 
-                        let close_label = if is_succeeded { "Close" } else { "Cancel" };
                         if ui
-                            .add(egui::Button::new(close_label).min_size(Vec2::new(82.0, 30.0)))
+                            .add(egui::Button::new(close_label).min_size(Vec2::new(76.0, 30.0)))
                             .clicked()
                         {
                             close_requested = true;
                         }
-                    });
+                    };
+
+                    if modal_width >= 460.0 {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            render_send_and_close,
+                        );
+                    } else {
+                        render_send_and_close(ui);
+                    }
                 });
             });
 

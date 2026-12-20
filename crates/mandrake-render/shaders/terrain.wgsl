@@ -107,10 +107,21 @@ fn filtered_landscape_grad(
     return mix(filtered, linear, clamp((rho - 1.0) / (FILTER_FADE_END - 1.0), 0.0, 1.0));
 }
 
+fn terrain_surface_normal(world_dx: vec3<f32>, world_dy: vec3<f32>) -> vec3<f32> {
+    let n_raw = cross(world_dy, world_dx);
+    let len = length(n_raw);
+    if (len < 1.0e-5) {
+        return vec3<f32>(0.0, 1.0, 0.0);
+    }
+    let n = n_raw / len;
+    return select(-n, n, n.y >= 0.0);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let normal = terrain_surface_normal(dpdx(in.world_pos), dpdy(in.world_pos));
     let color = landscape_color(in.clip_position, in.uv, in.affine);
-    return scene_out(lit_and_fogged(color, in.clip_position, in.world_pos));
+    return scene_out(lit_and_fogged_with_normal(color, in.clip_position, in.world_pos, normal));
 }
 
 fn landscape_color(clip_position: vec4<f32>, uv: vec2<f32>, affine: vec3<f32>) -> vec3<f32> {
@@ -146,7 +157,79 @@ fn landscape_color_grad(
 }
 
 fn lit_and_fogged(color_in: vec3<f32>, clip_position: vec4<f32>, world_pos: vec3<f32>) -> vec4<f32> {
-    return lit_and_fogged_at(color_in, clip_position, world_pos, world_pos);
+    return lit_and_fogged_at_normal(
+        color_in,
+        clip_position,
+        world_pos,
+        world_pos,
+        vec3<f32>(0.0, 1.0, 0.0),
+    );
+}
+
+fn lit_and_fogged_with_normal(
+    color_in: vec3<f32>,
+    clip_position: vec4<f32>,
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+) -> vec4<f32> {
+    return lit_and_fogged_at_normal(color_in, clip_position, world_pos, world_pos, normal);
+}
+
+fn terrain_apply_night(base: vec3<f32>, light_sum: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+    var out = base * (scene.ambient_tint.rgb + compressed);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 1.2);
+    }
+    return out;
+}
+
+fn terrain_apply_night_sun(
+    base: vec3<f32>,
+    light_sum: vec3<f32>,
+    neg_sum: vec3<f32>,
+    shadow_tint: vec3<f32>,
+    sun_term: vec3<f32>,
+) -> vec3<f32> {
+    let light_compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+    let sun_compressed = sun_term / (vec3<f32>(1.0) + sun_term * 0.55);
+    var out = base * (scene.ambient_tint.rgb * shadow_tint + light_compressed + sun_compressed);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 1.2);
+    }
+    return out;
+}
+
+fn terrain_apply_day(base: vec3<f32>, bounce: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    let albedo_response = base * 0.85 + vec3<f32>(luma * 0.15);
+    let added = bounce * albedo_response;
+    var out = clamp(base + added / (vec3<f32>(1.0) + added * 0.65), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 2.4);
+    }
+    return out;
+}
+
+fn terrain_apply_day_sun(
+    base: vec3<f32>,
+    bounce: vec3<f32>,
+    neg_sum: vec3<f32>,
+    shadow_tint: vec3<f32>,
+    sun_term: vec3<f32>,
+) -> vec3<f32> {
+    let luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    let albedo_response = base * 0.85 + vec3<f32>(luma * 0.15);
+    let added = bounce * albedo_response + base * sun_term;
+    var out = clamp(
+        base * shadow_tint + added / (vec3<f32>(1.0) + added * 0.65),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 2.4);
+    }
+    return out;
 }
 
 fn lit_and_fogged_at(
@@ -155,36 +238,51 @@ fn lit_and_fogged_at(
     world_pos: vec3<f32>,
     fog_pos: vec3<f32>,
 ) -> vec4<f32> {
-    var color = color_in;
-    if (scene.ambient_tint.a > 0.0) {
-        let base_ambient = color * scene.ambient_tint.rgb;
-        var lit_color = base_ambient;
-        let count = min(scene.light_params.x, 16u);
-        if (count > 0u) {
-            for (var i = 0u; i < count; i = i + 1u) {
-                let light = scene.lights[i];
-                let light_pos = light.pos.xyz;
-                let radius = light.pos.w;
-                let delta = light_pos - world_pos;
-                let d2 = dot(delta, delta);
-                let r2 = radius * radius;
-                if (d2 < r2 && radius > 0.0) {
-                    let d = sqrt(d2);
-                    let norm_d = 1.0 - d / radius;
-                    let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
-                    let weight = light.color.w * atten;
-                    var shadow = 1.0;
-                    if (weight > 0.004) {
-                        shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
-                    }
-                    lit_color += light.color.rgb * (weight * shadow) * color;
-                }
-            }
-        }
-        color = lit_color;
-    } else if (scene.light_params.y != 0u) {
-        let count = min(scene.light_params.x, 16u);
-        var bounce = vec3<f32>(0.0);
+    return lit_and_fogged_at_normal(
+        color_in,
+        clip_position,
+        world_pos,
+        fog_pos,
+        vec3<f32>(0.0, 1.0, 0.0),
+    );
+}
+
+struct TerrainLighting {
+    light_sum: vec3<f32>,
+    night_neg: vec3<f32>,
+    bounce: vec3<f32>,
+    day_neg: vec3<f32>,
+    sun_term: vec3<f32>,
+    night_shadow_tint: vec3<f32>,
+    day_shadow_tint: vec3<f32>,
+    ambient_blend: f32,
+    need_day: bool,
+    sun_enabled: bool,
+    is_active: bool,
+};
+
+fn eval_terrain_lighting(world_pos: vec3<f32>, normal: vec3<f32>) -> TerrainLighting {
+    var out: TerrainLighting;
+    let ambient_blend = clamp(scene.ambient_tint.a, 0.0, 1.0);
+    let need_night = ambient_blend > 0.0;
+    let need_day = ambient_blend < 1.0 && scene.light_params.y != 0u;
+    let sun_enabled = sun_shadow.shadow_params.x > 0.0;
+    out.light_sum = vec3<f32>(0.0);
+    out.night_neg = vec3<f32>(0.0);
+    out.bounce = vec3<f32>(0.0);
+    out.day_neg = vec3<f32>(0.0);
+    out.sun_term = vec3<f32>(0.0);
+    out.night_shadow_tint = vec3<f32>(1.0);
+    out.day_shadow_tint = vec3<f32>(1.0);
+    out.ambient_blend = ambient_blend;
+    out.need_day = need_day;
+    out.sun_enabled = sun_enabled;
+    out.is_active = need_night || need_day || sun_enabled;
+    if (!out.is_active) {
+        return out;
+    }
+    let count = min(scene.light_params.x, 16u);
+    if ((need_night || need_day) && count > 0u) {
         for (var i = 0u; i < count; i = i + 1u) {
             let light = scene.lights[i];
             let radius = light.pos.w;
@@ -194,24 +292,117 @@ fn lit_and_fogged_at(
             if (d2 < r2 && radius > 0.0) {
                 let d = sqrt(d2);
                 let norm_d = 1.0 - d / radius;
-                let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
-                let weight = light.color.w * atten;
+                let norm_d2 = norm_d * norm_d;
+                let night_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.045 * (d2 + 0.15))), need_night);
+                let day_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.09 * d2)), need_day);
                 var shadow = 1.0;
-                if (weight > 0.004) {
+                if (max(abs(night_weight), abs(day_weight)) > 0.004) {
                     shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
                 }
-                bounce += light.color.rgb * (weight * shadow);
+                if (need_night) {
+                    if (night_weight >= 0.0) {
+                        out.light_sum += light.color.rgb * (night_weight * shadow);
+                    } else {
+                        out.night_neg += light.color.rgb * (-night_weight * shadow);
+                    }
+                }
+                if (need_day) {
+                    if (day_weight >= 0.0) {
+                        out.bounce += light.color.rgb * (day_weight * shadow);
+                    } else {
+                        out.day_neg += light.color.rgb * (-day_weight * shadow);
+                    }
+                }
             }
         }
-        let luma = dot(color, vec3<f32>(0.299, 0.587, 0.114));
-        let albedo_response = color * 0.85 + vec3<f32>(luma * 0.15);
-        let added = bounce * albedo_response;
-        color = clamp(color + added / (vec3<f32>(1.0) + added * 0.65), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (sun_enabled) {
+        let sun_dir = sun_shadow.sun_dir_intensity.xyz;
+        let sun_intensity = sun_shadow.sun_dir_intensity.w;
+        let sun_color = sun_shadow.sun_color_shadow.rgb;
+        let sun_shadow_strength = sun_shadow.sun_color_shadow.w;
+        let n = select(-normal, normal, normal.y >= 0.0);
+        let ndotl_raw = dot(n, sun_dir);
+        let ndotl = clamp((sun_dir.y + 0.55) / 1.55, 0.0, 1.0);
+        let vis = sun_shadow_visibility_biased(world_pos, n * 0.012 + sun_dir * 0.045, ndotl_raw);
+        let ambient_luma = dot(scene.ambient_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        out.night_shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, true);
+        out.day_shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, false);
+        out.sun_term = sun_color * (sun_intensity * ndotl * vis);
+    }
+    return out;
+}
+
+fn apply_terrain_lighting_and_fog(
+    color_in: vec3<f32>,
+    clip_position: vec4<f32>,
+    fog_pos: vec3<f32>,
+    lighting: TerrainLighting,
+) -> vec4<f32> {
+    var color = color_in;
+    if (lighting.is_active) {
+        if (lighting.sun_enabled) {
+            if (lighting.ambient_blend >= 1.0) {
+                color = terrain_apply_night_sun(
+                    color,
+                    lighting.light_sum,
+                    lighting.night_neg,
+                    lighting.night_shadow_tint,
+                    lighting.sun_term,
+                );
+            } else if (lighting.ambient_blend > 0.0) {
+                let night_lit = terrain_apply_night_sun(
+                    color,
+                    lighting.light_sum,
+                    lighting.night_neg,
+                    lighting.night_shadow_tint,
+                    lighting.sun_term,
+                );
+                let day_lit = terrain_apply_day_sun(
+                    color,
+                    lighting.bounce,
+                    lighting.day_neg,
+                    lighting.day_shadow_tint,
+                    lighting.sun_term,
+                );
+                color = mix(day_lit, night_lit, lighting.ambient_blend);
+            } else {
+                color = terrain_apply_day_sun(
+                    color,
+                    lighting.bounce,
+                    lighting.day_neg,
+                    lighting.day_shadow_tint,
+                    lighting.sun_term,
+                );
+            }
+        } else if (lighting.ambient_blend >= 1.0) {
+            color = terrain_apply_night(color, lighting.light_sum, lighting.night_neg);
+        } else if (lighting.ambient_blend > 0.0) {
+            let night_lit = terrain_apply_night(color, lighting.light_sum, lighting.night_neg);
+            var day_lit = color;
+            if (lighting.need_day) {
+                day_lit = terrain_apply_day(color, lighting.bounce, lighting.day_neg);
+            }
+            color = mix(day_lit, night_lit, lighting.ambient_blend);
+        } else {
+            color = terrain_apply_day(color, lighting.bounce, lighting.day_neg);
+        }
     }
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
         color = mix(scene.fog.rgb, color, height_fog_factor(clip_position, fog_pos));
     }
-    return vec4<f32>(srgb_to_linear(color), 1.0);
+    return vec4<f32>(srgb_to_linear(max(color, vec3<f32>(0.0))), 1.0);
+}
+
+fn lit_and_fogged_at_normal(
+    color_in: vec3<f32>,
+    clip_position: vec4<f32>,
+    world_pos: vec3<f32>,
+    fog_pos: vec3<f32>,
+    normal: vec3<f32>,
+) -> vec4<f32> {
+    let lighting = eval_terrain_lighting(world_pos, normal);
+    return apply_terrain_lighting_and_fog(color_in, clip_position, fog_pos, lighting);
 }
 
 @group(2) @binding(0)
@@ -264,6 +455,7 @@ fn detail_term(coord: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, layer: u32) -> ve
 
 @fragment
 fn fs_detail(in: DetailVertexOutput) -> @location(0) vec4<f32> {
+    let normal = terrain_surface_normal(dpdx(in.world_pos), dpdy(in.world_pos));
     let c0_dx = dpdx(in.coord0);
     let c0_dy = dpdy(in.coord0);
     let c1_dx = dpdx(in.coord1);
@@ -281,5 +473,5 @@ fn fs_detail(in: DetailVertexOutput) -> @location(0) vec4<f32> {
     if (in.weights.z > 0.0) {
         factor += detail_term(in.coord2, c2_dx, c2_dy, (in.layers >> 16u) & 0xffu) * in.weights.z;
     }
-    return scene_out(lit_and_fogged(color * factor, in.clip_position, in.world_pos));
+    return scene_out(lit_and_fogged_with_normal(color * factor, in.clip_position, in.world_pos, normal));
 }

@@ -211,6 +211,17 @@ impl Dialog {
         self.opacity
     }
 
+    pub fn set_panel_visible(&mut self, visible: bool) {
+        if self.visible != visible {
+            self.visible = visible;
+            self.dirty = true;
+        }
+    }
+
+    pub const fn is_panel_visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn set_background_three_slice(
         &mut self,
         art: Option<Arc<InterfaceArt>>,
@@ -903,6 +914,10 @@ impl DialogStack {
         }
     }
 
+    pub const fn is_tfl(&self) -> bool {
+        self.newest_item_first
+    }
+
     pub fn m3() -> Self {
         Self {
             multi_panel: true,
@@ -978,6 +993,10 @@ impl DialogStack {
 
     pub fn set_shift_held(&mut self, shift: bool) {
         self.shift_held = shift;
+    }
+
+    pub const fn shift_held(&self) -> bool {
+        self.shift_held
     }
 
     pub fn event(&mut self, event: &UiEvent, hits: &mut Vec<Hit>) {

@@ -91,6 +91,13 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
 }
 
 pub fn gpu(label: &str, features: wgpu::Features) -> Option<(wgpu::Device, wgpu::Queue)> {
+    gpu_with_info(label, features).map(|(device, queue, _)| (device, queue))
+}
+
+pub fn gpu_with_info(
+    label: &str,
+    features: wgpu::Features,
+) -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
     let instance = wgpu::Instance::default();
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -99,8 +106,9 @@ pub fn gpu(label: &str, features: wgpu::Features) -> Option<(wgpu::Device, wgpu:
         apply_limit_buckets: false,
     }))
     .ok()?;
-    eprintln!("adapter: {:?}", adapter.get_info().name);
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let info = adapter.get_info();
+    eprintln!("adapter: {:?}", info.name);
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some(label),
         required_features: adapter.features() & features,
         required_limits: adapter.limits(),
@@ -108,5 +116,11 @@ pub fn gpu(label: &str, features: wgpu::Features) -> Option<(wgpu::Device, wgpu:
         memory_hints: wgpu::MemoryHints::default(),
         trace: wgpu::Trace::Off,
     }))
-    .ok()
+    .ok()?;
+    Some((device, queue, info))
+}
+
+pub fn windows_arm64_warp(info: &wgpu::AdapterInfo) -> bool {
+    cfg!(all(target_os = "windows", target_arch = "aarch64"))
+        && info.device_type == wgpu::DeviceType::Cpu
 }

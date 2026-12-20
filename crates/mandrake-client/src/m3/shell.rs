@@ -50,7 +50,11 @@ pub(super) struct M3ShellApp {
     pub(super) pending_snapshot: bool,
     pub(super) pending_saves: Vec<crate::m3_menu::M3SaveRequest>,
     pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
+    pub(super) focused: bool,
     pub(super) os_cursor_hidden: bool,
+    pub(super) saved_ao_config: Option<mandrake_render::GtaoConfig>,
+    pub(super) saved_sound_config: Option<(bool, crate::args::ReverbMode)>,
+    pub(super) saved_console_registry: Option<crate::dev_console::CvarRegistry>,
     pub(super) exit: bool,
 }
 
@@ -91,8 +95,39 @@ impl M3ShellApp {
             pending_snapshot: false,
             pending_saves: Vec::new(),
             window: None,
+            focused: true,
             os_cursor_hidden: false,
+            saved_ao_config: None,
+            saved_sound_config: None,
+            saved_console_registry: None,
             exit: false,
+        }
+    }
+
+    fn capture_console_state_from(&mut self, app: &M3WindowApp) {
+        self.args.resolution_scale = app.args.resolution_scale;
+        self.args.fire = app.args.fire;
+        self.args.lighting = app.args.lighting;
+        self.args.hrtf = app.args.hrtf;
+        self.args.async_streaming = app.args.async_streaming;
+        self.args.stream_budget_mb = app.args.stream_budget_mb;
+        self.controls.options = app.controls.options;
+        self.saved_ao_config = Some(app.ao_config);
+        self.saved_sound_config = Some((app.audio.sound_3d(), app.audio.reverb_mode()));
+        self.saved_console_registry = Some(app.dev_console.registry.clone());
+    }
+
+    fn apply_saved_console_state(&self, app: &mut M3WindowApp) {
+        app.window = self.window.clone();
+        app.focused = self.focused;
+        if let Some(ao) = self.saved_ao_config {
+            app.ao_config = ao;
+        }
+        if let Some((sound_3d, reverb)) = self.saved_sound_config {
+            app.audio.apply_sound_config(sound_3d, reverb);
+        }
+        if let Some(reg) = self.saved_console_registry.as_ref() {
+            app.dev_console.registry = reg.clone();
         }
     }
 
@@ -101,6 +136,7 @@ impl M3ShellApp {
         self.pending_saves.clear();
         match std::mem::replace(&mut self.mode, M3Mode::Menu) {
             M3Mode::Game(mut app) | M3Mode::NetGame(mut app) => {
+                self.capture_console_state_from(&app);
                 app.finish();
                 app.release_gpu();
                 crate::crash_report::enter_menu("myth3");
@@ -192,6 +228,7 @@ impl M3ShellApp {
             match launch {
                 crate::m3_menu::M3Launch::Quit => {
                     self.drop_active_game();
+                    self.menus.disconnect_metaserver();
                     self.menus.net_mut().leave();
                     self.menus.stop_sound();
                     self.exit = true;
@@ -229,7 +266,7 @@ impl M3ShellApp {
             &self.game_dir,
             level,
             &self.args.plugin,
-            self.args.m3_local,
+            self.args.include_local(),
         ) {
             Ok(map) => {
                 let mut args = self.args.clone();
@@ -246,6 +283,7 @@ impl M3ShellApp {
                 );
                 app.managed_by_menus = true;
                 app.size = self.size;
+                self.apply_saved_console_state(&mut app);
                 app.set_last_recording_dir(self.menus.our_films_dir().map(Path::to_path_buf));
                 app.begin_entry_fade();
                 self.mode = M3Mode::Game(Box::new(app));
@@ -280,6 +318,7 @@ impl M3ShellApp {
                 );
                 app.managed_by_menus = true;
                 app.size = self.size;
+                self.apply_saved_console_state(&mut app);
                 if let Some(sim) = app.sim.as_ref() {
                     app.args.difficulty = sim.difficulty;
                 }
@@ -310,6 +349,7 @@ impl M3ShellApp {
     }
 
     pub(super) fn step_restore(&mut self, budget: Duration) -> bool {
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Tick);
         let started = Instant::now();
         let (done, tick, err) = match &mut self.mode {
             M3Mode::Restoring { app, target_tick } => {
@@ -346,6 +386,7 @@ impl M3ShellApp {
                             break;
                         }
                     }
+                    app.sim_tick = sim.tick;
                     (sim.tick >= target && failed.is_none(), sim.tick, failed)
                 } else {
                     (false, 0, Some("Myth III restore: missing sim".to_owned()))
@@ -418,10 +459,16 @@ impl M3ShellApp {
                 );
                 app.managed_by_menus = true;
                 app.size = self.size;
+                self.apply_saved_console_state(&mut app);
                 app.begin_entry_fade();
                 self.mode = M3Mode::NetGame(Box::new(app));
                 let step = self.menus.notify_loaded();
                 self.apply_menu_step(step);
+                if let M3Mode::NetGame(app) = &self.mode
+                    && let (Some(sim), Some(net)) = (app.sim.as_ref(), app.net.as_ref())
+                {
+                    self.menus.report_metaserver_game_started(sim, net);
+                }
                 self.menus.clear_input();
             }
             Err(err) => {
@@ -438,8 +485,12 @@ impl M3ShellApp {
         let M3Mode::NetGame(mut app) = std::mem::replace(&mut self.mode, M3Mode::Menu) else {
             return;
         };
+        self.capture_console_state_from(&app);
         let report = app.postgame_report();
         let veterans = app.map_end_veterans();
+        if let (Some(sim), Some(net)) = (app.sim.as_ref(), app.net.as_ref()) {
+            self.menus.report_metaserver_game_score(sim, net);
+        }
         if let Some(net) = app.net.take() {
             self.menus.net_mut().hold(net);
         }
@@ -481,6 +532,7 @@ impl M3ShellApp {
         let M3Mode::Game(mut app) = std::mem::replace(&mut self.mode, M3Mode::Menu) else {
             return;
         };
+        self.capture_console_state_from(&app);
         let report = app.postgame_report();
         let veterans = app.map_end_veterans();
         app.finish();
@@ -530,7 +582,10 @@ impl M3ShellApp {
             return false;
         }
         let step = match &mut self.mode {
-            M3Mode::NetGame(app) => self.menus.step_with_game(ui, app.net.as_deref_mut()),
+            M3Mode::NetGame(app) => {
+                self.menus
+                    .step_with_game_and_sim(ui, app.net.as_deref_mut(), app.sim.as_ref())
+            }
             _ => self.menus.step(ui),
         };
         self.apply_menu_step(step);
@@ -559,11 +614,25 @@ impl GameScene for M3ShellApp {
     }
 
     fn hides_system_cursor(&self) -> bool {
-        self.menus.has_cursor()
+        self.menus.has_cursor() && !self.dev_console_open()
+    }
+
+    fn dev_console_open(&self) -> bool {
+        !self.menus.has_overlay()
+            && matches!(
+                &self.mode,
+                M3Mode::Game(app) | M3Mode::NetGame(app) if app.dev_console.is_open()
+            )
     }
 
     fn on_window(&mut self, _host: &ShellHost, window: &std::sync::Arc<winit::window::Window>) {
         self.window = Some(std::sync::Arc::clone(window));
+        match &mut self.mode {
+            M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } => {
+                app.window = Some(std::sync::Arc::clone(window));
+            }
+            M3Mode::Menu => {}
+        }
         let wake_window = std::sync::Arc::clone(window);
         let waker: mandrake_net::transport::Waker = std::sync::Arc::new(move || {
             wake_window.request_redraw();
@@ -585,6 +654,7 @@ impl GameScene for M3ShellApp {
         self.menus.stop_sound();
         self.menus.clear_input();
         self.drop_active_game();
+        self.menus.disconnect_metaserver();
         self.menus.net_mut().leave();
     }
 
@@ -594,6 +664,15 @@ impl GameScene for M3ShellApp {
 
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop) {
         host.scene_wait(self, event_loop);
+    }
+
+    fn game_tick(&self) -> Option<u32> {
+        match &self.mode {
+            M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } => {
+                Some(app.sim_tick)
+            }
+            M3Mode::Menu => None,
+        }
     }
 
     fn release_gpu(&mut self) -> bool {
@@ -620,29 +699,68 @@ impl FrameScene for M3ShellApp {
 
     fn window_event(&mut self, event: &WindowEvent, size: (u32, u32)) {
         self.size = size;
-        match event {
-            WindowEvent::CursorEntered { .. } => {
-                self.set_os_cursor_visible(false);
+        if let WindowEvent::Focused(focused) = event {
+            self.focused = *focused;
+            if let M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } =
+                &mut self.mode
+            {
+                app.focused = *focused;
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.set_os_cursor_visible(false);
-                self.menus
-                    .record_cursor(position.x.floor() as i32, position.y.floor() as i32);
-            }
-            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
-                self.set_os_cursor_visible(true);
-                self.menus.clear_cursor();
-            }
-            _ => {}
         }
         if matches!(self.mode, M3Mode::Menu | M3Mode::Restoring { .. }) || self.menus.has_overlay()
         {
+            match event {
+                WindowEvent::CursorEntered { .. } => {
+                    self.set_os_cursor_visible(false);
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.set_os_cursor_visible(false);
+                    self.menus
+                        .record_cursor(position.x.floor() as i32, position.y.floor() as i32);
+                }
+                WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                    self.set_os_cursor_visible(true);
+                    self.menus.clear_cursor();
+                }
+                _ => {}
+            }
             self.menus.on_window_event(event);
             return;
         }
         if let M3Mode::Game(app) | M3Mode::NetGame(app) = &mut self.mode {
+            app.suppress_hud_cursor = false;
             app.window_event(event, size);
+            let confined_mouse = app.mouse;
             self.apply_pending_overlay();
+            let show_os_cursor = self.dev_console_open();
+            match event {
+                WindowEvent::CursorEntered { .. } => {
+                    self.set_os_cursor_visible(show_os_cursor);
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.set_os_cursor_visible(show_os_cursor);
+                    self.menus
+                        .record_cursor(position.x.floor() as i32, position.y.floor() as i32);
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    if let Some((x, y)) = confined_mouse {
+                        self.set_os_cursor_visible(show_os_cursor);
+                        self.menus.record_cursor(x.floor() as i32, y.floor() as i32);
+                    } else {
+                        self.set_os_cursor_visible(true);
+                        self.menus.clear_cursor();
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    self.set_os_cursor_visible(true);
+                    self.menus.clear_cursor();
+                }
+                _ => {
+                    if confined_mouse.is_some() {
+                        self.set_os_cursor_visible(show_os_cursor);
+                    }
+                }
+            }
         }
     }
 
@@ -662,6 +780,7 @@ impl FrameScene for M3ShellApp {
                     format: frame.formats.interface,
                     size: frame.size,
                 };
+                let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
                 self.menus.draw(&mut iface, frame.ui, true);
                 return;
             }
@@ -680,6 +799,7 @@ impl FrameScene for M3ShellApp {
                     format: frame.formats.interface,
                     size: frame.size,
                 };
+                let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
                 self.menus.draw(&mut iface, frame.ui, true);
                 return;
             }
@@ -760,6 +880,7 @@ impl FrameScene for M3ShellApp {
             size,
             formats,
             ui,
+            flush_streaming,
         } = frame;
 
         if let M3Mode::Game(app) | M3Mode::NetGame(app) = &mut self.mode {
@@ -773,6 +894,7 @@ impl FrameScene for M3ShellApp {
                 size,
                 formats,
                 ui,
+                flush_streaming,
             });
             if matches!(self.mode, M3Mode::NetGame(_)) {
                 let had_overlay = self.menus.has_overlay();
@@ -792,6 +914,24 @@ impl FrameScene for M3ShellApp {
                 if !had_overlay && self.menus.has_overlay() {
                     let _ = self.step_active_overlay(ui);
                 }
+            }
+            let meta_step = match &mut self.mode {
+                M3Mode::NetGame(app) => self.menus.poll_metaserver_in_game(app.net.as_deref_mut()),
+                M3Mode::Game(_) => self.menus.poll_metaserver_in_game(None),
+                _ => crate::m3_menu::M3MenuStep::default(),
+            };
+            self.apply_menu_step(meta_step);
+            if matches!(self.mode, M3Mode::Menu) {
+                let mut iface = mandrake_render::InterfaceFrame {
+                    device,
+                    queue,
+                    encoder,
+                    target: interface,
+                    format: formats.interface,
+                    size,
+                };
+                self.menus.draw(&mut iface, ui, true);
+                return;
             }
             if self.menus.has_overlay() {
                 let mut iface = mandrake_render::InterfaceFrame {
@@ -879,6 +1019,24 @@ impl FrameScene for M3ShellApp {
             M3Mode::Menu => None,
         }
     }
+
+    fn take_fps_cap_override(&mut self) -> Option<crate::app::fps_cap::FpsCap> {
+        match &mut self.mode {
+            M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } => {
+                app.take_fps_cap_override()
+            }
+            M3Mode::Menu => None,
+        }
+    }
+
+    fn take_ui_zoom_override(&mut self) -> Option<u16> {
+        match &mut self.mode {
+            M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } => {
+                app.take_ui_zoom_override()
+            }
+            M3Mode::Menu => None,
+        }
+    }
 }
 
 pub(crate) fn opens_m3_menus(args: &Args) -> bool {
@@ -946,11 +1104,91 @@ pub(crate) fn run_m3(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
         args.replay.as_deref(),
         args.mesh.as_deref().or(args.play.as_deref()),
         &args.plugin,
-        args.m3_local,
+        args.include_local(),
     )?;
     if args.is_headless() {
         run_m3_headless(args, &map)
     } else {
         run_m3_window(args, map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn m3_shell_app_game_tick_reflects_active_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mandrake-m3-shell-tick-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("tags")).unwrap();
+        let mono = mandrake_tag::write_monolith(
+            &mandrake_tag::SBMonoHeader {
+                r#type: 3,
+                version: 0,
+                name: mandrake_tag::encode_c_string("small"),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 0,
+                checksum: [0; 4],
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: mandrake_tag::SBMonoHeader::SIG_DNG2,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(tmp.join("tags/small.tag"), mono).unwrap();
+
+        let args = Args::parse_from(["mandrake", "--game", "myth3", "--mute"]);
+        let menus = crate::m3_menu::M3Menus::new_headless(&tmp, &args, None).unwrap();
+        let mut shell = M3ShellApp::with_menus(
+            args.clone(),
+            tmp.clone(),
+            Controls::default(),
+            None,
+            None,
+            menus,
+        );
+        assert_eq!(shell.game_tick(), None);
+
+        let mut app = M3WindowApp::new(
+            args.clone(),
+            super::super::game_scene::tests::synthetic_m3_map(2, 1),
+            Controls::default(),
+            None,
+            None,
+        );
+        app.sim_tick = 450;
+        shell.mode = M3Mode::Restoring {
+            app: Box::new(app),
+            target_tick: 900,
+        };
+        assert_eq!(shell.game_tick(), Some(450));
+
+        if let M3Mode::Restoring { mut app, .. } = std::mem::replace(&mut shell.mode, M3Mode::Menu)
+        {
+            app.sim_tick = 1200;
+            shell.mode = M3Mode::Game(app);
+        }
+        assert_eq!(shell.game_tick(), Some(1200));
+
+        if let M3Mode::Game(mut app) = std::mem::replace(&mut shell.mode, M3Mode::Menu) {
+            app.sim_tick = 2400;
+            shell.mode = M3Mode::NetGame(app);
+        }
+        assert_eq!(shell.game_tick(), Some(2400));
+
+        shell.mode = M3Mode::Menu;
+        assert_eq!(shell.game_tick(), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

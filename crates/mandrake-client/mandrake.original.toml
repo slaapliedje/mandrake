@@ -24,7 +24,10 @@ water_maps = ["85tl", "85tk", "85tc"]
 # lighting, and in The Fallen Lords TFL 1.5's shadow bitmaps.
 fog = "engine"
 lighting = "off"
+ao = "off"
 detail_shadows = false
+async_streaming = true
+stream_budget_mb = 4.0
 
 [display.tfl]
 # The Fallen Lords as TFL 1.5 draws it: tick by tick, no hover frame.
@@ -35,7 +38,17 @@ hover_frames = false
 # Myth III with its original death animations (no client-side ragdoll physics).
 ragdolls = false
 
+[sound]
+# Classic 3D panning without binaural HRTF.
+hrtf = false
+
 [interface]
 # The Fallen Lords selects units by Myth II 1.8.5's rules (the shipped behaviour); "tfl" keeps
 # TFL 1.5's: the band adds to the selection, the double click and the flick as TFL 1.5's.
 # selection = "tfl"
+
+[plugins]
+# auto_fetch = true
+# allow_peer_uploads = false
+# registry_url = ""
+# allowed_hosts = ["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]

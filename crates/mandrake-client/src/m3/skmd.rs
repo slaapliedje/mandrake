@@ -58,6 +58,7 @@ pub(super) struct CachedSkmdPart {
     pub(super) skan_bone_map: Arc<[Option<usize>]>,
     pub(super) ragdoll_rig: Option<Arc<RagdollRig>>,
     pub(super) gpu: M3GpuStaticPart,
+    pub(super) pending_txst_key: Option<mandrake_m3_render::TxstBindGroupKey>,
     pub(super) weight: u32,
     pub(super) skmd_attachments: Vec<(usize, FourCC)>,
     pub(super) lpgr_attachments: Vec<(usize, BoneEffectTag)>,
@@ -315,6 +316,10 @@ pub(super) fn load_skmd_gpu_cached(
                 skmd_attachments.push((bi, child_skmd));
             }
         }
+        let pending_txst_key = part.texture_stack.and_then(|tid| {
+            let key = txst_cache.canonical_txst_key(archive, tid, primary_color, secondary_color);
+            txst_cache.is_in_flight(&key).then_some(key)
+        });
         let Some(uploaded) = upload_skmd_part_pose(
             archive,
             part,
@@ -352,6 +357,7 @@ pub(super) fn load_skmd_gpu_cached(
             skan_bone_map,
             ragdoll_rig,
             gpu: uploaded.gpu,
+            pending_txst_key,
             weight: part.permutation_weight(),
             skmd_attachments,
             lpgr_attachments,
@@ -794,6 +800,7 @@ mod tests {
             attached_skmds: Default::default(),
             team_index: None,
             unit_tag: None,
+            team_colors: None,
             spri_tag: None,
             scale: 256,
             fade_counter: -1,
@@ -923,6 +930,7 @@ mod tests {
             attached_skmds: Default::default(),
             team_index: None,
             unit_tag: None,
+            team_colors: None,
             spri_tag: None,
             scale: 256,
             fade_counter: -1,

@@ -94,6 +94,7 @@ pub struct OverheadMap {
     pub scaled: (i32, i32),
     pub blips: Vec<(i32, i16, (i32, i32))>,
     pub blip_tick: i32,
+    pub true_color_map: Option<Vec<u8>>,
     pub press: u8,
     pub resizing: bool,
     pub resize_anchor_y: i16,
@@ -225,6 +226,7 @@ impl OverheadMap {
             scaled: (0, 0),
             blips: Vec::new(),
             blip_tick: -1,
+            true_color_map: None,
             press: 0,
             resizing: false,
             resize_anchor_y: 0,
@@ -962,6 +964,53 @@ impl Minimap {
         Some(mm)
     }
 
+    pub fn from_rgba(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        mesh_flags: u32,
+        start: &MinimapStart,
+        screen: (i32, i32),
+    ) -> Option<Self> {
+        if width < 8
+            || height < 8
+            || width > 0x1000
+            || height > 0x1000
+            || rgba.len() < (width as usize) * (height as usize) * 4
+        {
+            return None;
+        }
+        let mut colors = vec![[0u16; 4]; 256];
+        colors[1] = [0x4000, 0x4000, 0x4000, 0];
+        let mut map = vec![1u8; (width * height) as usize];
+        let tables = [
+            free_blip_colors(&mut map, &mut colors, None),
+            free_blip_colors(&mut map, &mut colors, Some(&start.team_colors)),
+        ];
+        let mesh = start.mesh_cells;
+        let mut overhead = OverheadMap::from_map(
+            map,
+            width as i32,
+            height as i32,
+            tables,
+            mesh,
+            mesh_flags,
+            screen,
+            start.team_mode,
+        );
+        overhead.true_color_map = Some(rgba[..(width as usize) * (height as usize) * 4].to_vec());
+        let mut mm = Self {
+            map: overhead,
+            vis: Visibility::new(mesh.0, mesh.1),
+            last_local: 1,
+            dragging: false,
+        };
+        let view = &start.view;
+        mm.vis
+            .build_initial(&view.visibility, view.local_team, view.game_options);
+        Some(mm)
+    }
+
     pub fn before_tick(&mut self, tick: u32, view: Option<&MinimapView>) {
         let Some(view) = view else {
             return;
@@ -1056,6 +1105,32 @@ impl OverheadMap {
     pub fn overlay_rgba(&self) -> Vec<u8> {
         let table = &self.table().shading;
         let mut out = Vec::with_capacity(self.overlay.len() * 4);
+        if let Some(tc) = self.true_color_map.as_deref()
+            && self.map_w > 0
+            && self.map_h > 0
+            && tc.len() == (self.map_w as usize) * (self.map_h as usize) * 4
+        {
+            let ow = self.overlay_w as usize;
+            let mw = self.map_w as usize;
+            let sx = i32::from(self.scroll.0);
+            let sy = i32::from(self.scroll.1);
+            for (idx, &i) in self.overlay.iter().enumerate() {
+                if i == 0 {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                } else if i == 1 {
+                    let ox = (idx % ow) as i32;
+                    let oy = (idx / ow) as i32;
+                    let mx = (ox + sx).clamp(0, self.map_w - 1) as usize;
+                    let my = (oy + sy).clamp(0, self.map_h - 1) as usize;
+                    let o = (my * mw + mx) * 4;
+                    out.extend_from_slice(&tc[o..o + 4]);
+                } else {
+                    let c = table.get(i as usize).copied().unwrap_or(0);
+                    out.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, 0xff]);
+                }
+            }
+            return out;
+        }
         for &i in &self.overlay {
             if i == 0 {
                 out.extend_from_slice(&[0, 0, 0, 0]);
@@ -1479,6 +1554,7 @@ mod tests {
             scaled: (0, 0),
             blips: Vec::new(),
             blip_tick: -1,
+            true_color_map: None,
             press: 0,
             resizing: false,
             resize_anchor_y: 0,

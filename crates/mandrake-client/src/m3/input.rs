@@ -855,6 +855,14 @@ impl M3WindowApp {
             return;
         }
         let has_commandable = !self.commandable_selection().is_empty();
+        if self.controls.options.modern_mouse_controls {
+            if has_commandable {
+                self.mouse_input.press(false);
+            } else {
+                self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+            }
+            return;
+        }
         match self.controls.options.right_click {
             controls::RightClick::Ignored => {
                 self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
@@ -1160,7 +1168,7 @@ impl M3WindowApp {
                 ControlAction::OverheadMap => {
                     self.apply_hud_action(M3HudAction::ToggleOverheadMap);
                 }
-                ControlAction::ToggleControlBar => {
+                ControlAction::ToggleStatusBar | ControlAction::ToggleControlBar => {
                     self.apply_hud_action(M3HudAction::ToggleStatusBar);
                 }
                 ControlAction::ToggleFpsDisplay => {
@@ -1489,6 +1497,7 @@ impl M3WindowApp {
         self.pick_bounds
             .ensure_for_monsters(&self.map.archive, &snap.monsters);
 
+        self.selection_machine.modern_mouse_controls = self.controls.options.modern_mouse_controls;
         self.selection_machine.left_drag_bands = self.controls.options.left_click_doesnt_gesture;
         self.selection_machine.right_click =
             crate::app::input::right_click_mode(self.controls.options.right_click);

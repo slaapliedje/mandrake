@@ -126,6 +126,14 @@ impl BitmapItem {
         }
     }
 
+    pub fn has_art(&self) -> bool {
+        self.art.is_some()
+    }
+
+    pub const fn frame(&self) -> i32 {
+        self.frame
+    }
+
     const fn placement(&self) -> u32 {
         self.flags & !CROSSFADE
     }

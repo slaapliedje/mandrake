@@ -272,7 +272,7 @@ impl PresetStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toml_patch::{FirePref, ReverbPref};
+    use crate::toml_patch::{AoPref, FirePref, ReverbPref};
 
     #[test]
     fn preset_store_round_trips_unified_audio_fire_and_scale_prefs() {
@@ -288,13 +288,17 @@ mod tests {
             .load(&PresetId::Shipped(ShippedPreset::ModernRetro))
             .expect("load ModernRetro");
         assert!(mr.preferences.sound_3d);
+        assert!(!mr.preferences.hrtf);
         assert_eq!(mr.preferences.reverb, ReverbPref::Auto);
+        assert_eq!(mr.preferences.ao, AoPref::Off);
         assert_eq!(mr.preferences.fire, FirePref::Enhanced);
         assert_eq!(mr.preferences.resolution_scale_pct, 100);
 
         let mut custom_prefs = mr.preferences.clone();
         custom_prefs.sound_3d = false;
+        custom_prefs.hrtf = true;
         custom_prefs.reverb = ReverbPref::Off;
+        custom_prefs.ao = AoPref::High;
         custom_prefs.fire = FirePref::Off;
         custom_prefs.resolution_scale_pct = 150;
 
@@ -312,6 +316,7 @@ mod tests {
 
         loaded.preferences.sound_3d = true;
         loaded.preferences.reverb = ReverbPref::On;
+        loaded.preferences.ao = AoPref::Off;
         loaded.preferences.fire = FirePref::Enhanced;
         loaded.preferences.resolution_scale_pct = 75;
         store

@@ -98,11 +98,17 @@ impl ProjectileDefinition {
             )));
         }
         let w = |o: usize| i16::from_be_bytes([data[o], data[o + 1]]);
+        let collection = tag_ref(data, 0x04);
+        let sequences = if collection.is_some() {
+            [w(0x08), w(0x0a), w(0x0c)]
+        } else {
+            [-1, -1, -1]
+        };
         Ok(Self {
             tag_id,
             flags: u32::from_be_bytes(data[0..4].try_into().expect("4 bytes")),
-            collection: tag_ref(data, 0x04),
-            sequences: [w(0x08), w(0x0a), w(0x0c)],
+            collection,
+            sequences,
             detonation_group: tag_ref(data, 0x10),
             projectile_14: tag_ref(data, 0x14),
             object: tag_ref(data, 0x1c),
@@ -340,5 +346,31 @@ mod tests {
     fn short_payloads_rejected() {
         assert!(ProjectileDefinition::from_bytes(FourCC::new(*b"xxxx"), &[0; 0x80]).is_err());
         assert!(ProjectileGroupDefinition::from_bytes(FourCC::new(*b"xxxx"), &[0; 0x80]).is_err());
+    }
+
+    #[test]
+    fn collectionless_projectile_normalizes_sequences_to_minus_one() {
+        let mut d = vec![0u8; 256];
+        d[0x00..0x04].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+        d[0x04..0x08].fill(0xff);
+        for off in [0x08, 0x0a, 0x0c] {
+            d[off..off + 2].copy_from_slice(&(-2i16).to_be_bytes());
+        }
+        let p = ProjectileDefinition::from_bytes(FourCC::new(*b"#srd"), &d).unwrap();
+        assert_eq!(p.collection, None);
+        assert_eq!(p.sequences, [-1, -1, -1]);
+
+        d[0x04..0x08].fill(0x00);
+        let p_zero = ProjectileDefinition::from_bytes(FourCC::new(*b"#srd"), &d).unwrap();
+        assert_eq!(p_zero.collection, None);
+        assert_eq!(p_zero.sequences, [-1, -1, -1]);
+
+        d[0x04..0x08].copy_from_slice(b"arch");
+        d[0x08..0x0a].copy_from_slice(&5i16.to_be_bytes());
+        d[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+        d[0x0c..0x0e].copy_from_slice(&2i16.to_be_bytes());
+        let p_coll = ProjectileDefinition::from_bytes(FourCC::new(*b"arar"), &d).unwrap();
+        assert_eq!(p_coll.collection, Some(FourCC::new(*b"arch")));
+        assert_eq!(p_coll.sequences, [5, -1, 2]);
     }
 }

@@ -284,10 +284,22 @@ enum M3DrawPipelineKind {
     Opaque,
     AlphaTested,
     Translucent,
+    DepthOnlyOpaque,
+    DepthOnlyAlphaTested,
 }
 
-fn select_draw_pipeline(alpha_tested: bool, translucent: bool) -> M3DrawPipelineKind {
-    if translucent {
+fn select_draw_pipeline(
+    alpha_tested: bool,
+    translucent: bool,
+    depth_only: bool,
+) -> M3DrawPipelineKind {
+    if depth_only {
+        if alpha_tested {
+            M3DrawPipelineKind::DepthOnlyAlphaTested
+        } else {
+            M3DrawPipelineKind::DepthOnlyOpaque
+        }
+    } else if translucent {
         M3DrawPipelineKind::Translucent
     } else if alpha_tested {
         M3DrawPipelineKind::AlphaTested
@@ -530,6 +542,8 @@ pub struct M3ModelRenderer {
     pub opaque_pipeline: wgpu::RenderPipeline,
     pub pipeline: wgpu::RenderPipeline,
     pub alpha_pipeline: wgpu::RenderPipeline,
+    pub depth_only_opaque_pipeline: wgpu::RenderPipeline,
+    pub depth_only_pipeline: wgpu::RenderPipeline,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub light_bind_group_layout: wgpu::BindGroupLayout,
     pub light_buffer: wgpu::Buffer,
@@ -767,6 +781,52 @@ impl M3ModelRenderer {
             make_opaque_or_cutout_pipeline("M3 Model Opaque Pipeline", "fs_main_opaque");
         let pipeline = make_opaque_or_cutout_pipeline("M3 Model Pipeline", "fs_main");
 
+        let make_depth_only_pipeline = |label: &str, fs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &vertex_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::empty(),
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: config.depth_format.map(|format| wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let depth_only_opaque_pipeline =
+            make_depth_only_pipeline("M3 Model Depth-Only Opaque Pipeline", "fs_depth_opaque");
+        let depth_only_pipeline =
+            make_depth_only_pipeline("M3 Model Depth-Only Cutout Pipeline", "fs_depth_cutout");
+
         let alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("M3 Model Translucent Pipeline"),
             layout: Some(&pipeline_layout),
@@ -814,6 +874,8 @@ impl M3ModelRenderer {
             opaque_pipeline,
             pipeline,
             alpha_pipeline,
+            depth_only_opaque_pipeline,
+            depth_only_pipeline,
             texture_bind_group_layout,
             light_bind_group_layout,
             light_buffer,
@@ -1187,7 +1249,23 @@ impl M3ModelRenderer {
         scene_bind_group: &'a wgpu::BindGroup,
         groups: &[(&'a wgpu::Buffer, &'a [M3InstancedBatch<'a>])],
     ) {
-        self.draw_instanced_groups_internal(false, pass, scene_bind_group, groups);
+        self.draw_instanced_groups_internal(false, false, pass, scene_bind_group, groups);
+    }
+
+    pub fn draw_instanced_depth_only<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        instance_buffer: &'a wgpu::Buffer,
+        batches: &'a [M3InstancedBatch<'a>],
+    ) {
+        self.draw_instanced_groups_internal(
+            false,
+            true,
+            pass,
+            scene_bind_group,
+            &[(instance_buffer, batches)],
+        );
     }
 
     pub fn draw_instanced_translucent<'a>(
@@ -1199,6 +1277,7 @@ impl M3ModelRenderer {
     ) {
         self.draw_instanced_groups_internal(
             true,
+            false,
             pass,
             scene_bind_group,
             &[(instance_buffer, batches)],
@@ -1210,12 +1289,15 @@ impl M3ModelRenderer {
             M3DrawPipelineKind::Opaque => &self.opaque_pipeline,
             M3DrawPipelineKind::AlphaTested => &self.pipeline,
             M3DrawPipelineKind::Translucent => &self.alpha_pipeline,
+            M3DrawPipelineKind::DepthOnlyOpaque => &self.depth_only_opaque_pipeline,
+            M3DrawPipelineKind::DepthOnlyAlphaTested => &self.depth_only_pipeline,
         }
     }
 
     fn draw_instanced_groups_internal<'a>(
         &'a self,
         translucent: bool,
+        depth_only: bool,
         pass: &mut wgpu::RenderPass<'a>,
         scene_bind_group: &'a wgpu::BindGroup,
         groups: &[(&'a wgpu::Buffer, &'a [M3InstancedBatch<'a>])],
@@ -1245,7 +1327,7 @@ impl M3ModelRenderer {
                 if batch.instances.is_empty() {
                     continue;
                 }
-                let kind = select_draw_pipeline(batch.part.alpha_tested, translucent);
+                let kind = select_draw_pipeline(batch.part.alpha_tested, translucent, depth_only);
                 if active_pipeline != Some(kind) {
                     pass.set_pipeline(self.pipeline_for(kind));
                     active_pipeline = Some(kind);
@@ -1314,12 +1396,32 @@ mod tests {
             "fs_main_opaque",
             "fs_main",
             "fs_main_translucent",
+            "fs_depth_opaque",
+            "fs_depth_cutout",
         ] {
             assert!(
                 eps.contains(&expected),
                 "missing entry point {expected}, found {eps:?}"
             );
         }
+        let depth_opaque_ep = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "fs_depth_opaque")
+            .expect("fs_depth_opaque");
+        assert!(
+            !block_contains_kill(&depth_opaque_ep.function.body),
+            "fs_depth_opaque must not contain discard"
+        );
+        let depth_cutout_ep = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "fs_depth_cutout")
+            .expect("fs_depth_cutout");
+        assert!(
+            block_contains_kill(&depth_cutout_ep.function.body),
+            "fs_depth_cutout must retain discard for alpha-tested cutouts"
+        );
         let opaque_ep = module
             .entry_points
             .iter()
@@ -1341,29 +1443,72 @@ mod tests {
     }
 
     #[test]
+    fn m3_model_wgsl_uniform_texture_sampling() {
+        let src = M3ModelRenderer::shader_src();
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("M3 model WGSL parse failed: {e:?}"));
+        crate::shader_uniformity_tests::assert_function_no_implicit_derivatives(
+            &module,
+            "shade_model",
+        );
+        for entry in [
+            "fs_main_opaque",
+            "fs_main",
+            "fs_main_translucent",
+            "fs_depth_opaque",
+            "fs_depth_cutout",
+        ] {
+            crate::shader_uniformity_tests::assert_fragment_entry_uniform_sampling(
+                &module,
+                "m3_model.wgsl",
+                entry,
+            );
+        }
+        let body = include_str!("../shaders/m3_model.wgsl");
+        let shade_start = body.find("fn shade_model(").expect("shade_model");
+        let shade_end = body[shade_start..]
+            .find("\n@fragment")
+            .map(|i| shade_start + i)
+            .expect("fragment entry after shade_model");
+        let shade_body = &body[shade_start..shade_end];
+        assert!(
+            !shade_body.contains("textureSample("),
+            "shade_model must not call textureSample inside non-uniform or post-discard control flow"
+        );
+    }
+
+    #[test]
     fn draw_pipeline_selection_keys_opaque_vs_cutout_and_translucent() {
         assert_eq!(
-            select_draw_pipeline(false, false),
+            select_draw_pipeline(false, false, false),
             M3DrawPipelineKind::Opaque
         );
         assert_eq!(
-            select_draw_pipeline(true, false),
+            select_draw_pipeline(true, false, false),
             M3DrawPipelineKind::AlphaTested
         );
         assert_eq!(
-            select_draw_pipeline(false, true),
+            select_draw_pipeline(false, true, false),
             M3DrawPipelineKind::Translucent
         );
         assert_eq!(
-            select_draw_pipeline(true, true),
+            select_draw_pipeline(true, true, false),
             M3DrawPipelineKind::Translucent
+        );
+        assert_eq!(
+            select_draw_pipeline(false, false, true),
+            M3DrawPipelineKind::DepthOnlyOpaque
+        );
+        assert_eq!(
+            select_draw_pipeline(true, false, true),
+            M3DrawPipelineKind::DepthOnlyAlphaTested
         );
 
         let sorted_flags = [false, false, false, true, true];
         let mut active: Option<M3DrawPipelineKind> = None;
         let mut binds = 0usize;
         for alpha_tested in sorted_flags {
-            let kind = select_draw_pipeline(alpha_tested, false);
+            let kind = select_draw_pipeline(alpha_tested, false, false);
             if active != Some(kind) {
                 active = Some(kind);
                 binds += 1;

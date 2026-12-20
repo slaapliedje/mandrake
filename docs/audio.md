@@ -5,37 +5,39 @@
 `crates/mandrake-audio` is a pure software mixer plus the original engine's sound manager. It has no
 device backend and depends on `mandrake-common`, `mandrake-math`, `mandrake-tag`, and `nanomp3` (for
 MP3 decoding). Its mixer entry point is `SharedAudio` (`output.rs`), which wraps an
-`Arc<Mutex<AudioEngine>>` together with the device sample rate. The audio callback calls
-`SharedAudio::fill_stereo(out)` to fetch interleaved stereo `f32` samples.
+`Arc<Mutex<SpatialAudioMixer>>` together with the device sample rate. The audio callback calls
+`SharedAudio::fill_stereo_unclamped(out)` (or `SharedAudio::fill_stereo(out)`) to fetch interleaved
+stereo `f32` samples in fixed pre-allocated chunks (`MIX_CHUNK_FRAMES = 1024`), with finished
+`Arc<SoundBuffer>`s retired to a pre-allocated ring and freed on the game thread outside the mixer
+mutex.
 
 `mandrake_audio::mp3` (`decode_mp3_file`, `decode_mp3_bytes`, `DecodedMp3`, `Mp3Stream`, and
 `SharedAudio::channel_queue_mp3`) decodes MP3 tracks for Myth III's `movies/*.mp3` music and
 narration.
 
-### Two models in one mixer (`mixer.rs`, `SpatialAudioMixer`)
+### Engine channels (`mixer.rs`, `SpatialAudioMixer`)
 
-1. **Engine channels**, the model the game uses. There are `ENGINE_CHANNEL_COUNT` (8) channels, and
-   each channel is a queue of `Arc<SoundBuffer>` played back to back:
-   - `SharedAudio::channel_queue` and `channel_queue_resampled` add buffers to a channel.
-   - `channel_set_gains` sets the channel's gains. A gain change ramps linearly across one mixed
-     block, so it doesn't click.
-   - `channel_stop` stops the channel, and `channel_status` returns an `EngineChannelStatus`:
-     `Idle`, `Playing` or `Queued`.
+There are `ENGINE_CHANNEL_COUNT` (8) engine hardware channels, and each channel is a gapless queue
+of `Arc<SoundBuffer>` played back to back:
+- `SharedAudio::channel_queue`, `channel_queue_resampled`, and `channel_queue_resampled_pitched` add
+  buffers to a channel.
+- `channel_set_gains` sets the channel's explicit stereo gains. A gain change ramps linearly across
+  one mixed chunk, so it doesn't click.
+- `channel_stop` stops the channel, and `channel_status` returns an `EngineChannelStatus`:
+  `Idle`, `Playing` or `Queued`.
 
-   The channel layout belongs to the sound manager in `mandrake_audio::sound_manager`:
-   - channels 0 to 4 play one-shots (`ONE_SHOT_CHANNEL_COUNT`);
-   - `AMBIENT_CHANNELS` are 5 and 6;
-   - `STEREO_CHANNEL` is 7 (music, narration, cutscene sound);
-   - each channel holds `CHANNEL_QUEUE_DEPTH` buffers.
+The channel layout belongs to the sound manager in `mandrake_audio::sound_manager`:
+- channels 0 to 4 play one-shots (`ONE_SHOT_CHANNEL_COUNT`);
+- `AMBIENT_CHANNELS` are 5 and 6;
+- `STEREO_CHANNEL` is 7 (music, narration, cutscene sound);
+- each channel holds `CHANNEL_QUEUE_DEPTH` buffers.
 
-   `SoundManager` (`SoundChannelBackend`, `SoundRules`) decides what plays where and at what volume.
-   The mixer carries that out.
-2. **The legacy spatial model**: `SoundChannel`, `SoundSource`, `Listener`,
-   `calculate_spatial_gains` with a linear falloff and constant-power pan, and `trigger_one_shot`.
-   Only `--debug-sound`, `SharedAudio::play_one_shot*` and the demo `WebClient` in `mandrake-web` use it.
-   Game code should not use it.
+`SoundManager` (`SoundChannelBackend`, `SoundRules`) decides what plays where and at what volume.
+The mixer carries that out.
 
-`mix` zero-fills the output, adds both models and then the reverb, and clamps the result to [-1, 1].
+`mix_unclamped` zero-fills the output, sums the active engine channels and reverb in fixed
+`MIX_CHUNK_FRAMES` chunks, and applies `master_volume`; `mix` (and `audio_out::apply_master_volume`)
+clamps to `[-1, 1]` after master volume scaling so lowering master volume preserves mix headroom.
 The mixer has no fixed sample rate: it runs at whatever rate `SharedAudio::new(device_rate, volume)`
 was given. Buffers must be at the device rate before they are queued. Use
 `resample_buffer`/`resample_buffer_with_pitch` (linear) or `channel_queue_resampled` to convert
@@ -52,6 +54,19 @@ engine's 3D device:
 - **Panning.** `device3d::pan_angles(azimuth, elevation)` interpolates bilinearly in a measured pan
   table (`pan_table.rs`), so it is a lookup, not a formula. This layer applies no distance
   attenuation, because distance gain comes from the sound manager's volumes.
+- **HRTF binaural mode (`hrtf/{mod,kemar,convolver}.rs`).** Opt-in via `SharedAudio::set_hrtf(true)`
+  (`--hrtf on` or `--3d-sound hrtf`). For mono sources placed with `Place3d::At`, each channel
+  passes through a sample-rate-adaptive `ChannelHrtf` powered by measured MIT Media Lab KEMAR
+  diffuse-field equalized HRIRs (`crates/mandrake-audio/data/kemar_compact.bin`, 368 symmetric
+  half-sphere positions across `-40°..=+90°` elevation, 96 onset-aligned minimum-phase taps and
+  measured ITD at 44.1 kHz, resampled via windowed sinc into a shared `Arc<KemarTable>` across all
+  eight mixer channels). Per-channel FIR convolution uses zero-allocation block crossfading,
+  fractional contralateral ITD delay with per-sample exponential slew, front-center RMS parity
+  matching `FLAT_MONO_GAIN` / `unity_centre`, lateral headroom scaling on `unity_centre` sources so
+  close-range lateral KEMAR pinna peaks do not clip, and RTS downward elevation compression (`0.45×`
+  for negative elevations) so Myth's high overhead camera preserves strong horizontal binaural cues.
+  `Place3d::Flat` and stereo buffers bypass HRTF cleanly, `space.send` continues feeding the mono
+  reverb input unchanged, and per-channel delay/filter state resets on stop or idle.
 - **Doppler.** `device3d::doppler` uses `SPEED_OF_SOUND` = 343.3 and caps the pitch at
   `MAX_DOPPLER`.
 - **Reverb.** A located source with `send` feeds a mono send into `Reverb`, which is set with
@@ -90,9 +105,11 @@ Stereo buffers play unpanned, and `Place3d::Flat` plays at `FLAT_MONO_GAIN`.
   manager's channel calls to the device.
 - Without 3D sound, a channel gets left and right gains. With 3D sound, it gets a `ChannelSpace`
   and, according to the reverb mode, the mesh's reverb preset.
-- Sound settings come from `[sound]` in `mandrake.toml` (`volume`, `sound_3d`, `reverb`) and CLI
-  flags (`--master-volume`, `--3d-sound`, `--reverb`), overriding the original game's read-only
-  `preferences/sound` flags (`app/sound.rs`, `sound_preference_flags`).
+- Sound settings come from `[sound]` in `mandrake.toml` (`volume`, `sound_3d`, `hrtf`, `reverb`) and
+  CLI flags (`--master-volume`, `--3d-sound`, `--hrtf`, `--reverb`), overriding the original game's
+  read-only `preferences/sound` flags (`app/sound.rs`, `sound_preference_flags`), and can also be
+  adjusted live via the in-game console (`audio.volume`, `audio.sound_3d`, `audio.hrtf`,
+  `audio.reverb`).
 - **Auto reverb (`map_sound::resolve_reverb_preset`):** When 3D sound is on, `ReverbMode::Auto`
   (default) enables EAX reverb only for indoor/enclosed presets (`1..=14` and `21`), keeping
   unconfigured `0` and outdoor presets (`15..=20`) dry in both Myth II and Myth III. `ReverbMode::On`
@@ -138,7 +155,7 @@ narration, and epilogue tracks decoded from `movies/*.mp3` via `decode_m3_mp3` /
 ### mandrake-smacker
 
 `crates/mandrake-smacker` is a pure-Rust decoder for Smacker video (SMK2 and SMK4) with zero
-workspace dependencies:
+runtime workspace dependencies (`mandrake-common` in `dev-dependencies` only):
 
 - `Smacker::open(&[u8])` opens a file, and `.header()` returns the `Header` (size, `frame_count`,
   `fps()`, `audio_tracks`).
@@ -153,7 +170,8 @@ workspace dependencies:
 ### mandrake-mov
 
 `crates/mandrake-mov` is a pure-Rust QuickTime `.mov` / ISO-BMFF cutscene decoder with zero
-workspace dependencies, used for Myth III and Myth II `.mov` cutscenes:
+runtime workspace dependencies (`mandrake-common` in `dev-dependencies` only), used for Myth III and
+Myth II `.mov` cutscenes:
 
 - `Mov::open(&[u8])` parses the container (`container::MovContainer`), exposing `MovHeader` (size,
   `frame_count`, `frame_micros`, `fps()`, `sample_rate`, `channels`) and `validate_codecs()`.

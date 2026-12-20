@@ -1718,3 +1718,28 @@ the ally menu.
   (`Landscape::from_tags_with_shade` hands over the ground's levels), so a map over ground that is
   already in shadow adds nothing, as in the client. Unit test.
 - V4, 22da at the wall (2 animated shadows): 7.1 fps, no change measurable.
+
+### Upstream merge (2026-12-20)
+
+- Merged 172 upstream commits (from e00a301), among them its frame-assembly and sim speed-ups:
+  FxHashMap lookups, dirty scenery markers with a per-marker static scenery cache, projectile
+  collision lists, merged render passes.
+- Where upstream changed modules this branch had moved out of the client (into
+  mandrake-sprites and mandrake-hud), its changes were ported into the moved files:
+  scenery's dirty markers, the shadow scale helpers, the fire classification (now in
+  `fire_kind`, with a `ProjectileGlow` trait for the client's lighting config), the sun shadow
+  caster test (now in mandrake-view), corpse and local projectile sprites, the HUD's title
+  override and status bar flag, and the reverb sync.
+- Kept from this branch rather than upstream: the drawn-world cache and the unit animator (its
+  own per-tick sharing and IdMaps, against upstream's pre-resolved unit shapes), the 32-bit
+  `fast_hash` (upstream's `FxHashMap` names alias it), the menu sound (upstream's async loader
+  not ported) and the sprite set's decode. Upstream's deferred HD sprite streaming is not
+  ported: the client loads HD sprites up front, as before.
+- The sim's movers stay boxed (`Option<Box<EngineMover>>`) on top of upstream's new
+  `ensure_mover`. Upstream's new group actions now clear the identifier cache when they add or
+  delete an action (three of its tests caught that).
+- Film check (cr01 to tick 18,000, 23b1 to 13,200): same ticks and seeds, same end states, no
+  sync errors; only the draw-site numbers moved. All 3988 tests pass.
+- V4, two runs each, 30 s: cr01 film 15.6 → 15.8 fps (game step 5.11 → 4.16 ms a tick), 22da
+  7.9 → 8.2 fps (10.59 → 9.35 ms). Before re-boxing the movers the merge was slower (5.67 and
+  12.17 ms).

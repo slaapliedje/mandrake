@@ -11,3 +11,6 @@ game_dir = "/data/myth2"        # its tags/, served under /game/tags/
 plugins_dir = "/data/plugins"   # served under /game/plugins/
 downloads_dir = "/data/plugins" # our clients' plugin downloads, /plugins/<checksum>
 max_downloads = 4
+
+[plugins]
+allow_downloads = true

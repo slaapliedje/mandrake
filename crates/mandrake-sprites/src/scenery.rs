@@ -67,6 +67,8 @@ pub struct SceneryObjects {
     pub generation: u64,
     /// What `follow_world` last scanned in full, to skip the scan while nothing changed.
     pub follow_cache: FollowCache,
+    /// Markers whose drawn state changed since the static scenery was last rebuilt (may repeat).
+    pub dirty_markers: Vec<usize>,
 }
 
 /// The world `follow_world` last compared in full (its scenery change count, length and
@@ -119,30 +121,53 @@ impl SceneryObjects {
             return false;
         };
         let mut changed = !self.history.is_empty();
+        self.dirty_markers.extend(self.history.keys().copied());
         self.history.clear();
         for s in scenery {
             let Some(slot) = objects.get_mut(s.marker) else {
                 continue;
             };
+            let mut marker_changed = false;
             if s.deleted {
-                changed |= slot.take().is_some();
+                marker_changed = slot.take().is_some();
             } else if let Some(object) = slot {
                 let now = s.object;
                 if now.flag_team != object.flag_team {
                     object.flag_team = now.flag_team;
-                    changed = true;
+                    marker_changed = true;
                 }
                 if *object != now {
                     self.history.insert(s.marker, *object);
                     *object = now;
-                    changed = true;
+                    marker_changed = true;
                 }
+            }
+            if marker_changed {
+                self.dirty_markers.push(s.marker);
+                changed = true;
             }
         }
         if changed {
             self.generation = self.generation.wrapping_add(1);
         }
         changed
+    }
+}
+
+impl SceneryObjects {
+    pub fn has_dirty_markers(&self) -> bool {
+        !self.dirty_markers.is_empty()
+    }
+
+    pub fn clear_dirty_markers(&mut self) {
+        self.dirty_markers.clear();
+    }
+
+    pub fn take_dirty_markers_sorted(&mut self, out: &mut Vec<usize>) {
+        out.clear();
+        out.append(&mut self.dirty_markers);
+        out.sort_unstable();
+        out.dedup();
     }
 }
 
@@ -156,6 +181,7 @@ impl SceneryObjects {
             return false;
         };
         let mut changed = !self.history.is_empty();
+        self.dirty_markers.extend(self.history.keys().copied());
         self.history.clear();
         let key = (
             world.scenery_changes,
@@ -178,13 +204,25 @@ impl SceneryObjects {
                 }
             }
             for &i in &cache.flags {
-                changed |= follow_one(objects, &mut self.history, &world.scenery[i], world);
+                changed |= follow_one(
+                    objects,
+                    &mut self.history,
+                    &mut self.dirty_markers,
+                    &world.scenery[i],
+                    world,
+                );
             }
         } else {
             cache.seen = Some(key);
             cache.flags.clear();
             for (i, s) in world.scenery.iter().enumerate() {
-                changed |= follow_one(objects, &mut self.history, s, world);
+                changed |= follow_one(
+                    objects,
+                    &mut self.history,
+                    &mut self.dirty_markers,
+                    s,
+                    world,
+                );
                 if !s.deleted
                     && let Some(Some(object)) = objects.get(s.marker)
                     && (s.object.kind == mandrake_sim::flags::OBJECT_KIND_FLAG
@@ -226,6 +264,7 @@ fn follows_unchanged(object: &SceneryObject, s: &mandrake_sim::engine_rng::Engin
 fn follow_one(
     objects: &mut [Option<SceneryObject>],
     history: &mut BTreeMap<usize, SceneryObject>,
+    dirty: &mut Vec<usize>,
     s: &mandrake_sim::engine_rng::EngineScenery,
     world: &mandrake_sim::engine_rng::EngineWorld,
 ) -> bool {
@@ -233,7 +272,11 @@ fn follow_one(
         return false;
     };
     if s.deleted {
-        return slot.take().is_some();
+        let gone = slot.take().is_some();
+        if gone {
+            dirty.push(s.marker);
+        }
+        return gone;
     }
     let Some(object) = slot else {
         return false;
@@ -251,6 +294,9 @@ fn follow_one(
         history.insert(s.marker, *object);
         *object = now;
         changed = true;
+    }
+    if changed {
+        dirty.push(s.marker);
     }
     changed
 }
@@ -283,6 +329,7 @@ pub fn scenery_objects(
         history: BTreeMap::new(),
         team_colours: Default::default(),
         generation: 0,
+        dirty_markers: Vec::new(),
         follow_cache: FollowCache::default(),
         objects: Some({
             let len = scenery.iter().map(|s| s.marker + 1).max().unwrap_or(0);
@@ -789,6 +836,7 @@ pub mod tests {
         );
         let some = SceneryObjects {
             follow_cache: Default::default(),
+            dirty_markers: Vec::new(),
             media: None,
             history: BTreeMap::new(),
             team_colours: Default::default(),
@@ -873,6 +921,7 @@ pub mod tests {
 
         let objects = SceneryObjects {
             follow_cache: Default::default(),
+            dirty_markers: Vec::new(),
             media: None,
             objects: Some(object_list([(7, remains)])),
             history: BTreeMap::from([(7, intact)]),

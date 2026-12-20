@@ -128,7 +128,11 @@ impl FakeGame {
             | Request::Net(_)
             | Request::SaveNetPlayer(_)
             | Request::DescribeNetGame(_)
-            | Request::NetChatTo(..) => {}
+            | Request::NetChatTo(..)
+            | Request::ReloadPlugins
+            | Request::ResolveMissingPlugins { .. }
+            | Request::StartPluginFetch { .. }
+            | Request::CancelPluginFetch => {}
             Request::Exit => self.exited = true,
         }
     }

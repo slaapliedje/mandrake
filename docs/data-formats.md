@@ -76,6 +76,59 @@ player names are compared as bytes, so the port keeps them as bytes and decodes 
 `mandrake_tag::header::decode_c_string` is an older, lossy decoder (curly quotes to straight ones)
 still used for display-only names such as bitmap and sequence names.
 
+### 1.5 `mandrake_common::zip`
+
+`ZipArchiveReader` parses ZIP central directories with explicit `ZipLimits` (entry count, per-entry
+uncompressed byte cap, total uncompressed byte cap, and extraction-time compression-ratio guard
+threshold, default 16 MiB). `extract_entry_to_writer` validates relative entry paths (rejecting
+`..`, absolute paths, symlinks, NUL/control bytes, and Windows reserved device stems), enforces the
+expansion-ratio check only on entries that are actually extracted (so non-extracted documentation or
+preview images cannot trigger false positives during central-directory parsing), decompresses
+Stored or Deflate streams within the declared byte cap, and verifies the IEEE CRC-32.
+
+### 1.6 `mandrake_common::plugin_registry` and `mandrake_common::plugin_fetch_io`
+
+`plugin_registry` holds the curated Myth II plugin registry schema (`PluginRegistryManifest`,
+`PluginRegistryEntry`, `ArchiveKind`, `REGISTRY_SCHEMA_VERSION = 1`), lookup matching by Myth II
+header checksum and name (`lookup_registry_entry`, `RegistryMatchQuality`), HTTPS host-allowlist and
+redirect validation (`validate_fetch_url`, `resolve_redirect_url`, `validate_resolved_addrs`),
+dedicated-server download URL and SSRF checks (`validate_server_download_url`,
+`validate_resolved_download_addrs`), and safe target filename derivation (`target_filename_for_entry`,
+`target_filename_for_raw_entry`, `sanitize_peer_plugin_filename`, `is_protected_stock_archive_name` —
+percent-decoding URL path segments before validation, rejecting ASCII control characters before
+trimming, and preserving extracted ZIP member names when `entry.filename` is omitted).
+
+`plugin_fetch_io` provides shared transport-agnostic helpers used by both `mandrake-client` and
+`mandrake-launcher`: local sidecar discovery (`resolve_plugin_registry_sidecar`, checking
+`plugin-registry.toml`, `plugin-registry.json`, then `plugin_registry.json`), disk manifest caching
+(`plugin_registry_cache_path_in_dir`, `fetch_manifest_with_sidecar_and_cache`), validated HTTP
+redirect traversal (`http_get_with_validated_redirects`), bounded body/staging streams with
+cancellation (`read_bounded_stream`, `StagingPartFile`, `stream_to_staging_file`), and
+case-insensitive destination filename lookup (`resolve_existing_ci_path`,
+`resolve_existing_ci_vfs_path`).
+
+### 1.7 `mandrake_common::invite_url`
+
+Strict parser and validator for shareable multiplayer invite deep links (`InviteTarget`:
+`mandrake://join/<host>[:<port>]/<room>` and `mandrake://tcp/<host>:<port>`, `parse_invite_url`),
+authority parsing and formatting (`parse_host_and_optional_port`, `format_authority`), room-code
+validation (`validate_room_code`, `^[a-zA-Z0-9_-]{3,24}$` normalized lowercase), and zero-dependency
+JSON response parsing for room-resolution endpoints (`RoomControlJson`, `parse_room_control_json`).
+
+### 1.8 Shared paths, world primitives, desktop helpers, and crash-report redaction
+
+- `data_dirs`, `user_dirs`, and `legacy_config`: cross-platform game-folder discovery (Myth II,
+  TFL, Myth III), portable vs OS configuration directory resolution, and one-time migration from the
+  legacy `myth2-sourceport` config folder.
+- `game_options`, `world` (`WorldPoint`, `ObjectPlace`, `ChannelObject`, client-only `LocalRandom`),
+  and `stop` (`Stop`): deterministic option bitflags and pure value types shared below the sims.
+- `desktop` (non-`wasm32`): OS file/folder/confirmation dialogs, `open_in_os`, atomic file replacement
+  (`write_replacing`), process launching (`LaunchCommand`, `run_mandrake_blocking`), and bounded
+  output capture (`BoundedTailBuffer`).
+- `report`: opt-in bug/crash report envelope, deterministic PII redaction (usernames, home paths, IP
+  addresses), SHA-256 (`Sha256`), and Proof-of-Work helpers shared by `mandrake-client`,
+  `mandrake-launcher`, `mandrake-web`, and `mandrake-reports`.
+
 ## 2. The monolithic tag archive
 
 A Myth II tag file (`tags/small install`, `plugins/Patch 1.2`, a map plugin) is one
@@ -540,9 +593,10 @@ game's (the client logs a warning at map load and goes on with what is there, so
 then go out of sync). `Patch 1.5 Unity` (a type-1 TFL-units plugin,
 `tag_files::TFL_ONLY_PATCH`) must be installed in the original but no Myth II game searches it.
 
-A plugin is matched by its **file name** (its first 31 bytes, Mac Roman,
-`tag_files::plugin_name`), compared ASCII case-insensitively, never by the header's name (they
-can differ). Files in `plugins/` without an `mth2`/`dng2` signature are ignored.
+A plugin is matched by its **file name** (`tag_files::plugin_name`, accepting valid UTF-8 names up
+to 31 characters and decoding raw non-UTF-8 31-byte names as Mac Roman; network game descriptions
+encode and decode `Plugin.name` in Mac Roman), compared ASCII case-insensitively, never by the
+header's name (they can differ). Files in `plugins/` without an `mth2`/`dng2` signature are ignored.
 
 Other lists:
 
@@ -563,13 +617,34 @@ returns the payload from the last file that has it; `get_beside(group, id, besid
 file that also holds `beside` (a metaserver collection next to its string list).
 `TagArchive::with_overrides` is the equivalent as one merged archive.
 
-### 4.2 Downloaded plugins
+### 4.2 Downloaded plugins & verified installs
 
-The client can download a network game's missing plugins into its own downloads folder
-(`tag_files::set_downloads_dir`, never the game folder). `tag_files::downloaded_plugins` lists
-type-1 archives there (files ending `.part` are in-progress downloads and skipped); they are
-searched after the game's `plugins/`, so an installed file of the same name wins. The dedicated
-server and the browser never set a downloads folder. See [networking.md](networking.md).
+Two mechanisms handle missing Myth II plugins without restarting the client:
+
+- **Dedicated-server transfers (`tag_files::set_downloads_dir`).** Natively, the client can download
+  a network game's missing plugins from a Mandrake dedicated server into its own downloads folder
+  (never overwriting existing mismatched files). `tag_files::downloaded_plugins` /
+  `tag_files::downloaded_plugin_heads` enumerate type-1 archives there via `game_vfs()` (skipping
+  in-progress `.part` and `.etag` files); they are searched after the game's `plugins/`, so an
+  installed file of the same name wins. Transfers enforce SSRF address checks (allowing private/LAN
+  download hosts only when the game peer itself is loopback/LAN), reject protected stock/patch
+  names before connecting, send `If-Range` when resuming `.part` files, and verify `X-Plugin-Sha256`
+  when supplied. In the browser (`wasm32`), downloads verify and mount directly into `/game/plugins`
+  in `MemoryVfs`. See [networking.md](networking.md).
+- **Verified registry / peer / launcher installs into `plugins/` (`plugin_catalog::install_staged_myth2_download_with_options`).**
+  Curated plugin registry manifests (`mandrake_common::plugin_registry::PluginRegistryManifest`,
+  `schema_version = 1`), host-to-joiner peer transfers, and `mandrake-launcher`'s plugin browser
+  stage downloads into `.part` temp files, verify the SHA-256 digest and Myth II header checksum,
+  extract ZIP archives safely through `mandrake_common::zip::ZipArchiveReader`
+  (traversal/symlink/bomb/Windows-reserved-name guards, rejecting `REQUIRED_PATCHES`, and preserving
+  the archive member's monolith filename unless `entry.filename` explicitly overrides it), validate
+  the monolith archive header (`SBMonoHeader`) and checksum via `verify_myth2_plugin_reader` /
+  `verify_myth2_plugin_shared` (`VerifiedMyth2Plugin`), resolve case-insensitive filename collisions
+  in `plugins/`, refuse silent overwrites of existing plugins with different checksums during
+  auto-fetch, and atomically rename the verified archive into `<game>/plugins/`. Newly installed
+  plugins are hot-mounted immediately without restarting (rebuilding `TagLookup`, campaign/map
+  catalogs, art/audio caches, film/save lists, open New Game / Game Options lists, and lobby plugin
+  lists).
 
 ### 4.3 Menus' view of tag files (`mandrake_tag::mesh_links`)
 

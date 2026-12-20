@@ -97,9 +97,9 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 | `connectors` | Walls between scenery posts, taken down when a post is gone |
 | `carried_objects` | Giving a monster an object, pick-ups, inventories, artifacts |
 | `artifact_order` | The order of artifact definitions as the map load reaches them |
-| `flags` | Flags of the multiplayer game types (capture the flag and similar) |
+| `flags` | Flags and goals of the multiplayer game types (capture the flag, Rugby goal-crossing scoring, and similar) |
 | `ally` | The 16x16 alliance matrix and its changes |
-| `map_actions/` | Split across `map_actions.rs` and `map_actions/{ambient,effects,orders,platoon,unit_control,visibility}.rs`: the map-action script interpreter (`MapActions`, `MapAction`) and most action procs |
+| `map_actions/` | Split across `map_actions.rs` and `map_actions/{ambient,effects,goal,group_actions,invisible,knot,lock,math,orders,platoon,query_units,scoring,test_units,unit_control,visibility}.rs`: the map-action script interpreter (`MapActions`, `MapAction`) covering all 62/62 Myth II 1.8.5 registered map-action procedures |
 | `map_attacks` | The map actions' attack AI and the TARGET commands it issues |
 | `*_action` modules | One map-action proc each: `assassin_action` (`assa`), `delay_action` (`dela`), `follow_action` (`foll`), `harass_action` (`girl`), `legion_action` (`legi`), `lightning_action` (`ligh`), `look_action` (`look`), `move_marker_action` (`moma`), `munger_action` (`mung`), `netgame_time_action` (`plan`), `object_control_action` (`obco`), `player_count_action` (`plyc`), `rout_action` (`rout`), `shaman_action` (`sham`), `suicide_action` (`suic`), `surround_action` (`surr`) |
 | `camera_actions` | The `obmo` map action's camera writes, recorded for the client |
@@ -363,12 +363,13 @@ tick, in queue order:
 | 9 DROP_PLAYER | `EngineWorld::drop_player` (`drop_player` module): units go to a teammate, or the team is eliminated. |
 | 10 CHAT, 13 SKETCH, 15 PRESET_SELECTION | Nothing in the game: the client's. |
 | 16 SYNC_FORMATION | The player's formation definition. |
+| 17 INVENTORY, 18 INVENTORY_DROP, 19 INVENTORY_PREV, 20 INVENTORY_NEXT | Use, drop, and cycle carried inventory items (`carried_objects`). |
 | ALLY | Toggle an alliance (game option `0x2000` only). |
 | 22 ADD_PLAYER, 25 SAVE_LOADED, 26 REPLACE_PLAYER, 27 SET_TEAM_CAPTAIN | Players joining or replaced, and the end of a saved game's restore (`save_restore`). |
 
-Types 17..20 (inventory commands and two others) are not ported and stop the engine model;
-types 21, 23, 24 and above 27 are skipped here (they are system commands or unused). Attack orders
-are also emitted as `CombatEvent::AttackOrdered` for the client.
+Types 21, 23, 24 and above 27 are skipped here (they are system commands or unused); any other
+undecoded type stops the engine model. Attack orders are also emitted as `CombatEvent::AttackOrdered`
+for the client.
 
 ## Game state and the end of the game
 
@@ -451,21 +452,29 @@ other objects during a step are `collide`; the terrain test is `passability`.
 ### Map actions
 
 `map_actions::MapActions` interprets the mesh's map-action scripts (see
-[data-formats.md](data-formats.md) for the tag) plus one action per ambient monster. The actions
-run in tick bodies whose tick is a multiple of 32, and once during the map load. Each active action
-whose time has come is triggered and rescheduled or deactivated by its kind; activation can draw a
-random delay. Procs are implemented in `map_actions` itself and in the `*_action` modules listed
-in the module map; `map_attacks` is their attack AI. Their orders run at once through the same
-executors as player commands (with a negative source instead of a player). The `obmo` action's
-camera moves are recorded in `MapActions::camera_actions` for the client.
+[data-formats.md](data-formats.md) for the tag) plus one action per ambient monster, covering all
+62/62 Myth II 1.8.5 registered map-action procedures (including group/guard/split actions `grou`,
+`guar`, `spup`, visibility/lock/knot/bear actions `invi`, `knot`, `lock`, `bear`, and
+scoring/query/math/goal actions `goal`, `scor`, `quni`, `math`, `uind`) along with full `tuni` and
+`ctrl` parameter handling without unknown-parameter hard stops. The actions run in tick bodies whose
+tick is a multiple of 32, and once during the map load. Each active action whose time has come is
+triggered and rescheduled or deactivated by its kind; activation can draw a random delay. Procs are
+implemented in `map_actions` itself and in the `*_action` modules listed in the module map;
+`map_attacks` is their attack AI. Their orders run at once through the same executors as player
+commands (with a negative source instead of a player). The `obmo` action's camera moves are recorded
+in `MapActions::camera_actions` for the client.
 
 ### Projectiles, explosions, lightning, fire, particles, effects
 
 - `flight` / `projectiles` / `projectile_groups`: projectile records are created by attacks,
-  projectile groups and markers; each tick `update_projectile_flight` moves them (gravity, drag,
-  wind), tests collisions with objects, terrain, media and models, and detonates them (damage,
-  groups, stains, fire, lightning). Objects that come to rest become dormant objects
-  (`flight::DormantObject`) that can be picked up or woken by explosions.
+  projectile groups and markers (including collection-less projectiles whose sequence indices
+  normalize to `[-1, -1, -1]` and take no shape RNG draws or terrain stains); each tick
+  `update_projectile_flight` moves them (gravity, drag, wind), tests collisions with objects,
+  terrain, media and models, and detonates them via `detonate_engine_record` (damage, groups,
+  stains, fire, lightning, and chained detonations). Objects that come to rest become dormant
+  objects (`flight::DormantObject`) that can be picked up or woken by explosions.
+- Respawned or dynamically shown monsters track lifecycle order via monotonic `creation_seq`
+  watermarks and rebuild their unit and movement state cleanly on respawn.
 - `explosions`: area damage with a delay grows an explosion record's radius each tick and damages
   each victim the radius passes.
 - `lightning`: a projectile with a lightning definition makes a lightning record whose head runs

@@ -13,10 +13,12 @@ pub mod lobby_failed;
 pub mod main_menu;
 pub mod metaserver;
 pub mod net_join;
+pub mod net_notice;
 pub mod net_player;
 pub mod net_postgame;
 pub mod new_game;
 pub mod paused;
+pub mod plugin_fetch;
 pub mod plugins_download;
 pub mod plugins_missing;
 pub mod postgame;
@@ -88,7 +90,7 @@ pub enum ScreenKind {
     GameOptions,
     NetPostgame,
     EndBarrier,
-    Net,
+    NetNotice(mandrake_session::net::NetNotice),
     Quit,
 }
 
@@ -136,7 +138,7 @@ impl ScreenKind {
             Screen::Net(NetScreen::GameOptions(_)) => Self::GameOptions,
             Screen::Net(NetScreen::Postgame(..)) => Self::NetPostgame,
             Screen::Net(NetScreen::EndBarrier { .. }) => Self::EndBarrier,
-            Screen::Net(_) => Self::Net,
+            Screen::Net(NetScreen::Notice(notice)) => Self::NetNotice(*notice),
             Screen::Quit => Self::Quit,
         }
     }
@@ -202,8 +204,7 @@ pub fn open(
         Screen::Net(net @ NetScreen::GameOptions(_)) => game_options::open(net, res, stack),
         Screen::Net(net @ NetScreen::Postgame(..)) => net_postgame::open(net, res, stack),
         Screen::Net(NetScreen::EndBarrier { .. }) => end_barrier::open(res, stack),
-        Screen::Playing { overlay: None } | Screen::Cutscene(_) | Screen::Net(_) | Screen::Quit => {
-            None
-        }
+        Screen::Net(NetScreen::Notice(notice)) => net_notice::open(*notice, res, stack),
+        Screen::Playing { overlay: None } | Screen::Cutscene(_) | Screen::Quit => None,
     }
 }

@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
+#[cfg(test)]
 pub use mandrake_conf::with_table_of;
 pub use mandrake_conf::{
     DEFAULT_CONF_TOML, MODERNRETRO_TEMPLATE_TOML as MODERNRETRO_CONF_TOML, Moved, TablePath, Value,
@@ -12,17 +12,6 @@ pub use mandrake_conf::{
 };
 
 pub const DEFAULT_NAME: &str = "mandrake.toml";
-
-#[cfg(not(target_arch = "wasm32"))]
-fn dir_is_writable(dir: &Path) -> bool {
-    let check_file = dir.join(format!(".mandrake-write-check-{}", std::process::id()));
-    if std::fs::write(&check_file, b"").is_ok() {
-        let _ = std::fs::remove_file(&check_file);
-        true
-    } else {
-        false
-    }
-}
 
 pub fn portable_config_dir() -> Option<PathBuf> {
     if cfg!(test) || cfg!(target_arch = "wasm32") {
@@ -33,13 +22,27 @@ pub fn portable_config_dir() -> Option<PathBuf> {
 
 pub fn default_path() -> Option<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(dir) = portable_config_dir() {
-        let portable = dir.join(DEFAULT_NAME);
-        if portable.is_file() || dir_is_writable(&dir) {
-            return Some(portable);
-        }
+    {
+        mandrake_common::user_dirs::resolve_portable_or_os_config_dir(
+            crate::user_dirs::config_dir(),
+            !cfg!(test),
+        )
+        .map(|dir| dir.join(DEFAULT_NAME))
     }
-    crate::user_dirs::config_file(DEFAULT_NAME)
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::user_dirs::config_file(DEFAULT_NAME)
+    }
+}
+
+pub fn plugins_settings_path(conf_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = conf_path {
+        if let Some(dir) = mandrake_common::user_dirs::config_dir_from_conf_path(path) {
+            return Some(dir.join(DEFAULT_NAME));
+        }
+        return Some(path.to_path_buf());
+    }
+    default_path()
 }
 
 pub fn resolve_in(conf: &Path, folder: Option<&Path>) -> PathBuf {
@@ -89,11 +92,28 @@ pub fn to_read(conf: Option<&Path>, headless: bool) -> Option<PathBuf> {
 }
 
 static IN_USE: RwLock<Option<PathBuf>> = RwLock::new(None);
+static HEADLESS_NO_CONF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_in_use(conf: Option<PathBuf>) {
+    if conf.is_some() {
+        set_headless_no_conf(false);
+    }
     if let Ok(mut in_use) = IN_USE.write() {
         *in_use = conf;
     }
+}
+
+pub fn set_headless_no_conf(headless_no_conf: bool) {
+    HEADLESS_NO_CONF.store(headless_no_conf, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn persist_imported_profile(conf: Option<&Path>, headless: bool) -> bool {
+    !(headless && conf.is_none())
+}
+
+pub fn allows_profile_import_persistence() -> bool {
+    !HEADLESS_NO_CONF.load(std::sync::atomic::Ordering::Relaxed)
+        || IN_USE.read().ok().is_some_and(|c| c.is_some())
 }
 
 pub fn in_use() -> Option<PathBuf> {
@@ -102,6 +122,39 @@ pub fn in_use() -> Option<PathBuf> {
         .ok()
         .and_then(|c| c.clone())
         .or_else(default_path)
+}
+
+#[cfg(test)]
+pub(crate) struct TestInUseGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Option<PathBuf>,
+    prev_headless_no_conf: bool,
+}
+
+#[cfg(test)]
+impl TestInUseGuard {
+    pub(crate) fn set(path: Option<PathBuf>) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = IN_USE.read().ok().and_then(|c| c.clone());
+        let prev_headless_no_conf = HEADLESS_NO_CONF.load(std::sync::atomic::Ordering::Relaxed);
+        set_in_use(path);
+        Self {
+            _lock: lock,
+            prev,
+            prev_headless_no_conf,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestInUseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut in_use) = IN_USE.write() {
+            *in_use = self.prev.take();
+        }
+        set_headless_no_conf(self.prev_headless_no_conf);
+    }
 }
 
 pub fn table_text(text: &str, table: TablePath) -> String {
@@ -183,12 +236,49 @@ pub fn with_new_look_keys(text: &str) -> Option<(String, Vec<Moved>)> {
     }
 }
 
+pub fn validate_open_url_argv(words: &[OsString]) -> Result<(), String> {
+    let has_open_url = words.iter().skip(1).any(|arg| {
+        let s = arg.to_string_lossy();
+        s == "--open-url" || s.starts_with("--open-url=")
+    });
+    if !has_open_url {
+        return Ok(());
+    }
+    let valid_two = words.len() == 2
+        && words[1]
+            .to_str()
+            .is_some_and(|s| s.starts_with("--open-url=") && s.len() > "--open-url=".len());
+    let valid_three = words.len() == 3
+        && words[1].to_str() == Some("--open-url")
+        && words[2].to_str().is_some_and(|s| !s.is_empty());
+    if valid_two || valid_three {
+        Ok(())
+    } else {
+        Err("--open-url must be passed as the sole command-line option".to_owned())
+    }
+}
+
 pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
+    if let Err(msg) = validate_open_url_argv(&words) {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            msg + "\n",
+        ));
+    }
     let fail =
         |message: String| clap::Error::raw(clap::error::ErrorKind::ValueValidation, message + "\n");
     let matches = Args::command().try_get_matches_from(&words)?;
     let mut args = Args::from_arg_matches(&matches)?;
+    if args.check_preset_requested() {
+        if args.check_preset_paths().is_empty() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--check-preset requires at least one preset file path\n",
+            ));
+        }
+        return Ok(args);
+    }
     args.conf = args.conf.as_deref().map(resolve);
     if let Some(path) = &args.conf
         && !crate::config_store::is_file(path)
@@ -196,9 +286,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         return Err(fail(format!("--conf: {}: no such file", path.display())));
     }
     let headless = args.is_headless();
+    set_headless_no_conf(headless && args.conf.is_none());
     ensure_default_conf(args.conf.as_deref(), headless);
     let Some(path) = to_read(args.conf.as_deref(), headless) else {
         mandrake_common::data_dirs::set_from_settings(None, None);
+        apply_plugin_cli_overrides(&mut args);
         return Ok(args);
     };
     let text = crate::config_store::read_to_string(&path)
@@ -218,9 +310,35 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         }
         None => text,
     };
-    let (game, problems) = parse_game(&table_text(&text, &["game"]), path.parent());
-    for p in problems {
-        eprintln!("game: {}: {p}; left out", path.display());
+    let (game, problems) = parse_game_with_fallback(&path, &text);
+    for (source, p) in problems {
+        eprintln!("game: {}: {p}; left out", source.display());
+    }
+    let (experimental, exp_problems) =
+        mandrake_conf::parse_experimental_table(&table_text(&text, &["experimental"]));
+    for p in exp_problems {
+        eprintln!("experimental: {}: {p}; left out", path.display());
+    }
+    let plugins_slice = table_text(&text, &["plugins"]);
+    let plugins_table_empty = toml_edit::Document::parse(plugins_slice.clone())
+        .ok()
+        .is_some_and(|doc| doc.as_table().is_empty());
+    let (plugins_cfg, plugins_problems, plugins_source) = if !plugins_table_empty {
+        let (cfg, problems) = mandrake_conf::parse_plugins_table(&plugins_slice);
+        (cfg, problems, path.clone())
+    } else if let Some(fallback_path) =
+        plugins_settings_path(Some(&path)).filter(|p| p != &path && crate::config_store::is_file(p))
+        && let Ok(fallback_text) = crate::config_store::read_to_string(&fallback_path)
+    {
+        let (cfg, problems) =
+            mandrake_conf::parse_plugins_table(&table_text(&fallback_text, &["plugins"]));
+        (cfg, problems, fallback_path)
+    } else {
+        let (cfg, problems) = mandrake_conf::parse_plugins_table(&plugins_slice);
+        (cfg, problems, path.clone())
+    };
+    for p in plugins_problems {
+        eprintln!("plugins: {}: {p}; left out", plugins_source.display());
     }
     mandrake_common::data_dirs::set_from_settings(game.myth2_data.clone(), game.tfl_data.clone());
     mandrake_common::data_dirs::set_myth3_from_settings(game.myth3_data.clone());
@@ -252,6 +370,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
                 || (id == "enhancement_packs"
                     && matches.value_source("enhancement_pack")
                         == Some(clap::parser::ValueSource::CommandLine))
+                || (id == "hrtf"
+                    && matches.value_source("sound_3d")
+                        == Some(clap::parser::ValueSource::CommandLine)
+                    && matches.get_one::<crate::args::Sound3d>("sound_3d")
+                        == Some(&crate::args::Sound3d::Hrtf))
             {
                 continue;
             }
@@ -279,13 +402,30 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         args.from_conf = from_conf;
     }
     let given = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    if !given("experimental_m3_maps") && experimental.m3_maps_in_myth2 {
+        args.experimental_m3_maps = true;
+    }
     if !given("game") && game.game.is_some() {
         args.game = game.game;
     }
     if !given("archive") {
         args.archive = crate::args::default_archive();
     }
+    args.plugins_settings = plugins_cfg;
+    apply_plugin_cli_overrides(&mut args);
     Ok(args)
+}
+
+fn apply_plugin_cli_overrides(args: &mut Args) {
+    if let Some(url) = &args.plugin_registry {
+        args.plugins_settings.registry_url = url.trim().to_owned();
+    }
+    if let Some(auto) = args.plugin_auto_fetch {
+        args.plugins_settings.auto_fetch = auto == crate::args::PluginAutoFetch::On;
+    }
+    if let Some(peer_uploads) = args.allow_peer_plugin_uploads {
+        args.plugins_settings.allow_peer_uploads = peer_uploads == crate::args::PluginAutoFetch::On;
+    }
 }
 
 pub fn old_keys_notice(path: &Path, moved: &[Moved], written: bool) -> String {
@@ -353,6 +493,35 @@ pub fn parse_game(text: &str, folder: Option<&Path>) -> (GameTable, Vec<String>)
         }
     }
     (table, problems)
+}
+
+fn parse_game_with_fallback(path: &Path, text: &str) -> (GameTable, Vec<(PathBuf, String)>) {
+    let (mut game, problems) = parse_game(&table_text(text, &["game"]), path.parent());
+    let mut all_problems: Vec<(PathBuf, String)> = problems
+        .into_iter()
+        .map(|p| (path.to_path_buf(), p))
+        .collect();
+    if (game.myth2_data.is_none() || game.tfl_data.is_none() || game.myth3_data.is_none())
+        && let Some(fallback_path) = plugins_settings_path(Some(path))
+            .filter(|p| p != path && crate::config_store::is_file(p))
+        && let Ok(fallback_text) = crate::config_store::read_to_string(&fallback_path)
+    {
+        let (fallback, fb_problems) = parse_game(
+            &table_text(&fallback_text, &["game"]),
+            fallback_path.parent(),
+        );
+        all_problems.extend(fb_problems.into_iter().map(|p| (fallback_path.clone(), p)));
+        if game.myth2_data.is_none() {
+            game.myth2_data = fallback.myth2_data;
+        }
+        if game.tfl_data.is_none() {
+            game.tfl_data = fallback.tfl_data;
+        }
+        if game.myth3_data.is_none() {
+            game.myth3_data = fallback.myth3_data;
+        }
+    }
+    (game, all_problems)
 }
 
 const OLD_FILES: [(&str, TablePath); 7] = [
@@ -427,6 +596,7 @@ pub fn write_defaults(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) mod layered;
+pub(crate) mod presets;
 
 #[cfg(test)]
 mod tests;

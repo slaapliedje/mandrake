@@ -5,21 +5,24 @@ use crate::core::{CANVAS_BLACK, Dialog, DialogCanvasHost, DialogStack, Hit, TICK
 use crate::resources::Resources;
 use crate::screens::briefing::{self, BriefingStyle};
 use crate::screens::main_menu::{self, Background, Layout};
+use crate::screens::metaserver::{MetaserverFrame, MetaserverFrameOutput};
 use crate::screens::postgame;
 use crate::screens::{OpenScreen, ScreenFrame};
 use crate::{MenuCanvas, controls::prol::PrologueGpuLayer};
 use mandrake_common::FourCC;
-use mandrake_session::net::NetScreen;
+use mandrake_session::net::{DEFAULT_PORT, NetScreen};
 use mandrake_session::tfl::TflGame;
 use mandrake_session::{
-    Action, Briefing, FrameInput, FrameOutput, MainMenu, NewGame, Postgame, Screen, Session,
-    SoundCue, UiEvent,
+    Action, Briefing, FrameInput, FrameOutput, MainMenu, MetaserverAction, MetaserverSettings,
+    NewGame, Postgame, Screen, Session, SoundCue, Text, UiEvent,
 };
 use mandrake_tag::font::Bitmap32;
+use mandrake_tag::tfl::menus::TFL_METASERVER_MUSIC;
 use mandrake_tag::{Rect, TagArchive};
 
 pub mod endi;
 pub mod lobby;
+pub mod metaserver;
 pub mod net;
 pub mod notice;
 pub mod options;
@@ -36,7 +39,12 @@ pub(crate) fn tag_data(archive: &TagArchive, group: &[u8; 4], id: FourCC) -> Opt
     }
     let e = archive.find_tag_by_id(FourCC::new(*group), id)?;
     let data = archive.get_tag_data(e).ok()?;
-    if group == b"stli" && (id == RESTORING_STRINGS || id == TRADE_STRINGS) {
+    if group == b"stli"
+        && (id == RESTORING_STRINGS
+            || id == TRADE_STRINGS
+            || id == METASERVER_STRINGS
+            || id == NET_STRINGS)
+    {
         return Some(mandrake_session::tfl::style_codes(&data));
     }
     if group == b"stli" && id == GAME_OPTION_STRINGS {
@@ -45,7 +53,29 @@ pub(crate) fn tag_data(archive: &TagArchive, group: &[u8; 4], id: FourCC) -> Opt
     if group == b"bina" && id == SERD {
         return Some(with_rename_film(&data));
     }
+    if group == b"bina" && id == net::NESP {
+        return Some(convert_dialog_style_codes(&data));
+    }
     Some(data)
+}
+
+fn convert_dialog_style_codes(data: &[u8]) -> Vec<u8> {
+    use mandrake_tag::dialog::{DIALOG_HEADER_SIZE as HEADER, DIALOG_ITEM_SIZE as ITEM};
+    let Some(count) = data
+        .get(2..4)
+        .map(|b| i16::from_be_bytes([b[0], b[1]]))
+        .and_then(|c| usize::try_from(c).ok())
+    else {
+        return data.to_vec();
+    };
+    let tail = HEADER + ITEM * count;
+    if data.len() <= tail {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..tail]);
+    out.extend_from_slice(&mandrake_session::tfl::style_codes(&data[tail..]));
+    out
 }
 
 fn with_rename_film(data: &[u8]) -> Vec<u8> {
@@ -133,8 +163,10 @@ fn game_option_strings(data: &[u8]) -> Vec<u8> {
 }
 
 const TRADE_STRINGS: FourCC = FourCC(*b"inut");
-
 const RESTORING_STRINGS: FourCC = FourCC(*b"in05");
+const METASERVER_STRINGS: FourCC = FourCC(*b"inms");
+const NET_STRINGS: FourCC = FourCC(*b"inmn");
+const METASERVER_ROOM_ART: FourCC = FourCC(*b"inrg");
 
 pub const MAIN: FourCC = FourCC(*b"main");
 pub const NEGA: FourCC = FourCC(*b"nega");
@@ -197,13 +229,21 @@ pub struct MenuInput<'a> {
 #[derive(Debug, Default)]
 pub struct MenuOutput {
     pub actions: Vec<Action>,
+    pub metaserver_actions: Vec<MetaserverAction>,
     pub sounds: Vec<SoundCue>,
+    pub clicked_urls: Vec<Text>,
 }
 
 pub struct TflDialogs {
+    archive: Arc<TagArchive>,
+    inrg_override: Option<Arc<[u8]>>,
     res: Resources,
     stack: DialogStack,
     shown: Option<Shown>,
+    metaserver: metaserver::TflMetaserverController,
+    metaserver_settings: Option<MetaserverSettings>,
+    metaserver_host_port: u16,
+    metaserver_game_name: Text,
     host: DialogCanvasHost,
     prologue_scroll: Option<(Rect, f32, i32, bool)>,
     main: Option<Box<dyn OpenScreen>>,
@@ -219,12 +259,17 @@ impl TflDialogs {
     }
 
     pub fn with_shared_archive(archive: Arc<TagArchive>) -> Self {
-        let mut res = Resources::from_source(move |group, id| tag_data(&archive, &group.0, id));
-        res.set_edit_ring(EDIT_RING);
+        let res = Self::resources_for(Arc::clone(&archive), None);
         Self {
+            archive,
+            inrg_override: None,
             res,
             stack: DialogStack::tfl(),
             shown: None,
+            metaserver: metaserver::TflMetaserverController::new(),
+            metaserver_settings: None,
+            metaserver_host_port: DEFAULT_PORT,
+            metaserver_game_name: Text::default(),
             host: DialogCanvasHost::new(CANVAS),
             prologue_scroll: None,
             main: None,
@@ -233,6 +278,52 @@ impl TflDialogs {
             epilogue: None,
             shared: None,
         }
+    }
+
+    fn resources_for(archive: Arc<TagArchive>, inrg_override: Option<Arc<[u8]>>) -> Resources {
+        let mut res = Resources::from_source(move |group, id| {
+            if group == FourCC(*b".256")
+                && id == METASERVER_ROOM_ART
+                && let Some(bytes) = inrg_override.as_ref()
+            {
+                return Some(bytes.to_vec());
+            }
+            tag_data(&archive, &group.0, id)
+        });
+        res.set_edit_ring(EDIT_RING);
+        res
+    }
+
+    fn sync_archive(&mut self, archive: &Arc<TagArchive>) -> bool {
+        if Arc::ptr_eq(&self.archive, archive) {
+            return false;
+        }
+        self.archive = Arc::clone(archive);
+        self.res = Self::resources_for(Arc::clone(&self.archive), self.inrg_override.clone());
+        self.host.mark_dirty(true, true);
+        true
+    }
+
+    pub fn set_metaserver_room_art(&mut self, inrg: Option<Vec<u8>>) {
+        let next: Option<Arc<[u8]>> = inrg.map(Arc::from);
+        if self.inrg_override.as_deref() == next.as_deref() {
+            return;
+        }
+        self.inrg_override = next;
+        self.res = Self::resources_for(Arc::clone(&self.archive), self.inrg_override.clone());
+        self.host.mark_dirty(true, true);
+    }
+
+    pub fn set_metaserver_settings(&mut self, settings: Option<MetaserverSettings>) {
+        self.metaserver_settings = settings;
+    }
+
+    pub fn set_metaserver_host_port(&mut self, port: u16) {
+        self.metaserver_host_port = port;
+    }
+
+    pub fn set_metaserver_game_name(&mut self, name: Text) {
+        self.metaserver_game_name = name;
     }
 
     pub fn top(&self) -> Option<&Dialog> {
@@ -268,6 +359,7 @@ impl TflDialogs {
     pub fn reset(&mut self) {
         self.stack.clear();
         self.shown = None;
+        self.metaserver.clear();
         self.prologue_scroll = None;
         self.main = None;
         self.levels.clear();
@@ -282,6 +374,85 @@ impl TflDialogs {
         let Some(tfl) = session.tfl() else {
             return out;
         };
+        self.sync_archive(&tfl.archive);
+        if let Some(ms) = session.metaserver_screen() {
+            if self.shown.is_some()
+                || self.main.is_some()
+                || self.epilogue.is_some()
+                || self.shared.is_some()
+                || self.narration.is_some()
+            {
+                self.shown = None;
+                self.main = None;
+                self.epilogue = None;
+                self.shared = None;
+                self.narration = None;
+            }
+            let was_active = self.metaserver.is_active();
+            let behind_layout = layout(tfl);
+            let behind_menu = MainMenu {
+                multiplayer: true,
+                ..behind(tfl)
+            };
+            self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
+            if self.metaserver.ensure_open(
+                &ms,
+                Some((&behind_layout, &behind_menu)),
+                &mut self.res,
+                &mut self.stack,
+            ) {
+                self.host.mark_dirty(true, true);
+                self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
+            }
+            let mut hits = Vec::new();
+            self.stack.set_shift_held(input.shift);
+            for event in input.events {
+                self.stack.event(event, &mut hits);
+            }
+            let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
+            self.stack.tick(ticks, now_tick, &mut hits);
+            let frame_input = FrameInput {
+                now_ms: input.now_ms,
+                size: CANVAS,
+                events: input.events,
+                sound_busy: input.music_busy,
+                shift_held: input.shift,
+                ctrl_held: input.ctrl,
+            };
+            let mut ms_out = MetaserverFrameOutput::default();
+            self.metaserver.frame(
+                &ms,
+                &mut MetaserverFrame {
+                    stack: &mut self.stack,
+                    res: &mut self.res,
+                    input: &frame_input,
+                    now_tick,
+                    ticks,
+                    hits: &hits,
+                    host_port: self.metaserver_host_port,
+                    host_game_name: &self.metaserver_game_name,
+                    out: &mut ms_out,
+                },
+            );
+            if !was_active || !input.music_busy {
+                out.sounds.push(SoundCue::Music(TFL_METASERVER_MUSIC));
+            }
+            out.actions.extend(ms_out.actions);
+            out.metaserver_actions.extend(ms_out.metaserver_actions);
+            out.sounds.extend(ms_out.sounds);
+            out.clicked_urls.extend(ms_out.clicked_urls);
+            let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
+            self.host.mark_dirty(any_dirty, static_dirty);
+            self.prologue_scroll = DialogCanvasHost::prologue_scroll(&self.stack);
+            return out;
+        }
+        if self.metaserver.is_active() {
+            self.metaserver.clear();
+            self.stack.clear();
+            self.shown = None;
+            self.host.mark_dirty(true, true);
+            out.sounds.push(SoundCue::Stop);
+        }
         let screen = session.screen();
         let want = match screen {
             Screen::MainMenu(_) => Shown::Main,
@@ -299,15 +470,16 @@ impl TflDialogs {
             Screen::Net(n) if net::is_tfl_screen(&n) => Shown::Net,
             _ => return out,
         };
+        let session_settings = session.metaserver_settings();
+        self.stack.set_shift_held(input.shift);
         self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
         if self.shown != Some(want) {
-            self.open(tfl, &screen, &mut out);
+            self.open(tfl, &screen, session_settings, &mut out);
             self.shown = Some(want);
             self.host.mark_dirty(true, true);
             self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
         }
         let mut hits = Vec::new();
-        self.stack.set_shift_held(input.shift);
         for event in input.events {
             self.stack.event(event, &mut hits);
         }
@@ -335,7 +507,15 @@ impl TflDialogs {
             | Shown::NetBarrier
             | Shown::NetEnd
             | Shown::NetNotice(_) => {
-                self.shared_frame(&screen, input, now_tick, ticks, &hits, &mut out);
+                self.shared_frame(
+                    &screen,
+                    session_settings,
+                    input,
+                    now_tick,
+                    ticks,
+                    &hits,
+                    &mut out,
+                );
             }
         }
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
@@ -344,7 +524,13 @@ impl TflDialogs {
         out
     }
 
-    fn open(&mut self, tfl: &TflGame, screen: &Screen<'_>, out: &mut MenuOutput) {
+    fn open(
+        &mut self,
+        tfl: &TflGame,
+        screen: &Screen<'_>,
+        session_settings: Option<&MetaserverSettings>,
+        out: &mut MenuOutput,
+    ) {
         self.stack.clear();
         self.main = None;
         self.epilogue = None;
@@ -395,7 +581,8 @@ impl TflDialogs {
                 if let Some(d) = main_menu::dialog(&layout(tfl), &menu, &mut self.res) {
                     self.stack.push(d);
                 }
-                self.shared = net::open(&net, &mut self.res, &mut self.stack);
+                let settings = self.metaserver_settings.as_ref().or(session_settings);
+                self.shared = net::open(&net, settings, &mut self.res, &mut self.stack);
             }
             Screen::Restoring(restoring) => {
                 out.sounds.push(SoundCue::Stop);
@@ -483,9 +670,11 @@ impl TflDialogs {
         out.sounds.extend(done.sounds);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shared_frame(
         &mut self,
         screen: &Screen<'_>,
+        session_settings: Option<&MetaserverSettings>,
         input: &MenuInput<'_>,
         now_tick: u64,
         ticks: i32,
@@ -495,6 +684,8 @@ impl TflDialogs {
         let Some(open) = self.shared.as_mut() else {
             return;
         };
+        let settings = self.metaserver_settings.as_ref().or(session_settings);
+        open.sync_metaserver_settings(settings, &mut self.stack, &mut self.res);
         let frame_input = FrameInput {
             now_ms: input.now_ms,
             size: CANVAS,
@@ -516,6 +707,8 @@ impl TflDialogs {
                 out: &mut done,
             },
         );
+        open.drain_metaserver_actions(&mut out.metaserver_actions);
+        open.drain_clicked_urls(&mut out.clicked_urls);
         out.actions.extend(done.actions);
         out.sounds.extend(done.sounds);
     }
@@ -954,6 +1147,17 @@ impl TflProgressScreen {
     }
 }
 
+pub(crate) fn push_main_menu_behind(res: &mut Resources, stack: &mut DialogStack) -> Option<()> {
+    let menu = MainMenu {
+        new_game: true,
+        tutorial: true,
+        multiplayer: true,
+        ..MainMenu::default()
+    };
+    stack.push(main_menu::dialog(&main_layout(false), &menu, res)?);
+    Some(())
+}
+
 const fn layout(tfl: &TflGame) -> Layout {
     main_layout(tfl.prefs.menu_background2)
 }
@@ -1136,7 +1340,7 @@ impl TflQuitDialog {
 
 #[cfg(test)]
 mod tests {
-
+    use super::*;
     use crate::screens::main_menu::BUTTONS;
 
     use mandrake_tag::tfl::menus::TFL_MAIN_MENU;
@@ -1148,5 +1352,299 @@ mod tests {
             .map(|b| (b.item as i16, i32::from(b.art), b.key as char))
             .collect();
         assert_eq!(tfl, BUTTONS);
+    }
+
+    #[test]
+    fn tfl_dialogs_refreshes_resources_after_plugin_switch() {
+        use mandrake_session::net::{NetEvent, Networking};
+        use mandrake_session::{GameEvent, Progress};
+        use mandrake_tag::tfl::gor::{GorHeader, GorTagHeader};
+
+        type GorTagSpec<'a> = ([u8; 4], [u8; 4], &'a str, &'a [u8]);
+
+        fn build_gor(name: &str, checksum: u32, gor_type: u16, tags: &[GorTagSpec<'_>]) -> Vec<u8> {
+            let mut out = vec![0u8; GorHeader::DATA_START as usize];
+            let mut dir = Vec::new();
+            for &(group, id, tag_name, payload) in tags {
+                let mut entry = [0u8; GorTagHeader::SIZE];
+                let nb = tag_name.as_bytes();
+                let nlen = nb.len().min(31);
+                entry[..nlen].copy_from_slice(&nb[..nlen]);
+                entry[0x20..0x24].copy_from_slice(&group);
+                entry[0x24..0x28].copy_from_slice(&id);
+                entry[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+                entry[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+                entry[0x34..0x38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                entry[0x3c..0x40].copy_from_slice(&GorTagHeader::SIGNATURE.0);
+                out.extend_from_slice(payload);
+                dir.extend_from_slice(&entry);
+            }
+            let dir_off = out.len() as u32;
+            out[0..2].copy_from_slice(&gor_type.to_be_bytes());
+            out[2..4].copy_from_slice(&1u16.to_be_bytes());
+            let nb = name.as_bytes();
+            let nlen = nb.len().min(31);
+            out[4..4 + nlen].copy_from_slice(&nb[..nlen]);
+            out[0x24..0x28].copy_from_slice(&checksum.to_be_bytes());
+            out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+            out[0x2c..0x2e].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+            out[0x2e..0x30].copy_from_slice(&(GorTagHeader::SIZE as u16).to_be_bytes());
+            out.extend_from_slice(&dir);
+            out
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mandrake_tfl_dialogs_archive_refresh_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tags_dir = tmp.join("tags");
+        let plugins_dir = tags_dir.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let mut base_mesh = vec![0u8; 0x110];
+        base_mesh[0x4c..0x50].copy_from_slice(&0x1u32.to_be_bytes());
+        std::fs::write(
+            tags_dir.join("ARTSOUND.GOR"),
+            build_gor(
+                "ARTSOUND",
+                0x1111_0000,
+                0,
+                &[(*b"soun", *b"s001", "snd", &[1, 2, 3, 4])],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tags_dir.join("TAGS.GOR"),
+            build_gor(
+                "TAGS",
+                0x0000_2222,
+                0,
+                &[(*b"mesh", *b"58cm", "51 base", &base_mesh)],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tags_dir.join("PRIVATE.GOR"),
+            build_gor(
+                "PRIVATE",
+                0x22cb_50e1,
+                0,
+                &[(*b"text", *b"t001", "priv", b"hi")],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("mod_art.gor"),
+            build_gor(
+                "Art Plugin",
+                0xdead_beef,
+                1,
+                &[(*b".256", *b"zp00", "zp00 pregame", b"PLUGIN_ART")],
+            ),
+        )
+        .unwrap();
+
+        let checksums = mandrake_tag::tag_files::tfl_data_checksums(&tmp, None).unwrap();
+        let game = TflGame::new(&tmp, None).unwrap();
+        let initial_archive = Arc::clone(&game.archive);
+        let mut dialogs = TflDialogs::with_shared_archive(initial_archive);
+        let mut session = Session::new_tfl(game, Some(Progress::default()), checksums);
+        session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+            settings: mandrake_session::net::NetSettings {
+                name: Text(b"Host".to_vec()),
+                ..Default::default()
+            },
+            plugins: Vec::new(),
+            foundation_checksum: 0,
+            allow_downloads: false,
+            server: None,
+        }))));
+        session.act(Action::Multiplayer);
+        session.act(Action::Ok);
+        session.act(Action::HostGame {
+            name: Text(b"Game".to_vec()),
+            password: Text::default(),
+            port: 3453,
+        });
+        session.game_event(GameEvent::Net(NetEvent::Listening));
+        session.act(Action::OpenOptions);
+
+        let input = MenuInput {
+            events: &[],
+            now_ms: 0,
+            shift: false,
+            ctrl: false,
+            g_held: false,
+            music_busy: false,
+        };
+        dialogs.frame(&session, &input);
+        assert!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"zp00"))
+                .is_none()
+        );
+
+        session.act(Action::SelectTflPlugin(0xdead_beef));
+        dialogs.frame(&session, &input);
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"zp00"))
+                .as_deref(),
+            Some(&b"PLUGIN_ART"[..])
+        );
+
+        session.act(Action::SelectTflPlugin(0x22cb_50e1));
+        dialogs.frame(&session, &input);
+        assert!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"zp00"))
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn set_metaserver_room_art_overrides_only_inrg_and_survives_sync_archive() {
+        use mandrake_tag::tfl::GorTagHeader;
+
+        let make_tag = |group: [u8; 4], id: [u8; 4], data: &[u8]| {
+            (
+                GorTagHeader {
+                    name: String::new(),
+                    name_bytes: [0; 32],
+                    group: FourCC(group),
+                    id: FourCC(id),
+                    reserved: 0,
+                    version: 1,
+                    unknown_2c: 0,
+                    flags: 0,
+                    offset: 0,
+                    size: data.len() as u32,
+                    user_data: 0,
+                },
+                data.to_vec(),
+            )
+        };
+
+        let archive_a = Arc::new(TagArchive::from_tfl_tags(
+            "tfl-a",
+            vec![
+                make_tag(*b".256", *b"inrg", b"STOCK_INRG"),
+                make_tag(*b".256", *b"megr", b"STOCK_MEGR"),
+                make_tag(*b".256", *b"nepi", b"STOCK_NEPI"),
+                make_tag(*b"bina", *b"medi", b"STOCK_MEDI"),
+                make_tag(*b"bina", *b"ne#1", b"STOCK_NE#1"),
+                make_tag(*b"bina", *b"nesp", b"STOCK_NESP"),
+                make_tag(*b"stli", *b"inms", b"STOCK_INMS\0"),
+                make_tag(*b"stli", *b"inmn", b"STOCK_INMN\0"),
+            ],
+        ));
+        let archive_b = Arc::new(TagArchive::from_tfl_tags(
+            "tfl-b",
+            vec![
+                make_tag(*b".256", *b"inrg", b"OTHER_INRG"),
+                make_tag(*b"bina", *b"medi", b"OTHER_MEDI"),
+            ],
+        ));
+
+        let mut dialogs = TflDialogs::with_shared_archive(Arc::clone(&archive_a));
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"STOCK_INRG"[..])
+        );
+
+        dialogs.set_metaserver_room_art(Some(b"PLUGIN_INRG".to_vec()));
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"PLUGIN_INRG"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"megr"))
+                .as_deref(),
+            Some(&b"STOCK_MEGR"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"nepi"))
+                .as_deref(),
+            Some(&b"STOCK_NEPI"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"medi"))
+                .as_deref(),
+            Some(&b"STOCK_MEDI"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"ne#1"))
+                .as_deref(),
+            Some(&b"STOCK_NE#1"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"nesp"))
+                .as_deref(),
+            Some(&b"STOCK_NESP"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"stli"), FourCC(*b"inms"))
+                .as_deref(),
+            Some(&b"STOCK_INMS\0"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"stli"), FourCC(*b"inmn"))
+                .as_deref(),
+            Some(&b"STOCK_INMN\0"[..])
+        );
+
+        assert!(dialogs.sync_archive(&archive_b));
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"PLUGIN_INRG"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"medi"))
+                .as_deref(),
+            Some(&b"OTHER_MEDI"[..])
+        );
+
+        dialogs.set_metaserver_room_art(None);
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"OTHER_INRG"[..])
+        );
     }
 }

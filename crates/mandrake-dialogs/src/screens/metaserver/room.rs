@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
+use mandrake_net::game_kind::{
+    M3_GAMEPLAY_VERSION, TFL_GAMEPLAY_VERSION, TFL_METASERVER_VERSION_RANGE,
+};
 use mandrake_net::gameplay::{gameplay_version_from_version_id, gameplay_version_to_string};
 use mandrake_session::metaserver::{
     MetaserverRoom, PLAYER_FLAG_ADMIN, RoomChatKind, RoomChatLine, RoomEntry, RoomGame, RoomPlayer,
@@ -226,8 +229,9 @@ impl RoomScreen {
         let new_caption: &[u8] = if shift_held { b"Autohost" } else { b"New" };
         dialog.set_button_caption_if_changed(NEW_GAME, new_caption);
 
+        let display_room_id = room.display_room_id();
         if self.rooms_rev != Some(room.rooms_rev)
-            || room.active_room_id != self.active_room_id
+            || display_room_id != self.active_room_id
             || room.max_players_per_room != self.max_players_per_room
         {
             let room_entries: Vec<RoomPopupEntry> = room
@@ -235,16 +239,14 @@ impl RoomScreen {
                 .iter()
                 .map(|r| room_popup_entry(r, room.max_players_per_room))
                 .collect();
-            if room_entries != self.rooms || room.active_room_id != self.active_room_id {
-                if let Some((item, popup)) = dialog
-                    .control_mut(ROOM_POPUP)
-                    .and_then(|c| c.room_popup_mut())
-                {
-                    popup.set_rooms(item, room_entries.clone(), room.active_room_id);
-                }
-                self.rooms = room_entries;
-                self.active_room_id = room.active_room_id;
+            if let Some((item, popup)) = dialog
+                .control_mut(ROOM_POPUP)
+                .and_then(|c| c.room_popup_mut())
+            {
+                popup.set_rooms(item, room_entries.clone(), display_room_id);
             }
+            self.rooms = room_entries;
+            self.active_room_id = display_room_id;
             self.max_players_per_room = room.max_players_per_room;
             self.rooms_rev = Some(room.rooms_rev);
         }
@@ -412,10 +414,16 @@ impl RoomScreen {
             .and_then(|c| c.list())
             .and_then(|l| l.selected_game_id());
         let can_join = sel_game.and_then(|id| room.game(id)).is_some_and(|g| {
-            g.incompatible.is_none() && !g.is_closed && (!g.in_progress || g.allows_midgame)
+            let compat_ok = g.incompatible.is_none()
+                || (room.auto_fetch_plugins
+                    && matches!(
+                        g.incompatible,
+                        Some(mandrake_session::metaserver::GameIncompatibility::MissingPlugins(_))
+                    ));
+            compat_ok && !g.is_closed && (!g.in_progress || g.allows_midgame)
         });
         dialog.set_enabled_if(JOIN, can_join);
-        dialog.set_enabled_if(NEW_GAME, room.connected);
+        dialog.set_enabled_if(NEW_GAME, room.connected && room.pending_room_id.is_none());
     }
 
     pub fn frame(&mut self, room: &MetaserverRoom, frame: &mut MetaserverFrame<'_>) {
@@ -502,7 +510,7 @@ impl RoomScreen {
                         .control(ROOM_POPUP)
                         .and_then(|c| c.room_popup())
                         .and_then(|p| p.selected_room_id())
-                        && Some(target) != room.active_room_id
+                        && Some(target) != room.display_room_id()
                     {
                         frame
                             .out
@@ -646,7 +654,7 @@ impl RoomScreen {
     }
 }
 
-fn non_empty(bytes: &[u8], fallback: &[u8]) -> Vec<u8> {
+pub(crate) fn non_empty(bytes: &[u8], fallback: &[u8]) -> Vec<u8> {
     if bytes.is_empty() {
         fallback.to_vec()
     } else {
@@ -670,7 +678,7 @@ const fn index_to_tab(idx: usize) -> RoomTab {
     }
 }
 
-fn room_popup_entry(r: &RoomEntry, max_players: u16) -> RoomPopupEntry {
+pub(crate) fn room_popup_entry(r: &RoomEntry, max_players: u16) -> RoomPopupEntry {
     RoomPopupEntry {
         room_id: r.info.room_id,
         name: r.name.0.clone(),
@@ -685,7 +693,7 @@ fn room_popup_entry(r: &RoomEntry, max_players: u16) -> RoomPopupEntry {
     }
 }
 
-fn player_row_of(p: &RoomPlayer) -> PlayerRow {
+pub(crate) fn player_row_of(p: &RoomPlayer) -> PlayerRow {
     PlayerRow {
         id: p.player_id as i32,
         icon: i16::from(p.icon_index),
@@ -695,20 +703,20 @@ fn player_row_of(p: &RoomPlayer) -> PlayerRow {
         host: false,
         in_team: false,
         heading: false,
-        right: if p.in_game {
-            b"In Game".to_vec()
-        } else {
-            Vec::new()
-        },
+        right: Vec::new(),
         right_under_bar: false,
-        rank_icon: Some(p.rank_icon),
+        rank_icon: (p.rank_icon >= 0).then_some(p.rank_icon as u16),
         is_buddy: p.is_buddy,
         is_gagged: p.is_gagged,
         is_admin_watermark: p.flags & PLAYER_FLAG_ADMIN != 0,
+        dimmed: p.in_game,
     }
 }
 
-fn search_rows_of(entries: &[SearchPlayerResult], room: &MetaserverRoom) -> Vec<PlayerRow> {
+pub(crate) fn search_rows_of(
+    entries: &[SearchPlayerResult],
+    room: &MetaserverRoom,
+) -> Vec<PlayerRow> {
     entries
         .iter()
         .map(|e| PlayerRow {
@@ -722,32 +730,42 @@ fn search_rows_of(entries: &[SearchPlayerResult], room: &MetaserverRoom) -> Vec<
             heading: false,
             right: e.room_name.0.clone(),
             right_under_bar: false,
-            rank_icon: Some(e.rank_icon),
+            rank_icon: (e.rank_icon >= 0).then_some(e.rank_icon as u16),
             is_buddy: room.is_buddy(e.player_id),
             is_gagged: room.is_gagged(e.player_id),
             is_admin_watermark: e.flags & PLAYER_FLAG_ADMIN != 0,
+            dimmed: e.in_game,
         })
         .collect()
 }
 
-fn game_row_of(g: &RoomGame, game_types: &[Vec<u8>]) -> GameRow {
+pub(crate) fn game_row_of(g: &RoomGame, game_types: &[Vec<u8>]) -> GameRow {
     let scoring_name = game_types
         .get(usize::from(g.scoring))
         .cloned()
         .unwrap_or_default();
-    let gv = gameplay_version_from_version_id(
-        g.description.parameters.version as i32,
-        g.description.parameters.build as i16,
-    );
-    let version = if gv > 0 {
-        gameplay_version_to_string(gv)
+    let raw_version = g.description.parameters.version;
+    let version_text = if raw_version == TFL_GAMEPLAY_VERSION
+        || TFL_METASERVER_VERSION_RANGE.contains(&raw_version)
+    {
+        b"v1.5".to_vec()
+    } else if raw_version == M3_GAMEPLAY_VERSION {
+        b"v1.3.1".to_vec()
     } else {
-        String::new()
-    };
-    let version_text = if version.is_empty() {
-        Vec::new()
-    } else {
-        format!("v{version}").into_bytes()
+        let gv = gameplay_version_from_version_id(
+            raw_version as i32,
+            g.description.parameters.build as i16,
+        );
+        let version = if gv > 0 {
+            gameplay_version_to_string(gv)
+        } else {
+            String::new()
+        };
+        if version.is_empty() {
+            Vec::new()
+        } else {
+            format!("v{version}").into_bytes()
+        }
     };
     GameRow {
         game_id: g.game_id,
@@ -769,12 +787,12 @@ fn game_row_of(g: &RoomGame, game_types: &[Vec<u8>]) -> GameRow {
     }
 }
 
-enum ChatSyncOp<'a> {
+pub(crate) enum ChatSyncOp<'a> {
     Clear,
     Line(&'a RoomChatLine),
 }
 
-fn sync_chat_lines(
+pub(crate) fn sync_chat_lines(
     chat_synced: &mut u64,
     chat_clear_rev: &mut u64,
     room: &MetaserverRoom,
@@ -813,7 +831,7 @@ fn sync_chat_lines(
     dirty
 }
 
-fn append_chat_line(list: &mut crate::controls::list::List, line: &RoomChatLine) {
+pub(crate) fn append_chat_line(list: &mut crate::controls::list::List, line: &RoomChatLine) {
     let color = [line.color[0], line.color[1], line.color[2]];
     let kind = match line.kind {
         RoomChatKind::Chat => 0,
@@ -894,5 +912,72 @@ mod tests {
         ));
         assert_eq!(clears, 1);
         assert_eq!(rendered, vec![b"msg-600".to_vec()]);
+    }
+
+    #[test]
+    fn player_and_search_rows_clear_negative_rank_icon() {
+        let make_room_player = |id: u32, rank_icon: i16| RoomPlayer {
+            player_id: id,
+            room_id: 0,
+            name: Text(b"Player".to_vec()),
+            team_name: Text::default(),
+            icon_index: 0,
+            caste_index: 0,
+            rank_icon,
+            ranking: 0,
+            order_id: 0,
+            flags: 0,
+            colors: [0; 8],
+            in_game: false,
+            is_admin: false,
+            is_guest: false,
+            is_buddy: false,
+            is_gagged: false,
+            version: 0,
+            build: 0,
+        };
+        assert_eq!(player_row_of(&make_room_player(1, -1)).rank_icon, None);
+        assert_eq!(player_row_of(&make_room_player(2, 0)).rank_icon, Some(0));
+        assert_eq!(
+            player_row_of(&make_room_player(3, 800)).rank_icon,
+            Some(800)
+        );
+        let mut in_game_player = make_room_player(4, 0);
+        in_game_player.in_game = true;
+        let in_game_row = player_row_of(&in_game_player);
+        assert!(in_game_row.dimmed);
+        assert!(in_game_row.right.is_empty());
+        assert_eq!(in_game_row.rank_icon, Some(0));
+
+        let room = MetaserverRoom::default();
+        let entries = vec![
+            SearchPlayerResult {
+                player_id: 1,
+                room_id: 0,
+                room_name: Text(b"Madrigal".to_vec()),
+                name: Text(b"Unranked".to_vec()),
+                team_name: Text::default(),
+                rank_icon: -1,
+                order_id: 0,
+                flags: 0,
+                in_game: false,
+                colors: [0; 8],
+            },
+            SearchPlayerResult {
+                player_id: 2,
+                room_id: 0,
+                room_name: Text(b"Madrigal".to_vec()),
+                name: Text(b"Ranked".to_vec()),
+                team_name: Text::default(),
+                rank_icon: 5,
+                order_id: 0,
+                flags: 0,
+                in_game: false,
+                colors: [0; 8],
+            },
+        ];
+        let rows = search_rows_of(&entries, &room);
+        assert_eq!(rows[0].rank_icon, None);
+        assert_eq!(rows[1].rank_icon, Some(5));
     }
 }

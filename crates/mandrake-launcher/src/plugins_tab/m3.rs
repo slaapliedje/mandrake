@@ -29,6 +29,7 @@ impl PluginsTabState {
         ui: &mut egui::Ui,
         config_dir: &Path,
         folders: &GlobalGameFolders,
+        ballistic_disabled_reason: Option<&str>,
         notice: &mut PluginsTabNotice,
     ) {
         let palette = LauncherPalette::for_ui(ui);
@@ -49,7 +50,7 @@ impl PluginsTabState {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         let local_label = format!(
-                            "Load loose overrides from local/ (--m3-local, {} files)",
+                            "Load loose overrides from local/ ({} files)",
                             catalog.local_loose_tag_count
                         );
                         if ui
@@ -90,7 +91,14 @@ impl PluginsTabState {
         }
         ui.add_space(8.0);
 
-        self.render_action_bar(ui, Game::Myth3, m3_dir.as_deref(), notice);
+        self.render_action_bar(
+            ui,
+            Game::Myth3,
+            m3_dir.as_deref(),
+            config_dir,
+            folders,
+            notice,
+        );
         ui.add_space(6.0);
 
         let active_profile = self.profiles.active_myth3().cloned().unwrap_or_default();
@@ -204,8 +212,12 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::M3Patch(p)) if p == ff_path
                                 );
-                                let resp =
-                                    render_selectable_row_frame(ui, is_selected, &palette, |ui| {
+                                let resp = render_selectable_row_frame(
+                                    ui,
+                                    ("m3_patch_row", ff_path),
+                                    is_selected,
+                                    &palette,
+                                    |ui| {
                                         pill_badge(
                                             ui,
                                             "Locked",
@@ -229,8 +241,9 @@ impl PluginsTabState {
                                                 );
                                             },
                                         );
-                                    });
-                                if resp.interact(egui::Sense::click()).clicked() {
+                                    },
+                                );
+                                if resp.clicked() {
                                     next_selected = Some(SelectedItem::M3Patch(ff_path.clone()));
                                 }
                                 ui.add_space(4.0);
@@ -242,8 +255,12 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::M3Plugin(p)) if p == &entry.path
                                 );
-                                let resp =
-                                    render_selectable_row_frame(ui, is_selected, &palette, |ui| {
+                                let resp = render_selectable_row_frame(
+                                    ui,
+                                    ("m3_plugin_row", &entry.path),
+                                    is_selected,
+                                    &palette,
+                                    |ui| {
                                         let mut enabled = pos.is_some();
                                         if ui.checkbox(&mut enabled, "").changed() {
                                             toggle_m3 = Some((entry.file_name.clone(), enabled));
@@ -296,8 +313,9 @@ impl PluginsTabState {
                                                 }
                                             },
                                         );
-                                    });
-                                if resp.interact(egui::Sense::click()).clicked() {
+                                    },
+                                );
+                                if resp.clicked() {
                                     next_selected =
                                         Some(SelectedItem::M3Plugin(entry.path.clone()));
                                 }
@@ -307,7 +325,14 @@ impl PluginsTabState {
                 }
             },
             |ui, inner_h| {
-                render_m3_inspector(ui, inner_h, &selected_snapshot, catalog, notice);
+                render_m3_inspector(
+                    ui,
+                    inner_h,
+                    &selected_snapshot,
+                    catalog,
+                    ballistic_disabled_reason,
+                    notice,
+                );
             },
         );
         self.selected = next_selected;
@@ -348,6 +373,7 @@ fn render_m3_inspector(
     height: f32,
     selected: &Option<SelectedItem>,
     catalog: &M3PluginCatalog,
+    ballistic_disabled_reason: Option<&str>,
     notice: &mut PluginsTabNotice,
 ) {
     let palette = LauncherPalette::for_ui(ui);
@@ -462,14 +488,29 @@ fn render_m3_inspector(
                     }
                 }
 
-                if let Some(parent) = entry.path.parent() {
-                    ui.add_space(10.0);
-                    if ui.button("Open Folder").clicked()
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    let ballistic_resp = ui
+                        .add_enabled(
+                            ballistic_disabled_reason.is_none(),
+                            egui::Button::new("Open in Ballistic"),
+                        )
+                        .on_hover_text(
+                            "Open this Myth III .tag plugin in Mandrake Ballistic Editor",
+                        );
+                    if let Some(reason) = ballistic_disabled_reason {
+                        ballistic_resp.clone().on_disabled_hover_text(reason);
+                    }
+                    if ballistic_resp.clicked() {
+                        notice.open_in_ballistic = Some((Game::Myth3, entry.path.clone()));
+                    }
+                    if let Some(parent) = entry.path.parent()
+                        && ui.button("Open Folder").clicked()
                         && let Err(err) = open_in_os(parent)
                     {
                         notice.error = Some(err);
                     }
-                }
+                });
             }
             _ => render_empty_inspector(ui, &palette),
         });

@@ -101,6 +101,7 @@ impl TflWater {
         gpu: &WaterGpu<'_>,
         map: &TflMap,
         cells: &[TflCell],
+        terrain_mesh: &mandrake_render::TerrainMesh,
         settings: &WaterSettings,
         texels: Option<&mandrake_view::landscape::LandscapeTexels>,
     ) -> Option<Self> {
@@ -121,13 +122,17 @@ impl TflWater {
             gpu.billboards.interface_format,
             gpu.billboards,
         );
-        shading.set_lowered(
-            gpu.device,
-            gpu.queue,
-            &mesh,
-            &lowered_vertices(&mesh),
-            Some(&water_triangles(&mesh, cells)),
-        );
+        if terrain_mesh.is_plain_grid() {
+            shading.set_lowered(
+                gpu.device,
+                gpu.queue,
+                &mesh,
+                &lowered_vertices(&mesh),
+                Some(&water_triangles(&mesh, cells)),
+            );
+        } else {
+            shading.update_terrain(gpu.device, gpu.queue, &mesh, terrain_mesh);
+        }
         if let Some(texels) = texels {
             shading.set_landscape(gpu.queue, &mesh, texels, &texels.rgba(&[]));
         }
@@ -149,20 +154,39 @@ impl TflWater {
         &self.shading
     }
 
+    pub(crate) fn set_light_direction(&mut self, queue: &wgpu::Queue, direction: Option<[f32; 3]>) {
+        self.shading.set_light_direction(queue, direction);
+    }
+
+    pub(crate) fn update_settings(
+        &mut self,
+        queue: &wgpu::Queue,
+        settings: &WaterSettings,
+    ) -> bool {
+        self.shading
+            .update_settings(queue, &self.mesh, TFL_CELL_SIZE, settings)
+    }
+
     pub(crate) fn follow_ground(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cells: &[TflCell],
+        terrain_mesh: &mandrake_render::TerrainMesh,
     ) {
         let mesh = water_mesh(&self.mesh, cells);
-        self.shading.set_lowered(
-            device,
-            queue,
-            &mesh,
-            &lowered_vertices(&mesh),
-            Some(&water_triangles(&mesh, cells)),
-        );
+        if terrain_mesh.is_plain_grid() {
+            self.shading.set_lowered(
+                device,
+                queue,
+                &mesh,
+                &lowered_vertices(&mesh),
+                Some(&water_triangles(&mesh, cells)),
+            );
+        } else {
+            self.shading
+                .update_terrain(device, queue, &mesh, terrain_mesh);
+        }
         self.mesh = mesh;
     }
 

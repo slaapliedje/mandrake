@@ -274,22 +274,27 @@ impl EngineWorld {
         };
 
         let mut actions = self.map_actions.take();
+        let mut r = Ok(());
         for m in to_eliminate {
             if self.monsters[m].identifier == 0 {
                 continue;
             }
-            crate::engine_rng::WorldHooks {
+            if let Err(e) = (crate::engine_rng::WorldHooks {
                 world: self,
                 actions: &mut actions,
                 rng,
                 monster: m,
                 time: 0,
                 host: &mut crate::engine_attack::NoHost,
+            })
+            .kill_monster_code_28()
+            {
+                r = Err(e);
+                break;
             }
-            .kill_monster_code_28()?;
         }
-        self.map_actions = actions;
-        Ok(())
+        self.restore_map_actions(actions);
+        r
     }
 }
 

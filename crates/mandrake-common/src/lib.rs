@@ -13,13 +13,19 @@ use thiserror::Error;
 pub mod data_dirs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod desktop;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
+mod desktop_win;
 pub mod game_options;
+pub mod invite_url;
 pub mod legacy_config;
 pub mod mac_roman;
+pub mod plugin_fetch_io;
+pub mod plugin_registry;
 pub mod report;
 pub mod stop;
 pub mod user_dirs;
 pub mod world;
+pub mod zip;
 
 pub use stop::Stop;
 pub use world::{ChannelObject, LocalRandom, ObjectPlace, WorldPoint};

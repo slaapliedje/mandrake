@@ -1,7 +1,7 @@
 use crate::app::ClientApp;
 use crate::app::frame_budget::{BudgetOptions, FrameBudget};
 use crate::app::myth2_scene::Myth2Scene;
-use crate::app::shell::{Shell, ShellHost};
+use crate::app::shell::{Shell, ShellHost, idle_control_flow};
 use crate::app::shell_game::MapRun;
 use crate::app::sound::{load_map_sound, play_debug_sound};
 use crate::args::Args;
@@ -11,20 +11,21 @@ use crate::clock::Instant;
 use crate::effects::{load_local_projectiles, load_particle_field};
 use crate::game_speed::{GameMode, GameSpeed};
 use crate::interface_setup::{
-    layout_interface, load_hud_with_metaserver, load_minimap_with_metaserver,
+    layout_interface, load_hud_with_metaserver_and_title, load_minimap_for_m3,
+    load_minimap_with_metaserver,
 };
-use crate::render_passes::create_depth_view;
+use crate::render_passes::create_depth_target;
 use crate::start_camera::load_observer_physics_constants_with_addons;
 use crate::startup::Startup;
 use crate::{settings, ui_scale};
 use mandrake_rec::header::MonsterInitializer;
 use tracing::{debug, info, warn};
 use winit::dpi::PhysicalSize;
-use winit::event_loop::{ControlFlow, EventLoop};
+use winit::event_loop::EventLoop;
 
 pub(crate) fn run_window(args: Args, start: Startup) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(idle_control_flow());
     let mut host = ShellHost::new(args);
     let mut game = Myth2Scene::new();
     game.start_map(&mut host, start, MapRun::Direct);
@@ -38,7 +39,7 @@ pub(crate) fn run_network_window(
     net: crate::net_game::NetPlay,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(idle_control_flow());
     let own_pause = crate::app::shell_menu::OwnPauseDialog::new(&args)
         .inspect_err(|e| warn!("the pause dialog won't open: {e:#}"))
         .ok();
@@ -98,6 +99,7 @@ impl ClientApp {
             mesh_data,
             terrain_texture,
             landscape_detail,
+            detail_packs,
             hd_sprite_packs,
             archive,
             large_archive,
@@ -106,6 +108,7 @@ impl ClientApp {
             replay_recording,
             restore,
             film_plugin_names,
+            film_active_plugins,
             film_names,
             initial_camera,
             start_state,
@@ -115,6 +118,7 @@ impl ClientApp {
             engine_idle,
             map_load_seed,
             sim,
+            m3_map,
         } = start;
         let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
         let explicit_pack_names = args.explicit_enhancement_pack_names();
@@ -154,9 +158,14 @@ impl ClientApp {
             app.seed_observer(state);
         }
         app.film_names = film_names;
+        app.m3_map = m3_map;
         app.landscape_detail = landscape_detail;
+        app.detail_textures = ctx.view.detail_textures;
+        app.detail_packs = detail_packs;
         app.hd_sprites = ctx.view.hd_sprites;
         app.hd_sprite_packs = hd_sprite_packs;
+        app.async_streaming = ctx.view.async_streaming;
+        app.stream_budget_mb = ctx.view.stream_budget_mb;
         app.observer.min_zoom = crate::start_camera::start_min_zoom(
             &mesh_data,
             &crate::start_camera::StartTeams::of(&app.sim),
@@ -197,6 +206,27 @@ impl ClientApp {
             &app.mesh_tag,
         );
         app.fire_state = crate::fire_fx::FireFxState::default();
+        let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
+        let presets = crate::conf::presets::discover_for_run(
+            crate::fog_config::Game::Myth2,
+            args.conf.as_deref(),
+            false,
+            plugins_dir.as_deref(),
+            &film_active_plugins,
+        );
+        presets.log_diagnostics();
+        let (proj_lighting, _, proj_diags) =
+            crate::lighting::ProjectileLightingConfig::load_native_with_presets(
+                args.conf.as_deref(),
+                false,
+                &presets,
+                &film_active_plugins,
+            );
+        for d in &proj_diags {
+            eprintln!("projectile_lighting: {d}");
+        }
+        app.fire_state
+            .set_projectile_lighting(std::sync::Arc::new(proj_lighting));
         app.interface.tfl_selection_boxes = args.tfl_selection_boxes;
         let view = &ctx.view;
         app.translucent_bars = view.translucent_bars;
@@ -204,17 +234,70 @@ impl ClientApp {
         app.ui_mode = ctx.ui_mode;
         app.ui_filter = view.ui_filter;
         app.sampling = view.sampling;
-        app.fog = crate::fog::MapFog::at_map_load(args, &app.mesh_tag);
-        app.lighting =
-            crate::lighting::MapLighting::at_map_load(args, &app.mesh_tag, &app.mesh_name);
-        app.fog_reload = crate::fog::FogReload::at_map_load(args, &app.mesh_tag, &app.fog);
-        app.lighting_reload =
-            crate::lighting::LightingReload::at_map_load(args, &app.mesh_tag, &app.mesh_name);
+        app.fog = crate::fog::MapFog::at_map_load_with_presets(
+            crate::fog_config::Game::Myth2,
+            args,
+            &app.mesh_tag,
+            &presets,
+        );
+        app.lighting = crate::lighting::MapLighting::at_map_load_with_presets(
+            args,
+            &app.mesh_tag,
+            &app.mesh_name,
+            &presets,
+        );
+        app.fog_reload = crate::fog::FogReload::at_map_load_with_active_plugins(
+            crate::fog_config::Game::Myth2,
+            args,
+            &app.mesh_tag,
+            &app.fog,
+            plugins_dir.clone(),
+            film_active_plugins.clone(),
+        );
+        app.lighting_reload = crate::lighting::LightingReload::at_map_load_with_active_plugins(
+            args,
+            &app.mesh_tag,
+            &app.mesh_name,
+            plugins_dir,
+            film_active_plugins.clone(),
+        );
+        app.active_plugins = film_active_plugins;
+        app.active_game_dir = args
+            .archive
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf);
+        app.lighting_base_enabled = app.lighting.enabled;
+        app.console_view_water = view.water;
+        app.console_view_water_maps = view.water_maps.clone();
+        app.water_preset_has_map = presets.water.iter().any(|layer| {
+            layer.has_map(
+                crate::fog_config::Game::Myth2,
+                app.mesh_tag.mesh_id.as_str(),
+            )
+        });
         app.reflection_soft_edge = view.reflection_soft_edge;
-        app.water = view.water_on(app.mesh_tag.mesh_id.as_str()).then(|| {
-            crate::water_config::load(args.conf.as_deref(), false, app.mesh_tag.mesh_id.as_str())
+        app.water_explicit_light = false;
+        app.water = (app.m3_map.is_none()
+            && view.water_on_with_presets(
+                crate::fog_config::Game::Myth2,
+                app.mesh_tag.mesh_id.as_str(),
+                &presets.water,
+            ))
+        .then(|| {
+            let mut settings = crate::water_config::load_with_presets(
+                args.conf.as_deref(),
+                false,
+                crate::fog_config::Game::Myth2,
+                app.mesh_tag.mesh_id.as_str(),
+                &presets.water,
+            );
+            app.water_explicit_light = settings.light_direction.is_some();
+            crate::water_config::align_with_sun(&mut settings, app.lighting.sun);
+            settings
         });
         app.fire_enhanced = view.fire == crate::args::Fire::Enhanced;
+        app.ao_config = view.ao_config();
         app.sprite_filter = view.sprite_filter;
         app.resolution_scale = view.resolution_scale;
         app.ui = ui_scale::UiScale::new(app.ui_mode, width, height);
@@ -228,12 +311,13 @@ impl ClientApp {
         let (logical_w, logical_h) = app.ui.logical;
         let interface_plugin = interface.menu_art.plugin_name().map(str::to_owned);
         let metaserver = args.metaserver_plugin.as_deref();
-        app.hud = load_hud_with_metaserver(
+        app.hud = load_hud_with_metaserver_and_title(
             &args.archive,
             &film_plugins,
             metaserver,
             Some(&mesh_data),
             &app.mesh_tag,
+            app.m3_map.as_ref().map(|m| m.map.mesh_name.as_str()),
             &app.sim,
             map_load_seed,
             ((logical_w, logical_h), interface),
@@ -242,16 +326,20 @@ impl ClientApp {
             &mesh_data,
             (app.mesh_tag.cell_width, app.mesh_tag.cell_height),
         );
-        app.minimap = load_minimap_with_metaserver(
-            &args.archive,
-            &film_plugins,
-            interface_plugin.as_deref(),
-            metaserver,
-            Some(&mesh_data),
-            &app.mesh_tag,
-            &app.sim,
-            (logical_w, logical_h),
-        );
+        app.minimap = if let Some(m3) = app.m3_map.as_ref() {
+            load_minimap_for_m3(m3, Some(&mesh_data), &app.sim, (logical_w, logical_h))
+        } else {
+            load_minimap_with_metaserver(
+                &args.archive,
+                &film_plugins,
+                interface_plugin.as_deref(),
+                metaserver,
+                Some(&mesh_data),
+                &app.mesh_tag,
+                &app.sim,
+                (logical_w, logical_h),
+            )
+        };
         app.frame_budget = args
             .frame_budget
             .filter(|_| run != MapRun::Rebuild)
@@ -262,10 +350,17 @@ impl ClientApp {
                     scan_ticks: args.frame_budget_scan,
                     wait: args.frame_budget_wait,
                     follow: args.frame_budget_follow,
+                    focus: args.frame_budget_focus,
+                    csv_path: args.frame_budget_csv.clone(),
                 });
                 budget.gpu_resized(width, height);
                 budget
             });
+        if app.frame_budget.as_ref().is_some_and(|b| b.focus.is_some()) {
+            app.follow_unit();
+            app.prev_camera_state = app.camera.current_state();
+            app.render_camera = app.camera.clone();
+        }
         if app.frame_budget.is_some()
             && let Some(ids) = &args.select_ids
         {
@@ -304,6 +399,11 @@ impl ClientApp {
         app.sound_load = sound_start.elapsed();
         if run != MapRun::Rebuild {
             play_debug_sound(&app, args);
+        }
+        let initial_fps_cap = crate::startup::fps_cap_wanted(args).0;
+        app.sync_dev_console_initial(initial_fps_cap);
+        if args.console_open {
+            app.dev_console.open();
         }
         app
     }
@@ -347,6 +447,7 @@ impl ClientApp {
     pub(crate) fn set_paused(&mut self, paused: bool) {
         let changed = self.sim_paused != paused;
         self.sim_paused = paused;
+        self.sync_freecam_cursor();
         if changed && self.net.is_some() && self.net_coop_host() {
             self.queue_system_command(mandrake_sim::net_game::PAUSE, i16::from(paused));
         }
@@ -387,6 +488,10 @@ impl ClientApp {
 
     pub(crate) fn quit(&mut self) {
         self.quit_requested = true;
+    }
+
+    pub(crate) fn replay_film_ended(&self) -> bool {
+        replay_film_ended(self.replay.is_some(), &self.sim)
     }
 
     pub(crate) fn finish_map(&mut self) {
@@ -454,6 +559,7 @@ impl ClientApp {
     }
 
     pub(crate) fn release_window(&mut self) {
+        self.release_freecam_cursor();
         self.gpu_state = None;
         self.own_pause.clear();
         self.window = None;
@@ -498,6 +604,10 @@ impl ClientApp {
         };
         self.ui_mode = ui_scale::UiScaleMode::from_zoom(level);
         self.set_screen_size(self.width, self.height);
+        self.dev_console.registry.sync_live(
+            "display.ui_zoom",
+            crate::dev_console::CvarValue::Int(i32::from(level)),
+        );
         let granted = ui_zoom_applied(
             level,
             (self.width, self.height),
@@ -531,11 +641,18 @@ impl ClientApp {
                     edge.resize(&gpu.rig.device, scene_size.0, scene_size.1);
                 }
             } else {
-                gpu.depth_texture_view =
+                let (depth_texture, depth_view) =
                     size_targets(&gpu.rig.device, size, gpu.rig.reflection_edge.as_mut());
+                gpu.depth_texture.destroy();
+                gpu.depth_texture = depth_texture;
+                gpu.depth_texture_view = depth_view;
             }
         }
     }
+}
+
+pub(crate) fn replay_film_ended(is_replay: bool, sim: &mandrake_sim::Simulation) -> bool {
+    is_replay && (sim.game_over() || matches!(EndStage::of(sim), EndStage::FilmFrozen))
 }
 
 pub(crate) fn surface_extent(size: PhysicalSize<u32>) -> (u32, u32) {
@@ -546,12 +663,12 @@ pub(crate) fn size_targets(
     device: &wgpu::Device,
     size: PhysicalSize<u32>,
     edge: Option<&mut mandrake_render::ReflectionEdge>,
-) -> wgpu::TextureView {
+) -> (wgpu::Texture, wgpu::TextureView) {
     let (width, height) = surface_extent(size);
     if let Some(edge) = edge {
         edge.resize(device, width, height);
     }
-    create_depth_view(device, width, height)
+    create_depth_target(device, width, height)
 }
 
 fn zoom_screen(window: Option<&winit::window::Window>, own: (u32, u32)) -> (u32, u32) {
@@ -619,7 +736,7 @@ mod tests {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _view = size_targets(&device, PhysicalSize::new(0, 0), None);
+        let (_tex, _view) = size_targets(&device, PhysicalSize::new(0, 0), None);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
     }

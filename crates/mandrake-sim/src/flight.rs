@@ -9,9 +9,21 @@ use crate::draw_site;
 use crate::engine_move::arctangent;
 use crate::engine_rng::Unmodelled;
 use crate::projectiles::{
-    COLLISION_CHANCE_VERSION_CUT, CollisionObject, FREQUENCY_DRAW_SITE, FlightProjectile,
-    FlightStep, FlightTerrain, kind,
+    COLLISION_CHANCE_VERSION_CUT, CollisionObject, FREQUENCY_DRAW_SITE, FlightDefinition,
+    FlightProjectile, FlightStep, FlightTerrain, kind,
 };
+
+fn flight_definition<'a>(
+    engine: &'a crate::engine_rng::EngineWorld,
+    definitions: &'a crate::combat::CombatDefinitions,
+    tag: FourCC,
+) -> Option<&'a std::sync::Arc<FlightDefinition>> {
+    engine
+        .catalog
+        .flights
+        .get(&tag)
+        .or_else(|| definitions.flights.get(&tag))
+}
 
 #[derive(Clone, Copy)]
 struct DetonateProjectile {
@@ -30,7 +42,11 @@ impl DetonateProjectile {
         Self {
             flags: p.flags,
             impact_frequency: p.impact_frequency,
-            stain_sequence: p.sequences[1],
+            stain_sequence: if p.collection.is_some() {
+                p.sequences[1]
+            } else {
+                -1
+            },
             collection: p.collection,
             damage: p.effective_damage(),
             raw_damage_flags: p.damage.flags,
@@ -321,6 +337,7 @@ impl Simulation {
                 CollisionObject {
                     object: o.index,
                     unit: None,
+                    monster_index: None,
                     kind: kind::SCENERY,
                     x: m.x,
                     y: m.y,
@@ -385,6 +402,10 @@ impl Simulation {
         Some(CollisionObject {
             object,
             unit: Some(id),
+            monster_index: self
+                .engine
+                .monster_index_by_identifier(id as u16)
+                .map(|i| i as i16),
             kind: kind::MONSTER,
             x: pos[0],
             y: pos[1],
@@ -693,7 +714,15 @@ impl Simulation {
         v.record = p.index;
         v.definition = p.definition;
         v.owner = p.owner;
-        v.target = p.target;
+        v.target = if p.target_monster != -1 {
+            self.engine
+                .monsters
+                .get(p.target_monster as usize)
+                .and_then(|m| m.unit_key())
+                .or(p.target)
+        } else {
+            p.target
+        };
         v.launched_tick = p.launched_tick;
         v
     }
@@ -774,6 +803,15 @@ impl Simulation {
     }
 
     pub(crate) fn unit_cylinder(&self, id: u32) -> Option<(i16, i16, i16)> {
+        if let Some(i) = u16::try_from(id)
+            .ok()
+            .and_then(|ident| self.engine.monster_index_by_identifier(ident))
+            && let Some(m) = self.engine.monsters.get(i)
+            && let Some(headers) = self.engine.collections.get(&m.object.collection)
+            && let Some(bounds) = m.object.bounds(headers)
+        {
+            return Some(bounds);
+        }
         let u = self.units.get(&id)?;
         let bounds: SequenceWorldBounds =
             *self.combat.definitions.monster_bounds.get(&u.archetype)?;
@@ -792,6 +830,25 @@ impl Simulation {
     }
 
     fn refresh_collision_objects_with(&self, list: &mut CollisionList, scan_solid_flights: bool) {
+        #[cfg(test)]
+        {
+            list.refresh_calls += 1;
+            if list.force_refresh_each_record {
+                let mut fresh = CollisionList::default();
+                self.refresh_collision_objects_with(&mut fresh, scan_solid_flights);
+                list.sorted = fresh.sorted;
+                list.cells.reset();
+                list.valid = true;
+                return;
+            }
+        }
+        let scenery = &self.combat.flight.scenery;
+        let mut scenery_same = list.scenery_sorted_valid && *scenery == list.cached_scenery;
+        if !scenery_same {
+            list.cached_scenery.clear();
+            list.cached_scenery.extend_from_slice(scenery);
+            list.cached_scenery_objects.rebuild(scenery);
+        }
         let mut ids = std::mem::take(&mut list.ids);
         list.tables.living_units(
             self.units
@@ -806,69 +863,78 @@ impl Simulation {
                 }),
             &mut ids,
         );
+        let mut shadowed = false;
         {
             let w = &self.engine;
             list.tables.begin();
+            list.tables.scenery_links(w);
             list.tables
-                .scenery_links(w.scenery_index.arc(&w.scenery), &w.scenery);
-            list.tables.index_monsters(&w.monsters);
+                .index_monsters(&w.monsters, &list.cached_scenery_objects, &mut shadowed);
             for r in w.solid_copies() {
-                list.tables.set_link(r.object.index, r.cell_link);
+                list.tables.set_link_checked(
+                    r.object.index,
+                    r.cell_link,
+                    &list.cached_scenery_objects,
+                    &mut shadowed,
+                );
             }
         }
-        let tables = &list.tables;
-        let mut out = std::mem::take(&mut list.spare);
-        out.clear();
-        out.extend_from_slice(&self.combat.flight.scenery);
-        let mut last_collection: Option<(FourCC, Option<&Vec<SequenceHeader>>)> = None;
-        out.extend(ids.iter().filter_map(|&(id, (x, y))| {
-            let slot = tables.monster_slot(id);
-            let engine = slot.map(|i| (&self.engine, &self.engine.monsters[i]));
-            if engine.is_some_and(|(_, m)| m.object.no_shape || m.object.flags & 0x400 == 0) {
-                return None;
-            }
-            let engine_cylinder = engine.and_then(|(w, m)| {
-                let c = m.object.collection;
-                let headers = match last_collection {
-                    Some((k, h)) if k == c => h,
-                    _ => {
-                        let h = w.collections.get(&c);
-                        last_collection = Some((c, h));
-                        h
-                    }
-                }?;
-                m.object.bounds(headers).map(|c| (c, m.object.z))
-            });
-            let ((radius, bottom, top), z) = match engine_cylinder {
-                Some(c) => c,
-                None => (self.unit_cylinder(id)?, self.ground(x, y)),
-            };
-            let object = engine.map_or(id as i32, |(_, m)| m.object.index);
-            let flag_2000 = engine.is_some_and(|(_, m)| m.object.flags & 0x2000 != 0);
-            Some(CollisionObject {
-                object,
-                unit: Some(id),
-                kind: kind::MONSTER,
-                x,
-                y,
-                z,
-                radius,
-                bottom,
-                top,
-                flag_2000,
-            })
-        }));
+        let mut dyn_out = std::mem::take(&mut list.spare);
+        dyn_out.clear();
+        {
+            let tables = &list.tables;
+            let mut last_collection: Option<(FourCC, Option<&Vec<SequenceHeader>>)> = None;
+            dyn_out.extend(ids.iter().filter_map(|&(id, (x, y))| {
+                let slot = tables.monster_slot(id);
+                let engine = slot.map(|i| (&self.engine, &self.engine.monsters[i]));
+                if engine.is_some_and(|(_, m)| m.object.no_shape || m.object.flags & 0x400 == 0) {
+                    return None;
+                }
+                let engine_cylinder = engine.and_then(|(w, m)| {
+                    let c = m.object.collection;
+                    let headers = match last_collection {
+                        Some((k, h)) if k == c => h,
+                        _ => {
+                            let h = w.collections.get(&c);
+                            last_collection = Some((c, h));
+                            h
+                        }
+                    }?;
+                    m.object.bounds(headers).map(|c| (c, m.object.z))
+                });
+                let ((radius, bottom, top), z) = match engine_cylinder {
+                    Some(c) => c,
+                    None => (self.unit_cylinder(id)?, self.ground(x, y)),
+                };
+                let object = engine.map_or(id as i32, |(_, m)| m.object.index);
+                let flag_2000 = engine.is_some_and(|(_, m)| m.object.flags & 0x2000 != 0);
+                Some(CollisionObject {
+                    object,
+                    unit: Some(id),
+                    monster_index: slot.map(|i| i as i16),
+                    kind: kind::MONSTER,
+                    x,
+                    y,
+                    z,
+                    radius,
+                    bottom,
+                    top,
+                    flag_2000,
+                })
+            }));
+        }
         list.ids = ids;
-        let mut keys = std::mem::take(&mut list.spare_keys);
-        keys.clear();
+        let mut dyn_keys = std::mem::take(&mut list.spare_keys);
+        dyn_keys.clear();
         {
             let w = &self.engine;
-            out.extend(w.solid_copies().filter_map(|r| {
+            dyn_out.extend(w.solid_copies().filter_map(|r| {
                 let o = &r.object;
                 let (radius, bottom, top) = o.bounds(w.collections.get(&o.collection)?)?;
                 Some(CollisionObject {
                     object: o.index,
                     unit: None,
+                    monster_index: None,
                     kind: o.kind,
                     x: r.position.0,
                     y: r.position.1,
@@ -891,10 +957,16 @@ impl Simulation {
                     else {
                         continue;
                     };
-                    list.tables.set_link(o.index, p.cell_link);
-                    out.push(CollisionObject {
+                    list.tables.set_link_checked(
+                        o.index,
+                        p.cell_link,
+                        &list.cached_scenery_objects,
+                        &mut shadowed,
+                    );
+                    dyn_out.push(CollisionObject {
                         object: o.index,
                         unit: None,
+                        monster_index: None,
                         kind: kind::PROJECTILE,
                         x: p.object.x,
                         y: p.object.y,
@@ -918,10 +990,16 @@ impl Simulation {
                     else {
                         continue;
                     };
-                    list.tables.set_link(o.index, d.cell_link);
-                    out.push(CollisionObject {
+                    list.tables.set_link_checked(
+                        o.index,
+                        d.cell_link,
+                        &list.cached_scenery_objects,
+                        &mut shadowed,
+                    );
+                    dyn_out.push(CollisionObject {
                         object: o.index,
                         unit: None,
+                        monster_index: None,
                         kind: o.kind,
                         x: d.position[0],
                         y: d.position[1],
@@ -940,10 +1018,16 @@ impl Simulation {
                 else {
                     continue;
                 };
-                list.tables.set_link(o.index, pr.cell_link);
-                out.push(CollisionObject {
+                list.tables.set_link_checked(
+                    o.index,
+                    pr.cell_link,
+                    &list.cached_scenery_objects,
+                    &mut shadowed,
+                );
+                dyn_out.push(CollisionObject {
                     object: o.index,
                     unit: None,
+                    monster_index: None,
                     kind: o.kind,
                     x: pr.position.0,
                     y: pr.position.1,
@@ -955,66 +1039,78 @@ impl Simulation {
                 });
             }
             let tables = &list.tables;
-            keys.extend(out.iter().map(|o| tables.link(o.object)));
+            dyn_keys.extend(dyn_out.iter().map(|o| tables.link(o.object)));
         }
-        if list.valid && out == list.unsorted && keys == list.keys {
-            list.spare = out;
-            list.spare_keys = keys;
+        scenery_same &= list.cached_scenery_gen == list.tables.scenery.generation
+            && !shadowed
+            && !list.cached_scenery_shadowed;
+        if list.valid && scenery_same && dyn_out == list.dyn_unsorted && dyn_keys == list.dyn_keys {
+            list.spare = dyn_out;
+            list.spare_keys = dyn_keys;
             return;
         }
-        let sc_len = self.combat.flight.scenery.len();
-        if !list.scenery_sorted_valid
-            || list.scenery_sorted.len() != sc_len
-            || out[..sc_len] != list.cached_scenery[..]
-            || keys[..sc_len] != list.cached_scenery_keys[..]
-        {
-            list.cached_scenery.clear();
-            list.cached_scenery.extend_from_slice(&out[..sc_len]);
+        if !scenery_same {
+            let tables = &list.tables;
             list.cached_scenery_keys.clear();
-            list.cached_scenery_keys.extend_from_slice(&keys[..sc_len]);
+            list.cached_scenery_keys
+                .extend(list.cached_scenery.iter().map(|o| tables.link(o.object)));
             list.scenery_sorted.clear();
             list.scenery_sorted.extend(
-                keys[..sc_len]
+                list.cached_scenery_keys
                     .iter()
                     .enumerate()
                     .map(|(i, &k)| (std::cmp::Reverse(k), i as u32)),
             );
             list.scenery_sorted.sort_unstable();
+            list.cached_scenery_gen = list.tables.scenery.generation;
+            list.cached_scenery_shadowed = shadowed;
             list.scenery_sorted_valid = true;
+        }
+        #[cfg(feature = "identity-checks")]
+        {
+            let tables = &list.tables;
+            assert!(
+                list.cached_scenery_keys
+                    .iter()
+                    .copied()
+                    .eq(list.cached_scenery.iter().map(|o| tables.link(o.object)))
+            );
         }
         list.dyn_keyed.clear();
         list.dyn_keyed.extend(
-            keys[sc_len..]
+            dyn_keys
                 .iter()
                 .enumerate()
-                .map(|(j, &k)| (std::cmp::Reverse(k), (sc_len + j) as u32)),
+                .map(|(j, &k)| (std::cmp::Reverse(k), j as u32)),
         );
         list.dyn_keyed.sort_unstable();
 
         list.sorted.clear();
-        list.sorted.reserve(out.len());
+        list.sorted
+            .reserve(list.cached_scenery.len() + dyn_out.len());
         let a = &list.scenery_sorted;
         let b = &list.dyn_keyed;
+        let sc = &list.cached_scenery;
         let (mut ia, mut ib) = (0usize, 0usize);
         while ia < a.len() && ib < b.len() {
-            if a[ia] <= b[ib] {
-                list.sorted.push(out[a[ia].1 as usize]);
+            if a[ia].0 <= b[ib].0 {
+                list.sorted.push(sc[a[ia].1 as usize]);
                 ia += 1;
             } else {
-                list.sorted.push(out[b[ib].1 as usize]);
+                list.sorted.push(dyn_out[b[ib].1 as usize]);
                 ib += 1;
             }
         }
         for &(_, i) in &a[ia..] {
-            list.sorted.push(out[i as usize]);
+            list.sorted.push(sc[i as usize]);
         }
-        for &(_, i) in &b[ib..] {
-            list.sorted.push(out[i as usize]);
+        for &(_, j) in &b[ib..] {
+            list.sorted.push(dyn_out[j as usize]);
         }
 
         list.cells.reset();
-        list.spare = std::mem::replace(&mut list.unsorted, out);
-        list.spare_keys = std::mem::replace(&mut list.keys, keys);
+        list.spare = std::mem::replace(&mut list.dyn_unsorted, dyn_out);
+        list.spare_keys = std::mem::replace(&mut list.dyn_keys, dyn_keys);
         list.valid = true;
     }
 
@@ -1056,6 +1152,9 @@ impl Simulation {
             (f.flights.iter()).any(|p| p.shape.as_ref().is_some_and(solid))
                 || f.dormant.iter().any(|d| solid(&d.object))
         };
+        if !idle && any_solid {
+            self.sync_solid_objects();
+        }
         loop {
             let flights = &self.combat.flight.flights;
             let adjacent = usize::try_from(last + 1)
@@ -1101,20 +1200,19 @@ impl Simulation {
             if let Some(r) = fade {
                 last = r;
                 if self.engine_stop.is_none() {
-                    let solid_copies = self.engine.solid_copies().count();
-                    let next_id_before = self.combat.next_projectile_id;
-                    if std::mem::take(&mut list.pending) {
+                    #[cfg(test)]
+                    if list.force_refresh_each_record {
+                        list.pending = true;
                         self.refresh_collision_objects_with(&mut list, any_solid);
                     }
+                    let solid_copies = self.engine.solid_copies().count();
                     match self.update_fade_turn(r, tick) {
                         Ok(changed) => {
-                            if !any_solid
-                                && self.combat.next_projectile_id != next_id_before
-                                && self.combat.flight.flights.iter().any(|q| {
-                                    q.id > next_id_before && q.shape.as_ref().is_some_and(solid)
-                                })
-                            {
-                                any_solid = true;
+                            if !any_solid && changed {
+                                let f = &self.combat.flight;
+                                any_solid = (f.flights.iter())
+                                    .any(|q| q.shape.as_ref().is_some_and(solid))
+                                    || f.dormant.iter().any(|d| solid(&d.object));
                             }
                             let solid_now = Some(self.engine.solid_copies().count());
                             if changed || solid_now != Some(solid_copies) {
@@ -1138,38 +1236,40 @@ impl Simulation {
             last = p_ref.index;
             let was_solid = p_ref.shape.as_ref().is_some_and(solid);
             any_solid |= was_solid;
-            if any_solid {
-                list.pending = true;
-            }
             if p_ref.engine && self.engine_stop.is_some() {
                 continue;
             }
+            if was_solid {
+                list.pending = true;
+            }
+            #[cfg(test)]
+            if list.force_refresh_each_record {
+                list.pending = true;
+            }
             let def_tag = p_ref.definition;
-            // One lookup a record (two hash maps): each costs a few hundred cycles on the 68k,
-            // and the definitions do not change inside this loop.
-            let def_arc = self
-                .combat
-                .definitions
-                .flights
-                .get(&def_tag)
-                .or_else(|| self.engine.catalog.flights.get(&def_tag))
-                .cloned();
-            let Some(def_arc) = def_arc else {
+            let has_def =
+                flight_definition(&self.engine, &self.combat.definitions, def_tag).is_some();
+            if !has_def {
                 let p = self.combat.flight.flights.remove(at);
                 if let Some(s) = p.shape.as_ref() {
                     self.engine.free_objects.insert(s.index);
+                }
+                if was_solid {
+                    self.sync_solid_objects();
                 }
                 shift += 1;
                 continue;
             };
             let can_fast_path = !was_solid && {
-                let def = &*def_arc;
+                let def =
+                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 let reads = p_ref.update_reads_objects(def);
                 if reads && std::mem::take(&mut list.pending) {
                     self.refresh_collision_objects_with(&mut list, any_solid);
                 }
                 let p_ref = &self.combat.flight.flights[at];
-                let def = &*def_arc;
+                let def =
+                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 if p_ref.countdown != 0 {
                     true
                 } else {
@@ -1180,8 +1280,10 @@ impl Simulation {
                         && def.proj.as_ref().is_some_and(|pr| {
                             p_ref.trail_count < pr.word(0x1a) && p_ref.trail_counter > pr.word(0x18)
                         });
-                    let may_homing =
-                        tick & 7 == 7 && !at_rest && def.flags & 2 != 0 && p_ref.target.is_some();
+                    let may_homing = tick & 7 == 7
+                        && !at_rest
+                        && def.flags & 2 != 0
+                        && (p_ref.target_monster != -1 || p_ref.target.is_some());
                     let may_media = !at_rest
                         && (p_ref.object.shape_flags & 0x40 != 0
                             || terrain.0.move_may_touch_media(
@@ -1203,7 +1305,8 @@ impl Simulation {
                 let cell = (p_ref.object.x >> 9, p_ref.object.y >> 9);
                 let before = [p_ref.object.x, p_ref.object.y, p_ref.object.z];
                 let velocity_before = [p_ref.object.vx, p_ref.object.vy, p_ref.object.vz];
-                let def = &*def_arc;
+                let def =
+                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 let headers: &[SequenceHeader] = p_ref
                     .shape
                     .as_ref()
@@ -1260,8 +1363,6 @@ impl Simulation {
                     Ok(FlightStep::Flying) => {
                         if became_solid {
                             list.pending = true;
-                        }
-                        if any_solid {
                             self.sync_solid_objects();
                         }
                         continue;
@@ -1271,21 +1372,18 @@ impl Simulation {
                         self.combat.events.push(ev);
                         if became_solid {
                             list.pending = true;
-                        }
-                        if any_solid {
                             self.sync_solid_objects();
                         }
                         continue;
                     }
                     other => {
                         let records_before = self.combat.flight.flights.len();
-                        let dormant_before = self.combat.flight.dormant.len();
-                        let next_id_before = self.combat.next_projectile_id;
                         let mut p = self.combat.flight.flights.remove(at);
                         let refresh = matches!(
                             other,
                             Ok(FlightStep::Detonated { .. } | FlightStep::Replaced { .. })
                         );
+                        let mut slept_solid = false;
                         match other {
                             Ok(FlightStep::Dormant { sound }) => {
                                 if sound.is_some() {
@@ -1293,6 +1391,7 @@ impl Simulation {
                                 }
                                 let flags = Some(&self.engine.flag_data);
                                 if let Some(d) = sleep_projectile(&mut p, flags) {
+                                    slept_solid = solid(&d.object);
                                     self.combat.flight.dormant.push(d);
                                 }
                             }
@@ -1309,17 +1408,10 @@ impl Simulation {
                                 }
                             }
                             Ok(FlightStep::Detonated { keep, hit }) => {
-                                let hit_other = hit
-                                    .map(|i| &list.sorted[i])
-                                    .filter(|o| o.unit.is_none())
-                                    .map(|o| (o.kind, o.object));
+                                let (hit_any, hit_unit, hit_other) =
+                                    self.resolve_detonation_hit(&list, hit);
                                 match self.detonate_record_hit(
-                                    &mut p,
-                                    keep,
-                                    hit.is_some(),
-                                    hit.and_then(|i| list.sorted[i].unit),
-                                    hit_other,
-                                    tick,
+                                    &mut p, keep, hit_any, hit_unit, hit_other, tick,
                                 ) {
                                     Ok(true) => self.combat.flight.flights.insert(at, p),
                                     Ok(false) => {}
@@ -1345,23 +1437,18 @@ impl Simulation {
                             }
                             Ok(FlightStep::Flying | FlightStep::Rebounded { .. }) => unreachable!(),
                         }
-                        let spawned_solid = !any_solid
-                            && ((self.combat.next_projectile_id != next_id_before
-                                && self.combat.flight.flights.iter().any(|q| {
-                                    q.id > next_id_before && q.shape.as_ref().is_some_and(solid)
-                                }))
-                                || self
-                                    .combat
-                                    .flight
-                                    .dormant
-                                    .get(dormant_before..)
-                                    .is_some_and(|slice| slice.iter().any(|d| solid(&d.object))));
-                        any_solid |= spawned_solid;
-                        if refresh || became_solid || spawned_solid {
-                            list.pending = true;
+                        any_solid |= slept_solid;
+                        if !any_solid && refresh {
+                            let f = &self.combat.flight;
+                            any_solid = (f.flights.iter())
+                                .any(|q| q.shape.as_ref().is_some_and(solid))
+                                || f.dormant.iter().any(|d| solid(&d.object));
                         }
-                        if any_solid {
-                            self.sync_solid_objects();
+                        if refresh || became_solid || slept_solid {
+                            list.pending = true;
+                            if any_solid {
+                                self.sync_solid_objects();
+                            }
                         }
                         self.take_cells_change(Some(&mut terrain.0));
                         shift += records_before.saturating_sub(self.combat.flight.flights.len());
@@ -1370,10 +1457,10 @@ impl Simulation {
                 }
             }
             let records_before = self.combat.flight.flights.len();
-            let dormant_before = self.combat.flight.dormant.len();
-            let next_id_before = self.combat.next_projectile_id;
             let mut p = self.combat.flight.flights.remove(at);
-            let def = def_arc;
+            let def = flight_definition(&self.engine, &self.combat.definitions, p.definition)
+                .cloned()
+                .unwrap();
             let headers = p
                 .shape
                 .as_ref()
@@ -1404,19 +1491,28 @@ impl Simulation {
             } else {
                 (crate::projectiles::CollisionObjects::NONE, Some(&mut list))
             };
-            let step = p.update(
-                &def,
-                &headers,
-                &terrain.0,
-                objects,
+            let died_start = {
+                let w = &mut self.engine;
+                w.updating_record_depth += 1;
+                w.died_monsters_during_reserved.len()
+            };
+            let mut sim_update = SimUpdate {
+                sim: self,
                 tick,
-                &mut SimUpdate {
-                    sim: self,
-                    tick,
-                    pending,
-                    any_solid,
-                },
-            );
+                pending,
+                any_solid,
+                mutated_world: false,
+            };
+            let step = p.update(&def, &headers, &terrain.0, objects, tick, &mut sim_update);
+            let mutated_world = sim_update.mutated_world;
+            {
+                let w = &mut self.engine;
+                w.sync_detached_projectile(&mut p, died_start);
+                w.updating_record_depth -= 1;
+                if w.reserved_records.is_empty() && w.updating_record_depth == 0 {
+                    w.died_monsters_during_reserved.clear();
+                }
+            }
             let refresh = matches!(
                 step,
                 Ok(FlightStep::Detonated { .. } | FlightStep::Replaced { .. })
@@ -1442,6 +1538,7 @@ impl Simulation {
             if cell != (p.object.x >> 9, p.object.y >> 9) || std::mem::take(&mut p.relinked) {
                 p.cell_link = self.engine.next_cell_link();
             }
+            let mut slept_solid = false;
             match step {
                 Ok(FlightStep::Flying) => self.combat.flight.flights.insert(at, p),
                 Ok(FlightStep::Rebounded { sound }) => {
@@ -1454,6 +1551,7 @@ impl Simulation {
                     }
                     let flags = Some(&self.engine.flag_data);
                     if let Some(d) = sleep_projectile(&mut p, flags) {
+                        slept_solid = solid(&d.object);
                         self.combat.flight.dormant.push(d);
                     }
                 }
@@ -1470,18 +1568,9 @@ impl Simulation {
                     }
                 }
                 Ok(FlightStep::Detonated { keep, hit }) => {
-                    let hit_other = hit
-                        .map(|i| &list.sorted[i])
-                        .filter(|o| o.unit.is_none())
-                        .map(|o| (o.kind, o.object));
-                    match self.detonate_record_hit(
-                        &mut p,
-                        keep,
-                        hit.is_some(),
-                        hit.and_then(|i| list.sorted[i].unit),
-                        hit_other,
-                        tick,
-                    ) {
+                    let (hit_any, hit_unit, hit_other) = self.resolve_detonation_hit(&list, hit);
+                    match self.detonate_record_hit(&mut p, keep, hit_any, hit_unit, hit_other, tick)
+                    {
                         Ok(true) => self.combat.flight.flights.insert(at, p),
                         Ok(false) => {}
                         Err(e) => {
@@ -1505,24 +1594,17 @@ impl Simulation {
                     self.combat.flight.reports.push((tick, e));
                 }
             }
-            let spawned_solid =
-                !any_solid
-                    && ((self.combat.next_projectile_id != next_id_before
-                        && self.combat.flight.flights.iter().any(|q| {
-                            q.id > next_id_before && q.shape.as_ref().is_some_and(solid)
-                        }))
-                        || self
-                            .combat
-                            .flight
-                            .dormant
-                            .get(dormant_before..)
-                            .is_some_and(|slice| slice.iter().any(|d| solid(&d.object))));
-            any_solid |= spawned_solid;
-            if refresh || became_solid || spawned_solid {
-                list.pending = true;
+            any_solid |= slept_solid;
+            if !any_solid && (refresh || mutated_world) {
+                let f = &self.combat.flight;
+                any_solid = (f.flights.iter()).any(|q| q.shape.as_ref().is_some_and(solid))
+                    || f.dormant.iter().any(|d| solid(&d.object));
             }
-            if any_solid {
-                self.sync_solid_objects();
+            if was_solid || became_solid || slept_solid || refresh || mutated_world {
+                list.pending = true;
+                if any_solid {
+                    self.sync_solid_objects();
+                }
             }
             self.take_cells_change(Some(&mut terrain.0));
             shift += records_before.saturating_sub(self.combat.flight.flights.len());
@@ -1533,6 +1615,68 @@ impl Simulation {
             self.combat.flight.terrain = Some(terrain.0);
         } else {
             self.combat.flight.ground = Some(terrain.0);
+        }
+    }
+
+    fn resolve_detonation_hit(
+        &self,
+        list: &CollisionList,
+        hit: Option<crate::projectiles::DetonationHit>,
+    ) -> (bool, Option<u32>, Option<(u8, i32)>) {
+        match hit {
+            None => (false, None, None),
+            Some(crate::projectiles::DetonationHit::Collision(i)) => {
+                let o = &list.sorted[i];
+                let other = o.unit.is_none().then_some((o.kind, o.object));
+                (true, o.unit, other)
+            }
+            Some(crate::projectiles::DetonationHit::Object(index)) => {
+                let idx = i32::from(index);
+                if let Some(m) = self
+                    .engine
+                    .monster_index_by_object(idx)
+                    .filter(|&i| self.engine.monsters[i].identifier != 0)
+                    .or_else(|| {
+                        self.engine
+                            .monsters
+                            .iter()
+                            .position(|m| m.identifier != 0 && m.object.index == idx)
+                    })
+                    .map(|i| &self.engine.monsters[i])
+                {
+                    (true, m.unit_key(), None)
+                } else if let Some(s) = self
+                    .engine
+                    .scenery
+                    .iter()
+                    .find(|s| !s.deleted && s.object.index == idx)
+                {
+                    (true, None, Some((s.object.kind, idx)))
+                } else if let Some(o) = self
+                    .combat
+                    .flight
+                    .flights
+                    .iter()
+                    .find_map(|q| q.shape.as_ref().filter(|o| o.index == idx))
+                    .or_else(|| {
+                        self.combat
+                            .flight
+                            .dormant
+                            .iter()
+                            .find_map(|d| (d.object.index == idx).then_some(&d.object))
+                    })
+                    .or_else(|| {
+                        self.engine
+                            .projectiles
+                            .iter()
+                            .find_map(|pr| (pr.object.index == idx).then_some(&pr.object))
+                    })
+                {
+                    (true, None, Some((o.kind, idx)))
+                } else {
+                    (false, None, None)
+                }
+            }
         }
     }
 
@@ -1561,18 +1705,7 @@ impl Simulation {
     }
 
     fn release_owner_monster(&mut self, p: &crate::projectiles::FlightProjectile) {
-        let w = &mut self.engine;
-        let Ok(i) = usize::try_from(p.owner_monster) else {
-            return;
-        };
-        let gameplay = w.formation_globals.gameplay_version;
-        let m = &mut w.monsters[i];
-        m.flags &= 0xbdff_ffff;
-        m.object.no_shape = false;
-        if gameplay > 0x6ad {
-            let z = w.monster_location_height(i, w.monsters[i].position);
-            w.monsters[i].object.z = z;
-        }
+        self.engine.release_owner_monster(p.owner_monster);
     }
 
     pub(crate) fn update_fade_turn(&mut self, r: i32, tick: u32) -> Result<bool, Unmodelled> {
@@ -1722,25 +1855,31 @@ impl Simulation {
         hit_other: Option<(u8, i32)>,
         tick: u32,
     ) -> Result<bool, Unmodelled> {
-        {
+        let died_start = {
             let w = &mut self.engine;
             w.reserved_records.push(p.index);
-        }
+            w.died_monsters_during_reserved.len()
+        };
         let held = crate::explosions::ExplosionSource::of(p);
         if let Some(s) = held {
             self.combat.flight.detonating_records.push(s);
         }
-        let r = self.detonate_record_reserved(p, keep, hit, hit_unit, hit_other, tick);
+        let r = self.detonate_record_reserved(p, keep, hit, hit_unit, hit_other, tick, died_start);
         if held.is_some() {
             self.combat.flight.detonating_records.pop();
         }
         {
             let w = &mut self.engine;
+            w.sync_detached_projectile(p, died_start);
             w.reserved_records.pop();
+            if w.reserved_records.is_empty() && w.updating_record_depth == 0 {
+                w.died_monsters_during_reserved.clear();
+            }
         }
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn detonate_record_reserved(
         &mut self,
         p: &mut crate::projectiles::FlightProjectile,
@@ -1749,6 +1888,7 @@ impl Simulation {
         mut hit_unit: Option<u32>,
         hit_other: Option<(u8, i32)>,
         tick: u32,
+        died_start: usize,
     ) -> Result<bool, Unmodelled> {
         let at = self.combat.flight.detonate_at.take();
         let Some(proj) = self
@@ -1791,54 +1931,61 @@ impl Simulation {
             if let Some((kind::SCENERY, index)) = other {
                 return self.detonate_on_scenery(p, proj, &damage, index, keep, tick, mana);
             }
-            if let Some((k @ (kind::PROJECTILE | 4 | crate::flags::OBJECT_KIND_FLAG), index)) =
-                other
-            {
+            if let Some((kind::PROJECTILE | 4 | crate::flags::OBJECT_KIND_FLAG, index)) = other {
                 let flight = &self.combat.flight;
-                let victim = if k == kind::PROJECTILE {
-                    (flight.flights.iter())
-                        .find(|q| q.shape.as_ref().is_some_and(|o| o.index == index))
-                        .map(|q| crate::explosions::VictimObject::Flight(q.id))
-                } else {
-                    (flight.dormant.iter())
-                        .any(|d| d.object.index == index)
-                        .then_some(crate::explosions::VictimObject::Dormant(index))
-                        .or_else(|| {
-                            (self.engine.projectiles.iter())
-                                .any(|pr| pr.object.index == index)
-                                .then_some(crate::explosions::VictimObject::Marker(index))
-                        })
-                };
-                let Some(victim) = victim else {
-                    return Err(Unmodelled::new(
-                        draw_site::DETONATION_ON_PROJECTILE_OBJECT,
-                        format!("object {index} of kind {k} is gone"),
-                    ));
-                };
-                return self.detonate_on_object(p, proj, &damage, victim, keep, tick, mana);
-            }
-            if hit && hit_unit.is_none() && single_target && !matches!(other, Some((5, _))) {
-                return Err(Unmodelled::new(
-                    draw_site::DETONATION_ON_PROJECTILE_OBJECT,
-                    "cause_damage on a projectile object (accelerate_projectile)",
-                ));
-            }
-            if let Some((5, _)) = other {
-                if damage.damage_delta > 0 {
+                let victim = (flight.flights.iter())
+                    .find(|q| q.shape.as_ref().is_some_and(|o| o.index == index))
+                    .map(|q| crate::explosions::VictimObject::Flight(q.id))
+                    .or_else(|| {
+                        (flight.dormant.iter())
+                            .any(|d| d.object.index == index)
+                            .then_some(crate::explosions::VictimObject::Dormant(index))
+                    })
+                    .or_else(|| {
+                        (self.engine.projectiles.iter())
+                            .any(|pr| pr.object.index == index)
+                            .then_some(crate::explosions::VictimObject::Marker(index))
+                    })
+                    .or_else(|| {
+                        (self.engine.scenery.iter())
+                            .position(|s| !s.deleted && s.object.index == index)
+                            .map(crate::explosions::VictimObject::Scenery)
+                    });
+                if let Some(victim) = victim {
+                    return self
+                        .detonate_on_object(p, proj, &damage, index, victim, keep, tick, mana);
+                }
+                if flight
+                    .detonating_records
+                    .iter()
+                    .any(|s| s.index == index && s.flags & 0x200 == 0)
+                    && damage.damage_delta > 0
+                {
                     self.engine_sites.add(draw_site::DAMAGE_AMOUNT, 1);
                     crate::engine_rng::log_draw(draw_site::DAMAGE_AMOUNT, self.rng.state);
                     self.rng.next_u16();
                 }
+                return self.detonate_on_object_group(p, proj, -1, None, keep, tick);
+            }
+            if let Some((kind, _)) = other {
+                if kind != kind::MONSTER && damage.damage_delta > 0 {
+                    self.engine_sites.add(draw_site::DAMAGE_AMOUNT, 1);
+                    crate::engine_rng::log_draw(draw_site::DAMAGE_AMOUNT, self.rng.state);
+                    self.rng.next_u16();
+                }
+                None
+            } else if hit && hit_unit.is_none() && single_target {
                 None
             } else if single_target
                 && (self.engine_attack_launch || p.engine)
                 && let Some(u) = hit_unit
                 && (self.engine.monster_index_by_identifier(u as u16).is_some())
             {
+                let renames_before = self.engine.renamed_monsters.len();
                 let r = self.engine_cause_damage(tick, p, proj, &damage, u, mana)?;
                 {
                     let w = &self.engine;
-                    hit_unit = Some(w.renamed_unit(u));
+                    hit_unit = Some(w.renamed_unit_since(renames_before, u));
                 }
                 r
             } else {
@@ -1863,6 +2010,7 @@ impl Simulation {
         } else {
             None
         };
+        self.engine.sync_detached_projectile(p, died_start);
         let victim = impact.and(hit_unit);
         let group = match impact {
             Some(g) => g,
@@ -1945,27 +2093,8 @@ impl Simulation {
         p: &crate::projectiles::FlightProjectile,
         proj: DetonateProjectile,
     ) -> (i16, f32) {
-        if proj.raw_damage_flags & 0x400 == 0 {
-            return (0, 0.0);
-        }
-        let w = &mut self.engine;
-        let Some(a) = usize::try_from(p.owner_monster)
-            .ok()
-            .filter(|&a| a < w.monsters.len())
-        else {
-            return (0, 0.0);
-        };
-        let mana = w.combat(a).mana;
-        let max = w.monster_definitions[w.monsters[a].definition]
-            .ai
-            .word(0x214);
-        let factor = if mana != 0 && proj.flags & 0x40_0000 != 0 {
-            f32::from(mana) / f32::from(max)
-        } else {
-            0.0
-        };
-        w.combat_mut(a).mana = 0;
-        (mana, factor)
+        self.engine
+            .take_detonation_mana(p.owner_monster, proj.raw_damage_flags, proj.flags)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1986,10 +2115,7 @@ impl Simulation {
             .iter()
             .position(|s| !s.deleted && s.object.index == index)
         else {
-            return Err(Unmodelled::new(
-                draw_site::DETONATION_ON_PROJECTILE_OBJECT,
-                format!("object {index}"),
-            ));
+            return self.detonate_on_object_group(p, proj, index, None, keep, tick);
         };
         let mut amount = i32::from(damage.damage_lower_bound as u16);
         if damage.damage_delta > 0 {
@@ -2023,7 +2149,7 @@ impl Simulation {
             source: crate::explosions::ExplosionSource::of(p),
         });
         let started = self.scenery_object_hit(tick, i, damage, info, amount, magnitude, point)?;
-        self.detonate_on_object_group(p, proj, started, keep, tick)
+        self.detonate_on_object_group(p, proj, index, started, keep, tick)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2032,6 +2158,7 @@ impl Simulation {
         p: &mut crate::projectiles::FlightProjectile,
         proj: DetonateProjectile,
         damage: &mandrake_tag::projectile::DamageDefinition,
+        hit_object: i32,
         victim: crate::explosions::VictimObject,
         keep: bool,
         tick: u32,
@@ -2061,19 +2188,83 @@ impl Simulation {
             site: draw_site::DAMAGE_AMOUNT,
         };
         let started = self.object_hit(tick, victim, &hit)?;
-        self.detonate_on_object_group(p, proj, started, keep, tick)
+        self.detonate_on_object_group(p, proj, hit_object, started, keep, tick)
+    }
+
+    fn hit_object_point(&self, index: i32) -> Option<[i32; 3]> {
+        if let Some(s) = self
+            .engine
+            .scenery
+            .iter()
+            .find(|s| !s.deleted && s.object.index == index)
+        {
+            let headers = self.engine.headers(s.object.collection);
+            let (_, bottom, top) = s.object.bounds(headers).unwrap_or((0, 0, 0));
+            return Some([
+                s.position.0,
+                s.position.1,
+                s.object.z + ((i32::from(bottom) + i32::from(top)) >> 1),
+            ]);
+        }
+        if let Some(q) = self
+            .combat
+            .flight
+            .flights
+            .iter()
+            .find(|q| q.shape.as_ref().is_some_and(|o| o.index == index))
+        {
+            return Some([
+                q.object.x,
+                q.object.y,
+                q.object.z + ((i32::from(q.object.bottom) + i32::from(q.object.top)) >> 1),
+            ]);
+        }
+        if let Some(d) = self
+            .combat
+            .flight
+            .dormant
+            .iter()
+            .find(|d| d.object.index == index)
+        {
+            let headers = self.engine.headers(d.object.collection);
+            let (_, bottom, top) = d.object.bounds(headers).unwrap_or((0, 0, 0));
+            return Some([
+                d.position[0],
+                d.position[1],
+                d.position[2] + ((i32::from(bottom) + i32::from(top)) >> 1),
+            ]);
+        }
+        if let Some(pr) = self
+            .engine
+            .projectiles
+            .iter()
+            .find(|pr| pr.object.index == index)
+        {
+            let headers = self.engine.headers(pr.object.collection);
+            let (_, bottom, top) = pr.object.bounds(headers).unwrap_or((0, 0, 0));
+            return Some([
+                pr.position.0,
+                pr.position.1,
+                pr.object.z + ((i32::from(bottom) + i32::from(top)) >> 1),
+            ]);
+        }
+        None
     }
 
     fn detonate_on_object_group(
         &mut self,
         p: &mut crate::projectiles::FlightProjectile,
         proj: DetonateProjectile,
-        started: Option<FourCC>,
+        hit_object: i32,
+        started: Option<Option<FourCC>>,
         keep: bool,
         tick: u32,
     ) -> Result<bool, Unmodelled> {
         let point = [p.object.x, p.object.y, p.object.z];
-        let group = started.or(proj.detonation_group);
+        let group = match started {
+            Some(g) => g,
+            None => proj.detonation_group,
+        };
         if let Some(group) = group {
             let record_src = crate::projectile_groups::record_object(p).ok_or_else(|| {
                 Unmodelled::new(
@@ -2085,18 +2276,29 @@ impl Simulation {
                 if p.record_flags & 4 != 0 { 4 } else { 0 },
                 i32::from(proj.group_scale.max(0)),
             );
+            let (shading_object, group_point) = if hit_object != -1 && started.is_some() {
+                match self.hit_object_point(hit_object) {
+                    Some(pt) => (hit_object, pt),
+                    None => (0, [0, 0, 0]),
+                }
+            } else {
+                (
+                    record_src.index,
+                    [
+                        record_src.position[0],
+                        record_src.position[1],
+                        record_src.position[2]
+                            + ((i32::from(record_src.bottom) + i32::from(record_src.top)) >> 1),
+                    ],
+                )
+            };
             let desc = crate::projectile_groups::GroupDescriptor {
                 flags,
                 group,
-                shading_object: record_src.index,
+                shading_object,
                 object: record_src.index,
                 owner: p.owner_monster,
-                point: [
-                    record_src.position[0],
-                    record_src.position[1],
-                    record_src.position[2]
-                        + ((i32::from(record_src.bottom) + i32::from(record_src.top)) >> 1),
-                ],
+                point: group_point,
                 magnitude,
                 velocity: [0; 3],
             };
@@ -2155,9 +2357,12 @@ impl Simulation {
             &mut actions,
         );
         if in_stage {
+            if let Some(a) = actions.as_mut() {
+                a.drain_pending_deletions(&mut self.engine.pending_deleted_map_actions);
+            }
             self.engine_hit = Some((time, actions));
         } else {
-            self.engine.map_actions = actions;
+            self.engine.restore_map_actions(actions);
         }
         r
     }
@@ -2217,7 +2422,7 @@ impl Simulation {
         definition: FourCC,
         damage: &mandrake_tag::projectile::DamageDefinition,
         mut hit: crate::engine_damage::DamageInfo,
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let Some(v) = self.engine.monster_index_by_identifier(unit as u16) else {
             return Ok(None);
         };
@@ -2237,9 +2442,9 @@ impl Simulation {
                 &hit,
                 None,
             )?;
-            Ok((hit.flags & 1 != 0).then_some(hit.group).flatten())
+            Ok((hit.flags & 1 != 0).then_some(hit.group))
         })();
-        self.engine.map_actions = actions;
+        self.engine.restore_map_actions(actions);
         r
     }
 
@@ -2257,7 +2462,9 @@ impl Simulation {
         let unit = self.engine.monsters[v].unit_key().unwrap_or(unit);
         let hp_after = self.engine.monsters[v].object.vitality;
         let flinch = self.engine.monsters[v].mode == 15;
-        if let Some(u) = self.units.get_mut(&unit) {
+        if (info.killed.is_some() || hp_after > 0)
+            && let Some(u) = self.units.get_mut(&unit)
+        {
             u.health = Fixed16::from_i32(hp_after);
         }
         self.combat.events.push(CombatEvent::UnitDamaged {
@@ -2324,7 +2531,7 @@ impl Simulation {
         self.in_engine_stage(time, actions, v, |h, _| h.kill_monster())
     }
 
-    fn in_engine_stage<R>(
+    pub(crate) fn in_engine_stage<R>(
         &mut self,
         time: i32,
         actions: &mut Option<crate::map_actions::MapActions>,
@@ -2334,16 +2541,17 @@ impl Simulation {
             Option<&mut crate::engine_move::EngineMover>,
         ) -> Result<R, Unmodelled>,
     ) -> Result<R, Unmodelled> {
+        let before_ids = self.snapshot_live_monster_ids();
         self.lend_movers();
         let mut world = std::mem::take(&mut self.engine);
         let mut rng_state = std::mem::take(&mut self.rng);
         let mut sites = std::mem::take(&mut self.engine_sites);
         world.projectile_records = std::mem::take(&mut self.combat.flight.flights);
-        let mut solid = std::mem::take(&mut world.solid_elsewhere);
-        solid.clear();
-        solid.extend(world.solid_views(std::iter::empty(), &self.combat.flight.dormant));
-        world.solid_elsewhere = solid;
-        let shown_before = world.shown_monsters.len();
+        world.dormant_objects = std::mem::take(&mut self.combat.flight.dormant);
+        world.explosions = std::mem::take(&mut self.combat.explosions);
+        world.current_time = time;
+        world.solid_elsewhere.clear();
+        let seq_before = world.monster_creation_seq(v);
         let mut mv = world.movers.get_mut(v).and_then(Option::take);
         let r = {
             let mut rng = crate::engine_rng::EngineRng {
@@ -2360,19 +2568,24 @@ impl Simulation {
             };
             f(&mut hooks, mv.as_deref_mut())
         };
-        if let Some(slot) = world.movers.get_mut(v)
-            && world.monsters[v].identifier != 0
-            && !world.shown_monsters[shown_before..].contains(&v)
+        if world.monsters.get(v).is_some_and(|m| m.identifier != 0)
+            && world.monster_creation_seq(v) == seq_before
+            && let Some(slot) = world.movers.get_mut(v)
         {
             *slot = mv;
         }
         self.combat.flight.flights = std::mem::take(&mut world.projectile_records);
+        self.combat.flight.dormant = std::mem::take(&mut world.dormant_objects);
+        self.combat.explosions = std::mem::take(&mut world.explosions);
         self.rng = rng_state;
         self.engine_sites = sites;
         self.engine = world;
+        self.sync_scenery_changes();
+        self.take_cells_change(None);
         self.drain_engine_launched_groups(time as u32);
         self.sync_solid_objects();
         self.return_movers();
+        self.prune_deleted_units(&before_ids);
         r
     }
 
@@ -2410,7 +2623,12 @@ impl Simulation {
         }
         if run {
             self.combat.flight.replace_depth = depth + 1;
+            self.engine.reserved_records.push(p.index);
             let r = self.replace_with(p, tick);
+            self.engine.reserved_records.pop();
+            if self.engine.reserved_records.is_empty() && self.engine.updating_record_depth == 0 {
+                self.engine.died_monsters_during_reserved.clear();
+            }
             self.combat.flight.replace_depth = depth;
             r?;
         }
@@ -2477,10 +2695,13 @@ impl Simulation {
             )?;
         }
         if let Some(next) = projectile_5c {
-            let target = p
-                .target
-                .and_then(|t| self.engine.monster_index_by_identifier(t as u16))
-                .map_or(-1, |i| i as i16);
+            let target = if p.target_monster != -1 {
+                p.target_monster
+            } else {
+                p.target
+                    .and_then(|t| self.engine.monster_index_by_identifier(t as u16))
+                    .map_or(-1, |i| i as i16)
+            };
             let desc = crate::projectile_groups::ProjectileDescriptor {
                 definition: next,
                 flags: 0,
@@ -2519,7 +2740,6 @@ impl Simulation {
         self.sync_engine_positions();
         self.lend_objects();
         let w = &mut self.engine;
-        w.reserved_records.push(p.index);
         let r = w.replacement_monster(
             unit,
             p,
@@ -2528,7 +2748,6 @@ impl Simulation {
                 sites: &mut self.engine_sites,
             },
         );
-        w.reserved_records.pop();
 
         self.return_objects();
         self.drain_engine_launched_groups(tick);
@@ -2604,6 +2823,9 @@ impl crate::projectiles::UpdateWorld for FastSimUpdate<'_> {
     fn target_monster_position(&self, _target: u32) -> Option<(i32, i32)> {
         unreachable!("homing guarded out of fast path")
     }
+    fn target_monster_index_position(&self, _index: i16) -> Option<(i32, i32)> {
+        unreachable!("homing guarded out of fast path")
+    }
     fn lightning(&self, _link: (i16, i16)) -> Option<crate::projectiles::LightningView> {
         unreachable!("lightning guarded out of fast path")
     }
@@ -2620,9 +2842,23 @@ struct SimUpdate<'a> {
     tick: u32,
     pending: Option<&'a mut CollisionList>,
     any_solid: bool,
+    mutated_world: bool,
 }
 
 impl SimUpdate<'_> {
+    /// The updating record is out of the list, but its index is still taken, also for what a
+    /// projectile that detonates at its creation spawns.
+    fn with_reserved_record<R>(
+        &mut self,
+        index: i32,
+        spawn: impl FnOnce(&mut Simulation) -> R,
+    ) -> R {
+        self.sim.engine.reserved_records.push(index);
+        let r = spawn(self.sim);
+        self.sim.engine.reserved_records.pop();
+        r
+    }
+
     fn force(&mut self) {
         if let Some(list) = self.pending.take() {
             list.pending = false;
@@ -2653,8 +2889,12 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         desc: &crate::projectile_groups::ProjectileDescriptor,
     ) -> Result<(), Unmodelled> {
         self.force();
-        let mut w = crate::projectile_groups::SimSpawn::of_record(self.sim, p, self.tick);
-        crate::projectile_groups::new_projectile(&mut w, desc).map(|_| ())
+        self.mutated_world = true;
+        let tick = self.tick;
+        self.with_reserved_record(p.index, |sim| {
+            let mut w = crate::projectile_groups::SimSpawn::of_record(sim, p, tick);
+            crate::projectile_groups::new_projectile(&mut w, desc).map(|_| ())
+        })
     }
     fn game_options_high(&self) -> u16 {
         self.sim.game_options_high
@@ -2665,7 +2905,11 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         t: usize,
     ) -> Result<(), Unmodelled> {
         self.force();
-        crate::projectile_groups::new_media_group(self.sim, self.tick, p, t)
+        self.mutated_world = true;
+        let tick = self.tick;
+        self.with_reserved_record(p.index, |sim| {
+            crate::projectile_groups::new_media_group(sim, tick, p, t)
+        })
     }
     fn target_monster_position(&self, target: u32) -> Option<(i32, i32)> {
         let engine = &self.sim.engine;
@@ -2676,6 +2920,11 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
             .units
             .get(&target)
             .map(|u| self.sim.world_to_command_point(u.position))
+    }
+    fn target_monster_index_position(&self, index: i16) -> Option<(i32, i32)> {
+        let idx = usize::try_from(index).ok()?;
+        let m = self.sim.engine.monsters.get(idx)?;
+        (m.identifier != 0).then_some(m.position)
     }
     fn lightning(&self, link: (i16, i16)) -> Option<crate::projectiles::LightningView> {
         let w = &self.sim.engine;
@@ -2692,6 +2941,7 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
     }
     fn lightning_ground_hit(&mut self, index: i16) {
         self.force();
+        self.mutated_world = true;
         {
             let w = &mut self.sim.engine;
             w.lightning_ground_hit(index);
@@ -2699,6 +2949,7 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
     }
     fn lightning_object_hit(&mut self, index: i16, object: i32) {
         self.force();
+        self.mutated_world = true;
         {
             let w = &mut self.sim.engine;
             w.lightning_object_hit(index, object as i16);
@@ -2707,15 +2958,63 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
 }
 
 #[derive(Default)]
+struct SceneryObjectSet {
+    bits: Vec<u64>,
+    other: Vec<i32>,
+}
+
+impl SceneryObjectSet {
+    fn rebuild(&mut self, scenery: &[CollisionObject]) {
+        self.bits.fill(0);
+        self.other.clear();
+        for o in scenery {
+            match usize::try_from(o.object)
+                .ok()
+                .filter(|&i| i < CollisionTables::IDS)
+            {
+                Some(i) => {
+                    let word = i / 64;
+                    if word >= self.bits.len() {
+                        self.bits.resize(word + 1, 0);
+                    }
+                    self.bits[word] |= 1u64 << (i % 64);
+                }
+                None => {
+                    self.other.push(o.object);
+                }
+            }
+        }
+        self.other.sort_unstable();
+        self.other.dedup();
+    }
+
+    fn contains(&self, index: i32) -> bool {
+        match usize::try_from(index)
+            .ok()
+            .filter(|&i| i < CollisionTables::IDS)
+        {
+            Some(i) => self
+                .bits
+                .get(i / 64)
+                .is_some_and(|&w| (w >> (i % 64)) & 1 != 0),
+            None => self.other.binary_search(&index).is_ok(),
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct CollisionList {
     pub(crate) sorted: Vec<CollisionObject>,
     cells: crate::projectiles::ObjectCells,
-    unsorted: Vec<CollisionObject>,
-    keys: Vec<u64>,
+    dyn_unsorted: Vec<CollisionObject>,
+    dyn_keys: Vec<u64>,
     spare: Vec<CollisionObject>,
     spare_keys: Vec<u64>,
     cached_scenery: Vec<CollisionObject>,
     cached_scenery_keys: Vec<u64>,
+    cached_scenery_objects: SceneryObjectSet,
+    cached_scenery_gen: u64,
+    cached_scenery_shadowed: bool,
     scenery_sorted: Vec<(std::cmp::Reverse<u64>, u32)>,
     scenery_sorted_valid: bool,
     dyn_keyed: Vec<(std::cmp::Reverse<u64>, u32)>,
@@ -2724,6 +3023,10 @@ pub(crate) struct CollisionList {
     tables: CollisionTables,
     valid: bool,
     pending: bool,
+    #[cfg(test)]
+    force_refresh_each_record: bool,
+    #[cfg(test)]
+    refresh_calls: u32,
 }
 
 #[derive(Default)]
@@ -2788,7 +3091,12 @@ impl CollisionTables {
         self.other_links.clear();
     }
 
-    fn index_monsters(&mut self, monsters: &[crate::engine_rng::EngineMonster]) {
+    fn index_monsters(
+        &mut self,
+        monsters: &[crate::engine_rng::EngineMonster],
+        scenery_objects: &SceneryObjectSet,
+        shadowed: &mut bool,
+    ) {
         self.slots.resize(Self::IDS, (0, 0));
         for (i, m) in monsters.iter().enumerate() {
             if let Some(key) = m.unit_key() {
@@ -2796,7 +3104,7 @@ impl CollisionTables {
                 if e.0 != self.stamp {
                     *e = (self.stamp, i as u32);
                 }
-                self.set_link(m.object.index, m.cell_link);
+                self.set_link_checked(m.object.index, m.cell_link, scenery_objects, shadowed);
             }
         }
     }
@@ -2806,6 +3114,19 @@ impl CollisionTables {
             .get(id as usize)
             .filter(|e| e.0 == self.stamp)
             .map(|e| e.1 as usize)
+    }
+
+    fn set_link_checked(
+        &mut self,
+        index: i32,
+        link: u64,
+        scenery_objects: &SceneryObjectSet,
+        shadowed: &mut bool,
+    ) {
+        if !*shadowed && scenery_objects.contains(index) {
+            *shadowed = true;
+        }
+        self.set_link(index, link);
     }
 
     fn set_link(&mut self, index: i32, link: u64) {
@@ -2822,19 +3143,21 @@ impl CollisionTables {
         }
     }
 
-    fn scenery_links(
-        &mut self,
-        cells: std::sync::Arc<crate::engine_rng::SceneryCells>,
-        scenery: &[crate::engine_rng::EngineScenery],
-    ) {
-        if !self
-            .scenery
-            .made_for
-            .as_ref()
-            .is_some_and(|c| std::sync::Arc::ptr_eq(c, &cells))
-        {
+    fn scenery_links(&mut self, world: &crate::engine_rng::EngineWorld) {
+        let scenery = &world.scenery;
+        let same = match self.scenery.made_for.as_ref() {
+            Some(cached) => {
+                let cells = world.scenery_index.of(scenery);
+                std::ptr::eq(std::sync::Arc::as_ptr(cached), &*cells)
+            }
+            None => false,
+        };
+        if !same {
+            let next_gen = self.scenery.generation.wrapping_add(1).max(1);
+            let cells = world.scenery_index.arc(scenery);
             self.scenery = SceneryLinks::new(scenery);
             self.scenery.made_for = Some(cells);
+            self.scenery.generation = next_gen;
         }
         #[cfg(feature = "identity-checks")]
         {
@@ -2862,6 +3185,7 @@ impl CollisionTables {
 #[derive(Default)]
 struct SceneryLinks {
     made_for: Option<std::sync::Arc<crate::engine_rng::SceneryCells>>,
+    generation: u64,
     links: Vec<u64>,
     others: std::collections::HashMap<i32, u64>,
 }
@@ -2966,9 +3290,126 @@ mod history_map_tests {
             tick: 0,
             pending: None,
             any_solid: false,
+            mutated_world: false,
         };
         assert_eq!(u.target_monster_position(42), Some((5_000, 6_000)));
         assert_eq!(u.target_monster_position(0), None);
+    }
+
+    #[test]
+    fn homing_target_index_position_tracks_renamed_monster_and_rejects_deleted() {
+        use super::SimUpdate;
+        use crate::Simulation;
+        use crate::projectiles::UpdateWorld;
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((5_000, 6_000), (9_000, 9_000));
+        w.monsters[0].identifier = 10057;
+        w.rename_monster(0);
+        assert_eq!(w.monsters[0].identifier, i16::MIN);
+        sim.set_engine_world(w);
+        {
+            let u = SimUpdate {
+                sim: &mut sim,
+                tick: 0,
+                pending: None,
+                any_solid: false,
+                mutated_world: false,
+            };
+            assert_eq!(u.target_monster_index_position(0), Some((5_000, 6_000)));
+            assert_eq!(u.target_monster_index_position(-1), None);
+            assert_eq!(u.target_monster_index_position(99), None);
+        }
+        sim.engine.monsters[0].identifier = 0;
+        let u = SimUpdate {
+            sim: &mut sim,
+            tick: 0,
+            pending: None,
+            any_solid: false,
+            mutated_world: false,
+        };
+        assert_eq!(u.target_monster_index_position(0), None);
+    }
+
+    #[test]
+    fn homing_projectile_steers_toward_panicked_target_and_flies_unguided_after_death() {
+        use crate::Simulation;
+        use crate::projectiles::{
+            FlightDefinition, FlightProjectile, FlightTerrain, LaunchDescriptor,
+        };
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 10057;
+        w.monsters[1].identifier = 10058;
+        let mut raw = vec![0u8; 256];
+        raw[0x5a..0x5c].copy_from_slice(&64u16.to_be_bytes());
+        let proj =
+            mandrake_tag::ProjectileDefinition::from_bytes(FourCC::new(*b"maeb"), &raw).unwrap();
+        let mut def = FlightDefinition::new(
+            &proj,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        def.flags |= 2;
+        def.speed = 0x100;
+        def.proj = Some(std::sync::Arc::new(proj));
+        sim.set_engine_world(w);
+        sim.combat.flight.terrain = Some(FlightTerrain::flat(64, 64, 0));
+        sim.combat
+            .definitions
+            .flights
+            .insert(FourCC::new(*b"maeb"), std::sync::Arc::new(def.clone()));
+
+        let desc = LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 500],
+            velocity: [100, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p =
+            FlightProjectile::launch(1, &def, 0, Some(10057), &desc, 0, &mut |_| 0).unwrap();
+        p.owner_monster = 1;
+        p.target_monster = 0;
+        p.homing_speed = 100;
+        p.engine = true;
+        sim.combat.flight.flights.push(Box::new(p));
+
+        let mut actions = None;
+        sim.in_engine_stage(0, &mut actions, 0, |h, _| {
+            h.world.rename_monster(0);
+            Ok(())
+        })
+        .unwrap();
+        let renamed_key = crate::engine_rng::unit_key(sim.engine.monsters[0].identifier);
+        assert_eq!(sim.combat.flight.flights[0].target_monster, 0);
+        assert_eq!(sim.combat.flight.flights[0].target, renamed_key);
+        assert_eq!(sim.projectiles_in_flight()[0].target, renamed_key);
+
+        sim.update_projectile_flight(7);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        let vy_after_homing = sim.combat.flight.flights[0].object.vy;
+        assert!(
+            vy_after_homing > 0,
+            "projectile should turn toward renamed monster"
+        );
+
+        sim.in_engine_stage(8, &mut actions, 0, |h, _| h.delete_monster())
+            .unwrap();
+        assert_eq!(sim.combat.flight.flights[0].target_monster, -1);
+        assert_eq!(sim.combat.flight.flights[0].target, None);
+        let vx_before = sim.combat.flight.flights[0].object.vx;
+        let vy_before = sim.combat.flight.flights[0].object.vy;
+
+        sim.update_projectile_flight(15);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert_eq!(
+            (
+                sim.combat.flight.flights[0].object.vx,
+                sim.combat.flight.flights[0].object.vy
+            ),
+            (vx_before, vy_before)
+        );
     }
 
     #[test]
@@ -3007,6 +3448,72 @@ mod history_map_tests {
     }
 
     #[test]
+    fn a_trail_that_detonates_at_creation_keeps_the_updating_records_index_taken() {
+        use crate::projectiles::{FlightProjectile, FlightTerrain, LaunchDescriptor};
+
+        const ALWAYS: [u8; 2] = [0xff; 2];
+        let proj = |flags: u32, detonation: [u8; 4], trail: [u8; 4]| {
+            let mut d = vec![0u8; 256];
+            d[..4].copy_from_slice(&flags.to_be_bytes());
+            for at in [0x04, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80] {
+                d[at..at + 4].copy_from_slice(&[0xff; 4]);
+            }
+            d[0x10..0x14].copy_from_slice(&detonation);
+            d[0x14..0x18].copy_from_slice(&trail);
+            d[0x1a..0x1c].copy_from_slice(&9i16.to_be_bytes());
+            d[0x1c..0x20].copy_from_slice(b"obj ");
+            d[0x50..0x52].copy_from_slice(&100i16.to_be_bytes());
+            d[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+            d
+        };
+        let none = [0xff; 4];
+        let mut group = vec![0u8; mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE];
+        group[0x04..0x06].copy_from_slice(&1i16.to_be_bytes());
+        group[0x08..0x14].copy_from_slice(&[0xff; 12]);
+        group[0x20..0x24].copy_from_slice(b"flam");
+        group[0x28..0x2a].copy_from_slice(&1i16.to_be_bytes());
+        group[0x34..0x36].copy_from_slice(&ALWAYS);
+        group[0x38..0x3c].copy_from_slice(&none);
+        let tags = |g: [u8; 4], id: FourCC| match (&g, &id.0) {
+            (b"proj", b"pill") => Some(proj(0, none, *b"burs")),
+            (b"proj", b"burs") => Some(proj(0x8000_0000, *b"burs", none)),
+            (b"proj", b"flam") => Some(proj(0, none, none)),
+            (b"prgr", b"burs") => Some(group.clone()),
+            (b"obje", _) => Some(vec![0u8; 0x80]),
+            _ => None,
+        };
+
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::collide::tests::world((2_000, 2_000), (4_000, 4_000));
+        let pill = FourCC::new(*b"pill");
+        w.catalog.add_projectile(&tags, &mut |_| None, pill);
+        sim.set_engine_world(w);
+        sim.combat.flight.terrain = Some(FlightTerrain::flat(160, 160, -1000));
+        let def = std::sync::Arc::clone(&sim.engine.catalog.flights[&pill]);
+        let desc = LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 500],
+            velocity: [0; 3],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p = FlightProjectile::launch(1, &def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+        p.shape = Some(crate::engine_rng::EngineObject::new(77, pill));
+        p.trail_counter = 1;
+        p.trail_threshold = u16::MAX;
+        sim.combat.flight.flights.push(Box::new(p));
+        sim.update_projectile_flight(1);
+
+        let mut records: Vec<_> = (sim.combat.flight.flights.iter())
+            .map(|p| (p.index, p.definition.to_string()))
+            .collect();
+        records.sort();
+        // 1 is the burst's, which is deleted after its group.
+        assert_eq!(records, [(0, "pill".into()), (2, "flam".into())]);
+    }
+
+    #[test]
     fn refresh_collision_objects_cached_scenery_merge_matches_full_sort() {
         use crate::Simulation;
         use crate::flight::CollisionList;
@@ -3018,6 +3525,7 @@ mod history_map_tests {
         let sc_obj = |obj: i32, x: i32| CollisionObject {
             object: obj,
             unit: None,
+            monster_index: None,
             kind: kind::SCENERY,
             x,
             y: 2_000,
@@ -3064,5 +3572,1253 @@ mod history_map_tests {
         sim.combat.flight.scenery.retain(|c| c.object != 101);
         sim.refresh_collision_objects(&mut cached);
         assert_eq!(cached.sorted, sim.collision_objects());
+
+        let old_obj = sim.engine.monsters[0].object.index;
+        sim.engine.monsters[0].object.index = 100;
+        sim.engine.monsters[0].cell_link = 999;
+        sim.refresh_collision_objects(&mut cached);
+        assert_eq!(cached.sorted, sim.collision_objects());
+
+        sim.engine.monsters[0].object.index = old_obj;
+        sim.refresh_collision_objects(&mut cached);
+        assert_eq!(cached.sorted, sim.collision_objects());
+    }
+
+    #[test]
+    fn renamed_unit_since_ignores_historical_renames_on_reused_identifier() {
+        let mut w = crate::collide::tests::world((5_000, 6_000), (9_000, 9_000));
+        w.monsters[0].identifier = 100;
+        w.monsters[1].identifier = 200;
+        w.rename_monster(0);
+        w.rename_monster(0);
+        w.monsters[0].identifier = 0;
+        w.rename_monster(1);
+        assert_eq!(w.monsters[1].identifier, i16::MIN);
+
+        let before = w.renamed_monsters.len();
+        assert_eq!(w.renamed_unit_since(before, 0x8000), 0x8000);
+
+        w.rename_monster(1);
+        assert_eq!(w.monsters[1].identifier, i16::MIN + 1);
+        assert_eq!(w.renamed_unit_since(before, 0x8000), 0x8001);
+    }
+
+    #[test]
+    fn non_lethal_hit_on_zero_vitality_living_monster_keeps_unit_health_positive() {
+        use crate::Simulation;
+        use crate::engine_damage::DamageInfo;
+        use mandrake_math::{Fixed16, Vec3Fixed};
+
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 10_000));
+        w.monsters[0].identifier = i16::MIN;
+        w.monsters[0].mode = 15;
+        w.monsters[0].object.vitality = -1;
+        w.monsters[0].object.max_vitality = 0x100;
+        let mut u = crate::entities::UnitEntity::spawn_archetype(
+            0x8000,
+            FourCC::new(*b"warr"),
+            0,
+            Vec3Fixed::new(Fixed16::ZERO, Fixed16::ZERO, Fixed16::ZERO),
+        );
+        u.health = Fixed16::from_i32(1);
+        u.max_health = Fixed16::from_i32(0x100);
+        let mut mv = crate::collide::tests::mover((10_000, 10_000), (0, 0));
+        mv.monster_index = Some(0);
+        u.engine = Some(Box::new(mv));
+        sim.units.insert(0x8000, u);
+        sim.set_engine_world(w);
+
+        let damage = mandrake_tag::projectile::DamageDefinition::from_bytes(&[0u8; 16]).unwrap();
+        let info = DamageInfo::new(crate::statistics::UnitRef(-1), -1, 0);
+        let mut actions = None;
+        sim.record_engine_hit_result(
+            (1, 1),
+            &mut actions,
+            (0, 0x8000, -1),
+            (0, FourCC::new(*b"test")),
+            &damage,
+            &info,
+            None,
+        )
+        .unwrap();
+
+        assert!(sim.units[&0x8000].health > Fixed16::ZERO);
+        sim.lend_movers();
+        assert!(sim.engine.movers[0].is_some());
+        sim.return_movers();
+    }
+
+    #[test]
+    fn engine_catalog_flight_definition_overrides_combat_definitions() {
+        use crate::Simulation;
+        use crate::projectiles::{
+            FlightDefinition, FlightProjectile, FlightTerrain, LaunchDescriptor,
+        };
+
+        let tag = FourCC::new(*b"ovrd");
+        let fallback_tag = FourCC::new(*b"flbk");
+        let mut raw = vec![0u8; 256];
+        raw[0x5a..0x5c].copy_from_slice(&64u16.to_be_bytes());
+        let proj = mandrake_tag::ProjectileDefinition::from_bytes(tag, &raw).unwrap();
+        let fallback_proj =
+            mandrake_tag::ProjectileDefinition::from_bytes(fallback_tag, &raw).unwrap();
+
+        let make_def = |t: FourCC, p: &mandrake_tag::ProjectileDefinition, gravity: i16, flags| {
+            let physics = mandrake_tag::object::ObjectPhysics {
+                gravity,
+                terminal_velocity: -1000,
+                ..Default::default()
+            };
+            let mut def =
+                FlightDefinition::new(p, physics, mandrake_tag::SequenceWorldBounds::default());
+            def.flags = flags;
+            def.speed = 0x100;
+            def.proj = Some(std::sync::Arc::new(p.clone()));
+            def.tag = t;
+            def
+        };
+
+        let engine_def = make_def(tag, &proj, -5, 2);
+        let legacy_def = make_def(tag, &proj, -50, 0);
+        let fallback_def = make_def(fallback_tag, &fallback_proj, -7, 0);
+
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 10057;
+        w.monsters[1].identifier = 10058;
+        w.catalog
+            .flights
+            .insert(tag, std::sync::Arc::new(engine_def.clone()));
+        sim.set_engine_world(w);
+        sim.combat.flight.terrain = Some(FlightTerrain::flat(64, 64, 0));
+        sim.combat
+            .definitions
+            .flights
+            .insert(tag, std::sync::Arc::new(legacy_def));
+        sim.combat
+            .definitions
+            .flights
+            .insert(fallback_tag, std::sync::Arc::new(fallback_def.clone()));
+
+        let desc = LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 2000],
+            velocity: [100, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p =
+            FlightProjectile::launch(1, &engine_def, 0, Some(10057), &desc, 0, &mut |_| 0).unwrap();
+        p.owner_monster = 1;
+        p.target_monster = 0;
+        p.homing_speed = 100;
+        p.engine = true;
+        sim.combat.flight.flights.push(Box::new(p));
+
+        let mut fb =
+            FlightProjectile::launch(2, &fallback_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+        fb.index = 1;
+        fb.engine = true;
+        sim.combat.flight.flights.push(Box::new(fb));
+
+        sim.update_projectile_flight(1);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert_eq!(sim.combat.flight.flights[0].object.vz, -5);
+        assert_eq!(sim.combat.flight.flights[1].object.vz, -7);
+
+        sim.update_projectile_flight(7);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert_eq!(sim.combat.flight.flights[0].object.vz, -10);
+        assert!(sim.combat.flight.flights[0].object.vy > 0);
+        assert_eq!(sim.combat.flight.flights[1].object.vz, -14);
+    }
+
+    #[test]
+    fn in_engine_stage_syncs_dormant_scenery_cells_and_prunes_deleted_units() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 1001;
+        w.monsters[1].identifier = 1002;
+        sim.set_engine_world(w);
+        for &(id, pos) in &[(1001u32, (10_000, 20_000)), (1002u32, (20_000, 20_000))] {
+            sim.units.insert(
+                id,
+                crate::UnitEntity::new(
+                    id,
+                    FourCC::new(*b"test"),
+                    0,
+                    mandrake_math::Vec3Fixed::new(
+                        mandrake_math::Fixed16::from_i32(pos.0 >> 9),
+                        mandrake_math::Fixed16::ZERO,
+                        mandrake_math::Fixed16::from_i32(pos.1 >> 9),
+                    ),
+                    mandrake_math::Fixed16::from_i32(10),
+                    mandrake_math::Fixed16::from_i32(10),
+                ),
+            );
+        }
+        let mut dorm_obj = crate::engine_rng::EngineObject::new(500, FourCC::new(*b"test"));
+        dorm_obj.identifier = 500;
+        sim.combat.flight.dormant.push(super::DormantObject {
+            definition: FourCC::new(*b"proj"),
+            object: dorm_obj,
+            position: [10_000, 20_000, 0],
+            facing: 0,
+            record_36: 0,
+            flags_3d: 0,
+            elevation: 0,
+            cell_link: 1,
+        });
+        sim.combat
+            .flight
+            .scenery
+            .push(crate::projectiles::CollisionObject {
+                object: 600,
+                unit: None,
+                monster_index: None,
+                kind: 1,
+                x: 100,
+                y: 200,
+                z: 300,
+                radius: 32,
+                bottom: 0,
+                top: 64,
+                flag_2000: false,
+            });
+        sim.combat
+            .flight
+            .scenery
+            .push(crate::projectiles::CollisionObject {
+                object: 601,
+                unit: None,
+                monster_index: None,
+                kind: 1,
+                x: 10,
+                y: 20,
+                z: 30,
+                radius: 32,
+                bottom: 0,
+                top: 64,
+                flag_2000: false,
+            });
+
+        let mut actions = None;
+        sim.in_engine_stage(5, &mut actions, 0, |h, _| {
+            assert_eq!(h.world.dormant_objects.len(), 1);
+            assert!(h.world.solid_elsewhere.is_empty());
+            h.world.dormant_objects.clear();
+            h.world.scenery_taken.push(600);
+            h.world.scenery_moved.push((601, 111, 222, 333));
+            h.world.cells_changed = true;
+            h.monster = 1;
+            h.delete_monster()
+        })
+        .unwrap();
+
+        assert!(sim.combat.flight.dormant.is_empty());
+        assert!(sim.combat.flight.scenery.iter().all(|c| c.object != 600));
+        let moved = sim
+            .combat
+            .flight
+            .scenery
+            .iter()
+            .find(|c| c.object == 601)
+            .unwrap();
+        assert_eq!((moved.x, moved.y, moved.z), (111, 222, 333));
+        assert!(!sim.engine.cells_changed);
+        assert!(sim.engine_terrain.is_some());
+        assert!(sim.units.contains_key(&1001));
+        assert!(!sim.units.contains_key(&1002));
+    }
+
+    #[test]
+    fn single_target_detonation_on_projectile_object_accelerates_or_completes_cleanly() {
+        use crate::projectiles::kind;
+
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        w.formation_globals.gameplay_version = 0x726;
+
+        let coll = FourCC::new(*b"col0");
+        let attacker_tag = FourCC::new(*b"attp");
+        let victim_tag = FourCC::new(*b"vicp");
+        let obje_tag = FourCC::new(*b"obje");
+
+        w.collections.insert(
+            coll,
+            vec![mandrake_tag::SequenceHeader {
+                flags: 0,
+                number_of_views: 1,
+                frames_per_view: 1,
+                ticks_per_frame: 1,
+                key_frame: 0,
+                loop_frame: 0,
+                field_24: 0,
+                field_26: 0,
+                world_bounds: mandrake_tag::SequenceWorldBounds {
+                    half_width: 0x80,
+                    top: 0x100,
+                    bottom: 0,
+                },
+            }],
+        );
+
+        let mut attacker_raw = vec![0u8; 256];
+        for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+            attacker_raw[off..off + 4].fill(0xff);
+        }
+        attacker_raw[0x04..0x08].copy_from_slice(&coll.0);
+        attacker_raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+        attacker_raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+        attacker_raw[0x68..0x6a].copy_from_slice(&0i16.to_be_bytes());
+        attacker_raw[0x6a..0x6c].copy_from_slice(&0u16.to_be_bytes());
+        attacker_raw[0x6c..0x6e].copy_from_slice(&0x40i16.to_be_bytes());
+        attacker_raw[0x6e..0x70].copy_from_slice(&0i16.to_be_bytes());
+        attacker_raw[0x76..0x78].copy_from_slice(&0x1000i16.to_be_bytes());
+        let attacker_def =
+            mandrake_tag::ProjectileDefinition::from_bytes(attacker_tag, &attacker_raw).unwrap();
+        let attacker_flight = crate::projectiles::FlightDefinition::new(
+            &attacker_def,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        w.catalog.insert_projectile(attacker_tag, attacker_def);
+        w.catalog
+            .flights
+            .insert(attacker_tag, std::sync::Arc::new(attacker_flight.clone()));
+
+        let mut victim_raw = vec![0u8; 256];
+        for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+            victim_raw[off..off + 4].fill(0xff);
+        }
+        victim_raw[0x04..0x08].copy_from_slice(&coll.0);
+        victim_raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+        victim_raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+        victim_raw[0x1c..0x20].copy_from_slice(&obje_tag.0);
+        victim_raw[0x20..0x22].copy_from_slice(&0x0100i16.to_be_bytes());
+        victim_raw[0x50..0x52].copy_from_slice(&30i16.to_be_bytes());
+        victim_raw[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+        let victim_def =
+            mandrake_tag::ProjectileDefinition::from_bytes(victim_tag, &victim_raw).unwrap();
+        let victim_flight = crate::projectiles::FlightDefinition::new(
+            &victim_def,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        w.catalog.insert_projectile(victim_tag, victim_def);
+        w.catalog
+            .flights
+            .insert(victim_tag, std::sync::Arc::new(victim_flight.clone()));
+
+        let mut obje_raw = vec![0u8; 64];
+        obje_raw[0x08..0x0a].copy_from_slice(&0x100i16.to_be_bytes());
+        obje_raw[0x0c..0x0e].copy_from_slice(&0x0100u16.to_be_bytes());
+        w.catalog.objects.insert(
+            obje_tag,
+            mandrake_tag::object::ObjectDefinition::from_bytes(obje_tag, &obje_raw).unwrap(),
+        );
+        sim.set_engine_world(w);
+
+        let make_flight = |id: u32,
+                           index: i32,
+                           def: &crate::projectiles::FlightDefinition,
+                           obj_index: i32,
+                           pos: [i32; 3]| {
+            let desc = crate::projectiles::LaunchDescriptor {
+                flags: 0,
+                position: pos,
+                velocity: [0, 0, 0],
+                facing: 0,
+                elevation: 0,
+                owner_object: -1,
+            };
+            let mut f = crate::projectiles::FlightProjectile::launch(
+                id,
+                def,
+                0,
+                None,
+                &desc,
+                0,
+                &mut |_| 0,
+            )
+            .unwrap();
+            f.index = index;
+            f.engine = true;
+            let mut shape = crate::engine_rng::EngineObject::new(obj_index, coll);
+            shape.kind = crate::projectiles::kind::PROJECTILE;
+            shape.vitality = 0x100;
+            shape.max_vitality = 0x100;
+            f.shape = Some(shape);
+            f
+        };
+
+        let target = make_flight(1, 0, &victim_flight, 300, [10_512, 10_000, 100]);
+        sim.combat.flight.flights.push(Box::new(target));
+
+        let mut hitter = make_flight(2, 1, &attacker_flight, 301, [10_000, 10_000, 100]);
+        let keep = sim
+            .detonate_record_hit(
+                &mut hitter,
+                false,
+                true,
+                None,
+                Some((kind::PROJECTILE, 300)),
+                1,
+            )
+            .unwrap();
+        assert!(!keep);
+        assert!(sim.combat.flight.flights[0].object.vx > 0);
+
+        let mut dorm_obj = crate::engine_rng::EngineObject::new(302, coll);
+        dorm_obj.kind = 4;
+        dorm_obj.vitality = 0x100;
+        dorm_obj.max_vitality = 0x100;
+        sim.combat.flight.dormant.push(super::DormantObject {
+            definition: victim_tag,
+            object: dorm_obj,
+            position: [10_512, 10_000, 100],
+            facing: 0,
+            record_36: 0,
+            flags_3d: 0,
+            elevation: 0,
+            cell_link: 5,
+        });
+        let mut stale_hitter = make_flight(3, 2, &attacker_flight, 303, [10_000, 10_000, 100]);
+        sim.detonate_record_hit(
+            &mut stale_hitter,
+            false,
+            true,
+            None,
+            Some((kind::PROJECTILE, 302)),
+            2,
+        )
+        .unwrap();
+        assert!(sim.combat.flight.dormant.is_empty());
+
+        let mut gone_hitter = make_flight(4, 3, &attacker_flight, 304, [10_000, 10_000, 100]);
+        sim.detonate_record_hit(
+            &mut gone_hitter,
+            false,
+            true,
+            None,
+            Some((kind::PROJECTILE, 999)),
+            3,
+        )
+        .unwrap();
+
+        let mut missing_target = make_flight(5, 4, &attacker_flight, 305, [10_000, 10_000, 100]);
+        sim.detonate_record_hit(&mut missing_target, false, true, None, None, 4)
+            .unwrap();
+    }
+
+    #[test]
+    fn replace_record_reserves_index_across_creation_detonation() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::engine_rng::EngineWorld::default();
+        w.cells.width = 64;
+        w.cells.height = 64;
+
+        let coll = FourCC::new(*b"coll");
+        let obje_tag = FourCC::new(*b"obje");
+        let old_tag = FourCC::new(*b"pold");
+        let mid_tag = FourCC::new(*b"pmid");
+        let child_tag = FourCC::new(*b"pchd");
+        let group_tag = FourCC::new(*b"gdet");
+
+        let mut obje_raw = vec![0u8; 64];
+        obje_raw[0x08..0x0a].copy_from_slice(&0x100i16.to_be_bytes());
+        obje_raw[0x0c..0x0e].copy_from_slice(&0x0100u16.to_be_bytes());
+        w.catalog.objects.insert(
+            obje_tag,
+            mandrake_tag::object::ObjectDefinition::from_bytes(obje_tag, &obje_raw).unwrap(),
+        );
+
+        let make_proj_raw = |flags: u32, next_5c: Option<FourCC>, det_group: Option<FourCC>| {
+            let mut raw = vec![0u8; 256];
+            for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+                raw[off..off + 4].fill(0xff);
+            }
+            raw[0x00..0x04].copy_from_slice(&flags.to_be_bytes());
+            raw[0x04..0x08].copy_from_slice(&coll.0);
+            raw[0x08..0x0a].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+            if let Some(g) = det_group {
+                raw[0x10..0x14].copy_from_slice(&g.0);
+            }
+            raw[0x1c..0x20].copy_from_slice(&obje_tag.0);
+            raw[0x20..0x22].copy_from_slice(&0x0100i16.to_be_bytes());
+            raw[0x50..0x52].copy_from_slice(&30i16.to_be_bytes());
+            if let Some(n) = next_5c {
+                raw[0x5c..0x60].copy_from_slice(&n.0);
+            }
+            raw[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+            raw
+        };
+
+        let insert_proj = |w: &mut crate::engine_rng::EngineWorld, tag: FourCC, raw: &[u8]| {
+            let def = mandrake_tag::ProjectileDefinition::from_bytes(tag, raw).unwrap();
+            let flight = crate::projectiles::FlightDefinition::new(
+                &def,
+                mandrake_tag::object::ObjectPhysics::default(),
+                mandrake_tag::SequenceWorldBounds::default(),
+            );
+            w.catalog.insert_projectile(tag, def);
+            w.catalog
+                .flights
+                .insert(tag, std::sync::Arc::new(flight.clone()));
+            flight
+        };
+
+        let old_flight = insert_proj(&mut w, old_tag, &make_proj_raw(0, Some(mid_tag), None));
+        insert_proj(
+            &mut w,
+            mid_tag,
+            &make_proj_raw(0x8000_0000, None, Some(group_tag)),
+        );
+        insert_proj(&mut w, child_tag, &make_proj_raw(0, None, None));
+
+        let mut grp_raw = vec![0u8; mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE];
+        grp_raw[0x04..0x06].copy_from_slice(&1i16.to_be_bytes());
+        grp_raw[0x08..0x14].fill(0xff);
+        grp_raw[0x20..0x24].copy_from_slice(&child_tag.0);
+        grp_raw[0x28..0x2a].copy_from_slice(&1i16.to_be_bytes());
+        grp_raw[0x34..0x36].copy_from_slice(&0xffffu16.to_be_bytes());
+        grp_raw[0x38..0x3c].fill(0xff);
+        let grp = mandrake_tag::ProjectileGroupDefinition::from_bytes(group_tag, &grp_raw).unwrap();
+        w.catalog.groups.insert(group_tag, grp);
+
+        sim.set_engine_world(w);
+
+        let desc = crate::projectiles::LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 100],
+            velocity: [0, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut replaced = crate::projectiles::FlightProjectile::launch(
+            1,
+            &old_flight,
+            0,
+            None,
+            &desc,
+            0,
+            &mut |_| 0,
+        )
+        .unwrap();
+        replaced.index = 0;
+        replaced.engine = true;
+        let mut shape = crate::engine_rng::EngineObject::new(300, coll);
+        shape.kind = crate::projectiles::kind::PROJECTILE;
+        replaced.shape = Some(shape);
+
+        sim.replace_record(&replaced, 1).unwrap();
+
+        assert!(sim.engine.reserved_records.is_empty());
+        assert_eq!(sim.combat.flight.flights.len(), 1);
+        assert_eq!(sim.combat.flight.flights[0].definition, child_tag);
+        assert_ne!(sim.combat.flight.flights[0].index, replaced.index);
+    }
+
+    #[test]
+    fn resolve_detonation_hit_finds_non_collidable_monster_and_scenery() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::engine_rng::EngineWorld::default();
+        let coll = FourCC::new(*b"coll");
+
+        let mut monster_obj = crate::engine_rng::EngineObject::new(50, coll);
+        monster_obj.kind = crate::projectiles::kind::MONSTER;
+        monster_obj.flags = 0;
+        w.monsters.push(crate::engine_rng::EngineMonster {
+            index: 0,
+            identifier: 7,
+            first_draw: 0,
+            definition: 0,
+            object: monster_obj,
+            mode: 0,
+            anim_state: 0,
+            speed: 0,
+            position: (10_000, 10_000),
+            flags: 0,
+            flags_8: 0,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        });
+
+        let mut scenery_obj = crate::engine_rng::EngineObject::new(60, coll);
+        scenery_obj.kind = crate::projectiles::kind::SCENERY;
+        w.scenery.push(crate::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 1,
+            first_draw: 0,
+            object: scenery_obj,
+            position: (11_000, 11_000),
+            facing: 0,
+            scenery_flags: 0,
+            projectile: None,
+            cell_link: 1,
+            deleted: false,
+        });
+        sim.engine = w;
+
+        let empty = super::CollisionList::default();
+        assert_eq!(
+            sim.resolve_detonation_hit(&empty, Some(crate::projectiles::DetonationHit::Object(50))),
+            (true, Some(7), None)
+        );
+        assert_eq!(
+            sim.resolve_detonation_hit(&empty, Some(crate::projectiles::DetonationHit::Object(60))),
+            (true, None, Some((crate::projectiles::kind::SCENERY, 60)))
+        );
+        assert_eq!(
+            sim.resolve_detonation_hit(
+                &empty,
+                Some(crate::projectiles::DetonationHit::Object(999)),
+            ),
+            (false, None, None)
+        );
+    }
+
+    #[test]
+    fn detonate_on_object_group_uses_hit_scenery_midpoint_and_shading() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::engine_rng::EngineWorld::default();
+        w.cells.width = 64;
+        w.cells.height = 64;
+
+        let coll = FourCC::new(*b"coll");
+        let obje_tag = FourCC::new(*b"obje");
+        let hitter_tag = FourCC::new(*b"phit");
+        let child_tag = FourCC::new(*b"pchd");
+        let group_tag = FourCC::new(*b"gimp");
+
+        let mut obje_raw = vec![0u8; 64];
+        obje_raw[0x08..0x0a].copy_from_slice(&0x100i16.to_be_bytes());
+        obje_raw[0x0c..0x0e].copy_from_slice(&0x0100u16.to_be_bytes());
+        w.catalog.objects.insert(
+            obje_tag,
+            mandrake_tag::object::ObjectDefinition::from_bytes(obje_tag, &obje_raw).unwrap(),
+        );
+
+        let make_proj_raw = |flags: u32| {
+            let mut raw = vec![0u8; 256];
+            for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+                raw[off..off + 4].fill(0xff);
+            }
+            raw[0x00..0x04].copy_from_slice(&flags.to_be_bytes());
+            raw[0x04..0x08].copy_from_slice(&coll.0);
+            raw[0x08..0x0a].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x1c..0x20].copy_from_slice(&obje_tag.0);
+            raw[0x20..0x22].copy_from_slice(&0x0100i16.to_be_bytes());
+            raw[0x50..0x52].copy_from_slice(&30i16.to_be_bytes());
+            raw[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+            raw
+        };
+
+        let insert_proj = |w: &mut crate::engine_rng::EngineWorld, tag: FourCC, raw: &[u8]| {
+            let def = mandrake_tag::ProjectileDefinition::from_bytes(tag, raw).unwrap();
+            let flight = crate::projectiles::FlightDefinition::new(
+                &def,
+                mandrake_tag::object::ObjectPhysics::default(),
+                mandrake_tag::SequenceWorldBounds::default(),
+            );
+            w.catalog.insert_projectile(tag, def);
+            w.catalog
+                .flights
+                .insert(tag, std::sync::Arc::new(flight.clone()));
+            flight
+        };
+
+        let hitter_flight = insert_proj(&mut w, hitter_tag, &make_proj_raw(0));
+        insert_proj(&mut w, child_tag, &make_proj_raw(1));
+
+        let mut grp_raw = vec![0u8; mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE];
+        grp_raw[0x04..0x06].copy_from_slice(&1i16.to_be_bytes());
+        grp_raw[0x08..0x14].fill(0xff);
+        grp_raw[0x20..0x24].copy_from_slice(&child_tag.0);
+        grp_raw[0x28..0x2a].copy_from_slice(&1i16.to_be_bytes());
+        grp_raw[0x34..0x36].copy_from_slice(&0xffffu16.to_be_bytes());
+        grp_raw[0x38..0x3c].fill(0xff);
+        w.catalog.groups.insert(
+            group_tag,
+            mandrake_tag::ProjectileGroupDefinition::from_bytes(group_tag, &grp_raw).unwrap(),
+        );
+
+        let header = mandrake_tag::SequenceHeader {
+            flags: 0,
+            number_of_views: 1,
+            frames_per_view: 1,
+            ticks_per_frame: 1,
+            key_frame: 0,
+            loop_frame: 0,
+            field_24: 0,
+            field_26: 0,
+            world_bounds: mandrake_tag::SequenceWorldBounds {
+                half_width: 64,
+                bottom: -40,
+                top: 120,
+            },
+        };
+        w.collections.insert(coll, vec![header]);
+
+        let mut scenery_obj = crate::engine_rng::EngineObject::new(60, coll);
+        scenery_obj.kind = crate::projectiles::kind::SCENERY;
+        scenery_obj.sequence = 0;
+        scenery_obj.scale = 0x100;
+        scenery_obj.z = 200;
+        scenery_obj.permutation = 5;
+        w.scenery.push(crate::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 1,
+            first_draw: 0,
+            object: scenery_obj,
+            position: (12_000, 14_000),
+            facing: 0,
+            scenery_flags: 0,
+            projectile: None,
+            cell_link: 1,
+            deleted: false,
+        });
+        sim.engine = w;
+
+        let desc = crate::projectiles::LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 100],
+            velocity: [0, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut hitter = crate::projectiles::FlightProjectile::launch(
+            1,
+            &hitter_flight,
+            0,
+            None,
+            &desc,
+            0,
+            &mut |_| 0,
+        )
+        .unwrap();
+        hitter.index = 0;
+        hitter.engine = true;
+        let mut shape = crate::engine_rng::EngineObject::new(300, coll);
+        shape.kind = crate::projectiles::kind::PROJECTILE;
+        shape.permutation = 1;
+        hitter.shape = Some(shape);
+
+        let proj = super::DetonateProjectile {
+            flags: 0,
+            raw_damage_flags: 0,
+            collection: Some(coll),
+            stain_sequence: -1,
+            damage: mandrake_tag::projectile::DamageDefinition::from_bytes(&[0u8; 20]).unwrap(),
+            detonation_group: None,
+            group_scale: 0x100,
+            impact_frequency: 0,
+        };
+
+        sim.detonate_on_object_group(&mut hitter, proj, 60, Some(Some(group_tag)), true, 1)
+            .unwrap();
+        assert_eq!(sim.combat.flight.flights.len(), 1);
+        let child = &sim.combat.flight.flights[0];
+        let expected_live = crate::projectile_groups::line_segment_to_vector(
+            [10_000, 10_000, 100],
+            [12_000, 14_000, 240],
+            0x100,
+        );
+        assert_eq!(
+            [child.object.vx, child.object.vy, child.object.vz],
+            expected_live
+        );
+        assert_eq!(child.shape.as_ref().unwrap().permutation, 5);
+
+        sim.combat.flight.flights.clear();
+        sim.engine.scenery[0].deleted = true;
+        sim.detonate_on_object_group(&mut hitter, proj, 60, Some(Some(group_tag)), true, 2)
+            .unwrap();
+        assert_eq!(sim.combat.flight.flights.len(), 1);
+        let child = &sim.combat.flight.flights[0];
+        let expected_dead = crate::projectile_groups::line_segment_to_vector(
+            [10_000, 10_000, 100],
+            [0, 0, 0],
+            0x100,
+        );
+        assert_eq!(
+            [child.object.vx, child.object.vy, child.object.vz],
+            expected_dead
+        );
+        assert_eq!(child.shape.as_ref().unwrap().permutation, 0);
+    }
+
+    #[test]
+    fn collision_list_dirty_tracking_matches_forced_per_projectile_refresh() {
+        use crate::Simulation;
+        use crate::projectiles::{
+            CollisionObject, FlightDefinition, FlightProjectile, FlightTerrain, LaunchDescriptor,
+            kind,
+        };
+
+        let build_sim = |force_refresh: bool| -> Simulation {
+            let mut sim = Simulation::new(0x1234_5678);
+            sim.collision_cache.force_refresh_each_record = force_refresh;
+            let mut w = crate::collide::tests::world((10_000, 10_000), (11_024, 10_512));
+            w.cells.width = 64;
+            w.cells.height = 64;
+            w.monsters[0].identifier = 101;
+            w.monsters[0].object.flags |= 0x400;
+            w.monsters[0].cell_link = 400;
+            w.monsters[1].identifier = 102;
+            w.monsters[1].object.flags |= 0x400;
+            w.monsters[1].cell_link = 150;
+
+            let coll = FourCC::new(*b"coll");
+            let bounds = mandrake_tag::SequenceWorldBounds {
+                half_width: 48,
+                bottom: 0,
+                top: 96,
+            };
+            w.collections.insert(
+                coll,
+                vec![mandrake_tag::SequenceHeader {
+                    flags: 0,
+                    number_of_views: 1,
+                    frames_per_view: 1,
+                    ticks_per_frame: 1,
+                    key_frame: 0,
+                    loop_frame: 0,
+                    field_24: 0,
+                    field_26: 0,
+                    world_bounds: bounds,
+                }],
+            );
+            w.monsters[0].object.collection = coll;
+            w.monsters[0].object.sequence = 0;
+            w.monsters[0].object.scale = 0x100;
+            w.monsters[1].object.collection = coll;
+            w.monsters[1].object.sequence = 0;
+            w.monsters[1].object.scale = 0x100;
+
+            let insert_obje = |w: &mut crate::engine_rng::EngineWorld,
+                               tag: FourCC,
+                               flags: u16,
+                               gravity: i16,
+                               elasticity: i16| {
+                let mut raw = vec![0u8; 64];
+                raw[0x00..0x02].copy_from_slice(&flags.to_be_bytes());
+                raw[0x02..0x04].copy_from_slice(&gravity.to_be_bytes());
+                raw[0x04..0x06].copy_from_slice(&elasticity.to_be_bytes());
+                raw[0x06..0x08].copy_from_slice(&(-512i16).to_be_bytes());
+                raw[0x08..0x0a].copy_from_slice(&0x100u16.to_be_bytes());
+                raw[0x0c..0x0e].copy_from_slice(&0x100u16.to_be_bytes());
+                let def = mandrake_tag::object::ObjectDefinition::from_bytes(tag, &raw).unwrap();
+                let phys = mandrake_tag::object::ObjectPhysics::from_bytes(&raw).unwrap();
+                w.catalog.objects.insert(tag, def);
+                phys
+            };
+
+            let obje_non_solid = FourCC::new(*b"obns");
+            let obje_solid = FourCC::new(*b"obsl");
+            let phys_non_solid = insert_obje(&mut w, obje_non_solid, 0, -10, 0x90);
+            let phys_solid = insert_obje(&mut w, obje_solid, 0x0400, -14, 0x10);
+
+            let insert_proj = |w: &mut crate::engine_rng::EngineWorld,
+                               tag: FourCC,
+                               flags: u32,
+                               obje: FourCC,
+                               phys: mandrake_tag::object::ObjectPhysics,
+                               det_group: Option<FourCC>,
+                               trail: Option<FourCC>,
+                               collision_chance: u16,
+                               lifetime: i16| {
+                let mut raw = vec![0u8; 256];
+                for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+                    raw[off..off + 4].fill(0xff);
+                }
+                raw[0x00..0x04].copy_from_slice(&flags.to_be_bytes());
+                raw[0x04..0x08].copy_from_slice(&coll.0);
+                raw[0x08..0x0a].copy_from_slice(&0i16.to_be_bytes());
+                raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+                raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+                if let Some(g) = det_group {
+                    raw[0x10..0x14].copy_from_slice(&g.0);
+                }
+                if let Some(tr) = trail {
+                    raw[0x14..0x18].copy_from_slice(&tr.0);
+                    raw[0x18..0x1a].copy_from_slice(&0i16.to_be_bytes());
+                    raw[0x1a..0x1c].copy_from_slice(&2i16.to_be_bytes());
+                    raw[0x54..0x56].copy_from_slice(&(-1i16).to_be_bytes());
+                }
+                raw[0x1c..0x20].copy_from_slice(&obje.0);
+                raw[0x20..0x22].copy_from_slice(&0x0100i16.to_be_bytes());
+                raw[0x24..0x26].copy_from_slice(&12i16.to_be_bytes());
+                raw[0x2c..0x2e].copy_from_slice(&collision_chance.to_be_bytes());
+                raw[0x30..0x32].copy_from_slice(&0x0100i16.to_be_bytes());
+                raw[0x50..0x52].copy_from_slice(&lifetime.to_be_bytes());
+                raw[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+                let def = mandrake_tag::ProjectileDefinition::from_bytes(tag, &raw).unwrap();
+                let flight = FlightDefinition::new(&def, phys, bounds);
+                w.catalog.insert_projectile(tag, def);
+                w.catalog
+                    .flights
+                    .insert(tag, std::sync::Arc::new(flight.clone()));
+                flight
+            };
+
+            let spark_tag = FourCC::new(*b"sprk");
+            let solid_tag = FourCC::new(*b"sldp");
+            let shell_tag = FourCC::new(*b"shll");
+            let burst_tag = FourCC::new(*b"brst");
+            let trail_tag = FourCC::new(*b"trlp");
+            let burst_trail_tag = FourCC::new(*b"btrl");
+            let group_tag = FourCC::new(*b"gshl");
+
+            let spark_flight = insert_proj(
+                &mut w,
+                spark_tag,
+                0,
+                obje_non_solid,
+                phys_non_solid,
+                None,
+                None,
+                0x3000,
+                16,
+            );
+            let solid_flight = insert_proj(
+                &mut w, solid_tag, 0x100, obje_solid, phys_solid, None, None, 0, 30,
+            );
+            let shell_flight = insert_proj(
+                &mut w,
+                shell_tag,
+                0x20,
+                obje_non_solid,
+                phys_non_solid,
+                Some(group_tag),
+                None,
+                0xffff,
+                4,
+            );
+            insert_proj(
+                &mut w,
+                burst_tag,
+                0x8000_0000,
+                obje_non_solid,
+                phys_non_solid,
+                Some(group_tag),
+                None,
+                0,
+                4,
+            );
+            let trail_flight = insert_proj(
+                &mut w,
+                trail_tag,
+                0,
+                obje_non_solid,
+                phys_non_solid,
+                None,
+                Some(solid_tag),
+                0,
+                12,
+            );
+            let burst_trail_flight = insert_proj(
+                &mut w,
+                burst_trail_tag,
+                0,
+                obje_non_solid,
+                phys_non_solid,
+                None,
+                Some(burst_tag),
+                0,
+                12,
+            );
+
+            let mut grp_raw = vec![0u8; mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE];
+            grp_raw[0x04..0x06].copy_from_slice(&2i16.to_be_bytes());
+            grp_raw[0x08..0x14].fill(0xff);
+            for (part, (ptag, count)) in [(solid_tag, 2i16), (spark_tag, 6i16)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = 0x20 + 0x20 * part;
+                grp_raw[at..at + 4].copy_from_slice(&ptag.0);
+                grp_raw[at + 0x08..at + 0x0a].copy_from_slice(&count.to_be_bytes());
+                grp_raw[at + 0x14..at + 0x16].copy_from_slice(&0xffffu16.to_be_bytes());
+                grp_raw[at + 0x18..at + 0x1c].fill(0xff);
+            }
+            w.catalog.groups.insert(
+                group_tag,
+                mandrake_tag::ProjectileGroupDefinition::from_bytes(group_tag, &grp_raw).unwrap(),
+            );
+
+            for (i, (obj_idx, link, pos)) in [
+                (200, 350u64, (9_800, 10_000)),
+                (201, 120u64, (10_300, 10_100)),
+                (202, 510u64, (10_700, 10_300)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut o = crate::engine_rng::EngineObject::new(obj_idx, coll);
+                o.kind = kind::SCENERY;
+                o.flags = 0x400;
+                o.sequence = 0;
+                o.scale = 0x100;
+                w.scenery.push(crate::engine_rng::EngineScenery {
+                    marker: i,
+                    identifier: i as i16 + 1,
+                    first_draw: 0,
+                    object: o,
+                    position: pos,
+                    facing: 0,
+                    cell_link: link,
+                    deleted: false,
+                    scenery_flags: 0,
+                    projectile: None,
+                });
+            }
+            let mut scenery_cyls: Vec<(u64, CollisionObject)> = w
+                .scenery
+                .iter()
+                .map(|s| {
+                    (
+                        s.cell_link,
+                        CollisionObject {
+                            object: s.object.index,
+                            unit: None,
+                            monster_index: None,
+                            kind: kind::SCENERY,
+                            x: s.position.0,
+                            y: s.position.1,
+                            z: 0,
+                            radius: 48,
+                            bottom: 0,
+                            top: 96,
+                            flag_2000: false,
+                        },
+                    )
+                })
+                .collect();
+            scenery_cyls.sort_by_key(|&(link, _)| std::cmp::Reverse(link));
+
+            sim.set_engine_world(w);
+            sim.combat.flight.terrain = Some(FlightTerrain::flat(64, 64, 0));
+            sim.combat.flight.scenery = scenery_cyls.into_iter().map(|(_, c)| c).collect();
+
+            for &(id, pos, mi) in &[
+                (101u32, (10_000, 10_000), 0usize),
+                (102u32, (11_024, 10_512), 1usize),
+            ] {
+                let mut u = crate::UnitEntity::new(
+                    id,
+                    FourCC::new(*b"warr"),
+                    0,
+                    mandrake_math::Vec3Fixed::new(
+                        mandrake_math::Fixed16::from_i32(pos.0 >> 9),
+                        mandrake_math::Fixed16::ZERO,
+                        mandrake_math::Fixed16::from_i32(pos.1 >> 9),
+                    ),
+                    mandrake_math::Fixed16::from_i32(100),
+                    mandrake_math::Fixed16::from_i32(100),
+                );
+                let mut mv = crate::collide::tests::mover(pos, (0, 0));
+                mv.monster_index = Some(mi);
+                u.engine = Some(Box::new(mv));
+                sim.units.insert(id, u);
+            }
+
+            let mut dorm_obj = crate::engine_rng::EngineObject::new(400, coll);
+            dorm_obj.kind = 4;
+            dorm_obj.flags = 0x510;
+            dorm_obj.sequence = 0;
+            dorm_obj.scale = 0x100;
+            sim.combat.flight.dormant.push(super::DormantObject {
+                definition: solid_tag,
+                object: dorm_obj,
+                position: [10_150, 10_020, 0],
+                facing: 0,
+                record_36: -1,
+                flags_3d: 0,
+                elevation: 0,
+                cell_link: 275,
+            });
+
+            let mut next_id = 1u32;
+            let mut next_record = 0i32;
+            let mut next_obj = 500i32;
+            let mut add_flight = |sim: &mut Simulation,
+                                  def: &FlightDefinition,
+                                  pos: [i32; 3],
+                                  vel: [i16; 3],
+                                  is_solid: bool,
+                                  countdown: i16,
+                                  trail_ready: bool| {
+                let desc = LaunchDescriptor {
+                    flags: 0,
+                    position: pos,
+                    velocity: vel,
+                    facing: 0,
+                    elevation: 0,
+                    owner_object: -1,
+                };
+                let mut p =
+                    FlightProjectile::launch(next_id, def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+                next_id += 1;
+                p.index = next_record;
+                next_record += 1;
+                p.engine = true;
+                p.cell_link = sim.engine.next_cell_link();
+                let mut shape = crate::engine_rng::EngineObject::new(next_obj, coll);
+                next_obj += 1;
+                shape.kind = kind::PROJECTILE;
+                shape.sequence = 0;
+                shape.scale = 0x100;
+                if is_solid {
+                    shape.flags |= 0x400;
+                }
+                if countdown > 0 {
+                    p.countdown = countdown;
+                    shape.no_shape = true;
+                }
+                if trail_ready {
+                    p.trail_counter = 1;
+                    p.trail_threshold = u16::MAX;
+                }
+                p.shape = Some(shape);
+                sim.combat.next_projectile_id = next_id;
+                sim.combat.flight.flights.push(Box::new(p));
+            };
+
+            for k in 0..16 {
+                add_flight(
+                    &mut sim,
+                    &spark_flight,
+                    [9_700 + k * 60, 9_960 + (k % 5) * 40, 60 + (k % 4) * 20],
+                    [45 - (k as i16 % 7) * 8, 12, 8],
+                    false,
+                    0,
+                    false,
+                );
+            }
+            add_flight(
+                &mut sim,
+                &solid_flight,
+                [10_100, 10_050, 40],
+                [80, -20, 10],
+                true,
+                0,
+                false,
+            );
+            add_flight(
+                &mut sim,
+                &solid_flight,
+                [10_240, 10_020, 80],
+                [-40, 15, 5],
+                true,
+                2,
+                false,
+            );
+            add_flight(
+                &mut sim,
+                &trail_flight,
+                [10_050, 10_120, 120],
+                [60, 25, 12],
+                false,
+                0,
+                true,
+            );
+            add_flight(
+                &mut sim,
+                &burst_trail_flight,
+                [10_200, 10_080, 110],
+                [-50, 20, 10],
+                false,
+                0,
+                true,
+            );
+            add_flight(
+                &mut sim,
+                &shell_flight,
+                [10_120, 10_010, 30],
+                [20, 0, -40],
+                false,
+                0,
+                false,
+            );
+            for k in 0..20 {
+                add_flight(
+                    &mut sim,
+                    &spark_flight,
+                    [9_900 + k * 45, 9_980 + (k % 6) * 30, 50 + (k % 3) * 25],
+                    [-35 + (k as i16 % 5) * 14, 18 - (k as i16 % 4) * 9, 6],
+                    false,
+                    0,
+                    false,
+                );
+            }
+            sim.engine.cell_links = 1_000;
+            for obj_used in 0..next_obj {
+                sim.engine.free_objects.remove(&obj_used);
+            }
+            sim
+        };
+
+        let mut sim_opt = build_sim(false);
+        let mut sim_ref = build_sim(true);
+
+        for tick in 1..=10 {
+            sim_opt.update_projectile_flight(tick);
+            sim_ref.update_projectile_flight(tick);
+
+            assert!(sim_opt.engine_stop.is_none(), "{:?}", sim_opt.engine_stop);
+            assert_eq!(sim_opt.rng.state, sim_ref.rng.state, "tick {tick}");
+            assert_eq!(sim_opt.engine_sites, sim_ref.engine_sites, "tick {tick}");
+            assert_eq!(sim_opt.combat.events, sim_ref.combat.events, "tick {tick}");
+            assert_eq!(
+                sim_opt.combat.flight.stains, sim_ref.combat.flight.stains,
+                "tick {tick}"
+            );
+            assert_eq!(
+                sim_opt.projectile_views(),
+                sim_ref.projectile_views(),
+                "tick {tick}"
+            );
+            assert_eq!(
+                sim_opt.combat.flight.dormant, sim_ref.combat.flight.dormant,
+                "tick {tick}"
+            );
+            assert_eq!(
+                sim_opt.engine.solid_elsewhere, sim_ref.engine.solid_elsewhere,
+                "tick {tick}"
+            );
+            let fresh_objects = sim_ref.collision_objects();
+            assert_eq!(sim_opt.collision_objects(), fresh_objects, "tick {tick}");
+            if !sim_opt.collision_cache.pending {
+                assert_eq!(
+                    sim_opt.collision_cache.sorted, fresh_objects,
+                    "cached collision list at tick {tick}"
+                );
+            }
+        }
+
+        assert!(
+            sim_opt.collision_cache.refresh_calls * 4 < sim_ref.collision_cache.refresh_calls,
+            "expected far fewer refreshes than forced reference: opt={} vs ref={}",
+            sim_opt.collision_cache.refresh_calls,
+            sim_ref.collision_cache.refresh_calls,
+        );
     }
 }

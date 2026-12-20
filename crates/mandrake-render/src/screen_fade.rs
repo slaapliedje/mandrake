@@ -314,7 +314,7 @@ mod tests {
             });
         }
         fade.encode_color(queue, &mut encoder, &view, color, alpha);
-        if let Some((rect, rgba)) = draw_after {
+        let _overlay_keep = draw_after.map(|(rect, rgba)| {
             let mut overlay = crate::OverlayRenderer::new(device, format);
             let img = overlay.create_image(device, queue, 1, 1, &rgba);
             overlay.encode(
@@ -331,7 +331,8 @@ mod tests {
                     255,
                 )],
             );
-        }
+            (overlay, img)
+        });
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

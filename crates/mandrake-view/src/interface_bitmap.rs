@@ -26,6 +26,22 @@ impl InterfaceArt {
         Some(Self { raw, coll, bitmaps })
     }
 
+    /// Art from an already parsed collection (its bitmaps decoded on first use).
+    pub fn from_parts(raw: Vec<u8>, coll: CollectionTag) -> Self {
+        let bitmaps = (0..coll.frame_count()).map(|_| OnceLock::new()).collect();
+        Self { raw, coll, bitmaps }
+    }
+
+    /// Art whose bitmaps are already decoded.
+    pub fn with_bitmaps(
+        raw: Vec<u8>,
+        coll: CollectionTag,
+        bitmaps: Vec<Option<StoredBitmap>>,
+    ) -> Self {
+        let bitmaps = bitmaps.into_iter().map(OnceLock::from).collect();
+        Self { raw, coll, bitmaps }
+    }
+
     /// Bitmap `i` of the collection, decoded on first use.
     pub fn stored(&self, i: usize) -> Option<&StoredBitmap> {
         self.bitmaps

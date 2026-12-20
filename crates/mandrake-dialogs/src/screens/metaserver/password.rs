@@ -26,7 +26,9 @@ impl PasswordPromptScreen {
     ) -> Option<Self> {
         let def = res.dialog(GAPD)?;
         let mut dialog = Dialog::new(&def, GAPD, dialog_flags::MODAL, res);
-        dialog.set_background(res.art(INNB), 0);
+        if !stack.is_tfl() {
+            dialog.set_background(res.art(INNB), 0);
+        }
         dialog.set_default_item(OK);
         dialog.set_cancel_item(CANCEL);
         if let Some((item, edit)) = dialog.control_mut(PASSWORD).and_then(|c| c.edit_mut()) {

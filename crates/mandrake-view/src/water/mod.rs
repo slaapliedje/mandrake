@@ -4,7 +4,7 @@ pub mod light;
 pub mod settings;
 pub mod wind;
 
-pub use grid::{coverage_for, grid_info_for};
+pub use grid::{coverage_for, flow_field, flow_vectors_for, grid_info_for};
 pub use light::{LightFit, fit_light, light_from_angles};
 pub use settings::{WaterColorMode, WaterSettings};
 

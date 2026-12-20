@@ -25,6 +25,7 @@ macro_rules! println {
 
 mod app;
 pub mod args;
+mod asset_stream;
 mod attack_click;
 mod audio_out;
 mod camera_control;
@@ -37,7 +38,10 @@ mod config_watch;
 mod console;
 mod controls;
 pub mod crash_report;
+pub mod dev_console;
 mod effects;
+#[cfg(test)]
+pub(crate) use mandrake_sprites::fast_hash;
 mod fire_fx;
 mod fog;
 mod fog_config;
@@ -50,11 +54,13 @@ mod headless_run;
 mod headless_video;
 mod interface_config;
 mod interface_setup;
+mod invite;
 mod landscape_edit;
 mod lighting;
 pub mod m3;
 mod m3_audio;
 pub mod m3_hud;
+mod m3_in_m2_adapter;
 pub mod m3_menu;
 pub mod m3_menu_net;
 mod map_load;
@@ -65,6 +71,7 @@ mod myth2_rig;
 mod net_game;
 mod net_menu_common;
 mod picking;
+pub(crate) mod plugin_fetch;
 mod region_view;
 mod render_passes;
 pub mod replay_hud;
@@ -84,7 +91,7 @@ pub(crate) use mandrake_sprites::{
 mod sprite_manager;
 mod start_camera;
 mod startup;
-mod tfl;
+pub mod tfl;
 mod tfl_frame_parts;
 mod tfl_game;
 mod tfl_hud;
@@ -108,7 +115,7 @@ mod water_config;
 mod water_ripples_input;
 mod world_assembly;
 mod world_view;
-use controls::user_dirs;
+pub use controls::user_dirs;
 mod film_report;
 mod game_speed;
 mod hud;
@@ -163,6 +170,23 @@ pub fn parse_command_line(words: Vec<std::ffi::OsString>) -> Result<Args, clap::
     conf::parse_args(words)
 }
 
+pub fn try_run_check_preset(raw_args: &[std::ffi::OsString]) -> Option<i32> {
+    let has_flag = raw_args
+        .iter()
+        .skip(1)
+        .take_while(|a| a.as_os_str() != "--")
+        .any(|a| {
+            let s = a.to_string_lossy();
+            s == "--check-preset" || s.starts_with("--check-preset=")
+        });
+    if !has_flag {
+        return None;
+    }
+    let args = parse_command_line(raw_args.to_vec()).unwrap_or_else(|e| e.exit());
+    let paths = args.check_preset_paths();
+    Some(conf::presets::run_check_preset_cli(&paths, args.strict))
+}
+
 /// Configures host ALSA plugin lookup before any threads are spawned.
 ///
 /// # Safety
@@ -177,6 +201,36 @@ pub unsafe fn init_audio_env() {
 /// Runs the client for parsed command-line arguments ([`parse_command_line`]): everything `main`
 /// does after the logger.
 pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
+    let parsed_open_url_target = if let Some(raw_url) = args.open_url.as_deref() {
+        if args.check_preset_requested()
+            || args.write_default_conf.is_some()
+            || args.import_m3_mp_assets.is_some()
+            || args.export_menu_music.is_some()
+            || args.tfl_sprite_cache_cli_requested()
+            || args.allow_insecure_invite_http
+        {
+            anyhow::bail!("--open-url cannot be combined with file-output or insecure HTTP flags");
+        }
+        Some(
+            mandrake_conf::InviteTarget::parse(raw_url.trim())
+                .map_err(|e| anyhow::anyhow!("invalid --open-url target: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    if args.check_preset_requested() {
+        let paths = args.check_preset_paths();
+        if paths.is_empty() {
+            anyhow::bail!("--check-preset requires at least one preset file path");
+        }
+        let code = conf::presets::run_check_preset_cli(&paths, args.strict);
+        if code != 0 {
+            anyhow::bail!("preset validation failed");
+        }
+        return Ok(());
+    }
+
     if let Some(path) = &args.write_default_conf {
         conf::write_defaults(path)
             .map_err(|e| anyhow::anyhow!("Failed to write settings file {:?}: {}", path, e))?;
@@ -184,8 +238,15 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(conf_path) = args.conf.as_deref() {
+        user_dirs::init_from_conf(conf_path);
+    }
     conf::migrate(args.conf.as_deref());
     conf::set_in_use(args.conf.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(source) = args.import_m3_mp_assets.as_deref() {
+        return m3_in_m2_adapter::run_import_m3_mp_assets_cli(source, args.conf.as_deref());
+    }
     if let Some(output) = args.export_menu_music.as_deref() {
         return video_capture::export_menu_music(&args, output);
     }
@@ -199,6 +260,27 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     } else {
         None
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(raw_url) = args.open_url.clone() {
+        if matches!(
+            parsed_open_url_target,
+            Some(mandrake_conf::InviteTarget::Room { .. })
+        ) {
+            args.game = Some(mandrake_tag::tfl::Game::Myth2);
+        }
+        let Some(resolved) =
+            invite::handle_open_url_startup(&raw_url, args.allow_insecure_invite_http)?
+        else {
+            return Ok(());
+        };
+        if args.is_headless() {
+            args.net_join = Some(resolved);
+        } else {
+            args.resolved_invite_address = Some(resolved);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = parsed_open_url_target;
     #[cfg(not(target_arch = "wasm32"))]
     if !folder_picker::ensure_game_data(&mut args)? {
         return Ok(());

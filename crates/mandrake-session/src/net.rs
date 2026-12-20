@@ -112,7 +112,7 @@ impl PluginDownload {
         let name = self
             .plugins
             .get(self.progress.index)
-            .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+            .map(|p| mandrake_rec::mac_roman::decode(until_nul(&p.name)))
             .unwrap_or_default();
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let mut line = format!(
@@ -127,7 +127,7 @@ impl PluginDownload {
                 mb(self.progress.total)
             ));
         }
-        Text(line.into_bytes())
+        Text(mandrake_rec::mac_roman::encode(&line))
     }
 
     pub fn fraction(&self) -> i16 {
@@ -138,7 +138,19 @@ impl PluginDownload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+struct RedactedJoinRequest<'a>(&'a JoinRequest);
+
+impl std::fmt::Debug for RedactedJoinRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("name", &self.0.name)
+            .field("password", &"<REDACTED>")
+            .field("player", &self.0.player)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum NetRequest {
     Host {
         port: u16,
@@ -185,6 +197,67 @@ pub enum NetRequest {
     TradeUnits(Vec<i16>),
     NetSave(Option<std::path::PathBuf>),
     SwitchTflPlugin(u32),
+}
+
+impl std::fmt::Debug for NetRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host {
+                port,
+                password: _,
+                player,
+                description,
+            } => f
+                .debug_struct("Host")
+                .field("port", port)
+                .field("password", &"<REDACTED>")
+                .field("player", player)
+                .field("description", description)
+                .finish(),
+            Self::Join { address, request } => f
+                .debug_struct("Join")
+                .field("address", address)
+                .field("request", &RedactedJoinRequest(request))
+                .finish(),
+            Self::Ready(ready) => f.debug_tuple("Ready").field(ready).finish(),
+            Self::Description(desc) => f.debug_tuple("Description").field(desc).finish(),
+            Self::Options(desc) => f.debug_tuple("Options").field(desc).finish(),
+            Self::Start { vets } => f.debug_struct("Start").field("vets", vets).finish(),
+            Self::Restart => f.write_str("Restart"),
+            Self::Chat(text) => f.debug_tuple("Chat").field(text).finish(),
+            Self::SaveVeterans { name, table } => f
+                .debug_struct("SaveVeterans")
+                .field("name", name)
+                .field("table", table)
+                .finish(),
+            Self::LoadVeterans { name } => {
+                f.debug_struct("LoadVeterans").field("name", name).finish()
+            }
+            Self::Password(_) => f.debug_tuple("Password").field(&"<REDACTED>").finish(),
+            Self::TeamButton(id) => f.debug_tuple("TeamButton").field(id).finish(),
+            Self::TeamKick(id) => f.debug_tuple("TeamKick").field(id).finish(),
+            Self::TeamLock => f.write_str("TeamLock"),
+            Self::ReloadPlugins => f.write_str("ReloadPlugins"),
+            Self::DownloadPlugins { url, plugins } => f
+                .debug_struct("DownloadPlugins")
+                .field("url", url)
+                .field("plugins", plugins)
+                .finish(),
+            Self::CancelDownload => f.write_str("CancelDownload"),
+            Self::Kick(id) => f.debug_tuple("Kick").field(id).finish(),
+            Self::Lock(locked) => f.debug_tuple("Lock").field(locked).finish(),
+            Self::Leave => f.write_str("Leave"),
+            Self::Loaded => f.write_str("Loaded"),
+            Self::MapOver => f.write_str("MapOver"),
+            Self::Standings => f.write_str("Standings"),
+            Self::ForceEnd(kind) => f.debug_tuple("ForceEnd").field(kind).finish(),
+            Self::TradeUnits(counts) => f.debug_tuple("TradeUnits").field(counts).finish(),
+            Self::NetSave(path) => f.debug_tuple("NetSave").field(path).finish(),
+            Self::SwitchTflPlugin(checksum) => {
+                f.debug_tuple("SwitchTflPlugin").field(checksum).finish()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -610,16 +683,33 @@ impl Lobby {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct GameOptions {
     pub description: GameDescription,
     pub password: Text,
     pub mapsets: Vec<NetMapset>,
     pub cooperative_mapsets: Vec<NetMapset>,
+    pub cooperative_all_mapsets: Vec<NetMapset>,
     pub difficulties: Vec<crate::screen::Difficulty>,
     pub details: Option<FilmDetails>,
     pub saved_game: Option<NetSavedGame>,
     pub picker: Option<Box<crate::screen::SavedGames>>,
+}
+
+impl std::fmt::Debug for GameOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameOptions")
+            .field("description", &self.description)
+            .field("password", &"<REDACTED>")
+            .field("mapsets", &self.mapsets)
+            .field("cooperative_mapsets", &self.cooperative_mapsets)
+            .field("cooperative_all_mapsets", &self.cooperative_all_mapsets)
+            .field("difficulties", &self.difficulties)
+            .field("details", &self.details)
+            .field("saved_game", &self.saved_game)
+            .field("picker", &self.picker)
+            .finish()
+    }
 }
 
 pub const TFL_NO_PLUGIN_LABEL: &[u8] = b"|iNone";
@@ -659,7 +749,7 @@ pub fn description_from_save(description: &GameDescription, save: &FilmGame) -> 
         .map(|f| Plugin {
             checksum: f.checksum as u32,
             name: mandrake_rec::mac_roman::encode(&f.name),
-            url: Vec::new(),
+            url: mandrake_rec::mac_roman::encode(&f.url),
         })
         .collect();
     d
@@ -680,10 +770,14 @@ pub struct NetMap {
     pub flags: u32,
     pub order: i16,
     pub max_teams: i16,
+    pub plugins: Vec<Plugin>,
 }
 
-pub fn net_maps(entries: &[crate::catalog::ListEntry], mask: u32) -> Vec<NetMap> {
-    let mut maps: Vec<NetMap> = entries
+fn filtered_net_entries(
+    entries: &[crate::catalog::ListEntry],
+    mask: u32,
+) -> Vec<&crate::catalog::ListEntry> {
+    let mut out: Vec<&crate::catalog::ListEntry> = entries
         .iter()
         .rev()
         .filter(|e| {
@@ -691,16 +785,23 @@ pub fn net_maps(entries: &[crate::catalog::ListEntry], mask: u32) -> Vec<NetMap>
                 && e.flags & crate::rules::ENTRY_LISTED != 0
                 && e.flags & crate::rules::ENTRY_OPEN_HIDDEN == 0
         })
+        .collect();
+    out.sort_by_key(|e| e.order);
+    out
+}
+
+pub fn net_maps(entries: &[crate::catalog::ListEntry], mask: u32) -> Vec<NetMap> {
+    filtered_net_entries(entries, mask)
+        .into_iter()
         .map(|e| NetMap {
             mesh: e.mesh,
             name: e.name.clone(),
             flags: e.flags,
             order: e.order,
             max_teams: 0,
+            plugins: Vec::new(),
         })
-        .collect();
-    maps.sort_by_key(|m| m.order);
-    maps
+        .collect()
 }
 
 pub fn net_mapsets(
@@ -709,20 +810,58 @@ pub fn net_mapsets(
     mask: u32,
     max_teams: &[crate::catalog::MaxTeams],
 ) -> Vec<NetMapset> {
-    let teams = |checksum: i32, mesh| {
+    let teams = |entry_checksum: i32, campaign_checksum: i32, mesh| {
         max_teams
             .iter()
-            .find(|(key, _)| *key == (checksum, mesh))
+            .find(|(key, _)| *key == (entry_checksum, mesh))
+            .or_else(|| {
+                (entry_checksum != campaign_checksum)
+                    .then(|| {
+                        max_teams
+                            .iter()
+                            .find(|(key, _)| *key == (campaign_checksum, mesh))
+                    })
+                    .flatten()
+            })
             .map_or(0, |&(_, most)| most)
+    };
+    let default_maps_bytes = crate::catalog::DEFAULT_MAPS.as_bytes();
+    let entry_plugins = |campaign_checksum: i32, entry_checksum: i32| -> Vec<Plugin> {
+        if campaign_checksum == -1 && entry_checksum != -1 {
+            let wanted = entry_checksum as u32;
+            let plugin = installed
+                .iter()
+                .find(|p| {
+                    p.checksum == wanted
+                        && until_nul(&p.name).eq_ignore_ascii_case(default_maps_bytes)
+                })
+                .or_else(|| installed.iter().find(|p| p.checksum == wanted))
+                .cloned()
+                .unwrap_or_else(|| Plugin {
+                    checksum: wanted,
+                    name: default_maps_bytes.to_vec(),
+                    url: Vec::new(),
+                });
+            vec![plugin]
+        } else {
+            Vec::new()
+        }
     };
     campaigns
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let mut maps = net_maps(&c.entries, mask);
-            for m in &mut maps {
-                m.max_teams = teams(c.checksum, m.mesh);
-            }
+            let maps: Vec<NetMap> = filtered_net_entries(&c.entries, mask)
+                .into_iter()
+                .map(|e| NetMap {
+                    mesh: e.mesh,
+                    name: e.name.clone(),
+                    flags: e.flags,
+                    order: e.order,
+                    max_teams: teams(e.plugin_checksum, c.checksum, e.mesh),
+                    plugins: entry_plugins(c.checksum, e.plugin_checksum),
+                })
+                .collect();
             (i, c, maps)
         })
         .filter(|(i, _, maps)| *i == 0 || !maps.is_empty())
@@ -733,9 +872,22 @@ pub fn net_mapsets(
                 .plugins
                 .iter()
                 .filter_map(|name| {
+                    let encoded = mandrake_rec::mac_roman::encode(name);
                     installed
                         .iter()
-                        .find(|p| until_nul(&p.name) == name.as_bytes())
+                        .find(|p| p.checksum == c.checksum as u32 && until_nul(&p.name) == encoded)
+                        .or_else(|| {
+                            installed.iter().find(|p| {
+                                p.checksum == c.checksum as u32
+                                    && until_nul(&p.name).eq_ignore_ascii_case(&encoded)
+                            })
+                        })
+                        .or_else(|| installed.iter().find(|p| until_nul(&p.name) == encoded))
+                        .or_else(|| {
+                            installed
+                                .iter()
+                                .find(|p| until_nul(&p.name).eq_ignore_ascii_case(&encoded))
+                        })
                         .cloned()
                 })
                 .collect(),
@@ -747,11 +899,16 @@ pub fn net_mapsets(
 pub fn choose_map(description: &mut GameDescription, mapset: &NetMapset, map: &NetMap) {
     description.parameters.mesh = map.mesh.0;
     description.map_name = map.name.0.clone();
+    let plugins = if map.plugins.is_empty() {
+        mapset.plugins.as_slice()
+    } else {
+        map.plugins.as_slice()
+    };
     description.plugins = match GameKind::of(description) {
         GameKind::Myth2 => {
-            PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), &mapset.plugins)
+            PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), plugins)
         }
-        GameKind::Tfl | GameKind::Myth3 => PluginList(mapset.plugins.clone()),
+        GameKind::Tfl | GameKind::Myth3 => PluginList(plugins.to_vec()),
     };
     description.parameters.plugin_count = description.plugins.0.len() as u16;
 }
@@ -794,11 +951,15 @@ pub fn description_valid(description: &GameDescription) -> bool {
     VERSIONS.contains(&description.parameters.version)
 }
 
-fn built_in(plugin: &Plugin) -> bool {
-    GAMEPLAY_VERSION_PLUGINS.iter().any(|&(checksum, v)| {
-        checksum == plugin.checksum
-            && gameplay_version_plugin(v).is_some_and(|g| g.name.eq_ignore_ascii_case(&plugin.name))
+pub fn is_built_in_plugin_name(checksum: u32, name: &[u8]) -> bool {
+    GAMEPLAY_VERSION_PLUGINS.iter().any(|&(c, v)| {
+        c == checksum
+            && gameplay_version_plugin(v).is_some_and(|g| g.name.eq_ignore_ascii_case(name))
     })
+}
+
+fn built_in(plugin: &Plugin) -> bool {
+    is_built_in_plugin_name(plugin.checksum, &plugin.name)
 }
 
 pub fn missing_plugins(description: &GameDescription, installed: &[Plugin]) -> Vec<Plugin> {
@@ -808,9 +969,10 @@ pub fn missing_plugins(description: &GameDescription, installed: &[Plugin]) -> V
         .iter()
         .filter(|p| !built_in(p))
         .filter(|p| {
-            !installed
-                .iter()
-                .any(|i| i.checksum == p.checksum && i.name.eq_ignore_ascii_case(&p.name))
+            let wanted = until_nul(&p.name);
+            !installed.iter().any(|i| {
+                i.checksum == p.checksum && until_nul(&i.name).eq_ignore_ascii_case(wanted)
+            })
         })
         .cloned()
         .collect()
@@ -869,9 +1031,10 @@ pub fn invalid_game_text(description: &GameDescription, installed: &[Plugin]) ->
     }
     let mut out = Vec::new();
     for p in description.plugins.0.iter().filter(|p| !built_in(p)) {
+        let wanted = until_nul(&p.name);
         let have = installed
             .iter()
-            .any(|i| i.checksum == p.checksum && i.name.eq_ignore_ascii_case(&p.name));
+            .any(|i| i.checksum == p.checksum && until_nul(&i.name).eq_ignore_ascii_case(wanted));
         if have {
             continue;
         }
@@ -929,6 +1092,7 @@ pub fn film_game(description: &GameDescription) -> FilmGame {
             .filter(|p| !built_in(p))
             .map(|p| FilmPlugin {
                 name: mandrake_rec::mac_roman::decode(until_nul(&p.name)),
+                url: mandrake_rec::mac_roman::decode(until_nul(&p.url)),
                 checksum: p.checksum as i32,
             })
             .collect(),
@@ -944,7 +1108,7 @@ pub fn game_plugins(description: &GameDescription) -> Vec<String> {
         .0
         .iter()
         .filter(|p| !built_in(p))
-        .map(|p| String::from_utf8_lossy(until_nul(&p.name)).into_owned())
+        .map(|p| mandrake_rec::mac_roman::decode(until_nul(&p.name)))
         .collect()
 }
 
@@ -1281,6 +1445,7 @@ mod m3_lobby_tests {
             flags: 0x0016_09ff,
             order: 0,
             max_teams: 5,
+            plugins: Vec::new(),
         };
         choose_map(&mut d, &mapset, &map);
         assert_eq!(d.parameters.mesh, *b"45ju");
@@ -1343,5 +1508,51 @@ mod m3_lobby_tests {
         assert_eq!(g.game_type, 0);
         d.parameters.options |= game_options::COOPERATIVE;
         assert_eq!(film_game(&d).game_type, MYTH2_SOLO_GAME_TYPE);
+    }
+
+    #[test]
+    fn net_request_and_game_options_debug_redact_passwords() {
+        let secret = "roompass77";
+        let secret_bytes = secret.as_bytes();
+        let desc = host_description(&Text(b"G".to_vec()), &Text::default(), 0);
+        let host = NetRequest::Host {
+            port: DEFAULT_PORT,
+            password: Text(secret_bytes.to_vec()),
+            player: Box::new(PlayerData::new(b"Host", b"Team", [0; 8])),
+            description: Box::new(desc.clone()),
+        };
+        let join = NetRequest::Join {
+            address: Text(b"127.0.0.1:3453".to_vec()),
+            request: Box::new(JoinRequest {
+                name: b"Joiner".to_vec(),
+                password: secret_bytes.to_vec(),
+                player: PlayerData::new(b"Joiner", b"Team", [0; 8]),
+            }),
+        };
+        let pw = NetRequest::Password(Text(secret_bytes.to_vec()));
+        let opts = GameOptions {
+            description: desc,
+            password: Text(secret_bytes.to_vec()),
+            mapsets: Vec::new(),
+            cooperative_mapsets: Vec::new(),
+            cooperative_all_mapsets: Vec::new(),
+            difficulties: Vec::new(),
+            details: None,
+            saved_game: None,
+            picker: None,
+        };
+        for rendered in [
+            format!("{host:?}"),
+            format!("{join:?}"),
+            format!("{pw:?}"),
+            format!("{opts:?}"),
+        ] {
+            assert!(rendered.contains("<REDACTED>"), "{rendered}");
+            assert!(!rendered.contains(secret), "{rendered}");
+            assert!(
+                !rendered.contains(&format!("{secret_bytes:?}")),
+                "{rendered}"
+            );
+        }
     }
 }

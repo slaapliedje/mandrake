@@ -106,6 +106,14 @@ pub struct GrowableGpuBuffer<T: Pod> {
     _marker: PhantomData<T>,
 }
 
+impl<T: Pod> Drop for GrowableGpuBuffer<T> {
+    fn drop(&mut self) {
+        if let Some(buf) = &self.buffer {
+            buf.destroy();
+        }
+    }
+}
+
 impl<T: Pod> GrowableGpuBuffer<T> {
     pub fn new(usage: wgpu::BufferUsages, min_capacity: usize, label: &'static str) -> Self {
         Self {
@@ -189,12 +197,15 @@ impl<T: Pod> GrowableGpuBuffer<T> {
         if aligned > max_bytes {
             return false;
         }
-        self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+        let next = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: aligned,
             usage: self.usage,
             mapped_at_creation: false,
-        }));
+        });
+        if let Some(old) = self.buffer.replace(next) {
+            old.destroy();
+        }
         self.capacity = count;
         true
     }
@@ -229,12 +240,15 @@ impl<T: Pod> GrowableGpuBuffer<T> {
                 std::mem::size_of::<T>(),
                 device.limits().max_buffer_size,
             )?;
-            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            let next = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: byte_size,
                 usage: self.usage,
                 mapped_at_creation: false,
-            }));
+            });
+            if let Some(old) = self.buffer.replace(next) {
+                old.destroy();
+            }
             self.capacity = new_cap;
         }
         self.buffer.as_ref()
@@ -375,10 +389,18 @@ impl std::error::Error for OffscreenReadbackError {}
 
 pub struct OffscreenTarget {
     pub texture: wgpu::Texture,
+    depth_texture: wgpu::Texture,
     pub color: wgpu::TextureView,
     pub interface: wgpu::TextureView,
     pub depth: wgpu::TextureView,
     pub size: (u32, u32),
+}
+
+impl Drop for OffscreenTarget {
+    fn drop(&mut self) {
+        self.texture.destroy();
+        self.depth_texture.destroy();
+    }
 }
 
 impl OffscreenTarget {
@@ -438,6 +460,7 @@ impl OffscreenTarget {
         let depth = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
             texture,
+            depth_texture: depth_tex,
             color,
             interface,
             depth,

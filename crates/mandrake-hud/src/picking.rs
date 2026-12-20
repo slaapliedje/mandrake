@@ -41,9 +41,9 @@ pub fn ray_terrain_intersection_scaled(
     let half_d = mesh_tag.cell_height as f32 * cell_size * 0.5;
     let max_c = mesh_tag.cell_width as f32;
     let max_r = mesh_tag.cell_height as f32;
-    let step = 0.25f32;
+    let step = 0.05f32;
     let mut prev_above = true;
-    for k in 1..4000 {
+    for k in 1..20_000 {
         let t = k as f32 * step;
         let p = [
             ray_origin[0] + ray_dir[0] * t,
@@ -55,7 +55,34 @@ pub fn ray_terrain_intersection_scaled(
         let h = mesh_tag.terrain_height_at(cx, cy);
         let above = p[1] > h;
         if prev_above && !above {
-            return (cx >= 0.0 && cy >= 0.0 && cx < max_c && cy < max_r).then_some([p[0], h, p[2]]);
+            let mut t_lo = (k - 1) as f32 * step;
+            let mut t_hi = t;
+            for _ in 0..8 {
+                let t_mid = 0.5 * (t_lo + t_hi);
+                let p_mid = [
+                    ray_origin[0] + ray_dir[0] * t_mid,
+                    ray_origin[1] + ray_dir[1] * t_mid,
+                    ray_origin[2] + ray_dir[2] * t_mid,
+                ];
+                let cx_mid = (half_w - p_mid[0]) / cell_size;
+                let cy_mid = (p_mid[2] + half_d) / cell_size;
+                let h_mid = mesh_tag.terrain_height_at(cx_mid, cy_mid);
+                if p_mid[1] > h_mid {
+                    t_lo = t_mid;
+                } else {
+                    t_hi = t_mid;
+                }
+            }
+            let p_hit = [
+                ray_origin[0] + ray_dir[0] * t_hi,
+                ray_origin[1] + ray_dir[1] * t_hi,
+                ray_origin[2] + ray_dir[2] * t_hi,
+            ];
+            let cx_hit = (half_w - p_hit[0]) / cell_size;
+            let cy_hit = (p_hit[2] + half_d) / cell_size;
+            let h_hit = mesh_tag.terrain_height_at(cx_hit, cy_hit);
+            return (cx_hit >= 0.0 && cy_hit >= 0.0 && cx_hit < max_c && cy_hit < max_r)
+                .then_some([p_hit[0], h_hit, p_hit[2]]);
         }
         prev_above = above;
     }
@@ -983,5 +1010,150 @@ mod tests {
             hit(2, true)
         );
         assert_eq!(press_pick(&[near, nearer], |id| id != 2), None);
+    }
+
+    #[test]
+    fn ray_terrain_intersection_hits_narrow_elevated_bridge_near_far_edge() {
+        let mut raw = vec![0u8; MeshTag::HEADER_SIZE + 32 * 32 * MeshTag::CELL_SIZE];
+        raw[8..10].copy_from_slice(&1u16.to_be_bytes());
+        raw[10..12].copy_from_slice(&1u16.to_be_bytes());
+        raw[16..20].copy_from_slice(&((32 * 32 * MeshTag::CELL_SIZE) as u32).to_be_bytes());
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let phys: i16 = if (4..6).contains(&x) { 1068 } else { -2048 };
+                let off = MeshTag::HEADER_SIZE + (y * 32 + x) * MeshTag::CELL_SIZE;
+                raw[off..off + 2].copy_from_slice(&phys.to_be_bytes());
+                raw[off + 10..off + 12].copy_from_slice(&(-1i16).to_be_bytes());
+            }
+        }
+        let mesh = MeshTag::from_bytes(&raw).expect("synthetic bridge mesh");
+
+        let half_w = f32::from(mesh.cell_width) * 0.5;
+        let half_d = f32::from(mesh.cell_height) * 0.5;
+        let bridge_y = 1068.0f32 / 512.0;
+        let target_cx = 4.95f32;
+        let target_cy = 16.0f32;
+        let target = [half_w - target_cx, bridge_y, target_cy - half_d];
+        let origin = [half_w - 0.0, 4.5, target_cy - half_d];
+        let delta = [
+            target[0] - origin[0],
+            target[1] - origin[1],
+            target[2] - origin[2],
+        ];
+        let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let dir = [delta[0] / len, delta[1] / len, delta[2] / len];
+
+        let hit = ray_terrain_intersection(origin, dir, &mesh).expect("ray hits elevated bridge");
+        let hit_cx = half_w - hit[0];
+        let hit_cy = hit[2] + half_d;
+
+        assert!((hit[1] - bridge_y).abs() < 1e-3, "hit y={}", hit[1]);
+        assert!((hit_cx - target_cx).abs() < 1e-2, "hit cx={hit_cx}");
+        assert!((4.0..5.0).contains(&hit_cx), "hit cx={hit_cx}");
+        assert!((hit_cy - target_cy).abs() < 1e-3, "hit cy={hit_cy}");
+    }
+
+    #[test]
+    fn patched_m3_bridge_uses_physical_picking_vertices_and_1x1_triangles() {
+        use mandrake_common::FourCC;
+        use mandrake_m3_in_m2::{M3PatchOptions, patch_m3_mesh_for_m2};
+        use mandrake_tag::mesh::MeshLod;
+        use mandrake_tag::{MonolithTag, SBTagHeader, TagArchive, encode_c_string};
+        use mandrake_view::media::mesh_vertex_height;
+
+        let mut raw = vec![0u8; MeshTag::HEADER_SIZE + 32 * 32 * MeshTag::CELL_SIZE + 16 * 16 * 2];
+        raw[4..8].copy_from_slice(b"pehw");
+        raw[8..10].copy_from_slice(&1u16.to_be_bytes());
+        raw[10..12].copy_from_slice(&1u16.to_be_bytes());
+        let cells_bytes = (32 * 32 * MeshTag::CELL_SIZE) as u32;
+        raw[16..20].copy_from_slice(&cells_bytes.to_be_bytes());
+        raw[MeshLod::SECTION_OFFSET..MeshLod::SECTION_OFFSET + 4]
+            .copy_from_slice(&cells_bytes.to_be_bytes());
+        raw[MeshLod::SECTION_OFFSET + 4..MeshLod::SECTION_OFFSET + 8]
+            .copy_from_slice(&(16u32 * 16 * 2).to_be_bytes());
+
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let is_bridge = (10..=14).contains(&x) && (8..=16).contains(&y);
+                let (phys, flags, model_idx): (i16, u16, i16) = if is_bridge {
+                    (1068, 0x3d66, -3130)
+                } else {
+                    (-2048, 0x3d33, -1)
+                };
+                let off = MeshTag::HEADER_SIZE + (y * 32 + x) * MeshTag::CELL_SIZE;
+                raw[off..off + 2].copy_from_slice(&phys.to_be_bytes());
+                raw[off + 4..off + 6].copy_from_slice(&flags.to_be_bytes());
+                raw[off + 8..off + 10].copy_from_slice(&(-1152i16).to_be_bytes());
+                raw[off + 10..off + 12].copy_from_slice(&model_idx.to_be_bytes());
+            }
+        }
+        let lod_start = MeshTag::HEADER_SIZE + cells_bytes as usize;
+        for i in 0..(16 * 16) {
+            let off = lod_start + i * 2;
+            raw[off..off + 2].copy_from_slice(&0xfff0u16.to_be_bytes());
+        }
+
+        let m2 = TagArchive::from_monolith_tags(
+            "m2",
+            vec![MonolithTag {
+                header: SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: encode_c_string("water"),
+                    tag_type: FourCC(*b"medi"),
+                    tag_id: FourCC(*b"wate"),
+                    tag_data_offset: 0,
+                    tag_data_size: 64,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: SBTagHeader::SIGNATURE,
+                },
+                data: vec![0u8; 64],
+            }],
+        )
+        .unwrap();
+        let m3 = TagArchive::from_monolith_tags("m3", Vec::new()).unwrap();
+
+        let (patched_bytes, patched_mesh, _) =
+            patch_m3_mesh_for_m2(&raw, FourCC(*b"brid"), &m2, &m3, M3PatchOptions::default())
+                .unwrap();
+        let mesh_flags = MeshTag::flags_from_bytes(&patched_bytes);
+        let bridge = patched_mesh.cell_at(12, 12).unwrap();
+        assert_eq!(
+            mesh_vertex_height(
+                bridge.physical_height,
+                bridge.media_height,
+                bridge.flags,
+                bridge.model_index,
+                mesh_flags,
+            ),
+            1068
+        );
+        let river = patched_mesh.cell_at(4, 12).unwrap();
+        assert_eq!(
+            mesh_vertex_height(
+                river.physical_height,
+                river.media_height,
+                river.flags,
+                river.model_index,
+                mesh_flags,
+            ),
+            -1152
+        );
+
+        let lod = MeshLod::from_mesh_bytes(
+            &patched_bytes,
+            patched_mesh.cell_width,
+            patched_mesh.cell_height,
+        );
+        assert!(lod.is_none());
+        let tris: Vec<_> =
+            mandrake_view::landscape_mesh::block_triangles(&patched_mesh, lod.as_ref(), 10, 12)
+                .collect();
+        assert_eq!(tris.len(), 8);
+        assert!(tris.iter().all(|&(_, is_media)| !is_media));
     }
 }

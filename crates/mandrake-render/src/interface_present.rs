@@ -49,6 +49,12 @@ struct BackdropTexture {
     height: u32,
 }
 
+impl Drop for BackdropTexture {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 struct BackdropGpu {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,

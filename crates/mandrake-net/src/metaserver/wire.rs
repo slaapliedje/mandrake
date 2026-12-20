@@ -4,14 +4,20 @@ use crate::game_description::{
     GAME_NAME_MAX, GameDescription, GameParameters, MAP_NAME_MAX, PARAMETERS_SIZE,
     PLUGIN_LIST_SIZE, PluginList,
 };
+use crate::game_kind::{GameKind, M3_GAMEPLAY_VERSION};
 use crate::metaserver::crypto::{
-    CHALLENGE_SALT_LEN, CryptoError, SESSION_KEY_LEN, decode_payload, encode_payload,
+    CHALLENGE_SALT_LEN, CIPHER_OVERHEAD, CryptoError, SESSION_KEY_LEN, decode_payload,
+    encode_payload,
 };
-use crate::player_data::{Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, fixed, until_nul};
+use crate::player_data::{
+    Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, M3_BUILD_NUMBER, M3_PLAYER_VERSION,
+    TFL_PLAYER_VERSION, fixed, until_nul,
+};
 
 pub const PACKET_MAGIC: u16 = 0xDEAD;
 pub const HEADER_SIZE: usize = 8;
 pub const MAX_PACKET_SIZE: usize = 65536;
+pub const MAX_BUFFER_SIZE: usize = 2 * MAX_PACKET_SIZE;
 pub const DEFAULT_LOGIN_PORT: u16 = 6321;
 
 pub const ROOM_TOKEN_LEN: usize = 32;
@@ -131,6 +137,7 @@ pub enum MetaserverWireError {
     BadMagic(u16),
     BadLength(u32),
     TooLong(usize),
+    BufferOverflow(usize),
     Crypto(CryptoError),
     UnknownPacketType(u16),
     BadBody { kind: u16, reason: &'static str },
@@ -148,6 +155,9 @@ impl fmt::Display for MetaserverWireError {
             }
             MetaserverWireError::TooLong(n) => {
                 write!(f, "encoded packet length {n} exceeds {MAX_PACKET_SIZE}")
+            }
+            MetaserverWireError::BufferOverflow(n) => {
+                write!(f, "receive buffer length {n} exceeds {MAX_BUFFER_SIZE}")
             }
             MetaserverWireError::Crypto(e) => write!(f, "packet crypto error: {e}"),
             MetaserverWireError::UnknownPacketType(k) => {
@@ -255,11 +265,33 @@ impl FrameSplitter {
         if self.failed.is_some() {
             return;
         }
-        if self.at > 0 && self.at * 2 >= self.buf.len() {
+        if self.at > 0
+            && (self.at * 2 >= self.buf.len()
+                || self.buf.len().saturating_add(bytes.len()) > MAX_BUFFER_SIZE)
+        {
             self.buf.drain(..self.at);
             self.at = 0;
         }
+        let new_len = (self.buf.len() - self.at).saturating_add(bytes.len());
+        if new_len > MAX_BUFFER_SIZE {
+            self.buf.clear();
+            self.at = 0;
+            self.failed = Some(MetaserverWireError::BufferOverflow(new_len));
+            return;
+        }
         self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn try_push(&mut self, bytes: &[u8]) -> Result<(), MetaserverWireError> {
+        self.push(bytes);
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failed.is_some()
     }
 
     pub fn pending(&self) -> usize {
@@ -443,14 +475,27 @@ impl Default for MetaserverPlayerData {
 
 impl MetaserverPlayerData {
     pub fn from_appearance(appearance: &Appearance, in_game: bool) -> Self {
+        Self::from_appearance_for_kind(appearance, in_game, GameKind::Myth2)
+    }
+
+    pub fn from_appearance_for_kind(
+        appearance: &Appearance,
+        in_game: bool,
+        game_kind: GameKind,
+    ) -> Self {
+        let (version, build) = match game_kind {
+            GameKind::Tfl => (TFL_PLAYER_VERSION, 0),
+            GameKind::Myth2 => (GAMEPLAY_VERSION, BUILD_NUMBER),
+            GameKind::Myth3 => (M3_PLAYER_VERSION, M3_BUILD_NUMBER),
+        };
         Self {
             icon_index: appearance.field_00 as u8,
             caste_index: appearance.rank as u8,
             in_game: u16::from(in_game),
             colors: appearance.colors,
             unused_14: 0,
-            version: GAMEPLAY_VERSION,
-            build: BUILD_NUMBER,
+            version,
+            build,
             unused_1a: [0; 6],
             name: until_nul(&appearance.name).to_vec(),
             team_name: until_nul(&appearance.team_name).to_vec(),
@@ -552,9 +597,9 @@ pub struct GameAuxData {
     pub host_ip: u32,
     pub port: u16,
     pub verb: u8,
-    pub scoring: u8,
-    pub unused_0c: u32,
+    pub game_version: u8,
     pub seconds_remaining: i32,
+    pub creating_player_id: u32,
     pub game_data_length: u16,
     pub unused_16: [u8; 2],
     pub unused_18: [u8; 8],
@@ -570,9 +615,9 @@ impl GameAuxData {
             host_ip: be32(b, 0x04),
             port: be16(b, 0x08),
             verb: b[0x0a],
-            scoring: b[0x0b],
-            unused_0c: be32(b, 0x0c),
-            seconds_remaining: be32(b, 0x10) as i32,
+            game_version: b[0x0b],
+            seconds_remaining: be32(b, 0x0c) as i32,
+            creating_player_id: be32(b, 0x10),
             game_data_length: be16(b, 0x14),
             unused_16: [b[0x16], b[0x17]],
             unused_18: b[0x18..0x20].try_into().unwrap(),
@@ -584,9 +629,9 @@ impl GameAuxData {
         out.extend_from_slice(&self.host_ip.to_be_bytes());
         out.extend_from_slice(&self.port.to_be_bytes());
         out.push(self.verb);
-        out.push(self.scoring);
-        out.extend_from_slice(&self.unused_0c.to_be_bytes());
+        out.push(self.game_version);
         out.extend_from_slice(&self.seconds_remaining.to_be_bytes());
+        out.extend_from_slice(&self.creating_player_id.to_be_bytes());
         out.extend_from_slice(&self.game_data_length.to_be_bytes());
         out.extend_from_slice(&self.unused_16);
         out.extend_from_slice(&self.unused_18);
@@ -608,8 +653,21 @@ pub struct MetaserverGameBlob {
 
 impl MetaserverGameBlob {
     pub fn from_game_description(desc: &GameDescription, room_id: i16) -> Self {
+        Self::from_game_description_for_kind(desc, room_id, GameKind::of(desc))
+    }
+
+    pub fn from_game_description_for_kind(
+        desc: &GameDescription,
+        room_id: i16,
+        game_kind: GameKind,
+    ) -> Self {
         let mut parameters = desc.parameters.clone();
         parameters.field_28 = room_id as u16;
+        if game_kind == GameKind::Tfl && parameters.version == 0 {
+            parameters.version = u32::from(TFL_PLAYER_VERSION);
+        } else if game_kind == GameKind::Myth3 && parameters.version == 0 {
+            parameters.version = M3_GAMEPLAY_VERSION;
+        }
         Self {
             parameters,
             plugins: desc.plugins.clone(),
@@ -621,6 +679,10 @@ impl MetaserverGameBlob {
             game_name: desc.game_name.clone(),
             map_name: desc.map_name.clone(),
         }
+    }
+
+    pub fn game_kind(&self) -> GameKind {
+        GameKind::of_version(self.parameters.version)
     }
 
     pub fn to_game_description(&self) -> (GameDescription, i16) {
@@ -1065,17 +1127,38 @@ impl LoginPacket {
         update_appearance: bool,
         player_data_bytes: &[u8],
     ) -> Self {
+        Self::new_for_kind(
+            GameKind::Myth2,
+            login_name,
+            guest,
+            update_appearance,
+            player_data_bytes,
+        )
+    }
+
+    pub fn new_for_kind(
+        game_kind: GameKind,
+        login_name: &[u8],
+        guest: bool,
+        update_appearance: bool,
+        player_data_bytes: &[u8],
+    ) -> Self {
         let mut player_data = [0u8; 128];
         let copy_len = player_data_bytes.len().min(player_data.len());
         player_data[..copy_len].copy_from_slice(&player_data_bytes[..copy_len]);
+        let (app_name, application_version): (&[u8], u16) = match game_kind {
+            GameKind::Tfl => (b"MYTH1", PROTOCOL_VERSION as u16),
+            GameKind::Myth2 => (b"MYTH2", PROTOCOL_VERSION as u16),
+            GameKind::Myth3 => (b"MYTH3", M3_PLAYER_VERSION),
+        };
         Self {
             platform_type: 0,
-            application_version: PROTOCOL_VERSION as u16,
+            application_version,
             flags: u32::from(update_appearance),
             user_id: if guest { -1 } else { 0 },
             max_authentication_type: 2,
             player_data_length: copy_len as u16,
-            application_name: fixed(b"MYTH2"),
+            application_name: fixed(app_name),
             build_date: fixed(b"Apr 29 2025"),
             build_time: fixed(b"14:57:16"),
             login_name: fixed(login_name),
@@ -1125,11 +1208,13 @@ impl LoginPacket {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GameScoreTeam {
+    /// 0 is first place.
     pub place: i16,
-    pub place_tie: i16,
-    pub spectators_or_valid: u16,
+    /// Index of the team's captain in the packet's player list.
+    pub captain_index: i16,
+    pub valid: u16,
     pub eliminated: u16,
-    pub team_score: i32,
+    pub time_of_elimination: i32,
 }
 
 impl GameScoreTeam {
@@ -1141,31 +1226,33 @@ impl GameScoreTeam {
         }
         Ok(Self {
             place: be16(b, 0) as i16,
-            place_tie: be16(b, 2) as i16,
-            spectators_or_valid: be16(b, 4),
+            captain_index: be16(b, 2) as i16,
+            valid: be16(b, 4),
             eliminated: be16(b, 6),
-            team_score: be32(b, 8) as i32,
+            time_of_elimination: be32(b, 8) as i32,
         })
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.place.to_be_bytes());
-        out.extend_from_slice(&self.place_tie.to_be_bytes());
-        out.extend_from_slice(&self.spectators_or_valid.to_be_bytes());
+        out.extend_from_slice(&self.captain_index.to_be_bytes());
+        out.extend_from_slice(&self.valid.to_be_bytes());
         out.extend_from_slice(&self.eliminated.to_be_bytes());
-        out.extend_from_slice(&self.team_score.to_be_bytes());
+        out.extend_from_slice(&self.time_of_elimination.to_be_bytes());
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GameScorePlayer {
     pub team_index: i16,
-    pub dropped: u16,
-    pub player_id: u32,
+    /// 0 if the player dropped before the game ended.
+    pub finished: u16,
+    pub time_played: i32,
     pub units_killed: i32,
     pub units_lost: i32,
     pub damage_given: i32,
     pub damage_taken: i32,
+    /// `NO_METASERVER_ID` for a player who isn't signed in to the metaserver.
     pub metaserver_id: i32,
 }
 
@@ -1178,8 +1265,8 @@ impl GameScorePlayer {
         }
         Ok(Self {
             team_index: be16(b, 0x00) as i16,
-            dropped: be16(b, 0x02),
-            player_id: be32(b, 0x04),
+            finished: be16(b, 0x02),
+            time_played: be32(b, 0x04) as i32,
             units_killed: be32(b, 0x08) as i32,
             units_lost: be32(b, 0x0c) as i32,
             damage_given: be32(b, 0x10) as i32,
@@ -1190,8 +1277,8 @@ impl GameScorePlayer {
 
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.team_index.to_be_bytes());
-        out.extend_from_slice(&self.dropped.to_be_bytes());
-        out.extend_from_slice(&self.player_id.to_be_bytes());
+        out.extend_from_slice(&self.finished.to_be_bytes());
+        out.extend_from_slice(&self.time_played.to_be_bytes());
         out.extend_from_slice(&self.units_killed.to_be_bytes());
         out.extend_from_slice(&self.units_lost.to_be_bytes());
         out.extend_from_slice(&self.damage_given.to_be_bytes());
@@ -1200,12 +1287,32 @@ impl GameScorePlayer {
     }
 }
 
+pub const NO_METASERVER_ID: i32 = -1;
+
+/// `GameScorePacket::ended_code` values.
+pub mod game_ended {
+    pub const NORMALLY: u16 = 0;
+    pub const SERVER_LOST: u16 = 1;
+    pub const PLAYER_QUIT: u16 = 2;
+}
+
+/// One team's result, before it is packed into a `GameScorePacket`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamResult {
+    pub team: i16,
+    /// Only the order and ties matter; `set_teams` makes the best rank first place.
+    pub rank: i16,
+    pub eliminated: bool,
+    /// The captain's metaserver id, if known.
+    pub captain: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameScorePacket {
     pub game_id: u32,
+    pub ended_code: u16,
     pub game_type: u16,
-    pub options_or_flags: u16,
-    pub coop_flag: u32,
+    pub game_version: u32,
     pub time_limit: i32,
     pub elapsed_time: i32,
     pub host_player_id: i32,
@@ -1219,9 +1326,9 @@ impl Default for GameScorePacket {
     fn default() -> Self {
         Self {
             game_id: 0,
+            ended_code: game_ended::NORMALLY,
             game_type: 0,
-            options_or_flags: 0,
-            coop_flag: 0,
+            game_version: 0,
             time_limit: 0,
             elapsed_time: 0,
             host_player_id: -1,
@@ -1236,6 +1343,80 @@ impl Default for GameScorePacket {
 impl GameScorePacket {
     pub const FIXED_HEADER_AND_TEAMS: usize = 28 + GAME_SCORE_TEAMS * GameScoreTeam::SIZE;
 
+    /// Packs team results in place order. Call after `players` is filled in: each team entry
+    /// names its captain by index into that list, and a team with no players is left out.
+    pub fn set_teams(&mut self, mut results: Vec<TeamResult>) {
+        results.sort_by_key(|r| r.rank);
+        self.teams = Default::default();
+        let mut count = 0;
+        let mut best_rank = 0;
+        let active_players =
+            &self.players[..usize::from(self.player_count).min(self.players.len())];
+        for result in results {
+            if count == GAME_SCORE_TEAMS {
+                break;
+            }
+            let members = || {
+                active_players
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.team_index == result.team)
+            };
+            // The metaserver discards a team whose captain it doesn't know, so prefer a member
+            // who is signed in.
+            let Some((captain, _)) = members()
+                .find(|(_, p)| p.metaserver_id > 0 && Some(p.metaserver_id) == result.captain)
+                .or_else(|| members().find(|(_, p)| p.metaserver_id > 0))
+                .or_else(|| members().next())
+            else {
+                continue;
+            };
+            if count == 0 {
+                best_rank = result.rank;
+            }
+            self.teams[count] = GameScoreTeam {
+                place: result.rank.saturating_sub(best_rank),
+                captain_index: captain as i16,
+                valid: 1,
+                eliminated: u16::from(result.eliminated),
+                time_of_elimination: 0,
+            };
+            count += 1;
+        }
+        self.team_count = count as u16;
+    }
+
+    /// Marks a lost co-op game: its only team places second.
+    pub fn set_coop_loss(&mut self) {
+        let team_count = usize::from(self.team_count).min(GAME_SCORE_TEAMS);
+        for team in &mut self.teams[..team_count] {
+            team.place = team.place.max(1);
+        }
+    }
+
+    /// The result of the team that `team_index` (as used in `players`) refers to.
+    pub fn team_result(&self, team_index: i16) -> Option<&GameScoreTeam> {
+        let active_players =
+            &self.players[..usize::from(self.player_count).min(self.players.len())];
+        self.valid_teams().find(|t| {
+            usize::try_from(t.captain_index)
+                .ok()
+                .and_then(|i| active_players.get(i))
+                .is_some_and(|captain| captain.team_index == team_index)
+        })
+    }
+
+    pub fn is_tied(&self, place: i16) -> bool {
+        self.valid_teams().filter(|t| t.place == place).count() > 1
+    }
+
+    fn valid_teams(&self) -> impl Iterator<Item = &GameScoreTeam> {
+        self.teams
+            .iter()
+            .take(usize::from(self.team_count))
+            .filter(|t| t.valid != 0)
+    }
+
     pub fn read(b: &[u8]) -> Result<Self, MetaserverWireError> {
         if b.len() < Self::FIXED_HEADER_AND_TEAMS {
             return Err(bad(
@@ -1244,9 +1425,9 @@ impl GameScorePacket {
             ));
         }
         let game_id = be32(b, 0x00);
-        let game_type = be16(b, 0x04);
-        let options_or_flags = be16(b, 0x06);
-        let coop_flag = be32(b, 0x08);
+        let ended_code = be16(b, 0x04);
+        let game_type = be16(b, 0x06);
+        let game_version = be32(b, 0x08);
         let time_limit = be32(b, 0x0c) as i32;
         let elapsed_time = be32(b, 0x10) as i32;
         let host_player_id = be32(b, 0x14) as i32;
@@ -1273,9 +1454,9 @@ impl GameScorePacket {
         }
         Ok(Self {
             game_id,
+            ended_code,
             game_type,
-            options_or_flags,
-            coop_flag,
+            game_version,
             time_limit,
             elapsed_time,
             host_player_id,
@@ -1288,9 +1469,9 @@ impl GameScorePacket {
 
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.game_id.to_be_bytes());
+        out.extend_from_slice(&self.ended_code.to_be_bytes());
         out.extend_from_slice(&self.game_type.to_be_bytes());
-        out.extend_from_slice(&self.options_or_flags.to_be_bytes());
-        out.extend_from_slice(&self.coop_flag.to_be_bytes());
+        out.extend_from_slice(&self.game_version.to_be_bytes());
         out.extend_from_slice(&self.time_limit.to_be_bytes());
         out.extend_from_slice(&self.elapsed_time.to_be_bytes());
         out.extend_from_slice(&self.host_player_id.to_be_bytes());
@@ -1299,13 +1480,13 @@ impl GameScorePacket {
         for t in &self.teams {
             t.write(out);
         }
-        let target_slots = self
-            .players
-            .len()
-            .max(usize::from(self.player_count))
-            .max(GAME_SCORE_MIN_PLAYERS);
+        let max_players =
+            (MAX_PACKET_SIZE - HEADER_SIZE - CIPHER_OVERHEAD - Self::FIXED_HEADER_AND_TEAMS)
+                / GameScorePlayer::SIZE;
+        let written_players = self.players.len().min(max_players);
+        let target_slots = written_players.max(GAME_SCORE_MIN_PLAYERS);
         for i in 0..target_slots {
-            if let Some(p) = self.players.get(i) {
+            if let Some(p) = self.players.get(i).filter(|_| i < written_players) {
                 p.write(out);
             } else {
                 GameScorePlayer::default().write(out);
@@ -1450,7 +1631,7 @@ pub enum MetaserverPacket {
     GameScore(Box<GameScorePacket>),
     ResetGame,
     StartGame {
-        game_id: u32,
+        time_limit_secs: i32,
         unused: [u8; 8],
     },
     VersionControl {
@@ -1728,8 +1909,11 @@ impl MetaserverPacket {
                 }
             }
             MetaserverPacket::GameScore(score) => score.write(&mut out),
-            MetaserverPacket::StartGame { game_id, unused } => {
-                out.extend_from_slice(&game_id.to_be_bytes());
+            MetaserverPacket::StartGame {
+                time_limit_secs,
+                unused,
+            } => {
+                out.extend_from_slice(&time_limit_secs.to_be_bytes());
                 out.extend_from_slice(unused);
             }
             MetaserverPacket::VersionControl {
@@ -2023,9 +2207,12 @@ impl MetaserverPacket {
             ))),
             RESET_GAME => Ok(MetaserverPacket::ResetGame),
             START_GAME => {
-                let game_id = r.u32()?;
+                let time_limit_secs = r.u32()? as i32;
                 let unused: [u8; 8] = r.take(8)?.try_into().unwrap();
-                Ok(MetaserverPacket::StartGame { game_id, unused })
+                Ok(MetaserverPacket::StartGame {
+                    time_limit_secs,
+                    unused,
+                })
             }
             VERSION_CONTROL => Ok(MetaserverPacket::VersionControl {
                 protocol_version: r.u32()?,

@@ -102,6 +102,7 @@ fn fs_ember(in: EmberOut) -> @location(0) vec4<f32> {
     if (a < 0.005) {
         discard;
     }
-    let col = in.color_alpha.rgb + vec3<f32>(0.9, 0.55, 0.14) * (hot_core * 0.85);
+    let core_tint = mix(in.color_alpha.rgb, vec3<f32>(1.0), 0.58);
+    let col = in.color_alpha.rgb + core_tint * (hot_core * 0.85);
     return vec4<f32>(col * a, 0.0);
 }

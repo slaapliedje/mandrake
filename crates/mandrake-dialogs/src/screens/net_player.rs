@@ -441,6 +441,9 @@ impl OpenScreen for Open {
         for item in hits {
             match (item, self.half) {
                 (OTHER, Half::Metaserver) => frame.out.actions.push(Action::ChooseOther),
+                (METASERVER, Half::Protocols) if self.metaserver_enabled => {
+                    frame.out.actions.push(Action::ChooseMetaserver);
+                }
                 (SERVER, Half::Metaserver) if self.metaserver_enabled => {
                     self.pending_metaserver_actions
                         .push(MetaserverAction::OpenServerSelect);

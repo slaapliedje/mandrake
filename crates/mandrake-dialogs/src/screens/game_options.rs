@@ -192,18 +192,82 @@ pub fn game_type_mask(map_flags: u32) -> u32 {
     mask
 }
 
+fn is_m3_virtual_mapset(mapset: &NetMapset) -> bool {
+    mapset
+        .plugins
+        .iter()
+        .any(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin)
+}
+
 pub fn mapset_of(mapsets: &[NetMapset], description: &GameDescription) -> usize {
     let mesh = FourCC(description.parameters.mesh);
     let has = |m: &NetMapset| m.maps.iter().any(|map| map.mesh == mesh);
-    let listed = |m: &NetMapset| {
-        m.plugins
+    if let Some(m3_plugin) = description
+        .plugins
+        .0
+        .iter()
+        .find(|p| mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p))
+    {
+        let matches_virtual = |m: &NetMapset| {
+            m.plugins
+                .iter()
+                .any(|p| p.checksum == m3_plugin.checksum && p.url == m3_plugin.url)
+        };
+        return mapsets
             .iter()
-            .all(|p| description.plugins.0.iter().any(|d| d.name == p.name))
+            .position(|m| matches_virtual(m) && has(m))
+            .or_else(|| mapsets.iter().position(matches_virtual))
+            .unwrap_or(0);
+    }
+    fn plugin_name(p: &mandrake_session::net::Plugin) -> &[u8] {
+        mandrake_net::player_data::until_nul(&p.name)
+    }
+    let active: Vec<&[u8]> = description
+        .plugins
+        .0
+        .iter()
+        .filter(|p| !mandrake_session::net::is_built_in_plugin_name(p.checksum, plugin_name(p)))
+        .map(plugin_name)
+        .collect();
+    let is_subset = |req: &[mandrake_session::net::Plugin]| {
+        req.iter().all(|p| {
+            active
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(plugin_name(p)))
+        })
     };
+    let is_exact = |req: &[mandrake_session::net::Plugin]| {
+        is_subset(req)
+            && active
+                .iter()
+                .all(|a| req.iter().any(|p| plugin_name(p).eq_ignore_ascii_case(a)))
+    };
+    let mapset_matches =
+        |m: &NetMapset, pred: &dyn Fn(&[mandrake_session::net::Plugin]) -> bool| {
+            !is_m3_virtual_mapset(m)
+                && m.maps.iter().filter(|map| map.mesh == mesh).any(|map| {
+                    let req = if map.plugins.is_empty() {
+                        m.plugins.as_slice()
+                    } else {
+                        map.plugins.as_slice()
+                    };
+                    pred(req)
+                })
+        };
     mapsets
         .iter()
-        .position(|m| has(m) && listed(m))
-        .or_else(|| mapsets.iter().position(has))
+        .position(|m| mapset_matches(m, &is_exact))
+        .or_else(|| {
+            mapsets
+                .iter()
+                .position(|m| mapset_matches(m, &|req| !req.is_empty() && is_subset(req)))
+        })
+        .or_else(|| mapsets.iter().position(|m| mapset_matches(m, &is_subset)))
+        .or_else(|| {
+            mapsets
+                .iter()
+                .position(|m| !is_m3_virtual_mapset(m) && has(m))
+        })
         .unwrap_or(0)
 }
 
@@ -315,6 +379,7 @@ pub fn open(
         description,
         cooperative: false,
         mapset: 0,
+        shown_mapsets: Vec::new(),
         game_types: res.string_list(GAME_TYPE_NAMES).to_vec(),
         details: None,
         sent: options.description.clone(),
@@ -409,6 +474,7 @@ struct Open {
     description: GameDescription,
     cooperative: bool,
     mapset: usize,
+    shown_mapsets: Vec<NetMapset>,
     game_types: Vec<Vec<u8>>,
     details: Option<mandrake_session::FilmDetails>,
     sent: GameDescription,
@@ -435,6 +501,7 @@ impl Open {
     fn fill_mapsets(&mut self, dialog: &mut Dialog, options: &GameOptions, res: &mut Resources) {
         self.cooperative = self.description.parameters.options & game_options::COOPERATIVE != 0;
         let mapsets = self.mapsets(options);
+        self.shown_mapsets = mapsets.to_vec();
         self.mapset = mapset_of(mapsets, &self.description);
         if let Some(list) = list_of(dialog, MAPSETS) {
             list.clear();
@@ -467,14 +534,28 @@ impl Open {
             }
             list.show_selected();
         }
-        for (id, tag) in [(SPLASH, SPLASH_ART), (PREVIEW, PREVIEW_ART)] {
-            let art = res.art_of_plugins(&mapset.plugin_names, tag);
-            let visible = art.is_some();
-            if let Some((item, bitmap)) = dialog.control_mut(id).and_then(|c| c.bitmap_mut()) {
-                bitmap.set_drawing_flags(item, 0, 0);
-                bitmap.set_art(item, art, 0, 0);
+        if is_m3_virtual_mapset(mapset) {
+            set_enabled(dialog, TAGSETS, false);
+            if let Some(list) = list_of(dialog, ACTIVE_TAGSETS) {
+                list.clear();
             }
-            dialog.set_visible(id, visible);
+            for id in [SPLASH, PREVIEW] {
+                if let Some((item, bitmap)) = dialog.control_mut(id).and_then(|c| c.bitmap_mut()) {
+                    bitmap.set_drawing_flags(item, 0, 0);
+                    bitmap.set_art(item, None, 0, 0);
+                }
+                dialog.set_visible(id, false);
+            }
+        } else {
+            for (id, tag) in [(SPLASH, SPLASH_ART), (PREVIEW, PREVIEW_ART)] {
+                let art = res.art_of_plugins(&mapset.plugin_names, tag);
+                let visible = art.is_some();
+                if let Some((item, bitmap)) = dialog.control_mut(id).and_then(|c| c.bitmap_mut()) {
+                    bitmap.set_drawing_flags(item, 0, 0);
+                    bitmap.set_art(item, art, 0, 0);
+                }
+                dialog.set_visible(id, visible);
+            }
         }
     }
 
@@ -702,6 +783,12 @@ impl OpenScreen for Open {
         let Some(dialog) = frame.stack.find_mut(NGP) else {
             return;
         };
+        if self.mapsets(options) != self.shown_mapsets.as_slice() {
+            self.fill_mapsets(dialog, options, frame.res);
+            self.cooperative_enables(dialog, options);
+            self.game_types(dialog, options);
+            self.build(dialog, options);
+        }
         if options.saved_game != self.saved_game {
             let loaded = options.saved_game.is_some();
             self.saved_game = options.saved_game.clone();
@@ -840,9 +927,11 @@ mod tests {
                     flags: 0x1,
                     max_teams: 4,
                     order: 0,
+                    plugins: Vec::new(),
                 }],
             }],
             cooperative_mapsets: Vec::new(),
+            cooperative_all_mapsets: Vec::new(),
             difficulties: Vec::new(),
             details: None,
             saved_game: None,
@@ -852,6 +941,7 @@ mod tests {
             description: description.clone(),
             cooperative: false,
             mapset: 0,
+            shown_mapsets: Vec::new(),
             game_types: Vec::new(),
             details: None,
             sent: description,
@@ -864,5 +954,108 @@ mod tests {
             !dialog.is_enabled(UNIT_TRADING),
             "UNIT_TRADING must remain disabled when map lacks MAP_TRADING"
         );
+    }
+
+    #[test]
+    fn mapset_of_disambiguates_per_map_default_maps_and_plugin_overrides() {
+        use mandrake_session::Text;
+        use mandrake_session::net::{Plugin, host_description};
+
+        let default_maps = Plugin {
+            checksum: 0x7788_1122,
+            name: b"Patch 1.8.5 Maps".to_vec(),
+            url: Vec::new(),
+        };
+        let chimera_mp = Plugin {
+            checksum: 0x3344_5566,
+            name: b"Chimera Multiplayer".to_vec(),
+            url: Vec::new(),
+        };
+        let gimble_remix = Plugin {
+            checksum: 0x99aa_bbcc,
+            name: b"Gimble Remix".to_vec(),
+            url: Vec::new(),
+        };
+        let unit_pack = Plugin {
+            checksum: 0xddee_1122,
+            name: b"Unit Pack".to_vec(),
+            url: Vec::new(),
+        };
+
+        let mapsets = vec![
+            NetMapset {
+                name: Text(b"Myth II: Soulblighter".to_vec()),
+                plugin_names: Vec::new(),
+                plugins: Vec::new(),
+                maps: vec![
+                    NetMap {
+                        mesh: FourCC(*b"85gi"),
+                        name: Text(b"Gimble in the Wabe".to_vec()),
+                        flags: 0x5,
+                        order: 85,
+                        max_teams: 6,
+                        plugins: Vec::new(),
+                    },
+                    NetMap {
+                        mesh: FourCC(*b"10cf"),
+                        name: Text(b"Fosgarach".to_vec()),
+                        flags: 0x5,
+                        order: 10,
+                        max_teams: 2,
+                        plugins: vec![default_maps],
+                    },
+                ],
+            },
+            NetMapset {
+                name: Text(b"Chimera Multiplayer".to_vec()),
+                plugin_names: vec!["Chimera Multiplayer".to_owned()],
+                plugins: vec![chimera_mp],
+                maps: vec![NetMap {
+                    mesh: FourCC(*b"10cf"),
+                    name: Text(b"Fosgarach".to_vec()),
+                    flags: 0x5,
+                    order: 10,
+                    max_teams: 2,
+                    plugins: Vec::new(),
+                }],
+            },
+            NetMapset {
+                name: Text(b"Gimble Remix".to_vec()),
+                plugin_names: vec!["Gimble Remix".to_owned()],
+                plugins: vec![gimble_remix],
+                maps: vec![NetMap {
+                    mesh: FourCC(*b"85gi"),
+                    name: Text(b"Gimble in the Wabe".to_vec()),
+                    flags: 0x5,
+                    order: 85,
+                    max_teams: 6,
+                    plugins: Vec::new(),
+                }],
+            },
+        ];
+
+        let mut base_fosgarach = host_description(&Text(b"G".to_vec()), &Text::default(), 0);
+        choose_map(&mut base_fosgarach, &mapsets[0], &mapsets[0].maps[1]);
+        assert_eq!(mapset_of(&mapsets, &base_fosgarach), 0);
+
+        let mut chimera_fosgarach = host_description(&Text(b"G".to_vec()), &Text::default(), 0);
+        choose_map(&mut chimera_fosgarach, &mapsets[1], &mapsets[1].maps[0]);
+        assert_eq!(mapset_of(&mapsets, &chimera_fosgarach), 1);
+
+        let mut base_gimble = host_description(&Text(b"G".to_vec()), &Text::default(), 0);
+        choose_map(&mut base_gimble, &mapsets[0], &mapsets[0].maps[0]);
+        assert_eq!(mapset_of(&mapsets, &base_gimble), 0);
+
+        let mut remix_gimble = host_description(&Text(b"G".to_vec()), &Text::default(), 0);
+        choose_map(&mut remix_gimble, &mapsets[2], &mapsets[2].maps[0]);
+        assert_eq!(mapset_of(&mapsets, &remix_gimble), 2);
+
+        chimera_fosgarach.plugins.0.push(unit_pack.clone());
+        chimera_fosgarach.parameters.plugin_count = chimera_fosgarach.plugins.0.len() as u16;
+        assert_eq!(mapset_of(&mapsets, &chimera_fosgarach), 1);
+
+        base_gimble.plugins.0.push(unit_pack);
+        base_gimble.parameters.plugin_count = base_gimble.plugins.0.len() as u16;
+        assert_eq!(mapset_of(&mapsets, &base_gimble), 0);
     }
 }

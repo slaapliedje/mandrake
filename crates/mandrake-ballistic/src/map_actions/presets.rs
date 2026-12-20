@@ -220,6 +220,19 @@ pub const DEACTIVATES_OPTIONS: &[(i16, &str)] = &[
     (4, "On Failure (4)"),
 ];
 
+pub const KNOWN_FORMATIONS: &[(i32, &str)] = &[
+    (0, "Short Line"),
+    (1, "Long Line"),
+    (2, "Loose Line"),
+    (3, "Staggered Line"),
+    (4, "Tight Box"),
+    (5, "Rabble"),
+    (6, "Shallow Encirclement"),
+    (7, "Deep Encirclement"),
+    (8, "Vanguard"),
+    (9, "Circle"),
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct ParamPreset {
     pub field: [u8; 4],

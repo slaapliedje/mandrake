@@ -462,7 +462,7 @@ impl EngineWorld {
                 bezier(t, r.origin, r.mid1, r.mid2, r.end)
             }
         };
-        if r.last == r.head {
+        if r.last == r.end {
             return None;
         }
         let points = beam_steps(r.last, r.head);
@@ -518,5 +518,55 @@ impl crate::Simulation {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_lightning_record_stops_when_last_equals_end() {
+        let mut w = EngineWorld::default();
+        let tag = FourCC::new(*b"lght");
+        w.catalog.lightnings.insert(
+            tag,
+            LightningDefinition {
+                tag,
+                flags: 0,
+                collection: None,
+                state_1_ticks: 10,
+                state_2_ticks: 10,
+                overrun: 0,
+                sequences: [-1; 3],
+                speed: 128,
+                damage: DamageDefinition::from_bytes(&[0u8; 16]).unwrap(),
+            },
+        );
+        let origin = [0, 0, 1000];
+        let end = [1024, 0, 0];
+        w.lightning.records.push(LightningRecord {
+            index: 0,
+            identifier: 0,
+            system: tag,
+            source: (-1, -1),
+            target: (-1, -1),
+            origin,
+            end,
+            mid1: [256, 0, 750],
+            mid2: [768, 0, 250],
+            last: end,
+            ticks: 1,
+            state_ticks: 0,
+            travel_ticks: 8,
+            segments: 8,
+            state: 0,
+            head: origin,
+        });
+
+        let step = w.update_lightning_record(0);
+        assert!(step.is_none());
+        assert_ne!(w.lightning.records[0].head, end);
+        assert_eq!(w.lightning.records[0].last, end);
     }
 }

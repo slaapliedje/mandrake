@@ -78,6 +78,24 @@ impl MarkerCreation {
         for p in ctx.mesh.palettes.iter().filter(|p| p.marker_type == 3) {
             keep_unit(&mut keep, p.tag_id);
         }
+        for p in ctx.mesh.palettes.iter().filter(|p| p.marker_type == 1) {
+            let Some(scen) = ctx.tags.tag(*b"scen", p.tag_id).filter(|s| s.len() >= 0x2a) else {
+                continue;
+            };
+            if be_i32(&scen, 0) as u32 & 8 == 0 {
+                continue;
+            }
+            keep(*b"scen", p.tag_id);
+            if let Some(core) = keep(*b"core", fourcc(&scen, 4))
+                && let Ok(c) = CollectionReference::from_bytes(&core)
+            {
+                keep(*b".256", c.collection_tag);
+            }
+            keep(*b"obje", fourcc(&scen, 8));
+            if let Some(proj) = tag_ref(&scen, 0x0c) {
+                keep(*b"proj", proj);
+            }
+        }
         for p in catalog.projectiles.values() {
             if p.raw.len() >= 0x94
                 && let Some(unit_id) = tag_ref(&p.raw, 0x90)
@@ -161,7 +179,18 @@ impl EngineWorld {
         if let Some(stop) = ctx.stops.into_iter().next() {
             return Err(stop);
         }
-        Ok(self.monster_index_by_identifier(marker.marker_id as u16))
+        let made = self.monster_index_by_identifier(marker.marker_id as u16);
+        if let Some(i) = made {
+            self.bump_monster_creation_seq(i);
+            if let Some(slot) = self.movers.get_mut(i) {
+                *slot = None;
+            }
+            self.recreated_monsters.push(i);
+            if !self.movers.is_empty() {
+                self.ensure_mover(i)?;
+            }
+        }
+        Ok(made)
     }
 
     pub(crate) fn new_monster_at_location(
@@ -193,7 +222,15 @@ impl EngineWorld {
             return Err(stop);
         }
         if let Some(i) = made {
+            self.bump_monster_creation_seq(i);
+            if let Some(slot) = self.movers.get_mut(i) {
+                *slot = None;
+            }
+            self.recreated_monsters.push(i);
             self.shown_monsters.push(i);
+            if !self.movers.is_empty() {
+                self.ensure_mover(i)?;
+            }
         }
         Ok(made)
     }
@@ -242,6 +279,23 @@ impl EngineWorld {
             self.monsters[n].object.permutation = o.permutation;
         }
         Ok(Some(n))
+    }
+
+    pub(crate) fn new_scenery_from_marker(
+        &mut self,
+        marker: usize,
+        rng: &mut EngineRng,
+    ) -> Result<(), Unmodelled> {
+        let Some(creation) = self.marker_creation.clone() else {
+            return Ok(());
+        };
+        let Some(m) = creation.mesh.markers.get(marker) else {
+            return Ok(());
+        };
+        let mut ctx = self.marker_context(&creation);
+        let r = ctx.new_scenery(self, marker, m, rng);
+        self.monster_def_index = ctx.monster_def_index;
+        r
     }
 
     pub(super) fn marker_context<'a>(&mut self, creation: &'a MarkerCreation) -> MarkerContext<'a> {
@@ -501,7 +555,7 @@ impl EngineWorld {
                         host: &mut crate::engine_attack::NoHost,
                     }
                     .delete_monster();
-                    self.map_actions = actions;
+                    self.restore_map_actions(actions);
                     done?;
                     self.set_marker_created(m, false);
                     deleted.push(m.marker_id);
@@ -550,9 +604,17 @@ impl EngineWorld {
                     .then(|| self.monster_index_by_identifier(m.marker_id as u16))
                     .flatten()
                 {
+                    self.bump_monster_creation_seq(i);
                     let mon = &self.monsters[i];
                     if mon.flags & 0x4000_0000 == 0 && !mon.object.no_shape && m.flags & 4 == 0 {
+                        if let Some(slot) = self.movers.get_mut(i) {
+                            *slot = None;
+                        }
+                        self.recreated_monsters.push(i);
                         self.shown_monsters.push(i);
+                        if !self.movers.is_empty() {
+                            self.ensure_mover(i)?;
+                        }
                     }
                 }
             }
@@ -915,7 +977,7 @@ pub(super) fn load_projectile_catalog(
         .iter()
         .map(|p| i16::from(p.team))
         .collect();
-    catalog.artifacts = crate::artifact_order::artifact_load_order(
+    let order = crate::artifact_order::definition_load_order(
         mesh,
         actions,
         tags,
@@ -924,6 +986,8 @@ pub(super) fn load_projectile_catalog(
         &INTERNAL_PROJECTILES,
         &INTERNAL_PROJECTILE_GROUPS,
     );
+    catalog.artifacts = order.artifacts;
+    catalog.order_projectiles(order.projectiles);
     catalog.collection_table0 = collection_table0_load_order(
         mesh,
         mesh_data,
@@ -1590,6 +1654,53 @@ mod table0_tests {
             tag_id: FourCC::new(tag_id),
             user_data,
         }
+    }
+
+    /// INVENTORY commands name a projectile definition by its index in this order.
+    #[test]
+    fn projectiles_are_indexed_in_the_originals_load_order() {
+        let mut tags = MemTags::default();
+        tags.insert(*b"obje", *b"obj1", vec![0; 64]);
+        // A projectile loads the one at 0x14 before its detonation group's.
+        let mut first = make_proj(0, *b"col1", *b"obj1");
+        write_fourcc(&mut first, 0x10, *b"grp1");
+        write_fourcc(&mut first, 0x14, *b"prjz");
+        tags.insert(*b"proj", *b"prja", first);
+        for id in [b"prjz", b"prjg", b"scnp"] {
+            tags.insert(*b"proj", *id, make_proj(0, *b"col1", *b"obj1"));
+        }
+        tags.insert(*b"prgr", *b"grp1", make_prgr(None, &[*b"prjg"]));
+        let mut scenery = make_scen(*b"cor1", *b"obj1", None);
+        write_fourcc(&mut scenery, 0x0c, *b"scnp");
+        tags.insert(*b"scen", *b"scn1", scenery);
+        let entry = |marker_type, id: &[u8; 4]| MarkerPaletteEntry {
+            marker_type,
+            flags: 0,
+            tag_id: FourCC::new(*id),
+            user_data: [0; 24],
+        };
+        // Scenery comes before the projectiles of the map, wherever the palette has them.
+        let mesh = empty_mesh(vec![entry(9, b"prja"), entry(1, b"scn1")]);
+        let order = crate::artifact_order::definition_load_order(
+            &mesh,
+            None,
+            &tags,
+            crate::gameplay::GAMEPLAY_1_8_5,
+            &[],
+            &[],
+            &[],
+        );
+        let names = |tags: &[[u8; 4]]| tags.iter().map(|t| FourCC::new(*t)).collect::<Vec<_>>();
+        let loaded = names(&[*b"scnp", *b"prja", *b"prjz", *b"prjg"]);
+        assert_eq!(order.projectiles, loaded);
+
+        let mut catalog = crate::projectile_groups::ProjectileCatalog {
+            projectile_order: names(&[*b"prjg", *b"more", *b"prja"]),
+            ..Default::default()
+        };
+        catalog.order_projectiles(order.projectiles);
+        assert_eq!(catalog.projectile_order[..4], loaded);
+        assert_eq!(catalog.projectile_order[4..], names(&[*b"more"]));
     }
 
     #[test]

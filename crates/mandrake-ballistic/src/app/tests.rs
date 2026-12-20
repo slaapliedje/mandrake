@@ -403,3 +403,108 @@ fn async_lightmap_preview_and_bake_to_colormap_complete_off_ui_thread() {
         .clone();
     assert_ne!(before_txst, after_txst);
 }
+
+#[test]
+fn m2_palette_sidebar_view_caches_across_repaints_and_invalidates_on_key_changes() {
+    use mandrake_m3_in_m2::M3M2Manifest;
+    use mandrake_tag::{SBMonoHeader, TagArchive, encode_c_string, write_monolith};
+
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    let synth_header = SBMonoHeader {
+        r#type: 0,
+        version: 1,
+        name: encode_c_string("synth_m2"),
+        description: [0; 64],
+        entry_tag_count: 0,
+        tag_list_count: 0,
+        checksum: [0; 4],
+        flags: 0,
+        size: 0,
+        header_checksum: [0; 4],
+        padding: [0; 4],
+        signature: SBMonoHeader::SIG_MTH2,
+    };
+    let synth_bytes = write_monolith(&synth_header, &[], &[]).expect("write synth m2");
+    let synth_archive = TagArchive::from_bytes(synth_bytes).expect("open synth m2");
+    app.m2_context = Some(Myth2TargetContext::from_archive(
+        PathBuf::from("synth_m2"),
+        synth_archive,
+    ));
+    app.m2_target_mode = true;
+
+    let mesh_a = app
+        .project_mut()
+        .create_tag(FourCC(*b"mesh"), FourCC(*b"ca01"), "Cache Map A")
+        .expect("create mesh a");
+    assert!(
+        app.project_mut()
+            .replace_tag_data(mesh_a, build_synthetic_mesh_bytes())
+    );
+    let mesh_b = app
+        .project_mut()
+        .create_tag(FourCC(*b"mesh"), FourCC(*b"ca02"), "Cache Map B")
+        .expect("create mesh b");
+    assert!(
+        app.project_mut()
+            .replace_tag_data(mesh_b, build_synthetic_mesh_bytes())
+    );
+
+    app.open_tab(&ctx, mesh_a);
+    let _ = run_virtual_frame(&ctx, &mut app, 0.0);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 0);
+    app.mesh_session_mut(mesh_a)
+        .expect("session a")
+        .show_palette_sidebar = true;
+
+    let _ = run_virtual_frame(&ctx, &mut app, 0.25);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 1);
+
+    let _ = run_virtual_frame(&ctx, &mut app, 0.5);
+    let _ = run_virtual_frame(&ctx, &mut app, 1.0);
+    assert_eq!(
+        app.m2_palette_sidebar_rebuilds, 1,
+        "repeated repaints with unchanged key must reuse cached M2PaletteSidebarView"
+    );
+
+    app.bump_scene_revision();
+    let _ = run_virtual_frame(&ctx, &mut app, 1.5);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 2);
+
+    app.catalog_generation = app.catalog_generation.wrapping_add(1);
+    let _ = run_virtual_frame(&ctx, &mut app, 2.0);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 3);
+
+    upsert_project_manifest(
+        app.project_mut(),
+        &M3M2Manifest {
+            native_m2_units: true,
+            ..Default::default()
+        },
+    );
+    let _ = run_virtual_frame(&ctx, &mut app, 2.5);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 4);
+    assert!(
+        app.m2_palette_sidebar_cache
+            .as_ref()
+            .is_some_and(|c| c.view.native_m2_units)
+    );
+
+    app.persist_and_sync_mesh(&ctx, mesh_a, MeshSyncScope::MARKERS, "marker edit".into());
+    let _ = run_virtual_frame(&ctx, &mut app, 3.0);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 5);
+
+    app.open_tab(&ctx, mesh_b);
+    let _ = run_virtual_frame(&ctx, &mut app, 3.25);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 5);
+    app.mesh_session_mut(mesh_b)
+        .expect("session b")
+        .show_palette_sidebar = true;
+    let _ = run_virtual_frame(&ctx, &mut app, 3.5);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 6);
+
+    let _ = run_virtual_frame(&ctx, &mut app, 4.0);
+    assert_eq!(app.m2_palette_sidebar_rebuilds, 6);
+}

@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use mandrake_render::mesh::TerrainMesh;
 use mandrake_render::pipeline::RenderPipelineConfig;
 use mandrake_render::vertex::{TerrainVertex, VertexLayout};
-use mandrake_render::{FOG_WGSL, SCENE_UNIFORMS_WGSL, scene_constants};
+use mandrake_render::{FOG_WGSL, PointLight, SCENE_UNIFORMS_WGSL, scene_constants};
 use mandrake_view::m3::M3GlobalLight;
 use mandrake_view::model::ModelVertex;
 use wgpu::util::DeviceExt;
@@ -29,6 +29,125 @@ impl M3ShadowMapUniforms {
     pub const OCCLUDER_MAP_SIZE: u32 = 2048;
     pub const OCCLUDER_DEPTH_BIAS: f32 = 0.004;
     pub const MAX_SHADOW_SLOPE: f32 = 1.5;
+    pub const SUN_SHADOW_PERTURB_WEIGHT: f32 = (64.4 * 15_000.0) / 65_535.0;
+
+    pub fn normalized_sun_dir(light: &M3GlobalLight) -> [f32; 3] {
+        let raw = light.sun_dir;
+        let raw_len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+        if raw_len > 1e-5 {
+            [raw[0] / raw_len, raw[1] / raw_len, raw[2] / raw_len]
+        } else {
+            let def = [0.4f32, 0.8, 0.44];
+            let dl = (def[0] * def[0] + def[1] * def[1] + def[2] * def[2]).sqrt();
+            [def[0] / dl, def[1] / dl, def[2] / dl]
+        }
+    }
+
+    pub fn clamped_shadow_slope(light_travel: [f32; 3]) -> [f32; 2] {
+        // The original engine clamps each horizontal shadow-projection axis
+        // proportionally to at most 1.5x object height so low-angle lights do not
+        // cast overly elongated shadows while preserving azimuth direction.
+        let dy = (-light_travel[1]).max(1e-4);
+        let mut tx = light_travel[0] / dy;
+        let mut tz = light_travel[2] / dy;
+        let max_horiz = tx.abs().max(tz.abs());
+        if max_horiz > Self::MAX_SHADOW_SLOPE {
+            let scale = Self::MAX_SHADOW_SLOPE / max_horiz;
+            tx *= scale;
+            tz *= scale;
+        }
+        [tx, tz]
+    }
+
+    pub fn global_shadow_slope(light: &M3GlobalLight) -> [f32; 2] {
+        let raw_sun = Self::normalized_sun_dir(light);
+        Self::clamped_shadow_slope([-raw_sun[0], -raw_sun[1], -raw_sun[2]])
+    }
+
+    pub fn perturbed_shadow_slope(
+        light: &M3GlobalLight,
+        eval_pos: [f32; 3],
+        local_lights: &[PointLight],
+    ) -> [f32; 2] {
+        let raw_sun = Self::normalized_sun_dir(light);
+        let mut light_vec = [
+            -raw_sun[0] * Self::SUN_SHADOW_PERTURB_WEIGHT,
+            -raw_sun[1] * Self::SUN_SHADOW_PERTURB_WEIGHT,
+            -raw_sun[2] * Self::SUN_SHADOW_PERTURB_WEIGHT,
+        ];
+        // Nearby local lights perturb each actor's projected shadow direction away from
+        // the light in proportion to linear distance falloff and luminance per cell.
+        for pl in local_lights {
+            let radius = pl.pos[3];
+            let intensity = pl.color[3];
+            if radius <= 1e-4 || intensity <= 0.0 {
+                continue;
+            }
+            let dx = eval_pos[0] - pl.pos[0];
+            let dy = eval_pos[1] - pl.pos[1];
+            let dz = eval_pos[2] - pl.pos[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq >= radius * radius {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            let luma = 6.0 * pl.color[0] + 8.0 * pl.color[1] + 4.0 * pl.color[2];
+            let weight = (radius - dist) * (luma * intensity / radius);
+            if weight > 0.0 {
+                light_vec[0] += dx * weight;
+                light_vec[1] += dy * weight;
+                light_vec[2] += dz * weight;
+            }
+        }
+        Self::clamped_shadow_slope(light_vec)
+    }
+
+    pub fn shear_model_matrix_for_local_lights(
+        model_matrix: [[f32; 4]; 4],
+        eval_pos: [f32; 3],
+        ground_y: f32,
+        global_slope: [f32; 2],
+        light: &M3GlobalLight,
+        local_lights: &[PointLight],
+    ) -> [[f32; 4]; 4] {
+        if local_lights.is_empty() {
+            return model_matrix;
+        }
+        let mut in_range = false;
+        for pl in local_lights {
+            let radius = pl.pos[3];
+            if radius <= 1e-4 || pl.color[3] <= 0.0 {
+                continue;
+            }
+            let dx = eval_pos[0] - pl.pos[0];
+            let dy = eval_pos[1] - pl.pos[1];
+            let dz = eval_pos[2] - pl.pos[2];
+            if dx * dx + dy * dy + dz * dz < radius * radius {
+                in_range = true;
+                break;
+            }
+        }
+        if !in_range {
+            return model_matrix;
+        }
+        let target_slope = Self::perturbed_shadow_slope(light, eval_pos, local_lights);
+        let shear_x = target_slope[0] - global_slope[0];
+        let shear_z = target_slope[1] - global_slope[1];
+        if shear_x.abs() < 1e-5 && shear_z.abs() < 1e-5 {
+            return model_matrix;
+        }
+        // Horizontal shear around ground_y redirects an actor's projection inside the
+        // single global shadow map while keeping its feet anchored and depth order positive.
+        let mut out = model_matrix;
+        for col in &mut out {
+            let wy = col[1];
+            col[0] += shear_x * wy;
+            col[2] += shear_z * wy;
+        }
+        out[3][0] -= shear_x * ground_y;
+        out[3][2] -= shear_z * ground_y;
+        out
+    }
 
     pub fn from_light_and_target(
         light: &M3GlobalLight,
@@ -44,27 +163,10 @@ impl M3ShadowMapUniforms {
         half_extent: f32,
         map_size: u32,
     ) -> Self {
-        let raw = light.sun_dir;
-        let raw_len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
-        let raw_sun = if raw_len > 1e-5 {
-            [raw[0] / raw_len, raw[1] / raw_len, raw[2] / raw_len]
-        } else {
-            let def = [0.4f32, 0.8, 0.44];
-            let dl = (def[0] * def[0] + def[1] * def[1] + def[2] * def[2]).sqrt();
-            [def[0] / dl, def[1] / dl, def[2] / dl]
-        };
-        // The original engine clamps each horizontal shadow-projection axis
-        // proportionally to at most 1.5x object height so low-sun maps do not
-        // cast overly elongated shadows while preserving azimuth direction.
-        let dy = raw_sun[1].max(1e-4);
-        let mut sx = raw_sun[0] / dy;
-        let mut sz = raw_sun[2] / dy;
-        let max_horiz = sx.abs().max(sz.abs());
-        if max_horiz > Self::MAX_SHADOW_SLOPE {
-            let scale = Self::MAX_SHADOW_SLOPE / max_horiz;
-            sx *= scale;
-            sz *= scale;
-        }
+        let raw_sun = Self::normalized_sun_dir(light);
+        let [gx, gz] = Self::clamped_shadow_slope([-raw_sun[0], -raw_sun[1], -raw_sun[2]]);
+        let sx = -gx;
+        let sz = -gz;
         let inv_proj_len = 1.0 / (sx * sx + 1.0 + sz * sz).sqrt();
         let sun_dir = [sx * inv_proj_len, inv_proj_len, sz * inv_proj_len];
         let forward = [-sun_dir[0], -sun_dir[1], -sun_dir[2]];
@@ -1471,5 +1573,119 @@ mod tests {
         ));
         run_recv(inst_buf_b.buffer(), 2, Some(&batch_two));
         assert_eq!(shadow_map.receiver_bundle_build_count(), 3);
+    }
+
+    #[test]
+    fn local_light_shadow_perturbation_and_shear_redirect_projection_accurately() {
+        let len = (2.0f32 * 2.0 + 2.0 * 2.0 + 3.0 * 3.0).sqrt();
+        let dire = M3GlobalLight {
+            sun_dir: [2.0 / len, 3.0 / len, -2.0 / len],
+            ..M3GlobalLight::default()
+        };
+        let global_slope = M3ShadowMapUniforms::global_shadow_slope(&dire);
+        assert!((global_slope[0] + 2.0 / 3.0).abs() < 1e-5);
+        assert!((global_slope[1] - 2.0 / 3.0).abs() < 1e-5);
+
+        // With no local lights, perturbed slope equals the global slope and matrix is unchanged.
+        assert_eq!(
+            M3ShadowMapUniforms::perturbed_shadow_slope(&dire, [10.0, 0.2, -5.0], &[]),
+            global_slope
+        );
+        let base_mat = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 0.2, -5.0, 1.0],
+        ];
+        assert_eq!(
+            M3ShadowMapUniforms::shear_model_matrix_for_local_lights(
+                base_mat,
+                [10.0, 0.2, -5.0],
+                0.2,
+                global_slope,
+                &dire,
+                &[],
+            ),
+            base_mat
+        );
+
+        // Two torches positioned in +Z client space (left of a unit looking toward -X)
+        // must swing the unit's shadow from +Z toward -Z (away from the torches).
+        let torches = [
+            PointLight {
+                pos: [95.0, 1.0, -25.7, 7.0],
+                color: [1.0, 1.0, 0.25, 1.0],
+            },
+            PointLight {
+                pos: [101.5, 1.2, -26.7, 7.0],
+                color: [1.0, 1.0, 0.25, 1.0],
+            },
+        ];
+        let unit_pos = [97.8, 0.17, -29.8];
+        let slope = M3ShadowMapUniforms::perturbed_shadow_slope(&dire, unit_pos, &torches);
+        assert!(
+            slope[1] < -1.0,
+            "torches at +Z should swing shadow toward -Z, got {slope:?}"
+        );
+        assert!(slope[0].abs() <= M3ShadowMapUniforms::MAX_SHADOW_SLOPE + 1e-5);
+        assert!(slope[1].abs() <= M3ShadowMapUniforms::MAX_SHADOW_SLOPE + 1e-5);
+
+        // Shearing around ground_y must keep feet anchored and project an elevated vertex
+        // through the global light_view_proj to the exact perturbed ground coordinates
+        // while staying strictly in front of the ground along the light ray.
+        let unit_mat = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [unit_pos[0], unit_pos[1], unit_pos[2], 1.0],
+        ];
+        let sheared = M3ShadowMapUniforms::shear_model_matrix_for_local_lights(
+            unit_mat,
+            unit_pos,
+            unit_pos[1],
+            global_slope,
+            &dire,
+            &torches,
+        );
+        let mul_pt = |m: [[f32; 4]; 4], p: [f32; 3]| -> [f32; 4] {
+            [
+                m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+                m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+                m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+                m[0][3] * p[0] + m[1][3] * p[1] + m[2][3] * p[2] + m[3][3],
+            ]
+        };
+        let feet_world = mul_pt(sheared, [0.0, 0.0, 0.0]);
+        for c in 0..3 {
+            assert!(
+                (feet_world[c] - unit_pos[c]).abs() < 1e-5,
+                "feet axis {c} drifted"
+            );
+        }
+        let head_h = 1.4f32;
+        let head_world = mul_pt(sheared, [0.25, head_h, -0.15]);
+        let expected_ground = [
+            unit_pos[0] + 0.25 + slope[0] * head_h,
+            unit_pos[1],
+            unit_pos[2] - 0.15 + slope[1] * head_h,
+        ];
+        let u = M3ShadowMapUniforms::from_light_and_target(&dire, unit_pos, 24.0);
+        let head_clip = mul_pt(
+            u.light_view_proj,
+            [head_world[0], head_world[1], head_world[2]],
+        );
+        let ground_clip = mul_pt(u.light_view_proj, expected_ground);
+        assert!(
+            (head_clip[0] / head_clip[3] - ground_clip[0] / ground_clip[3]).abs() < 1e-4,
+            "sheared head NDC.x should match perturbed ground target"
+        );
+        assert!(
+            (head_clip[1] / head_clip[3] - ground_clip[1] / ground_clip[3]).abs() < 1e-4,
+            "sheared head NDC.y should match perturbed ground target"
+        );
+        assert!(
+            head_clip[2] / head_clip[3] < ground_clip[2] / ground_clip[3],
+            "sheared caster must remain strictly closer to light than ground receiver"
+        );
     }
 }

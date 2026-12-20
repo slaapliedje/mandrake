@@ -18,6 +18,7 @@ pub(crate) static VIEW_BARS: ViewBars = ViewBars::new();
 
 pub(crate) struct ViewBars {
     heights: std::sync::OnceLock<(i32, i32)>,
+    status_bar: std::sync::atomic::AtomicBool,
     control_bar: std::sync::atomic::AtomicBool,
 }
 
@@ -25,13 +26,25 @@ impl ViewBars {
     pub(crate) const fn new() -> Self {
         Self {
             heights: std::sync::OnceLock::new(),
+            status_bar: std::sync::atomic::AtomicBool::new(true),
             control_bar: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
-    pub(crate) fn init(&self, open: impl FnOnce() -> (i32, i32), control_bar: bool) {
+    pub(crate) fn init(
+        &self,
+        open: impl FnOnce() -> (i32, i32),
+        status_bar: bool,
+        control_bar: bool,
+    ) {
         self.heights.get_or_init(open);
+        self.set_status_bar(status_bar);
         self.set_control_bar(control_bar);
+    }
+
+    pub(crate) fn set_status_bar(&self, shown: bool) {
+        self.status_bar
+            .store(shown, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn set_control_bar(&self, shown: bool) {
@@ -42,6 +55,7 @@ impl ViewBars {
     pub(crate) fn get(&self) -> (i32, i32) {
         bars_in_view(
             self.heights.get().copied().unwrap_or((0, 0)),
+            self.status_bar.load(std::sync::atomic::Ordering::Relaxed),
             self.control_bar.load(std::sync::atomic::Ordering::Relaxed),
         )
     }
@@ -88,8 +102,15 @@ pub(crate) fn open_view_bars_with_metaserver(
     }
 }
 
-pub(crate) fn bars_in_view((top, bottom): (i32, i32), control_bar: bool) -> (i32, i32) {
-    (top, if control_bar { bottom } else { 0 })
+pub(crate) fn bars_in_view(
+    (top, bottom): (i32, i32),
+    status_bar: bool,
+    control_bar: bool,
+) -> (i32, i32) {
+    (
+        if status_bar { top } else { 0 },
+        if control_bar { bottom } else { 0 },
+    )
 }
 
 pub(crate) fn view_bars(ui: &ui_scale::UiScale) -> (i32, i32) {
@@ -155,14 +176,17 @@ pub(crate) fn retain_region_objects(
     region: Option<&mandrake_view::view_region::ViewRegion>,
     mesh_tag: &MeshTag,
 ) {
-    retain_region_objects_from(billboards, 0, region, mesh_tag);
+    retain_region_objects_with_sun_casters_from(billboards, 0, region, mesh_tag, None);
 }
 
-pub(crate) fn retain_region_objects_from(
+pub(crate) use mandrake_sprites::region_view::SunCasterSink;
+
+pub(crate) fn retain_region_objects_with_sun_casters_from(
     billboards: &mut Vec<BillboardInstance>,
     start: usize,
     region: Option<&mandrake_view::view_region::ViewRegion>,
     mesh_tag: &MeshTag,
+    mut sun_casters: Option<SunCasterSink<'_>>,
 ) {
     let Some(region) = region else {
         return;
@@ -177,6 +201,11 @@ pub(crate) fn retain_region_objects_from(
                 billboards[write] = b;
             }
             write += 1;
+        } else if let Some(sink) = sun_casters.as_mut()
+            && mandrake_render::is_sun_shadow_caster_billboard(&b)
+            && sink.contains_xz(b.position)
+        {
+            sink.out.push(b);
         }
     }
     billboards.truncate(write);
@@ -317,8 +346,8 @@ mod tests {
 
     #[test]
     fn a_hidden_control_bar_gives_the_view_its_height() {
-        assert_eq!(bars_in_view((64, 32), true), (64, 32));
-        let bars = bars_in_view((64, 32), false);
+        assert_eq!(bars_in_view((64, 32), true, true), (64, 32));
+        let bars = bars_in_view((64, 32), true, false);
         assert_eq!(bars, (64, 0));
 
         let (mesh, camera) = (mesh(), Camera::new([0.0, 0.0, 0.0], 12.0, 0.7, 0.6));
@@ -333,5 +362,22 @@ mod tests {
         assert_eq!(hidden.extents[1], shown.extents[1]);
         assert_eq!(hidden.extents[3], shown.extents[3]);
         assert!((shown.extents[2] - hidden.extents[2] - 32.0 / shown.focal).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_hidden_status_bar_gives_the_view_its_height() {
+        let bars = bars_in_view((64, 32), false, true);
+        assert_eq!(bars, (0, 32));
+        assert_eq!(bars_in_view((64, 32), false, false), (0, 0));
+
+        let (mesh, camera) = (mesh(), Camera::new([0.0, 0.0, 0.0], 12.0, 0.7, 0.6));
+        let shown = engine_region_view(&camera, &mesh, (1280, 720), (64, 32));
+        let hidden = engine_region_view(&camera, &mesh, (1280, 720), bars);
+        assert_eq!(shown.size, [1280, 624]);
+        assert_eq!(hidden.size, [1280, 688]);
+        assert_eq!(hidden.center[0], shown.center[0]);
+        assert_eq!(hidden.center[1], shown.center[1] + 64);
+        assert!((hidden.extents[0] - shown.extents[0] - 64.0 / shown.focal).abs() < 1e-5);
+        assert_eq!(hidden.extents[2], shown.extents[2]);
     }
 }
