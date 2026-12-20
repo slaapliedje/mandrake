@@ -1926,6 +1926,48 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 });
             }
         }
+        // Centring on the selection (H, or a preset's double tap): the client's `center_selection`.
+        if let Some(in_view_test) = play.as_mut().and_then(|p| p.center.take())
+            && !cam_control.user_camera_locked()
+        {
+            let now_obs = cam_control.observer(&observer, world_frame);
+            let aspect = w as f32 / view_h.max(1) as f32;
+            let view = cam.view_proj_matrix(aspect);
+            let in_view = |p: (i32, i32, i32)| {
+                let c = world_frame.from_engine([p.0 as f32, p.1 as f32, p.2 as f32]);
+                let row = |r: usize| {
+                    (0..3).map(|k| view.cols[k][r] * c[k]).sum::<f32>() + view.cols[3][r]
+                };
+                let (x, y, w) = (row(0), row(1), row(3));
+                w > 0.0 && x.abs() <= w && y.abs() <= w
+            };
+            let test: Option<&dyn Fn((i32, i32, i32)) -> bool> = in_view_test.then_some(&in_view);
+            let selected = play
+                .as_ref()
+                .map(|p| p.selected.clone())
+                .unwrap_or_default();
+            if let Some(point) = mandrake_hud::local_input::selection_focus(
+                &game.sim.engine,
+                &selected,
+                now_obs.zoom_factor(),
+                test,
+            ) {
+                cam_control.set_observer_focus(
+                    point,
+                    now_obs.location().facing.wrapping_sub(0x8000),
+                    mandrake_hud::camera_control::view_slope(w, view_h.max(1)),
+                    game.sim.current_tick as i32,
+                    &mut observer,
+                    world_frame,
+                );
+                observer.apply_to(&mut cam, |x, z| {
+                    game.mesh.terrain_height_at(half_w - x, z + half_d)
+                });
+                prev_cam = cam.current_state();
+                user_camera = true;
+                println!("centred on the selection at {point:?}");
+            }
+        }
         if !user_camera {
             follow.update(&game.sim);
             if let Some(t) = follow.target {

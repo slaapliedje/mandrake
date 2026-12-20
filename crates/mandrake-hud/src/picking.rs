@@ -505,6 +505,23 @@ impl<'a> Myth2World<'a> {
     }
 }
 
+impl Myth2World<'_> {
+    /// The drawn units anywhere on the screen that pass `keep`, nearest first (Select All's list).
+    pub fn drawn_units_on_screen(&self, keep: impl Fn(u32) -> bool) -> Vec<u32> {
+        let Some((world, sprite_mgr)) = self.picks.drawn() else {
+            return Vec::new();
+        };
+        drawn_units_in_rect(
+            world,
+            self.scene.camera,
+            sprite_mgr,
+            self.scene.viewport,
+            selection::PixelRect::new(-0x8000, -0x8000, 0x7fff, 0x7fff),
+            keep,
+        )
+    }
+}
+
 impl selection_input::SelectionWorld for Myth2World<'_> {
     fn press_target(&mut self, cursor: (i16, i16)) -> selection_input::PressTarget {
         self.picks

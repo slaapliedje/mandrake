@@ -16,6 +16,7 @@ use mandrake_hud::picking::Myth2World;
 use mandrake_hud::selection_input::{
     self as si, ActionBuilder, InputAction, Outcome, PressContext, RightClickMode, SelectionMachine,
 };
+use mandrake_hud::selection_rules;
 use mandrake_sim::Simulation;
 use mandrake_sprites::interface_state::OrderFlagHide;
 use mandrake_sprites::media;
@@ -47,6 +48,9 @@ pub struct Play {
     pub voices: Vec<(Vec<u32>, MonsterSoundType)>,
     /// The units whose order flags are hidden (the bar actions keep it, as the client's).
     order_hide: OrderFlagHide,
+    /// A request to centre the camera on the selection, for the frame loop; `true` only when
+    /// the selection is not already in view (the client's `center_selection(in_view_test)`).
+    pub center: Option<bool>,
 }
 
 /// The HUD's selection mode (formation, special ability, presets), as the client's.
@@ -72,6 +76,7 @@ impl Play {
             marks: LocalSprites::new(),
             voices: Vec::new(),
             order_hide: OrderFlagHide::default(),
+            center: None,
         }
     }
 
@@ -148,8 +153,26 @@ impl Play {
         };
         let effects = self.machine.presets.poll(poll);
         self.preset_effects(effects, sim, hud.as_deref_mut(), input);
+        let preset_keys = mode_of(hud.as_deref()) == SELECTION_MODE_PRESET
+            && !input.controls.options.alternate_preset_recall;
+        let polled = action != InputAction::default();
+        if polled
+            && !preset_keys
+            && input
+                .controls
+                .is_held(ControlAction::CenterSelection, &input.keys)
+        {
+            self.center = Some(false);
+        }
         for (a, shift) in input.take_presses() {
-            self.press(a, shift, input, sim, hud.as_deref_mut());
+            match a {
+                ControlAction::SelectAll => self.select_all(sim, scene, hud.as_deref_mut()),
+                ControlAction::ClearSelection => {
+                    self.set_selection(sim, Vec::new(), hud.as_deref_mut())
+                }
+                ControlAction::CenterSelection => {}
+                _ => self.press(a, shift, input, sim, hud.as_deref_mut()),
+            }
         }
     }
 
@@ -168,6 +191,33 @@ impl Play {
         }
         self.order_hide.units.clear();
         self.selected = ids;
+    }
+
+    /// The client's `select_all`: every own unit drawn on the screen, or none if all were selected.
+    fn select_all(&mut self, sim: &mut Simulation, scene: &Scene, hud: Option<&mut Hud>) {
+        let (_, width, rows) = scene.window;
+        let drawn = {
+            let world = Myth2World::new(
+                &*sim,
+                scene.mesh,
+                scene.camera,
+                (width, rows),
+                Some((scene.sprites, scene.animator)),
+                self.selected.clone(),
+                scene.sprites.set.scenery_objects.media.as_deref(),
+                ((0, 0), media::local_time(sim.current_tick)),
+            );
+            world.drawn_units_on_screen(|_| true)
+        };
+        let replay = sim.engine.mode == 0;
+        if let Some(ids) = selection_rules::select_all(
+            drawn,
+            |id| selection_rules::select_all_eligible(&sim.engine, id),
+            &self.selected,
+            replay,
+        ) {
+            self.set_selection(sim, ids, hud);
+        }
     }
 
     fn clear_marks(&mut self, sim: &mut Simulation, hud: Option<&mut Hud>) {
@@ -267,7 +317,7 @@ impl Play {
         self.preset_effects(effects, sim, hud, input);
     }
 
-    /// The client's `preset_effects`. Not yet: centring the camera on the selection, alliances.
+    /// The client's `preset_effects`. Not yet: the ally menu.
     fn preset_effects(
         &mut self,
         effects: Vec<PresetEffect>,
@@ -332,7 +382,8 @@ impl Play {
                         h.console.clear();
                     }
                 }
-                PresetEffect::Center { .. } | PresetEffect::AllyPick { .. } => {}
+                PresetEffect::Center { in_view_test } => self.center = Some(in_view_test),
+                PresetEffect::AllyPick { .. } => {}
             }
         }
     }
