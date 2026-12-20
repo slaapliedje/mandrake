@@ -1706,3 +1706,15 @@ the ally menu.
 - `--play-demo`'s drag now starts a third of the way down: with the control bar, 22da's view
   started it over the water, where a press picks nothing (as in the client).
 - Not yet: the key bindings overlay (held key), the FPS display, chat typing.
+
+### Animated models' shadows (2026-12-19)
+
+- The animated models' shadows on the ground (gates, windmills: 8 maps have them, 1-3 each) are
+  laid by the units' shadow mask each frame, at the frame the sim's animation is on. The client
+  repaints the landscape texels when the frame changes; re-encoding Maggie's tiles would cost far
+  more on the V4.
+- The tag's maps are shade levels that the client keeps where darker than the ground's own
+  (`OverlayMode::Min`). At load each map becomes the levels it takes off the ground
+  (`Landscape::from_tags_with_shade` hands over the ground's levels), so a map over ground that is
+  already in shadow adds nothing, as in the client. Unit test.
+- V4, 22da at the wall (2 animated shadows): 7.1 fps, no change measurable.

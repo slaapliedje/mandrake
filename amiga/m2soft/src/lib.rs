@@ -46,6 +46,18 @@ impl Landscape {
         dot256: &[u8],
         shadows: &[mandrake_view::landscape::ShadeOverlay<'_>],
     ) -> Result<Self, String> {
+        Self::from_tags_with_shade(mesh_data, mesh, dot256, shadows, |_, _| {})
+    }
+
+    /// As `from_tags`, and gives `ground` the ground's shade levels (one byte a texel, a row
+    /// `width` long, before the overlays) while they exist.
+    pub fn from_tags_with_shade(
+        mesh_data: &[u8],
+        mesh: &MeshTag,
+        dot256: &[u8],
+        shadows: &[mandrake_view::landscape::ShadeOverlay<'_>],
+        ground: impl FnOnce(&[u8], u32),
+    ) -> Result<Self, String> {
         let lod = MeshLod::from_mesh_bytes(mesh_data, mesh.cell_width, mesh.cell_height);
         let tex = mandrake_tag::collection::TerrainTexture::from_dot256(
             dot256,
@@ -53,8 +65,9 @@ impl Landscape {
             mesh.submesh_h.into(),
         )
         .map_err(|e| format!("landscape: {e}"))?;
-        let texels = mandrake_view::landscape::LandscapeTexels::new(&tex, &mesh.landscape_shading)
-            .rgba(shadows);
+        let lt = mandrake_view::landscape::LandscapeTexels::new(&tex, &mesh.landscape_shading);
+        ground(lt.shade(), tex.width);
+        let texels = lt.rgba(shadows);
         Ok(Self::new(
             mesh,
             lod.as_ref(),

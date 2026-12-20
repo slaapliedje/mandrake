@@ -1232,7 +1232,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     };
     let overlays: Vec<_> = shadows.iter().map(ObjectShadow::overlay).collect();
     println!("scenery shadows: {}", shadows.len());
-    let land = Landscape::from_tags(&game.mesh_data, &game.mesh, &tex, &overlays)?;
+    let land =
+        Landscape::from_tags_with_shade(&game.mesh_data, &game.mesh, &tex, &overlays, |g, w| {
+            models::Animated::ground(&mut animated_models, g, w);
+        })?;
     let (cols, rows) = (game.mesh.cell_width.into(), game.mesh.cell_height.into());
     let mut fast = match o.lod {
         Some(depth) => {
@@ -2058,6 +2061,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             if let Some(m) = &mut model_scene {
                 models::Animated::follow(&animated_models, m, &game.sim);
             }
+            models::Animated::follow_shadows(&mut animated_models, &game.sim);
             if let Some(field) = particle_field.as_mut() {
                 let point = cam_control
                     .observer(&observer, world_frame)
@@ -2496,26 +2500,52 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         // everything else.
         let (mut any_glow, mut any_shadow) = (false, false);
         let cc = m2soft::cycle_count();
-        for g in ground_overlays.iter().map(ObjectShadow::overlay) {
-            use mandrake_view::landscape::OverlayMode;
-            let (mask, any) = match g.mode {
-                OverlayMode::Lighten if o.glow => (&mut glow_mask, &mut any_glow),
-                OverlayMode::Darken if o.shadows => (&mut shadow_mask, &mut any_shadow),
-                _ => continue,
+        // The animated models' shadows (windmills' sails, gates) go in with the units' shadows:
+        // the client paints them into the landscape texels each time their frame changes.
+        let anim_shadows = models::Animated::shadows(&animated_models)
+            .filter(|_| o.shadows)
+            .map(|(x, y, width, height, pixels)| {
+                let glow = m2soft::glow::Glow {
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels,
+                    intensity: 0xffff,
+                };
+                (false, glow)
+            });
+        let object_overlays = ground_overlays
+            .iter()
+            .map(ObjectShadow::overlay)
+            .filter_map(|g| {
+                use mandrake_view::landscape::OverlayMode;
+                let lighten = match g.mode {
+                    OverlayMode::Lighten if o.glow => true,
+                    OverlayMode::Darken if o.shadows => false,
+                    _ => return None,
+                };
+                let glow = m2soft::glow::Glow {
+                    x: g.x,
+                    y: g.y,
+                    width: g.width.max(0) as u16,
+                    height: g.height.max(0) as u16,
+                    pixels: g.pixels,
+                    intensity: g.intensity,
+                };
+                Some((lighten, glow))
+            });
+        for (lighten, glow) in object_overlays.chain(anim_shadows) {
+            let (mask, any) = if lighten {
+                (&mut glow_mask, &mut any_glow)
+            } else {
+                (&mut shadow_mask, &mut any_shadow)
             };
             let mask =
                 mask.get_or_insert_with(|| m2soft::glow::GlowMask::new(frame.width, frame.height));
             if !*any {
                 mask.begin(&vp);
             }
-            let glow = m2soft::glow::Glow {
-                x: g.x,
-                y: g.y,
-                width: g.width.max(0) as u16,
-                height: g.height.max(0) as u16,
-                pixels: g.pixels,
-                intensity: g.intensity,
-            };
             let gc = m2soft::cycle_count();
             let laid = mask.add(&vp, &glow, &|x, y| {
                 let (c, r) = (x as f32 / 512.0, y as f32 / 512.0);

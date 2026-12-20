@@ -34,6 +34,70 @@ pub struct Animated {
     instance: usize,
     marker: usize,
     frames: Vec<Option<u32>>,
+    /// Its shadow on the ground, one map a frame (`anim` tag), if it has one.
+    shadow: Option<AnimShadow>,
+    /// The frame shown, or None when hidden (deleted by the sim).
+    shown: Option<usize>,
+}
+
+/// An animated model's shadow maps. The tag's maps are shade levels (255 unshaded), which the
+/// client keeps where they are darker than the ground's own; once `ground` has seen the ground's
+/// levels they are the levels each takes off it, so the units' shadow mask can lay them.
+struct AnimShadow {
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    frames: Vec<Vec<u8>>,
+    ready: bool,
+}
+
+impl AnimShadow {
+    fn from_tag(bytes: &[u8], at: [i32; 3]) -> Option<Self> {
+        let maps = mandrake_tag::model_anim::ModelAnimationShadowMaps::from_tag_data(bytes)?;
+        let (w, h) = (
+            usize::try_from(maps.width).ok()?,
+            usize::try_from(maps.height).ok()?,
+        );
+        if w == 0 || h == 0 || w > usize::try_from(maps.row_bytes).ok()? {
+            return None;
+        }
+        let frames: Vec<Vec<u8>> = (0..)
+            .map_while(|f| maps.frame(f))
+            .map(|rows| {
+                rows.chunks_exact(maps.row_bytes as usize)
+                    .flat_map(|r| r[..w].iter().copied())
+                    .collect()
+            })
+            .collect();
+        (!frames.is_empty()).then(|| Self {
+            x: at[0] + i32::from(maps.offset[0]),
+            y: at[1] + i32::from(maps.offset[1]),
+            width: w as u16,
+            height: h as u16,
+            frames,
+            ready: false,
+        })
+    }
+
+    fn ground(&mut self, shade: &[u8], tex_w: u32) {
+        let (px, py) = (self.x >> 6, self.y >> 6);
+        let (w, tex_w) = (usize::from(self.width), tex_w as usize);
+        for f in &mut self.frames {
+            for (i, v) in f.iter_mut().enumerate() {
+                let (c, r) = (px + (i % w) as i32, py + (i / w) as i32);
+                let g = usize::try_from(c)
+                    .ok()
+                    .filter(|&c| c < tex_w)
+                    .zip(usize::try_from(r).ok())
+                    .and_then(|(c, r)| shade.get(r * tex_w + c))
+                    .copied()
+                    .unwrap_or(255);
+                *v = g.saturating_sub(*v);
+            }
+        }
+        self.ready = true;
+    }
 }
 
 impl Animated {
@@ -45,13 +109,41 @@ impl Animated {
         }
         let anims = &sim.engine.model_animations.animations;
         for a in all {
-            let mesh = anims
-                .iter()
-                .find(|d| d.marker == a.marker)
+            let datum = anims.iter().find(|d| d.marker == a.marker);
+            let mesh = datum
                 .filter(|d| d.model != -1)
                 .and_then(|d| a.frames.get(d.playback.frame).copied().flatten());
             scene.set_mesh(a.instance, mesh);
         }
+    }
+
+    /// Turn the shadow maps into what they take off the ground (`Landscape::from_tags_with_shade`).
+    pub fn ground(all: &mut [Animated], shade: &[u8], tex_w: u32) {
+        for s in all.iter_mut().filter_map(|a| a.shadow.as_mut()) {
+            s.ground(shade, tex_w);
+        }
+    }
+
+    /// Remember each animation's frame for its shadow: as the client's, the shadow follows the
+    /// sim's frame whenever the sim has the animation, model or not.
+    pub fn follow_shadows(all: &mut [Animated], sim: &mandrake_sim::Simulation) {
+        let anims = &sim.engine.model_animations.animations;
+        for a in all.iter_mut().filter(|a| a.shadow.is_some()) {
+            a.shown = anims
+                .iter()
+                .find(|d| d.marker == a.marker)
+                .map(|d| d.playback.frame);
+        }
+    }
+
+    /// The shadows to lay this frame, as the units' (`ObjectShadow`-like) ground overlays:
+    /// position (world units), size (map pixels, 64 world units each) and darkening amounts.
+    pub fn shadows(all: &[Animated]) -> impl Iterator<Item = (i32, i32, u16, u16, &[u8])> {
+        all.iter().filter_map(|a| {
+            let s = a.shadow.as_ref().filter(|s| s.ready)?;
+            let f = s.frames.get(a.shown?)?;
+            Some((s.x, s.y, s.width, s.height, f.as_slice()))
+        })
     }
 }
 
@@ -199,7 +291,10 @@ pub fn load(
         };
         let placed = animation_marker(marker);
         let (x, y, z) = model_marker_position(mesh, &placed);
+        let shadow = AnimShadow::from_tag(&bytes, [marker.x, marker.y, marker.z]);
         animated.push(Animated {
+            shadow,
+            shown: Some(start),
             instance: instances.len(),
             marker: mesh
                 .markers
@@ -230,11 +325,13 @@ pub fn load(
     crate::trace("models: scene built");
     let triangles: usize = built.iter().map(|b| b.indices.len() / 3).sum();
     let line = format!(
-        "{} placed, {} meshes ({triangles} triangles), {} bitmaps in {} pages{}{}",
+        "{} placed, {} meshes ({triangles} triangles), {} bitmaps in {} pages, {} animated \
+         shadows{}{}",
         scene.instance_count(),
         built.len(),
         images.len(),
         scene.page_count(),
+        animated.iter().filter(|a| a.shadow.is_some()).count(),
         if scene.pages_from_cache() {
             " (cached)"
         } else {
@@ -247,4 +344,29 @@ pub fn load(
         }
     );
     (scene, animated, line)
+}
+
+#[cfg(test)]
+mod anim_shadow_tests {
+    use super::AnimShadow;
+
+    #[test]
+    fn shadow_takes_off_only_what_is_darker_than_the_ground() {
+        // A 2x1 map at texel (1, 1) of a 4-wide ground: the first pixel darker than the ground,
+        // the second lighter.
+        let mut s = AnimShadow {
+            x: 64,
+            y: 64,
+            width: 2,
+            height: 1,
+            frames: vec![vec![100, 250]],
+            ready: false,
+        };
+        let mut ground = vec![255u8; 16];
+        ground[5] = 180;
+        ground[6] = 200;
+        s.ground(&ground, 4);
+        assert!(s.ready);
+        assert_eq!(s.frames[0], [80, 0]);
+    }
 }
