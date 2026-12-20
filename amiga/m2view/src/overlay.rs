@@ -347,6 +347,10 @@ pub struct Overlays {
     menu_key: Option<(Vec<MenuRow>, Rect)>,
     menu: Vec<(Rect, Option<u16>, Text)>,
     menu_shown: Option<(u16, u16)>,
+    /// The game speed's and the preset groups' popup: the revision and frame it was made for,
+    /// its band and text (the client's `update_speed_popup` images).
+    popup_key: Option<(u64, Rect)>,
+    popup: Option<(Rect, Text)>,
 }
 
 /// Columns of a text image made per step: about 1-2 ms of a long line on the V4.
@@ -469,6 +473,7 @@ impl Overlays {
     /// Rebuilds what changed since the last frame.
     pub fn update(&mut self, hud: &Hud) {
         self.update_prompt(hud);
+        self.update_popup(hud);
         let frame = hud.view_frame();
         let Some(tags) = hud.prompt_tags() else {
             self.scores.clear();
@@ -673,6 +678,20 @@ impl Overlays {
         self.menu_key = Some(key);
     }
 
+    fn update_popup(&mut self, hud: &Hud) {
+        let key = (hud.speed_popup_revision, hud.screen_frame());
+        if self.popup_key == Some(key) {
+            return;
+        }
+        self.popup_key = Some(key);
+        self.popup = None;
+        let (Some(popup), Some(tags)) = (&hud.speed_popup, hud.prompt_tags()) else {
+            return;
+        };
+        let band = popup.band(tags, key.1);
+        self.popup = Some((band, Text::new(band.left, band.top, popup.rgba(tags, band))));
+    }
+
     fn update_prompt(&mut self, hud: &Hud) {
         let band = hud.prompt_band();
         let key = (hud.console.revision(), band);
@@ -717,6 +736,10 @@ impl Overlays {
                 fill(dst, size, t.rect, t.colour, alpha5(tag_t));
                 t.name.draw(dst, size, mult(fade));
             }
+        }
+        if let (Some((band, text)), Some((band_t, text_t))) = (&self.popup, hud.speed_popup_fade) {
+            fill(dst, size, *band, 0, alpha5(band_t));
+            text.draw(dst, size, mult(u32::from(text_t)));
         }
         if let Some(p) = &self.prompt {
             p.draw(dst, size);

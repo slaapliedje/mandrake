@@ -223,6 +223,15 @@ impl Input {
         self.actions.len() != before
     }
 
+    /// The pressed actions among `wanted` (taken), with their Shift; the rest stay queued.
+    pub fn take_matching(&mut self, wanted: &[ControlAction]) -> Vec<(ControlAction, bool)> {
+        let (taken, rest) = std::mem::take(&mut self.actions)
+            .into_iter()
+            .partition(|(a, _)| wanted.contains(a));
+        self.actions = rest;
+        taken
+    }
+
     /// Every action pressed this frame and not yet taken, with its Shift.
     pub fn take_presses(&mut self) -> Vec<(ControlAction, bool)> {
         std::mem::take(&mut self.actions)
@@ -273,7 +282,8 @@ impl Input {
     }
 }
 
-/// `--play-demo`: a box dragged around the middle of the view at 2 s, then a click on the ground
+/// `--play-demo`: a box dragged around the middle of the view at 2 s (from a third of the way
+/// down: higher, 22da's view with the control bar starts over water, where a press picks nothing), then a click on the ground
 /// below it at 4 s (the default controls move the selection there).
 pub fn demo_clicks(width: i16, height: i16) -> Vec<(f32, Event)> {
     let e = |kind, x: i16, y: i16| Event {
@@ -284,8 +294,8 @@ pub fn demo_clicks(width: i16, height: i16) -> Vec<(f32, Event)> {
     };
     let (w, h) = (width, height);
     vec![
-        (2.0, e(MOVED, w / 8, h / 4)),
-        (2.05, e(BUTTON_DOWN, w / 8, h / 4)),
+        (2.0, e(MOVED, w / 8, h / 3)),
+        (2.05, e(BUTTON_DOWN, w / 8, h / 3)),
         (2.3, e(MOVED, w / 2, h / 2)),
         (2.5, e(MOVED, w * 7 / 8, h * 3 / 4)),
         (2.7, e(BUTTON_UP, w * 7 / 8, h * 3 / 4)),

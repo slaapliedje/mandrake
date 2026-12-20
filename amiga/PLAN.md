@@ -1688,3 +1688,21 @@ the ally menu.
   turns it in a scripted run. The real wheel is untested: which way the counter counts for
   "away from the user" is a guess (up = positive).
 - The menu demo now gives a dialog that has just opened its two seconds before pressing Return.
+
+### The interface's keys (2026-12-19)
+
+- m2view now has the client's other keys: the overhead map (Tab, as its button), pause (Esc,
+  the pause menu from the menus; without them it toggles a pause), the score table (held F7,
+  Shift+F7 to keep it), the control bar (Shift+F6; the world's window grows and shrinks with
+  it), the game speed (F1/F2, Shift for the extremes; the sim's clock runs at speed/256 of the
+  real one, so on the V4 a speed above what it can draw just runs as fast as it can), the
+  screenshot key (as RAM:m2shot), Shift with the zoom keys (the zoom presets), and the
+  alliance and chat keys (their bar actions). The game speed and preset groups' popup is drawn.
+- A played game shows the control bar by default, as the client's; only films keep it hidden
+  and locked. (The film flag had been passed for games too, so Shift+F6 could not work.)
+- Presses now wait for the next tick instead of being dropped at the next frame (on the PC
+  most frames run no tick), and the scripted events are fed in with the screen's, before the
+  keys are read.
+- `--play-demo`'s drag now starts a third of the way down: with the control bar, 22da's view
+  started it over the water, where a press picks nothing (as in the client).
+- Not yet: the key bindings overlay (held key), the FPS display, chat typing.

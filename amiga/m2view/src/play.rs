@@ -60,6 +60,8 @@ pub struct Play {
     /// The console's menu above the view (teammates, alliances, inventory) and its fade.
     menu: ConsoleMenu,
     clock: std::time::Instant,
+    /// The popups' clock (`popup_now`), set by the frame loop.
+    pub polls: i32,
 }
 
 /// The HUD's selection mode (formation, special ability, presets), as the client's.
@@ -88,6 +90,7 @@ impl Play {
             center: None,
             menu: ConsoleMenu::default(),
             clock: std::time::Instant::now(),
+            polls: 0,
         }
     }
 
@@ -221,6 +224,10 @@ impl Play {
         }
         for (a, shift) in input.take_presses() {
             match a {
+                ControlAction::SelectAll
+                | ControlAction::DetachUnits
+                | ControlAction::Inventory
+                    if preset_keys => {}
                 ControlAction::SelectAll => self.select_all(sim, scene, hud.as_deref_mut()),
                 ControlAction::ClearSelection if backquote_item => {
                     self.inventory_select_slot(
@@ -336,6 +343,12 @@ impl Play {
                     | A::RetreatUnits
                     | A::SpecialAbility
                     | A::Taunt
+                    | A::SelectAll
+                    | A::CenterSelection
+                    | A::ChatMessage
+                    | A::DetachUnits
+                    | A::FormBreakAlliance
+                    | A::Inventory
             )
         {
             return;
@@ -355,6 +368,15 @@ impl Play {
             }
             A::Taunt => {
                 self.bar(BarAction::General(GENERAL_TAUNT), shift, sim, hud);
+                return;
+            }
+            A::ChatMessage => {
+                let shift = shift || input.keys.modifiers().shift;
+                self.bar(BarAction::Whisper, shift, sim, hud);
+                return;
+            }
+            A::FormBreakAlliance => {
+                self.bar(BarAction::Ally, shift, sim, hud);
                 return;
             }
             A::RotatePreset => {
@@ -434,8 +456,7 @@ impl Play {
                 }
                 PresetEffect::Create { preset } => {
                     if let Some(h) = hud.as_deref_mut() {
-                        let now = media::local_time(sim.current_tick);
-                        h.show_preset_popup(&sim.engine, &self.selected, preset, now);
+                        h.show_preset_popup(&sim.engine, &self.selected, preset, self.polls);
                     }
                     let sel = self.selected.clone();
                     self.machine.presets.create(preset, &sel);

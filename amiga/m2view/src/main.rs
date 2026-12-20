@@ -903,6 +903,12 @@ pub(crate) fn trace(step: &str) {
     }
 }
 
+/// The popups' clock (the game speed and preset popups): 30 a second of real time, as the
+/// client's input polls.
+fn popup_now(start: Instant) -> i32 {
+    (start.elapsed().as_nanos() / TICK.as_nanos()) as i32
+}
+
 /// How a played level ended: what the debriefing shows and who survives into the next.
 pub struct LevelEnd {
     pub report: mandrake_session::PostgameReport,
@@ -1265,8 +1271,9 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             // The units' names come from the sim's random state before the map load.
             Some(game.rng_at_start),
             (w, h),
-            // No control bar, as the client's default for a film.
-            (false, true),
+            // As the client's defaults: the control bar in a game (Shift+F6 toggles it), none
+            // and locked for a film.
+            (live, !live),
         );
         println!(
             "bars {} ms{}",
@@ -1342,7 +1349,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     // Declared before the screen, so they are dropped after it closes.
     let mut bufs = [0; 3].map(|_| Frame16::new(w, h));
     // The world is drawn between the bars, as the client's view region.
-    let (view_top, view_h) = bars.as_ref().map_or((0, h), |b| b.view_rows(h));
+    let (mut view_top, mut view_h) = bars.as_ref().map_or((0, h), |b| b.view_rows(h));
     for b in &mut bufs {
         b.set_view(view_top, view_h);
     }
@@ -1364,7 +1371,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     cam.distance = 24.0;
     cam.yaw = 2.2;
     cam.pitch = 0.75;
-    let aspect = w as f32 / view_h as f32;
+    let mut aspect = w as f32 / view_h as f32;
     // The player's camera: the film's follow camera until a key or the screen edge moves it, then
     // the client's observer, stepped 30 times a second and drawn between its last two steps.
     let mut inp = input::Input::new();
@@ -1669,6 +1676,20 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let mut ended = false;
     let cull = o.cull;
     let mut played = Duration::ZERO;
+    // The game's speed (the speed keys), as the client's: the sim's clock runs at speed/256 of
+    // the real one. Films and maps that lock the keys keep normal speed.
+    let mut speed = mandrake_sim::game_speed::GameSpeed::for_map(
+        if live {
+            mandrake_sim::game_speed::GameMode::Solo
+        } else {
+            mandrake_sim::game_speed::GameMode::Film
+        },
+        game.mesh.mesh_id,
+        &game.mesh_data,
+        mandrake_sim::game_speed::NORMAL_INDEX,
+    );
+    let (mut sim_clock, mut last_real) = (Duration::ZERO, Duration::ZERO);
+    let mut scores_toggled = false;
     let mut level_end = None;
     let (mut paused, mut dropped) = (false, false);
     let mut dialog_input = Vec::new();
@@ -1724,10 +1745,18 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             println!("level over at tick {}", game.sim.current_tick);
             break;
         }
-        let input = screen.poll();
+        let mut input = screen.poll();
         let overlay = menus.as_ref().is_some_and(|m| m.overlay_open());
         dialog_input.clear();
-        inp.clear_actions();
+        // Key presses wait for the next tick's `Play::tick` (a frame may run none).
+        if play.is_none() {
+            inp.clear_actions();
+        }
+        {
+            let real = start.elapsed();
+            sim_clock += (real - last_real) * speed.speed().max(0) as u32 / 256;
+            last_real = real;
+        }
         while let Some(e) = screen.event() {
             if overlay {
                 dialog_input.push(e);
@@ -1741,8 +1770,90 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 inp.handle(e);
             }
         }
+        // The scripted events (`--play-demo`, `--key-at`, `--click-at`, `--wheel-at`), as if
+        // they came from the screen.
+        while demo_clicks
+            .last()
+            .is_some_and(|(t, _)| *t <= start.elapsed().as_secs_f32())
+        {
+            if let Some((_, e)) = demo_clicks.pop()
+                && !clicks.route(
+                    &e,
+                    bars.as_mut().map(|b| &mut b.hud),
+                    map.as_mut(),
+                    &inp.keys,
+                    inp.buttons,
+                )
+            {
+                inp.handle(e);
+            }
+        }
         let mut bar_pause = false;
         let mut bar_hints = false;
+        // The interface's keys (the client's `dispatch_press`, the parts outside the selection).
+        {
+            use mandrake_conf::controls::ControlAction as A;
+            let mut map_button = false;
+            for (a, shift) in inp.take_matching(&[
+                A::OverheadMap,
+                A::PauseGame,
+                A::ToggleScores,
+                A::ToggleControlBar,
+                A::GameSpeedUp,
+                A::GameSpeedDown,
+                A::Screenshot,
+                A::ZoomIn,
+                A::ZoomOut,
+            ]) {
+                match a {
+                    A::OverheadMap => map_button = true,
+                    A::PauseGame if menus.is_some() => bar_pause = true,
+                    A::PauseGame => {
+                        paused = !paused;
+                        println!("game {}", if paused { "paused" } else { "resumed" });
+                    }
+                    A::ToggleScores => scores_toggled = !scores_toggled,
+                    A::ToggleControlBar => {
+                        if let Some(b) = bars.as_mut()
+                            && let Some(shown) = b.hud.toggle_control_bar()
+                        {
+                            // The world's window grows or shrinks with it, as the client's
+                            // view bars.
+                            (view_top, view_h) = b.view_rows(h);
+                            aspect = w as f32 / view_h as f32;
+                            for (i, f) in bufs.iter_mut().enumerate() {
+                                f.set_view(view_top, view_h);
+                                b.forget(i);
+                            }
+                            println!("control bar {}", if shown { "shown" } else { "hidden" });
+                        }
+                    }
+                    A::GameSpeedUp | A::GameSpeedDown => {
+                        if let Some(index) = speed.adjust(a == A::GameSpeedUp, shift) {
+                            println!("game speed {}/256 (index {index})", speed.speed());
+                            if let Some(b) = bars.as_mut() {
+                                b.hud.show_speed_popup(index, popup_now(start));
+                            }
+                        }
+                    }
+                    A::Screenshot => input |= 2,
+                    A::ZoomIn | A::ZoomOut if shift => {
+                        inp.zoom_presets.push(a == A::ZoomIn);
+                    }
+                    _ => {}
+                }
+            }
+            if map_button
+                && let Some(ev) = bars.as_mut().and_then(|b| {
+                    b.hud.push(
+                        mandrake_hud::hud::BarId::Status,
+                        mandrake_tag::hud::status_item::OVERHEAD_MAP,
+                    )
+                })
+            {
+                clicks.events.push(ev);
+            }
+        }
         for ev in std::mem::take(&mut clicks.events) {
             println!("bar button: {ev:?}");
             let shift = inp.keys.modifiers().shift;
@@ -1858,23 +1969,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         }
         if paused {
             // No ticks while a dialog holds the game; the clock restarts from here on resuming.
-            played = start.elapsed();
-        }
-        while demo_clicks
-            .last()
-            .is_some_and(|(t, _)| *t <= start.elapsed().as_secs_f32())
-        {
-            if let Some((_, e)) = demo_clicks.pop()
-                && !clicks.route(
-                    &e,
-                    bars.as_mut().map(|b| &mut b.hud),
-                    map.as_mut(),
-                    &inp.keys,
-                    inp.buttons,
-                )
-            {
-                inp.handle(e);
-            }
+            played = sim_clock;
         }
         let quit_keys = if menus.is_some() { 1 } else { 5 };
         if input & quit_keys != 0
@@ -1889,18 +1984,18 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         // second, instead of in one frame that runs two ticks.
         let ts = Instant::now();
         let mut stepped = 0;
-        let limit = if played + 2 * TICK < start.elapsed() {
+        let limit = if played + 2 * TICK < sim_clock {
             MAX_CATCH_UP
         } else {
             1
         };
-        while !ended && played + TICK <= start.elapsed() {
+        while !ended && played + TICK <= sim_clock {
             if stepped == limit {
                 if limit < MAX_CATCH_UP {
                     break;
                 }
                 late_ticks += 1;
-                played = start.elapsed();
+                played = sim_clock;
                 break;
             }
             if game.sim.ticks_stopped() || game.sim.engine_stop.is_some() {
@@ -1911,6 +2006,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             let mut t = Instant::now();
             let tick_parts_before = tick_parts;
             if let Some(p) = play.as_mut() {
+                p.polls = popup_now(start);
                 let scene = play::Scene {
                     mesh: &game.mesh,
                     camera: &last_view,
@@ -2225,7 +2321,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             );
             sprites.team_cache_atlas = Some(Box::new(new_rows.frame_table()));
         }
-        let ahead = (start.elapsed().saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
+        let ahead = (sim_clock.saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
         animator.set_fraction(frame_fraction(if ended { 1.0 } else { ahead }));
         let mut t = Instant::now();
         // Units and objects (projectiles, effects) that project well outside the screen are not
@@ -2535,7 +2631,14 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             }
             hud.update_console(mandrake_sprites::media::local_time(game.sim.current_tick));
             hud.stop_line = mandrake_hud::console::stop_text(&game.sim);
-            hud.update_scores(&game.sim, &names, o.scores);
+            let keyed = o.scores
+                || scores_toggled
+                || inp.controls.is_held(
+                    mandrake_conf::controls::ControlAction::ShowScores,
+                    &inp.keys,
+                );
+            hud.update_scores(&game.sim, &names, keyed);
+            hud.update_speed_popup(popup_now(start));
             step(0);
             overlays.update(hud);
             if let Some(p) = play.as_mut() {
