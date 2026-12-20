@@ -1653,3 +1653,10 @@ The keyboard orders now work in `m2view`, through the client's own code:
 Checked on the PC and the V4 (22da: select, move, Space, B, 1, Alt+2 held). Not yet: centring
 the camera on the selection (the preset's double tap), Select All (needs the drawn units in the
 view), detach, inventory, the ally menu.
+
+Since added (318ef42): Select All (Return: the own units drawn on the screen, or none when all
+were already selected, through a new shared `Myth2World::drawn_units_on_screen`), Clear
+Selection, and centring the camera on the selection (H held or tapped, and a preset's double
+tap, with its in-view test), as the client's `select_all` and `center_selection`. Checked on
+the PC and the V4 (22da: 21 units selected, camera centred). Still not done: detach, inventory,
+the ally menu.
