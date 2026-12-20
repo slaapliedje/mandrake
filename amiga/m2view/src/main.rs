@@ -1832,8 +1832,16 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 .engine_idle()
                 .and_then(|e| e.visibility_buffers())
                 .map(|v| v.visible.as_slice());
-            if let Some(s) = sound.as_ref() {
-                s.resolve(&mut plays, &game.sim, visible, &last_view);
+            match sound.as_ref() {
+                Some(s) => s.resolve(&mut plays, &game.sim, visible, &last_view),
+                // Without sound the subtitles still go by what the team sees (no listener: any
+                // visible subject).
+                None => mandrake_hud::map_sound::resolve_nearest_visible(
+                    &mut plays,
+                    &game.sim.engine,
+                    visible,
+                    None,
+                ),
             }
             if let Some(b) = bars.as_mut() {
                 b.hud.print_sound_plays(&plays);

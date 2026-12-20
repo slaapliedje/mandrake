@@ -695,8 +695,8 @@ SAGA's 640x400 mode (70 Hz, which some monitors cannot hold) instead of 640x480.
 premultiplied once and drawn as runs of solid pixels: 27.5 fps (29 once the score table has
 gone), the map 2.1 ms. What is left of it is mostly the bitmap rebuild every 15 ticks
 (`rebuild_with` asks `is_explored` per pixel through a closure: a spike every half second). Still
-to do: that rebuild; narrator subtitles
-filtered by visibility as the client does.
+to do: that rebuild. Narrator subtitles go by the team's visibility as in the client (with the
+sound's listener; since 2026-12-19 also with `--no-sound`, without one).
 
 ### Small-block allocator (2026-12-08)
 
