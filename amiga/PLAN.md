@@ -1783,5 +1783,24 @@ Wanted by the user. mandrake-net (lobby, game transport, metaserver) uses only s
   broadcast, a listener on the V4 accepting its own connection, a refused connection, and
   lookups of a name and of an unknown name: all as on Linux.
 
-Next: mandrake-net and the client's network screens and lockstep loop in m2view (shared crates
-first, as for the interface); first test the V4 joining a game hosted by the PC client.
+### mandrake-net without threads (2026-12-20)
+
+mandrake-net gives each TCP connection a reader and a writer thread. The V4's std has no threads,
+and a bsdsocket socket belongs to the task that opened it, so on `target_os = "amigaos"` a
+connection is a non-blocking socket pumped by its own reads, queues and flushes
+(`transport::Polled`); `Endpoint::poll` reads and flushes every connection, so nothing else
+changes. Pings are answered when read, the inbox limit and the close drain (250 ms) are kept.
+Tests run the polled stream on the PC too (`poll_connections_on_this_thread`).
+
+First game on the V4: `join_peer` (mandrake-net's headless joiner, no sim) on the V4 joined
+`mandrake --net-host 3453 --net-map 85gi --net-players 2 --headless` on the PC: lobby, ready,
+start, barrier 1, SYNC_FORMATION, then 11,800 ticks (394 s) of stamped commands with no drop
+until its own timeout; round trips 8-65 ms, median 18. (With the dedicated server instead, the
+PC's join_peer became the owner and never sends Start, so that lobby never starts.)
+
+- **The 68k target dir does not notice changes to the std patch**: cargo treats build-std's std as
+  unchanged, so a build in `amiga/target` kept linking the old std (sockets "not supported").
+  After changing `src-amiga`, delete `amiga/target/m68k-unknown-amigaos/release/build/std`.
+
+Next: the client's network screens and lockstep loop in m2view (shared crates first, as for the
+interface), then m2view joining the PC's game with its own sim (SYNC checks), then hosting.
