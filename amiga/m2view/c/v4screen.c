@@ -25,6 +25,9 @@ static struct Window *win;
 static UWORD *blank;
 static ULONG old_ptr;
 static int polls;
+/* The USB mouse wheel's counter (SAGA $DFF212, bits 0-7, signed): its last value, once read. */
+static UBYTE wheel_last;
+static int wheel_seen;
 
 /* kind: 1 key down, 2 key up (code = raw key), 3 pointer moved, 4 button down, 5 button up
  * (code 0 left, 1 right, 2 middle); x, y: the pointer in screen pixels. */
@@ -220,6 +223,16 @@ unsigned long v4_screen_poll(void)
         }
         ReplyMsg((struct Message *)m);
     }
+    /* The wheel: the counter's change since the last poll, as signed notches. Only while our
+     * screen is in front (and only with SAGA: old_ptr was read from its display pointer). */
+    if (old_ptr && win && IntuitionBase->FirstScreen == scr) {
+        UBYTE w = (UBYTE)*(volatile UWORD *)0xDFF212;
+        if (wheel_seen && w != wheel_last)
+            push_event(6, (UBYTE)(w - wheel_last), win->MouseX, win->MouseY);
+        wheel_last = w;
+        wheel_seen = 1;
+    } else
+        wheel_seen = 0;
     if (++polls % 15 == 0) {
         if (remove("RAM:m2quit") == 0)
             r |= 1;

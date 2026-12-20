@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
-use mandrake_view::camera::myth_observer::{ObserverAxes, WHEEL_NOTCH_TICKS};
+use mandrake_view::camera::myth_observer::ObserverAxes;
+#[cfg(test)]
+use mandrake_view::camera::myth_observer::WHEEL_NOTCH_TICKS;
 
 pub use mandrake_conf::controls::{
     Binding, CapsLock, ControlAction, ControlOptions, Diagnostic, HeldKeys, HorizMouseMovement,
@@ -57,54 +59,7 @@ impl Controls {
 
 pub use mandrake_hud::observer_input::{edge_scroll_axes, sum_axes};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WheelEffect {
-    None,
-    Hold,
-    ZoomPreset(bool),
-    CyclePresets { up: bool },
-    NotImplemented(MouseWheel),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct WheelState {
-    remaining: i32,
-}
-
-impl WheelState {
-    pub fn notch(&mut self, towards_view: bool, shift: bool, mode: MouseWheel) -> WheelEffect {
-        match mode {
-            MouseWheel::Ignored => WheelEffect::None,
-            MouseWheel::Zoom if shift => {
-                self.remaining = 0;
-                WheelEffect::ZoomPreset(towards_view)
-            }
-            MouseWheel::Zoom | MouseWheel::Move => {
-                let n = WHEEL_NOTCH_TICKS as i32;
-                self.remaining = if towards_view { n } else { -n };
-                WheelEffect::Hold
-            }
-            MouseWheel::CyclePresets => WheelEffect::CyclePresets { up: towards_view },
-            other => WheelEffect::NotImplemented(other),
-        }
-    }
-
-    pub fn tick(&mut self, mode: MouseWheel) -> ObserverAxes {
-        let mut axes = ObserverAxes::default();
-        let dir = self.remaining.signum() as f32;
-        match mode {
-            MouseWheel::Zoom => axes.zoom_in = dir,
-            MouseWheel::Move => axes.forward = dir,
-            _ => {}
-        }
-        self.remaining -= self.remaining.signum();
-        axes
-    }
-
-    pub fn clear(&mut self) {
-        self.remaining = 0;
-    }
-}
+pub use mandrake_hud::observer_input::{WheelEffect, WheelState};
 
 #[derive(Clone, Debug, Default)]
 pub struct NotImplementedLog {

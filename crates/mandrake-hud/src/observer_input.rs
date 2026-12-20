@@ -2,9 +2,9 @@
 //! client and the Apollo V4 port.
 
 use mandrake_conf::controls::{
-    ControlAction, ControlOptions, Controls, HeldKeys, HorizMouseMovement,
+    ControlAction, ControlOptions, Controls, HeldKeys, HorizMouseMovement, MouseWheel,
 };
-use mandrake_view::camera::myth_observer::{EDGE_SCROLL_ZONE, ObserverAxes};
+use mandrake_view::camera::myth_observer::{EDGE_SCROLL_ZONE, ObserverAxes, WHEEL_NOTCH_TICKS};
 
 pub fn keyboard_axes(controls: &Controls, keys: &HeldKeys) -> ObserverAxes {
     let on = |a| controls.is_held(a, keys);
@@ -123,4 +123,54 @@ pub fn sum_axes(parts: &[ObserverAxes]) -> ObserverAxes {
             orbit_left: a.orbit_left + b.orbit_left,
             zoom_in: a.zoom_in + b.zoom_in,
         })
+}
+
+/// What one notch of the mouse wheel does, by the `mouse_wheel` option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelEffect {
+    None,
+    Hold,
+    ZoomPreset(bool),
+    CyclePresets { up: bool },
+    NotImplemented(MouseWheel),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelState {
+    remaining: i32,
+}
+
+impl WheelState {
+    pub fn notch(&mut self, towards_view: bool, shift: bool, mode: MouseWheel) -> WheelEffect {
+        match mode {
+            MouseWheel::Ignored => WheelEffect::None,
+            MouseWheel::Zoom if shift => {
+                self.remaining = 0;
+                WheelEffect::ZoomPreset(towards_view)
+            }
+            MouseWheel::Zoom | MouseWheel::Move => {
+                let n = WHEEL_NOTCH_TICKS as i32;
+                self.remaining = if towards_view { n } else { -n };
+                WheelEffect::Hold
+            }
+            MouseWheel::CyclePresets => WheelEffect::CyclePresets { up: towards_view },
+            other => WheelEffect::NotImplemented(other),
+        }
+    }
+
+    pub fn tick(&mut self, mode: MouseWheel) -> ObserverAxes {
+        let mut axes = ObserverAxes::default();
+        let dir = self.remaining.signum() as f32;
+        match mode {
+            MouseWheel::Zoom => axes.zoom_in = dir,
+            MouseWheel::Move => axes.forward = dir,
+            _ => {}
+        }
+        self.remaining -= self.remaining.signum();
+        axes
+    }
+
+    pub fn clear(&mut self) {
+        self.remaining = 0;
+    }
 }

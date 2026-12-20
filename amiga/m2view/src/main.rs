@@ -37,6 +37,7 @@
 //!   --play-demo  with --play: drag a box around the units at 2 s and click the ground at 4 s
 //!   --key-at S:K[:H]  press the Amiga raw key K (hex) at S seconds, hold it H s (0.1)
 //!   --click-at S:X:Y  a left click at screen pixel X,Y at S seconds
+//!   --wheel-at S:N  the mouse wheel turned N notches at S seconds (positive away from the user)
 //!   --hud      the interface: the bars, the console lines, the score table and the overhead
 //!              map (default on)
 //!   --scores   show the score table all the time, as holding its key (default off: only when
@@ -157,6 +158,8 @@ struct Opts {
     keys_at: Vec<(f32, u8, f32)>,
     /// `--click-at SECONDS:X:Y`: left clicks at those times and screen pixels.
     clicks_at: Vec<(f32, i16, i16)>,
+    /// `--wheel-at SECONDS:NOTCHES`: the mouse wheel turned (positive away from the user).
+    wheel_at: Vec<(f32, i8)>,
     log: Option<String>,
     /// Skip off-screen units and objects before making their sprites.
     cull: bool,
@@ -245,6 +248,7 @@ fn parse_args() -> Result<Opts, String> {
         play_demo: false,
         keys_at: Vec::new(),
         clicks_at: Vec::new(),
+        wheel_at: Vec::new(),
         log: None,
         cull: true,
         hud: true,
@@ -303,6 +307,14 @@ fn parse_args() -> Result<Opts, String> {
                     None => 0.1,
                 };
                 o.keys_at.push((t, k, hold));
+            }
+            "--wheel-at" => {
+                let v = val("--wheel-at")?;
+                let bad = "--wheel-at SECONDS:NOTCHES";
+                let (t, n) = v.split_once(':').ok_or(bad)?;
+                let t = t.parse().map_err(|_| bad)?;
+                let n = n.parse().map_err(|_| bad)?;
+                o.wheel_at.push((t, n));
             }
             "--click-at" => {
                 let v = val("--click-at")?;
@@ -1271,6 +1283,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         .unwrap_or_default();
     let mut overlays = overlay::Overlays::default();
     let mut clicks = clicks::Clicks::default();
+    let mut hints_shown: Option<bool> = None;
     let mut map = if o.hud {
         let t = Instant::now();
         let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
@@ -1414,6 +1427,15 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 },
             ));
         }
+    }
+    for &(t, n) in &o.wheel_at {
+        let e = input::Event {
+            kind: input::WHEEL,
+            code: n as u8,
+            x: 0,
+            y: 0,
+        };
+        demo_clicks.push((t, e));
     }
     demo_clicks.sort_by(|a, b| a.0.total_cmp(&b.0));
     demo_clicks.reverse();
@@ -1657,6 +1679,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let (mut want_snapshot, mut pending_save, mut save_test_done) = (false, None::<Vec<u8>>, false);
     let mut pending_save_line: Option<&'static str> = None;
     let mut next_return = 2.0f32;
+    let mut overlay_before = false;
     let mut won = false;
     loop {
         // `--win-after`: what a map's end-game action does for the player's victory (winner, a
@@ -1719,13 +1742,14 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             }
         }
         let mut bar_pause = false;
+        let mut bar_hints = false;
         for ev in std::mem::take(&mut clicks.events) {
             println!("bar button: {ev:?}");
             let shift = inp.keys.modifiers().shift;
             let hud = bars.as_mut().map(|b| &mut b.hud);
             match ev {
                 mandrake_hud::hud::HudEvent::Pause => bar_pause = true,
-                mandrake_hud::hud::HudEvent::Help { .. } => {}
+                mandrake_hud::hud::HudEvent::Help { open } => bar_hints = open,
                 mandrake_hud::hud::HudEvent::OverheadMap { shown } => {
                     if let Some(m) = map.as_mut() {
                         m.mm.set_visible(
@@ -1770,6 +1794,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             }
             // `--menu-demo`: the mission objectives (and any other dialog) get Return every two
             // seconds, until `--pause-at` when it is given.
+            // A dialog that has just opened is given its two seconds too.
+            if overlay && !overlay_before {
+                next_return = next_return.max(t + 2.0);
+            }
+            overlay_before = overlay;
             if overlay && o.menu_demo && o.pause_at.is_none_or(|p| t < p) && t >= next_return {
                 next_return = t + 2.0;
                 for kind in [input::KEY_DOWN, input::KEY_UP] {
@@ -1785,6 +1814,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 m.overlay_frame(in_game, &dialog_input)
             } else if pause_now {
                 m.open_pause()
+            } else if bar_hints {
+                let advances = (game.sim.engine.map_actions.as_ref())
+                    .map_or(0, |actions| actions.mission_advances);
+                m.open_hints(advances)
             } else if inp.take_action(mandrake_conf::controls::ControlAction::Quicksave)
                 || o.save_at.is_some_and(|s| t >= s) && !save_test_done
             {
@@ -1806,6 +1839,21 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 println!("level left at tick {}", game.sim.current_tick);
                 dropped = true;
                 break;
+            }
+        }
+        // The Help button shows whether the hints are open (the client's `set_hints_open`).
+        if let (Some(m), Some(b)) = (menus.as_deref(), bars.as_mut()) {
+            let open = m.hints_open();
+            if hints_shown != Some(open) {
+                hints_shown = Some(open);
+                let item = mandrake_tag::hud::status_item::HELP;
+                let hud = &mut b.hud;
+                if hud
+                    .button(mandrake_hud::hud::BarId::Status, item)
+                    .is_some_and(|b| (b.state == 1) != open)
+                {
+                    let _ = hud.push(mandrake_hud::hud::BarId::Status, item);
+                }
             }
         }
         if paused {
@@ -1979,7 +2027,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             let axes = if o.camera_demo {
                 input::demo_axes(cam_played.as_secs_f32())
             } else {
-                inp.axes(w as f32, h as f32, o.edge_scroll)
+                let wheel = inp.wheel_axes();
+                mandrake_hud::observer_input::sum_axes(&[
+                    inp.axes(w as f32, h as f32, o.edge_scroll),
+                    wheel,
+                ])
             };
             if !user_camera && input::moving(&axes) {
                 user_camera = true;
@@ -2000,6 +2052,11 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                     game.mesh.terrain_height_at(half_w - x, z + half_d)
                 });
             }
+        }
+        // Shift+wheel: the next zoom preset (the client's `cycle_zoom_preset`).
+        for zoom_in in std::mem::take(&mut inp.zoom_presets) {
+            observer.cycle_zoom_preset(zoom_in);
+            user_camera = true;
         }
         // A click on the overhead map: the view's centre goes there (the client's
         // `set_observer_location`).

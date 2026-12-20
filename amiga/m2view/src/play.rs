@@ -3,7 +3,7 @@
 //! (`mandrake-hud::picking`), and the orders go to the sim as the client's `app/orders.rs` sends
 //! them. Polled once a tick, before the sim's step, which stamps the queued orders.
 
-use mandrake_conf::controls::{ControlAction, Controls, RightClick};
+use mandrake_conf::controls::{ControlAction, Controls, MythKey, RightClick};
 use mandrake_hud::attack_click;
 use mandrake_hud::bar_action::{BarOutcome, bar_tail, run_bar_action};
 use mandrake_hud::command_bar::{
@@ -102,7 +102,16 @@ impl Play {
     ) {
         let mode = mode_of(hud.as_deref());
         let (top, width, rows) = scene.window;
-        let action = self.actions.poll(input.poll_state(scene.window));
+        // In the inventory's menu the Backquote key picks "no item" instead of clearing the
+        // selection (the client's `suppress_clear` and `press_key`).
+        let backquote_item = mode == SELECTION_MODE_INVENTORY
+            && !input.controls.options.tilde_ignores_inventory
+            && input.keys.is_down(MythKey(0x10));
+        let mut state = input.poll_state(scene.window);
+        if backquote_item {
+            state.clear_selection = false;
+        }
+        let action = self.actions.poll(state);
         // A click while the teammates' or the alliances' menu is up only ends the menu.
         let menu_exit = matches!(mode, SELECTION_MODE_DETACH | SELECTION_MODE_ALLY)
             && if self.machine.state() == si::State::Idle {
@@ -185,6 +194,23 @@ impl Play {
         let preset_keys = mode_of(hud.as_deref()) == SELECTION_MODE_PRESET
             && !input.controls.options.alternate_preset_recall;
         let polled = action != InputAction::default();
+        // The wheel over the preset groups and the inventory (the client's `wheel_poll` and
+        // `cycle_inventory`).
+        for up in std::mem::take(&mut input.preset_notches) {
+            self.machine.presets.wheel_notch(up);
+        }
+        let effects = if polled && !preset_keys {
+            let look = self.machine.looking();
+            let sel = self.selected.clone();
+            self.machine.presets.wheel_poll(&sim.engine, &sel, look)
+        } else {
+            self.machine.presets.drop_wheel();
+            Vec::new()
+        };
+        self.preset_effects(effects, sim, hud.as_deref_mut(), input);
+        for up in std::mem::take(&mut input.inventory_notches) {
+            self.cycle_inventory(up, sim, hud.as_deref_mut());
+        }
         if polled
             && !preset_keys
             && input
@@ -196,6 +222,15 @@ impl Play {
         for (a, shift) in input.take_presses() {
             match a {
                 ControlAction::SelectAll => self.select_all(sim, scene, hud.as_deref_mut()),
+                ControlAction::ClearSelection if backquote_item => {
+                    self.inventory_select_slot(
+                        command_bar::INVENTORY_SLOT_NONE,
+                        false,
+                        true,
+                        sim,
+                        hud.as_deref_mut(),
+                    );
+                }
                 ControlAction::ClearSelection => {
                     self.set_selection(sim, Vec::new(), hud.as_deref_mut())
                 }
@@ -715,6 +750,34 @@ impl Play {
         }
         self.sync_inventory_bar(sim, hud);
         changed
+    }
+
+    /// One wheel notch over the selection's items (the client's `cycle_inventory`).
+    fn cycle_inventory(&mut self, up: bool, sim: &mut Simulation, hud: Option<&mut Hud>) {
+        if self.selected.is_empty() || self.machine.looking() || sim.engine.mode == 0 {
+            return;
+        }
+        let Some(inv) = hud
+            .as_deref()
+            .and_then(|h| self.selection_inventory(sim, h))
+        else {
+            return;
+        };
+        let count = inv.items.len() as i32 + 1;
+        let cur = if inv.active_unique >= command_bar::INVENTORY_SLOT_NONE {
+            inv.active_unique + 1
+        } else {
+            0
+        };
+        let next = if up {
+            (cur + count - 1) % count
+        } else {
+            (cur + 1) % count
+        };
+        if self.inventory_select_slot(next - 1, false, false, sim, hud) {
+            let at = self.menu_now();
+            self.menu.set_inventory_eager_fade(next - 1, at);
+        }
     }
 
     /// The inventory bar's items follow the selection (the client's `sync_control_bar_inventory`).

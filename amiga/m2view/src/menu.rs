@@ -256,6 +256,16 @@ impl Menus {
         matches!(self.session.screen(), Screen::Playing { overlay: Some(_) })
     }
 
+    /// Whether the open dialog is the hints (the status bar's Help button follows it).
+    pub fn hints_open(&self) -> bool {
+        matches!(
+            self.session.screen(),
+            Screen::Playing {
+                overlay: Some(mandrake_session::Overlay::Hints(_))
+            }
+        )
+    }
+
     /// A frame of the "Restoring" dialog while a saved game replays: the session's progress for
     /// the sim's `tick` (the client's `GameEvent::Restoring`), drawn over black.
     pub fn restoring_frame(&mut self, tick: u32, frame: &mut Frame16) {
@@ -285,6 +295,15 @@ impl Menus {
     /// Esc during play: the pause menu (the client's `DialogAsk::Pause`).
     pub fn open_pause(&mut self) -> InGameAsk {
         self.session.act(Action::OpenPause);
+        self.in_game_requests()
+    }
+
+    /// The hints dialog (the status bar's Help button), told how far the mission has advanced,
+    /// as the client's `DialogAsk::Hints`.
+    pub fn open_hints(&mut self, advances: u32) -> InGameAsk {
+        self.session
+            .game_event(GameEvent::MissionAdvanced(advances));
+        self.session.act(Action::OpenHints);
         self.in_game_requests()
     }
 

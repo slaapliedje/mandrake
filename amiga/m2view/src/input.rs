@@ -2,7 +2,8 @@
 //! keys and the pointer, and the camera's axes from them (the client's controls, from
 //! mandrake-hud).
 
-use mandrake_conf::controls::{ControlAction, Controls, HeldKeys, MythKey};
+use mandrake_conf::controls::{ControlAction, Controls, HeldKeys, MouseWheel, MythKey};
+use mandrake_hud::observer_input::{WheelEffect, WheelState};
 use mandrake_hud::selection_input::PollState;
 use mandrake_view::camera::myth_observer::ObserverAxes;
 
@@ -21,6 +22,8 @@ pub const KEY_UP: u8 = 2;
 pub const MOVED: u8 = 3;
 pub const BUTTON_DOWN: u8 = 4;
 pub const BUTTON_UP: u8 = 5;
+/// The mouse wheel turned: `code` is the signed number of notches, positive away from the user.
+pub const WHEEL: u8 = 6;
 
 /// The game's key for an Amiga raw key code (US layout positions), by the names the client's
 /// key table uses.
@@ -124,6 +127,13 @@ pub struct Input {
     pressed: u8,
     /// The actions whose key was pressed this frame, with Shift held or not.
     actions: Vec<(ControlAction, bool)>,
+    /// The wheel's held camera move (zoom or move, by the option), as the client's.
+    wheel: WheelState,
+    /// The wheel's notches this frame for the zoom presets (Shift+wheel), the preset groups and
+    /// the inventory, with their direction (true: away from the user).
+    pub zoom_presets: Vec<bool>,
+    pub preset_notches: Vec<bool>,
+    pub inventory_notches: Vec<bool>,
 }
 
 impl Input {
@@ -135,6 +145,10 @@ impl Input {
             buttons: 0,
             pressed: 0,
             actions: Vec::new(),
+            wheel: WheelState::default(),
+            zoom_presets: Vec::new(),
+            preset_notches: Vec::new(),
+            inventory_notches: Vec::new(),
         }
     }
 
@@ -161,6 +175,24 @@ impl Input {
                 }
             }
             MOVED => self.pointer = Some((e.x.into(), e.y.into())),
+            WHEEL => {
+                let n = e.code as i8;
+                let shift = self.keys.modifiers().shift;
+                for _ in 0..n.unsigned_abs() {
+                    let up = n > 0;
+                    match self
+                        .wheel
+                        .notch(up, shift, self.controls.options.mouse_wheel)
+                    {
+                        WheelEffect::ZoomPreset(z) => self.zoom_presets.push(z),
+                        WheelEffect::CyclePresets { up } => self.preset_notches.push(up),
+                        WheelEffect::NotImplemented(MouseWheel::CycleInventory) => {
+                            self.inventory_notches.push(up)
+                        }
+                        _ => {}
+                    }
+                }
+            }
             BUTTON_DOWN | BUTTON_UP if e.code < 8 => {
                 self.pointer = Some((e.x.into(), e.y.into()));
                 if e.kind == BUTTON_DOWN {
@@ -177,6 +209,11 @@ impl Input {
     /// Forget the actions pressed this frame that nothing took.
     pub fn clear_actions(&mut self) {
         self.actions.clear();
+    }
+
+    /// The wheel's part of the camera's axes this step (it holds a move for a few ticks).
+    pub fn wheel_axes(&mut self) -> ObserverAxes {
+        self.wheel.tick(self.controls.options.mouse_wheel)
     }
 
     /// Whether `action`'s key was pressed since the last call (and forget it).

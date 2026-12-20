@@ -1679,5 +1679,12 @@ the ally menu.
 - Checked on the PC and the V4 (22da: map button off and on, a map click moving the view).
   Single-player 22da has no teammates and no items, so Detach and the inventory were only seen
   to do nothing; their menus are untested on a real selection.
-- Not yet: the Help button (the hints dialog), Backquote for "no item" in the inventory menu,
-  the mouse wheel's inventory cycling.
+- Since added: the Help button opens the hints dialog (Mission Objectives and hints), its state
+  following the dialog as the client's `set_hints_open`; Backquote picks "no item" in the
+  inventory menu; the mouse wheel, read from SAGA's wheel counter (`$DFF212`, bits 0-7, the
+  change between polls, only while our screen is in front), does what the `mouse_wheel` option
+  says (zoom by default, Shift for the zoom presets, or the preset groups or the inventory),
+  through the client's `WheelState`, now in `mandrake-hud::observer_input`. `--wheel-at S:N`
+  turns it in a scripted run. The real wheel is untested: which way the counter counts for
+  "away from the user" is a guess (up = positive).
+- The menu demo now gives a dialog that has just opened its two seconds before pressing Return.
