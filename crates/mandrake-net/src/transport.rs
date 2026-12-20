@@ -166,7 +166,12 @@ fn reader(mut stream: TcpStream, shared: Arc<Shared>, pongs: bool, use_greeting:
                 loop {
                     match splitter.next_frame() {
                         Ok(Some(Frame::Message(bytes))) => {
-                            queued |= answer_ping(&bytes, at, &shared, &mut io);
+                            queued |= answer_ping(
+                                &bytes,
+                                at,
+                                shared.pong_from.load(Ordering::SeqCst),
+                                &mut io,
+                            );
                         }
                         Ok(Some(Frame::Greeting(_))) => {}
                         Ok(None) => break,
@@ -186,8 +191,8 @@ fn reader(mut stream: TcpStream, shared: Arc<Shared>, pongs: bool, use_greeting:
     shared.lose();
 }
 
-fn answer_ping(bytes: &[u8], at: Instant, shared: &Shared, io: &mut Io) -> bool {
-    let Ok(from) = u8::try_from(shared.pong_from.load(Ordering::SeqCst)) else {
+fn answer_ping(bytes: &[u8], at: Instant, pong_from: i32, io: &mut Io) -> bool {
+    let Ok(from) = u8::try_from(pong_from) else {
         return false;
     };
     if bytes.get(..2) != Some(&crate::wire::kind::PING.to_be_bytes()[..]) {
@@ -251,6 +256,167 @@ fn writer(mut stream: TcpStream, shared: Arc<Shared>) {
     }
 }
 
+/// Whether connections run a reader and a writer thread each (`Stream::Tcp`) or are pumped by
+/// the caller's reads, queues and flushes (`Stream::Polled`): targets without threads (the
+/// Apollo V4's AmigaOS) poll.
+const POLLED: bool = cfg!(target_os = "amigaos");
+
+thread_local! {
+    static FORCE_POLLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests: connections made on this thread poll, as on a target without threads.
+#[doc(hidden)]
+pub fn poll_connections_on_this_thread() {
+    FORCE_POLLED.with(|f| f.set(true));
+}
+
+fn polled() -> bool {
+    POLLED || FORCE_POLLED.with(std::cell::Cell::get)
+}
+
+/// A TCP connection without threads: a non-blocking socket read and written whenever the
+/// connection is used (the endpoint's poll reads and flushes every connection). It keeps the
+/// threaded stream's behaviour: pings answered as soon as they are read, the inbox limit, lost on
+/// end of stream or an error, and a short drain of queued bytes on close.
+#[derive(Debug)]
+struct Polled {
+    stream: TcpStream,
+    io: Mutex<PolledIo>,
+}
+
+#[derive(Debug)]
+struct PolledIo {
+    io: Io,
+    splitter: Splitter,
+    following: bool,
+    pong_from: i32,
+    lost: bool,
+    notify: Option<Arc<Notify>>,
+}
+
+impl Polled {
+    fn new(stream: TcpStream, pongs: bool, use_greeting: bool) -> io::Result<Polled> {
+        stream.set_nodelay(true)?;
+        stream.set_nonblocking(true)?;
+        let splitter = if use_greeting {
+            Splitter::with_greeting()
+        } else {
+            Splitter::without_greeting()
+        };
+        Ok(Polled {
+            stream,
+            io: Mutex::new(PolledIo {
+                io: Io::default(),
+                splitter,
+                following: pongs,
+                pong_from: -1,
+                lost: false,
+                notify: None,
+            }),
+        })
+    }
+
+    /// Reads what has arrived (up to the inbox limit), answering pings, then writes what it can.
+    fn pump(&self) {
+        let mut p = lock(&self.io);
+        if p.lost {
+            return;
+        }
+        let mut stream = &self.stream;
+        let mut buf = [0u8; 0x1000];
+        let mut arrived = false;
+        while p.io.inbox.len() < INBOX_LIMIT {
+            match stream.read(&mut buf) {
+                Ok(0) => {
+                    p.lost = true;
+                    break;
+                }
+                Ok(n) => {
+                    let at = Instant::now();
+                    arrived = true;
+                    let p = &mut *p;
+                    p.io.inbox.extend_from_slice(&buf[..n]);
+                    p.io.arrived = Some(at);
+                    if p.following {
+                        p.splitter.push(&buf[..n]);
+                        loop {
+                            match p.splitter.next_frame() {
+                                Ok(Some(Frame::Message(bytes))) => {
+                                    answer_ping(&bytes, at, p.pong_from, &mut p.io);
+                                }
+                                Ok(Some(Frame::Greeting(_))) => {}
+                                Ok(None) => break,
+                                Err(_) => {
+                                    p.following = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    p.lost = true;
+                    break;
+                }
+            }
+        }
+        if !p.lost {
+            Self::write_out(&mut stream, &mut p);
+        }
+        if arrived || p.lost {
+            let notify = p.notify.clone();
+            drop(p);
+            if let Some(n) = notify {
+                n.notify();
+            }
+        }
+    }
+
+    fn write_out(stream: &mut &TcpStream, p: &mut PolledIo) {
+        while !p.io.out.is_empty() {
+            match stream.write(&p.io.out) {
+                Ok(0) => {
+                    p.lost = true;
+                    return;
+                }
+                Ok(n) => {
+                    p.io.out.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    p.lost = true;
+                    return;
+                }
+            }
+        }
+        // Everything is with the socket: the pongs queued so far count as answered now.
+        let done = Instant::now();
+        let pongs = std::mem::take(&mut p.io.pongs_queued);
+        p.io.times
+            .answered_us
+            .extend(pongs.iter().map(|at| micros(done - *at)));
+    }
+
+    /// Sends what is queued for up to `DRAIN_WAIT`, then shuts the socket.
+    fn close(&self) {
+        let until = Instant::now() + DRAIN_WAIT;
+        loop {
+            self.pump();
+            let p = lock(&self.io);
+            if p.lost || p.io.out.is_empty() || Instant::now() >= until {
+                break;
+            }
+            drop(p);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
 fn micros(d: Duration) -> u32 {
     u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
 }
@@ -258,6 +424,7 @@ fn micros(d: Duration) -> u32 {
 #[derive(Debug)]
 enum Stream {
     Tcp(TcpStream, Arc<Shared>),
+    Polled(Box<Polled>),
     Other(Box<dyn ByteStream>),
 }
 
@@ -332,6 +499,9 @@ impl Connection {
     }
 
     fn threads(stream: TcpStream, pongs: bool, use_greeting: bool) -> io::Result<Stream> {
+        if polled() {
+            return Polled::new(stream, pongs, use_greeting).map(|p| Stream::Polled(Box::new(p)));
+        }
         stream.set_nodelay(true)?;
         stream.set_nonblocking(false)?;
         let shared = Arc::new(Shared {
@@ -376,6 +546,7 @@ impl Connection {
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         match &self.stream {
             Stream::Tcp(s, _) => s.peer_addr().ok(),
+            Stream::Polled(p) => p.stream.peer_addr().ok(),
             Stream::Other(_) => None,
         }
     }
@@ -388,6 +559,15 @@ impl Connection {
     }
 
     pub fn set_notify(&mut self, notify: Arc<Notify>) {
+        if let Stream::Polled(p) = &self.stream {
+            let mut io = lock(&p.io);
+            io.notify = Some(notify.clone());
+            let early = !io.io.inbox.is_empty() || io.lost;
+            drop(io);
+            if early {
+                notify.notify();
+            }
+        }
         if let Stream::Tcp(_, shared) = &self.stream {
             let io = lock(&shared.io);
             *lock(&shared.notify) = Some(notify.clone());
@@ -400,6 +580,9 @@ impl Connection {
     }
 
     pub fn set_pong_from(&mut self, id: Option<u8>) {
+        if let Stream::Polled(p) = &self.stream {
+            lock(&p.io).pong_from = id.map_or(-1, i32::from);
+        }
         if let Stream::Tcp(_, shared) = &self.stream {
             shared
                 .pong_from
@@ -410,6 +593,7 @@ impl Connection {
     pub fn take_pong_times(&mut self) -> PongTimes {
         match &self.stream {
             Stream::Tcp(_, shared) => std::mem::take(&mut lock(&shared.io).times),
+            Stream::Polled(p) => std::mem::take(&mut lock(&p.io).io.times),
             Stream::Other(_) => PongTimes::default(),
         }
     }
@@ -417,6 +601,7 @@ impl Connection {
     pub fn is_lost(&self) -> bool {
         match &self.stream {
             Stream::Tcp(_, shared) => self.lost || shared.lost.load(Ordering::SeqCst),
+            Stream::Polled(p) => self.lost || lock(&p.io).lost,
             Stream::Other(_) => self.lost,
         }
     }
@@ -428,6 +613,24 @@ impl Connection {
                     self.lost = true;
                 }
                 (None, Vec::new())
+            }
+            Stream::Polled(p) => {
+                p.pump();
+                let mut p = lock(&p.io);
+                let io = &mut p.io;
+                if io.inbox.is_empty() {
+                    return (None, Vec::new());
+                }
+                out.append(&mut io.inbox);
+                let now = Instant::now();
+                let answered = std::mem::take(&mut io.answered);
+                io.times
+                    .seen_us
+                    .extend(answered.iter().map(|(_, at)| micros(now - *at)));
+                (
+                    io.arrived.take(),
+                    answered.into_iter().map(|(ticks, _)| ticks).collect(),
+                )
             }
             Stream::Tcp(_, shared) => {
                 let mut io = lock(&shared.io);
@@ -466,6 +669,14 @@ impl Connection {
                 }
                 io.out.extend_from_slice(bytes);
             }
+            Stream::Polled(p) => {
+                let mut io = lock(&p.io);
+                if io.io.out.len() + bytes.len() > MAX_QUEUE_SIZE {
+                    self.lost = true;
+                    return;
+                }
+                io.io.out.extend_from_slice(bytes);
+            }
         }
     }
 
@@ -487,12 +698,20 @@ impl Connection {
                 io.out.extend_from_slice(&bytes[..n]);
                 n
             }
+            Stream::Polled(p) => {
+                let mut io = lock(&p.io);
+                let room = MAX_QUEUE_SIZE.saturating_sub(io.io.out.len());
+                let n = bytes.len().min(room);
+                io.io.out.extend_from_slice(&bytes[..n]);
+                n
+            }
         }
     }
 
     pub fn flush(&mut self) {
         match &mut self.stream {
             Stream::Tcp(_, shared) => shared.out_ready.notify_all(),
+            Stream::Polled(p) => p.pump(),
             Stream::Other(s) => {
                 while !self.lost && !self.send.is_empty() {
                     match s.write(&self.send) {
@@ -514,6 +733,10 @@ impl Connection {
             Stream::Tcp(_, shared) => {
                 let io = lock(&shared.io);
                 io.out.len() + io.writing
+            }
+            Stream::Polled(p) => {
+                p.pump();
+                lock(&p.io).io.out.len()
             }
             Stream::Other(_) => self.send.len(),
         }
@@ -548,6 +771,13 @@ impl Connection {
                     let _ = s.shutdown(Shutdown::Both);
                 }
             }
+            Stream::Polled(p) => {
+                if overflowed {
+                    let _ = p.stream.shutdown(Shutdown::Both);
+                } else {
+                    p.close();
+                }
+            }
             Stream::Other(s) => s.close(),
         }
     }
@@ -572,7 +802,7 @@ fn drain_and_shut(stream: &TcpStream, shared: &Shared) {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if matches!(self.stream, Stream::Tcp(..)) {
+        if matches!(self.stream, Stream::Tcp(..) | Stream::Polled(..)) {
             self.close();
         }
     }
@@ -664,6 +894,121 @@ impl Listener {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    fn poll_here() {
+        poll_connections_on_this_thread();
+    }
+
+    #[test]
+    fn a_polled_connection_sends_reads_and_sees_eof() {
+        poll_here();
+        a_connection_sends_reads_and_sees_eof();
+    }
+
+    #[test]
+    fn a_dropped_polled_connection_sends_what_is_queued_and_closes() {
+        poll_here();
+        a_dropped_connection_sends_what_is_queued_and_closes();
+    }
+
+    #[test]
+    fn an_overflowing_polled_queue_loses_the_connection() {
+        poll_here();
+        an_overflowing_queue_loses_the_connection();
+    }
+
+    #[test]
+    fn a_polled_joiner_answers_pings_when_it_reads() {
+        poll_here();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
+        assert!(matches!(c.stream, Stream::Polled(_)));
+        let (mut host, _) = listener.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.set_pong_from(Some(1));
+        let ping = Message::new(
+            1,
+            0,
+            Body::Ping {
+                sdl_ticks: 300,
+                latencies: vec![0, 7],
+            },
+        )
+        .encode()
+        .unwrap();
+        let mut stream = crate::wire::encode_greeting(3453).to_vec();
+        stream.extend(&ping);
+        host.write_all(&stream).unwrap();
+        let mut seen = Vec::new();
+        let mut answered = Vec::new();
+        for _ in 0..200 {
+            answered.extend(c.read(&mut seen).1);
+            if seen.len() == stream.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((seen, answered), (stream, vec![300]));
+        let pong = Message::new(TO_HOST, 1, Body::Pong { sdl_ticks: 300 })
+            .encode()
+            .unwrap();
+        let mut got = vec![0u8; pong.len()];
+        host.read_exact(&mut got).unwrap();
+        assert_eq!(got, pong);
+        let times = c.take_pong_times();
+        assert_eq!((times.answered_us.len(), times.seen_us.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_polled_reader_stops_at_its_limit_until_the_caller_reads() {
+        poll_here();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let total = 3 * INBOX_LIMIT;
+        let sent: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let to_send = sent.clone();
+        let writer = std::thread::spawn(move || peer.write_all(&to_send).map(|()| peer));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!c.is_lost());
+        let Stream::Polled(p) = &c.stream else {
+            unreachable!()
+        };
+        let held = lock(&p.io).io.inbox.len();
+        assert!(held <= INBOX_LIMIT + 0x1000, "{held}");
+        let mut got = Vec::new();
+        let until = Instant::now() + Duration::from_secs(10);
+        while got.len() < total && Instant::now() < until {
+            c.read(&mut got);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got == sent, "every byte, in order");
+        let _peer = writer.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn closing_a_polled_connection_waits_at_most_its_drain_for_a_stuck_peer() {
+        poll_here();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let chunk = vec![0u8; MAX_QUEUE_SIZE];
+        let until = Instant::now() + Duration::from_secs(20);
+        while c.pending() == 0 && Instant::now() < until {
+            c.queue(&chunk);
+            c.flush();
+        }
+        assert!(c.pending() > 0, "the peer's buffers are full");
+        let at = Instant::now();
+        c.close();
+        let took = at.elapsed();
+        // Less when the peer's buffers take the rest after all (Linux grows them on loopback).
+        assert!(took < DRAIN_WAIT + Duration::from_millis(200), "{took:?}");
+        assert!(c.is_lost());
+    }
 
     #[test]
     fn a_connection_sends_reads_and_sees_eof() {

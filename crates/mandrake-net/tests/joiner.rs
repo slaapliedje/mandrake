@@ -184,6 +184,16 @@ fn a_lost_host_is_an_event() {
 
 #[test]
 fn an_endpoint_joins_a_fake_host_on_loopback() {
+    joins_a_fake_host_on_loopback();
+}
+
+#[test]
+fn an_endpoint_without_threads_joins_a_fake_host_on_loopback() {
+    mandrake_net::transport::poll_connections_on_this_thread();
+    joins_a_fake_host_on_loopback();
+}
+
+fn joins_a_fake_host_on_loopback() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
