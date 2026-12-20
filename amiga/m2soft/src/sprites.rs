@@ -692,7 +692,33 @@ pub fn draw_sprites(
             let Some(b) = billboards.get(i as usize) else {
                 continue;
             };
-            if b.flags & FLAG_REFLECTION == 0 || b.flags & (QUAD_FLAGS | FLAG_SUBMERGED) != 0 {
+            if b.flags & FLAG_REFLECTION == 0 || b.flags & FLAG_SUBMERGED != 0 {
+                continue;
+            }
+            if b.flags & QUAD_FLAGS != 0 {
+                // An arrow's or bolt's reflection: the shared code has already mirrored it under
+                // the surface, so it is drawn like the arrow, where there is water under it.
+                if b.flags & FLAG_VELOCITY_QUAD == 0 || !(wt.is_water)(b.position[0], b.position[2])
+                {
+                    continue;
+                }
+                let Some((src, size)) = source(b).and_then(|s| Some((s, s.size(b.layer())?)))
+                else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                set_shade(crate::shade::of_billboard(b));
+                let p = b.position;
+                crate::fog::set_w(c[0][3] * p[0] + c[1][3] * p[1] + c[2][3] * p[2] + c[3][3]);
+                if world_quad(frame, vp, &axes, b, src, b.layer(), size, depth.as_mut()) {
+                    stats.drawn += 1;
+                    stats.reflections += 1;
+                    if let Sprites::Maggie(p) = src {
+                        maggie_used = Some(p);
+                    }
+                } else {
+                    stats.culled += 1;
+                }
                 continue;
             }
             let layer = b.layer();
@@ -1892,6 +1918,34 @@ mod tests {
         assert!(!rows_with(&frame, rgb565(255, 0, 0)).is_empty());
         assert!(rows_with(&frame, rgb565(0, 0, 255)).is_empty());
         assert!(rows_with(&frame, rgb565(0, 255, 0)).is_empty());
+    }
+
+    #[test]
+    fn an_arrows_reflection_is_drawn_only_over_water() {
+        let cam = Camera::from_myth_observer([0.0; 3], 0.0, 0.0, 0.0);
+        // A velocity quad lying across the view, already mirrored under the surface.
+        let mut b = BillboardInstance::new(cam.target, [-2.0, 2.0], [0.0; 2], [1.0; 2]);
+        b.flags |= FLAG_REFLECTION | FLAG_VELOCITY_QUAD;
+        b.anchor = [-1.0, 1.0];
+        b.media = [1.0, 0.0, 0.0, 0.0];
+        let order = SpritePassOrder {
+            reflections: 0..1,
+            ..Default::default()
+        };
+        let drawn = |wet: bool| {
+            let is_water = move |_: f32, _: f32| wet;
+            let frame = draw_in_water(
+                b,
+                order.clone(),
+                &Water {
+                    is_water: &is_water,
+                    time: 0,
+                },
+            );
+            frame.pixels().iter().filter(|&&p| p != 0).count()
+        };
+        assert!(drawn(true) > 0);
+        assert_eq!(drawn(false), 0);
     }
 
     #[test]

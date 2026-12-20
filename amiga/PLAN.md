@@ -1561,7 +1561,7 @@ the original). New, done the V4's way:
   the reflections, then the dry land over them. A triangle with one corner on the bank counts as
   dry: with "any corner", 22da's house reflected onto the grass. Cost: 10la 29 triangles a frame,
   6.7 fps against 7.0 (within noise); 22da 52 triangles.
-- Smoke and other soft images reflect too (blended by the CPU like the smoke, on the same rippled every-other-row pattern; unit test). Not yet: reflections of quad sprites (rare: arrows and other velocity quads over water).
+- Smoke and other soft images reflect too (blended by the CPU like the smoke, on the same rippled every-other-row pattern; unit test). Arrows and other velocity quads over water reflect too (2026-12-20): the shared code already mirrors them, so m2soft draws them as quads where the water test passes at their position, without the ripple (unit test; not yet seen in a game, as neither test film has arrows over water).
 
 ## 128-bit AMMX (core 12900)
 
