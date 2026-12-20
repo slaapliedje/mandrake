@@ -11,10 +11,10 @@ export CG_GCCJIT_LIBRARY_PATH=$T/gccjit/install/lib/libgccjit.so
 export LD_LIBRARY_PATH=$T/gccjit/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export PATH=$T/gccjit/install/bin:$PATH
 # RUSTFLAGS reach only target crates when --target is given (build scripts stay on LLVM/x86).
-# -fno-omit-frame-pointer (to GCC through -Cllvm-args; cg_gcc ignores -Cforce-frame-pointers):
-# a6 as the frame pointer made the V4 faster, not slower (10la: game step 21.0 -> 18.6 ms a
-# tick, 5.9 -> 6.8 fps), and lets amiga/tools/probes/pcstack walk the call stack.
-export RUSTFLAGS="-Zcodegen-backend=gcc -Cllvm-args=-fno-omit-frame-pointer ${AMIGA_RUSTFLAGS:-}"
+# AMIGA_FRAME_POINTER=1 adds -fno-omit-frame-pointer (to GCC through -Cllvm-args; cg_gcc ignores
+# -Cforce-frame-pointers), which amiga/tools/probes/pcstack needs to walk the call stack. It is
+# off by default: that build miscompiles the units' sprites away on the V4 (bugs/frame-pointer.md).
+export RUSTFLAGS="-Zcodegen-backend=gcc ${AMIGA_FRAME_POINTER:+-Cllvm-args=-fno-omit-frame-pointer }${AMIGA_RUSTFLAGS:-}"
 # build-std reads std's sources from here: our patched copy (see std-patch/).
 export __CARGO_TESTS_ONLY_SRC_ROOT=$T/src-amiga/library
 export AMIGA_TARGET=$AMIGA_RUST_DIR/m68k-unknown-amigaos.json
