@@ -2,7 +2,8 @@
 
 `0001-std-amigaos.patch` applies to the `library/` tree of rust-src from nightly 2026-12-05
 (522d96a57). It adds an AmigaOS platform layer modelled on the vexos one: allocator, stdio, fs,
-time, args, env, random, exit, single-threaded TLS and sync. The OS calls go through
+time, args, env, random, exit, single-threaded TLS and sync, and std::net (TCP and UDP over IPv4
+through bsdsocket.library, `../rt/amiga_net.c`). The OS calls go through
 `../rt/amiga_rt.c`, which the target's linker (`../m68k-amigaos-link`) builds and links in.
 
 Apply to a fresh copy:

@@ -1766,3 +1766,22 @@ the ally menu.
 - V4, two runs each, 30 s: cr01 film 15.6 → 15.8 fps (game step 5.11 → 4.16 ms a tick), 22da
   7.9 → 8.2 fps (10.59 → 9.35 ms). Before re-boxing the movers the merge was slower (5.67 and
   12.17 ms).
+
+## Network play: sockets (2026-12-20)
+
+Wanted by the user. mandrake-net (lobby, game transport, metaserver) uses only std's
+`TcpStream`, `TcpListener` and `UdpSocket`, so the V4 gets them in std rather than in the game:
+
+- `sys/net/connection/amigaos.rs` in the std patch: TCP and UDP over IPv4, with timeouts, non-blocking
+  mode, peek, `try_clone`, shutdown, `TCP_NODELAY`, broadcast and name lookup. IPv6, multicast and
+  linger answer Unsupported.
+- `rt/amiga_net.c`: bsdsocket.library (opened on first use, closed at exit), returning negated BSD
+  errno values, which std's existing Amiga error mapping turns into error kinds. Linked from an
+  archive, so programs without sockets (m2view so far) don't carry it.
+- `amiga/rust/nettest` against `nettest-peer.py` on the PC (Roadshow on CoffinOS): TCP echo with
+  peek, a 300 ms read timeout (WouldBlock after 304 ms), non-blocking WouldBlock, UDP echo with
+  broadcast, a listener on the V4 accepting its own connection, a refused connection, and
+  lookups of a name and of an unknown name: all as on Linux.
+
+Next: mandrake-net and the client's network screens and lockstep loop in m2view (shared crates
+first, as for the interface); first test the V4 joining a game hosted by the PC client.

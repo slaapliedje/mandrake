@@ -70,6 +70,10 @@ done
 
 rt="$tmp/amiga_rt.o"
 "$G/m68k-amigaos-gcc" $CFLAGS_RT -c "$HERE/rt/amiga_rt.c" -o "$rt"
+# std::net's sockets (bsdsocket.library), in an archive so programs without sockets leave it out.
+"$G/m68k-amigaos-gcc" $CFLAGS_RT -c "$HERE/rt/amiga_net.c" -o "$tmp/amiga_net.o"
+rm -f "$tmp/libamiga_net.a"
+"$G/m68k-amigaos-ar" rcs "$tmp/libamiga_net.a" "$tmp/amiga_net.o"
 
 # Never -s here: gcc16's amiga ld crashes when stripping at link time; strip separately.
-"$G/m68k-amigaos-gcc" -m68060 -mhard-float -o "$out" "$tmp/rust.o" "$rt" $extra -lm
+"$G/m68k-amigaos-gcc" -m68060 -mhard-float -o "$out" "$tmp/rust.o" "$rt" "$tmp/libamiga_net.a" $extra -lm
