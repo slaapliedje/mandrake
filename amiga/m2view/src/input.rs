@@ -122,8 +122,8 @@ pub struct Input {
     pub buttons: u8,
     /// Buttons pressed since the last `poll_state`: a click shorter than a tick still counts.
     pressed: u8,
-    /// The actions whose key was pressed since the last [`Input::take_action`] of each.
-    actions: Vec<ControlAction>,
+    /// The actions whose key was pressed this frame, with Shift held or not.
+    actions: Vec<(ControlAction, bool)>,
 }
 
 impl Input {
@@ -146,9 +146,14 @@ impl Input {
                         let mods = self.keys.modifiers();
                         let pressed = self.controls.actions_for_press(k, &self.keys);
                         // As the client's: quicksave only on its key alone.
-                        self.actions.extend(pressed.into_iter().filter(|&a| {
-                            a != ControlAction::Quicksave || !(mods.shift || mods.ctrl)
-                        }));
+                        self.actions.extend(
+                            pressed
+                                .into_iter()
+                                .filter(|&a| {
+                                    a != ControlAction::Quicksave || !(mods.shift || mods.ctrl)
+                                })
+                                .map(|a| (a, mods.shift)),
+                        );
                         self.keys.press(k);
                     } else {
                         self.keys.release(k);
@@ -177,8 +182,13 @@ impl Input {
     /// Whether `action`'s key was pressed since the last call (and forget it).
     pub fn take_action(&mut self, action: ControlAction) -> bool {
         let before = self.actions.len();
-        self.actions.retain(|&a| a != action);
+        self.actions.retain(|&(a, _)| a != action);
         self.actions.len() != before
+    }
+
+    /// Every action pressed this frame and not yet taken, with its Shift.
+    pub fn take_presses(&mut self) -> Vec<(ControlAction, bool)> {
+        std::mem::take(&mut self.actions)
     }
 
     /// The camera's axes this tick: the bound keys, and the pointer at a screen edge (not while

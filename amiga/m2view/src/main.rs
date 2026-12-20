@@ -35,6 +35,7 @@
 //!   --camera-demo  move the camera by itself (turn, forward, zoom, orbit from 2 s to 10 s), to
 //!              test it without a keyboard
 //!   --play-demo  with --play: drag a box around the units at 2 s and click the ground at 4 s
+//!   --key-at S:K[:H]  press the Amiga raw key K (hex) at S seconds, hold it H s (0.1)
 //!   --hud      the interface: the bars, the console lines, the score table and the overhead
 //!              map (default on)
 //!   --scores   show the score table all the time, as holding its key (default off: only when
@@ -150,6 +151,8 @@ struct Opts {
     cover_check: bool,
     camera_demo: bool,
     play_demo: bool,
+    /// `--key-at SECONDS:RAWKEY[:HOLD]`: keys pressed at those times, held HOLD seconds (0.1).
+    keys_at: Vec<(f32, u8, f32)>,
     log: Option<String>,
     /// Skip off-screen units and objects before making their sprites.
     cull: bool,
@@ -236,6 +239,7 @@ fn parse_args() -> Result<Opts, String> {
         cover_check: false,
         camera_demo: false,
         play_demo: false,
+        keys_at: Vec::new(),
         log: None,
         cull: true,
         hud: true,
@@ -280,6 +284,21 @@ fn parse_args() -> Result<Opts, String> {
             "--cover-check" => o.cover_check = true,
             "--camera-demo" => o.camera_demo = true,
             "--play-demo" => o.play_demo = true,
+            "--key-at" => {
+                let v = val("--key-at")?;
+                let mut f = v.split(':');
+                let bad = "--key-at SECONDS:RAWKEY[:HOLD]";
+                let t = f.next().and_then(|t| t.parse().ok()).ok_or(bad)?;
+                let k = f
+                    .next()
+                    .and_then(|k| u8::from_str_radix(k.trim_start_matches("0x"), 16).ok())
+                    .ok_or(bad)?;
+                let hold = match f.next() {
+                    Some(h) => h.parse().map_err(|_| bad)?,
+                    None => 0.1,
+                };
+                o.keys_at.push((t, k, hold));
+            }
             "--no-sound" => o.sound = false,
             "--models" => {
                 o.models = match val("--models")?.as_str() {
@@ -1351,6 +1370,20 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     } else {
         Vec::new()
     };
+    for &(t, code, hold) in &o.keys_at {
+        let key = |kind, t| {
+            let e = input::Event {
+                kind,
+                code,
+                x: 0,
+                y: 0,
+            };
+            (t, e)
+        };
+        demo_clicks.push(key(input::KEY_DOWN, t));
+        demo_clicks.push(key(input::KEY_UP, t + hold));
+    }
+    demo_clicks.sort_by(|a, b| a.0.total_cmp(&b.0));
     demo_clicks.reverse();
     let mut cam_control = mandrake_hud::camera_control::CameraControl::new_for_map(0, false);
     cam_control.set_mesh_limits(
@@ -1762,7 +1795,12 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                     sprites: &sprites,
                     animator: &animator,
                 };
-                p.tick(&mut inp, &mut game.sim, &scene);
+                p.tick(
+                    &mut inp,
+                    &mut game.sim,
+                    &scene,
+                    bars.as_mut().map(|b| &mut b.hud),
+                );
                 if let Some(s) = sound.as_mut() {
                     for (units, kind) in p.voices.drain(..) {
                         s.voices(&game.sim, &units, kind, &last_view);

@@ -1634,3 +1634,22 @@ the names come from the sim's random state before the map load, which `m2replay:
   collections. Afterwards a selection costs under 1 ms and no frame's interface exceeded 6 ms.
 - Found on the way: the frame-pointer build had stopped drawing units (see "Frame pointers").
 
+
+## Order keys and presets (2026-12-19)
+
+The keyboard orders now work in `m2view`, through the client's own code:
+
+- `run_bar_action` (stop, scatter, retreat, taunt, the special ability, formations, chat,
+  alliances) moved from the client into `mandrake-hud::bar_action`; the client re-exports it,
+  and its 11 tests moved with it.
+- `Play::tick` takes the HUD: the selection machine sees the HUD's selection mode (formation
+  mode, special-ability targeting) as in the client, attack clicks get it too, and an order
+  clears the console's prompts.
+- Number keys and the preset key go through the shared `PresetKeys` each tick: a number gives a
+  formation, Alt and a held number makes a preset group, Alt and a tap recalls it.
+- The console's prompts ("Formation Mode / Short Line") are drawn as the client's band.
+- `--key-at SECONDS:RAWKEY[:HOLD]` presses keys in a scripted run (with `--play-demo` to select).
+
+Checked on the PC and the V4 (22da: select, move, Space, B, 1, Alt+2 held). Not yet: centring
+the camera on the selection (the preset's double tap), Select All (needs the drawn units in the
+view), detach, inventory, the ally menu.

@@ -4,7 +4,7 @@
 //! changes, and blended over every frame by the CPU (`blend`).
 
 use m2soft::fast::{Frame16, rgb565};
-use mandrake_hud::command_bar::PromptTags;
+use mandrake_hud::command_bar::{self, PromptTags};
 use mandrake_hud::hud::{ConsoleRow, Hud};
 use mandrake_hud::{console, scores};
 use mandrake_tag::{Rect, font};
@@ -337,6 +337,10 @@ pub struct Overlays {
     lines_key: Option<LinesKey>,
     lines: Vec<(Option<ConsoleRow>, LineItem)>,
     builds: Builds,
+    /// The console's prompts (formation mode, presets...): the revision and band they were made
+    /// for, and their band and text, as the client's `update_prompts`.
+    prompt_key: Option<(u64, Rect)>,
+    prompt: Option<Layer>,
 }
 
 /// Columns of a text image made per step: about 1-2 ms of a long line on the V4.
@@ -458,6 +462,7 @@ fn reuse<K: PartialEq, T>(old: &mut Vec<(K, T)>, key: &K) -> Option<T> {
 impl Overlays {
     /// Rebuilds what changed since the last frame.
     pub fn update(&mut self, hud: &Hud) {
+        self.update_prompt(hud);
         let frame = hud.view_frame();
         let Some(tags) = hud.prompt_tags() else {
             self.scores.clear();
@@ -635,6 +640,29 @@ impl Overlays {
         }
     }
 
+    fn update_prompt(&mut self, hud: &Hud) {
+        let band = hud.prompt_band();
+        let key = (hud.console.revision(), band);
+        if self.prompt_key == Some(key) {
+            return;
+        }
+        self.prompt_key = Some(key);
+        self.prompt = None;
+        let Some(tags) = hud.prompt_tags().filter(|_| hud.console.shown()) else {
+            return;
+        };
+        if band.right <= band.left || band.bottom <= band.top {
+            return;
+        }
+        let text = command_bar::prompt_rgba(tags, &hud.console, band);
+        self.prompt = Some(Layer::new(
+            band,
+            Some((0, alpha5(command_bar::PROMPT_BAND_TRANSPARENCY))),
+            (band.left, band.top, &text),
+            256,
+        ));
+    }
+
     /// Blends the score table and the console lines over the frame, in the client's order.
     pub fn draw(&self, hud: &Hud, frame: &mut Frame16) {
         let size = (frame.width as i32, frame.screen_height() as i32);
@@ -656,6 +684,9 @@ impl Overlays {
                 fill(dst, size, t.rect, t.colour, alpha5(tag_t));
                 t.name.draw(dst, size, mult(fade));
             }
+        }
+        if let Some(p) = &self.prompt {
+            p.draw(dst, size);
         }
     }
 }

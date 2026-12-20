@@ -3,6 +3,7 @@
 //! copies them into its frame.
 
 pub mod attack_click;
+pub mod bar_action;
 pub mod camera_control;
 pub mod carnage_report;
 pub mod command_bar;
