@@ -29,6 +29,8 @@ pub struct Game {
     pub setup_ms: u128,
     /// The film's plugins, in its order.
     pub plugins: Vec<String>,
+    /// The sim's random state just before the map load: the units' names come from it.
+    pub rng_at_start: mandrake_math::BungieRng,
 }
 
 impl Game {
@@ -241,6 +243,7 @@ fn set_up(
         params,
     };
     let role = SetupRole::Game { live: false };
+    let rng_at_start = sim.rng;
     let (loaded, custom_core_draws) = with_custom_core_draws(|| sim.load_map(&map, role));
     loaded.map_err(|e| format!("map load: {e:?}"))?;
     let mut scenery = scenery_objects(&sim.engine.scenery, &sim.engine.flag_data);
@@ -280,6 +283,7 @@ fn set_up(
         scenery,
         setup_ms,
         plugins: plugins.iter().map(|p| p.to_string()).collect(),
+        rng_at_start,
     })
 }
 

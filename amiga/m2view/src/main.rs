@@ -1194,7 +1194,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             Some(&game.mesh_data),
             &game.mesh,
             &game.sim,
-            None,
+            // The units' names come from the sim's random state before the map load.
+            Some(game.rng_at_start),
             (w, h),
             // No control bar, as the client's default for a film.
             (false, true),
@@ -1298,6 +1299,30 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     // the client's observer, stepped 30 times a second and drawn between its last two steps.
     let mut inp = input::Input::new();
     let mut play = live.then(|| play::Play::new(&inp.controls));
+    // The selection the status bar shows (None: tell it again).
+    let mut hud_selection: Option<Vec<u32>> = None;
+    // The status bar's art for each of the player's unit types, loaded now: the first selection
+    // of a type would otherwise stop the game for over a second on the V4 (its portraits).
+    if let (Some(_), Some(b)) = (play.as_ref(), bars.as_mut()) {
+        let t = Instant::now();
+        let world = &game.sim.engine;
+        let mut types = Vec::new();
+        for m in &world.monsters {
+            if let Some(id) = m.unit_key()
+                && !types.contains(&m.definition)
+                && mandrake_hud::selection_rules::band_eligible(world, id)
+            {
+                types.push(m.definition);
+                b.hud.set_selection(world, &[id]);
+            }
+        }
+        b.hud.set_selection(world, &[]);
+        println!(
+            "status art for {} unit types: {} ms",
+            types.len(),
+            t.elapsed().as_millis()
+        );
+    }
     let mut demo_clicks = if o.play_demo {
         input::demo_clicks(w as i16, h as i16)
     } else {
@@ -1718,6 +1743,14 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 p.voices.clear();
             }
             m2replay::step(&mut game.sim);
+            // A selected unit whose status changed asks for the status bar again (the
+            // client's take_status_bar_flags).
+            if let Some(p) = play.as_ref().filter(|p| !p.selected.is_empty()) {
+                let sel = mandrake_hud::unit_info::selected_monsters(&game.sim.engine, &p.selected);
+                if game.sim.engine.take_selection_flags(&sel) {
+                    hud_selection = None;
+                }
+            }
             if o.seed_at == Some(game.sim.current_tick) {
                 println!(
                     "seed at tick {}: {:#x}",
@@ -2230,6 +2263,13 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         };
         if let Some(b) = bars.as_mut() {
             let hud = &mut b.hud;
+            // The selected units' status and portraits on the status bar.
+            if let Some(p) = play.as_ref()
+                && hud_selection.as_ref() != Some(&p.selected)
+            {
+                hud.set_selection(&game.sim.engine, &p.selected);
+                hud_selection = Some(p.selected.clone());
+            }
             hud.update_console(mandrake_sprites::media::local_time(game.sim.current_tick));
             hud.stop_line = mandrake_hud::console::stop_text(&game.sim);
             hud.update_scores(&game.sim, &names, o.scores);

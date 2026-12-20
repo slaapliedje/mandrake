@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 mandrake-sprites.workspace = true
 mandrake-common.workspace = true
+mandrake-math.workspace = true
 mandrake-rec.workspace = true
 mandrake-sim.workspace = true
 mandrake-tag.workspace = true

@@ -48,7 +48,7 @@ pub struct RowArt<'a> {
 
 fn stored(art: Option<&Arc<InterfaceArt>>, index: usize) -> Option<(&InterfaceArt, &StoredBitmap)> {
     let art = art?;
-    Some((art, art.bitmaps.get(index)?.as_ref()?))
+    Some((art, art.stored(index)?))
 }
 
 pub fn line_height(sba: Option<&Arc<InterfaceArt>>) -> i32 {

@@ -1,6 +1,7 @@
 use mandrake_tag::font::{Bitmap32, transparency_table_entry};
 use mandrake_tag::hud::{SequenceInstance, sequence_instance, stored_bitmap_pixels};
 use mandrake_tag::{CollectionTag, Rect};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBitmap {
@@ -13,16 +14,25 @@ pub struct StoredBitmap {
 pub struct InterfaceArt {
     pub raw: Vec<u8>,
     pub coll: CollectionTag,
-    pub bitmaps: Vec<Option<StoredBitmap>>,
+    /// Each bitmap, decoded the first time it is asked for: a unit's portrait sits in its whole
+    /// sprite collection (about a megabyte), of which the interface draws one bitmap.
+    bitmaps: Vec<OnceLock<Option<StoredBitmap>>>,
 }
 
 impl InterfaceArt {
     pub fn from_bytes(raw: Vec<u8>) -> Option<Self> {
         let coll = CollectionTag::from_bytes(&raw).ok()?;
-        let bitmaps = (0..coll.frame_count())
-            .map(|i| {
-                let f = coll.frame(i)?;
-                let (w, h, px) = stored_bitmap_pixels(&raw, i)?;
+        let bitmaps = (0..coll.frame_count()).map(|_| OnceLock::new()).collect();
+        Some(Self { raw, coll, bitmaps })
+    }
+
+    /// Bitmap `i` of the collection, decoded on first use.
+    pub fn stored(&self, i: usize) -> Option<&StoredBitmap> {
+        self.bitmaps
+            .get(i)?
+            .get_or_init(|| {
+                let f = self.coll.frame(i)?;
+                let (w, h, px) = stored_bitmap_pixels(&self.raw, i)?;
                 let eight_bit = f.flags & 0x10 == 0;
                 Some(StoredBitmap {
                     width: w as i32,
@@ -34,8 +44,7 @@ impl InterfaceArt {
                     eight_bit,
                 })
             })
-            .collect();
-        Some(Self { raw, coll, bitmaps })
+            .as_ref()
     }
 
     pub fn bitmap(
@@ -55,7 +64,7 @@ impl InterfaceArt {
             (view, frame)
         };
         let inst = sequence_instance(&self.raw, sequence, view, frame)?;
-        Some((self.bitmaps.get(inst.bitmap)?.as_ref()?, inst))
+        Some((self.stored(inst.bitmap)?, inst))
     }
 
     fn raw_views_frames(&self, sequence: i32) -> Option<(i32, i32)> {
@@ -508,7 +517,7 @@ mod tests {
             raw,
             coll: empty_coll(),
             bitmaps: (0..6)
-                .map(|i| Some(frame(1, 1, vec![i as u8 + 1])))
+                .map(|i| OnceLock::from(Some(frame(1, 1, vec![i as u8 + 1]))))
                 .collect(),
         };
         assert_eq!(art.raw_views_frames(0), Some((2, 3)));

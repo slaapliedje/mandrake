@@ -1580,6 +1580,7 @@ name = "m2replay"
 version = "0.1.0"
 dependencies = [
  "mandrake-common",
+ "mandrake-math",
  "mandrake-rec",
  "mandrake-sim",
  "mandrake-sprites",

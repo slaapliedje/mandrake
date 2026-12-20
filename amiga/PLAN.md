@@ -695,7 +695,7 @@ SAGA's 640x400 mode (70 Hz, which some monitors cannot hold) instead of 640x480.
 premultiplied once and drawn as runs of solid pixels: 27.5 fps (29 once the score table has
 gone), the map 2.1 ms. What is left of it is mostly the bitmap rebuild every 15 ticks
 (`rebuild_with` asks `is_explored` per pixel through a closure: a spike every half second). Still
-to do: that rebuild; the unit selection's status and portraits (no selection in a film); narrator subtitles
+to do: that rebuild; narrator subtitles
 filtered by visibility as the client does.
 
 ### Small-block allocator (2026-12-08)
@@ -1575,6 +1575,12 @@ cheaper; none can be skipped.
   no profiler: 10la 5.9 -> 6.8 fps (game step 21.0 -> 18.6 ms a tick, sprite list 67 -> 57.5 ms),
   cr01 15.9 -> 16.3 fps (step 3.88 -> 3.65 ms). Both films replay on the V4 to the PC's end state.
   Not yet understood why; perhaps sp-relative addressing after pushes stalls.
+  **Withdrawn (2026-12-19): that build drew no units on the V4** (a miscompile, see
+  `rust/bugs/frame-pointer.md`), so its sprite list did less work, and every V4 figure for 10la
+  from here to the status-bar entry below was measured without the units. The flag is now off by
+  default (`AMIGA_FRAME_POINTER=1` for pcstack). Measured again without it, units drawn (40 s,
+  with the wobble, model reflections and status bar since added): **10la 6.6 fps**, game step
+  17.35 ms a tick (faster than the frame-pointer build's 18.6), sprite list 27.4 ms.
 - **Objects far off screen make no sprites** (`drawn_world_kept_into`'s `keep` now filters objects
   as well as units; only m2view passes one). PC frames with the cull on and off are the same.
 - The sprite crate's remaining default-hashed maps (local sequences, corpses, shadow caches,
@@ -1597,4 +1603,22 @@ cheaper; none can be skipped.
   own-tint in a `thread_local!` (25.3 ms against 24.2 for the sprite list: TLS may be dear here).
 - memcpy callers in 10la (`AMIGA_RT_PROFILE_MEMCPY`): 112-140-byte sprite records moved one at a
   time; `MarkerCreation::capture` copies 248 KB each time (133 times in 25 s).
+
+## The selection on the status bar (2026-12-19)
+
+When playing, `m2view` tells the HUD the selection (`Hud::set_selection`, as the client's
+render.rs) whenever it changes, and after each tick takes the selected units' status flags
+(`take_selection_flags`, the client's `take_status_bar_flags`), which asks for it again. The
+status bar then shows the portrait, the counts by type and the units' names, as the original;
+the names come from the sim's random state before the map load, which `m2replay::Game` now keeps
+(`rng_at_start`) and m2view passes to `load_for_game`. The PC picture of the bar is the client's.
+
+- The first selection of a type took 1.37 s on the V4: the portrait sits in the unit's whole
+  sprite collection (0.6-1.3 MB), which `InterfaceArt` decoded entirely. `InterfaceArt` now
+  decodes each bitmap on first use (`stored(i)`, a `OnceLock` per bitmap; shared code, the
+  client's bars are pixel-identical).
+- The status art of each of the player's unit types is loaded at the level's start
+  (`band_eligible` units, one per type): 1.5 s on 10la's five types, mostly reading the
+  collections. Afterwards a selection costs under 1 ms and no frame's interface exceeded 6 ms.
+- Found on the way: the frame-pointer build had stopped drawing units (see "Frame pointers").
 
