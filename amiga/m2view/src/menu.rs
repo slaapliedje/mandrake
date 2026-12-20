@@ -211,6 +211,8 @@ pub struct InGameAsk {
     /// Save the game under this name (Save Game, Quicksave, Autosave), then call
     /// [`Menus::save_game`].
     pub save: Option<Vec<u8>>,
+    /// The console line once that save is written (Quicksave, Autosave), as the client's.
+    pub save_line: Option<&'static str>,
 }
 
 impl Menus {
@@ -252,6 +254,32 @@ impl Menus {
     /// Whether a dialog is open over the level.
     pub fn overlay_open(&self) -> bool {
         matches!(self.session.screen(), Screen::Playing { overlay: Some(_) })
+    }
+
+    /// A frame of the "Restoring" dialog while a saved game replays: the session's progress for
+    /// the sim's `tick` (the client's `GameEvent::Restoring`), drawn over black.
+    pub fn restoring_frame(&mut self, tick: u32, frame: &mut Frame16) {
+        self.session
+            .game_event(GameEvent::Restoring { ticks: tick });
+        let screen = self.session.screen();
+        let input = FrameInput {
+            now_ms: 0,
+            size: SIZE,
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        };
+        let _ = self.front.frame(&screen, &input);
+        frame.clear();
+        if let InterfacePicture::Menu(m) = self.front.picture(SIZE) {
+            show_canvas(m.canvas, frame);
+        }
+    }
+
+    /// The saved game is restored: the session hands the game to the player.
+    pub fn restored(&mut self) {
+        self.session.game_event(GameEvent::Loaded);
     }
 
     /// Esc during play: the pause menu (the client's `DialogAsk::Pause`).
@@ -344,6 +372,7 @@ impl Menus {
                 Request::Quicksave => {
                     let folder = mandrake_session::saves::list_folder(&self.data, &self.tags);
                     ask.save = Some(mandrake_session::saves::quicksave_name(&folder));
+                    ask.save_line = Some("Quicksave created.");
                 }
                 Request::Autosave => {
                     let now = std::time::SystemTime::now()
@@ -351,6 +380,7 @@ impl Menus {
                         .map_or(0, |d| d.as_secs() as i64);
                     let zone = mandrake_session::saves::LocalZone::system();
                     ask.save = Some(mandrake_session::saves::autosave_name(now, &zone));
+                    ask.save_line = Some("Autosave created.");
                 }
                 // The level is already running.
                 Request::BeginPlay => {}
@@ -554,11 +584,9 @@ pub fn run(
                 Request::LoadGame(game) => {
                     chosen = Some(match game.film {
                         Some(film) if !game.restore => Exit::Film(film),
-                        Some(film) => {
-                            // As a new level: the menus hand over once it is restored.
-                            session.game_event(GameEvent::Loaded);
-                            Exit::Restore(film)
-                        }
+                        // The game shows the session's progress dialog while it replays the save
+                        // (`Menus::restoring_frame`), then hands over (`Menus::restored`).
+                        Some(film) => Exit::Restore(film),
                         None => {
                             // The level is loaded once the menus hand over (the client sends
                             // this when its map has loaded).

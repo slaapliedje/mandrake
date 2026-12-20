@@ -122,6 +122,8 @@ pub struct Input {
     pub buttons: u8,
     /// Buttons pressed since the last `poll_state`: a click shorter than a tick still counts.
     pressed: u8,
+    /// The actions whose key was pressed since the last [`Input::take_action`] of each.
+    actions: Vec<ControlAction>,
 }
 
 impl Input {
@@ -132,6 +134,7 @@ impl Input {
             pointer: None,
             buttons: 0,
             pressed: 0,
+            actions: Vec::new(),
         }
     }
 
@@ -140,6 +143,12 @@ impl Input {
             KEY_DOWN | KEY_UP => {
                 if let Some(k) = amiga_key(e.code) {
                     if e.kind == KEY_DOWN {
+                        let mods = self.keys.modifiers();
+                        let pressed = self.controls.actions_for_press(k, &self.keys);
+                        // As the client's: quicksave only on its key alone.
+                        self.actions.extend(pressed.into_iter().filter(|&a| {
+                            a != ControlAction::Quicksave || !(mods.shift || mods.ctrl)
+                        }));
                         self.keys.press(k);
                     } else {
                         self.keys.release(k);
@@ -158,6 +167,18 @@ impl Input {
             }
             _ => {}
         }
+    }
+
+    /// Forget the actions pressed this frame that nothing took.
+    pub fn clear_actions(&mut self) {
+        self.actions.clear();
+    }
+
+    /// Whether `action`'s key was pressed since the last call (and forget it).
+    pub fn take_action(&mut self, action: ControlAction) -> bool {
+        let before = self.actions.len();
+        self.actions.retain(|&a| a != action);
+        self.actions.len() != before
     }
 
     /// The camera's axes this tick: the bound keys, and the pointer at a screen edge (not while
@@ -261,6 +282,26 @@ mod tests {
         assert_eq!(amiga_key(0x60), Some(MythKey::SHIFT));
         assert_eq!(amiga_key(0x01), MythKey::from_name("1"));
         assert_eq!(amiga_key(0x4c), MythKey::from_name("Up Arrow"));
+    }
+
+    #[test]
+    fn f5_quicksaves_but_not_with_shift() {
+        let key = |i: &mut Input, kind, code| {
+            i.handle(Event {
+                kind,
+                code,
+                x: 0,
+                y: 0,
+            })
+        };
+        let mut i = Input::new();
+        key(&mut i, KEY_DOWN, 0x54);
+        key(&mut i, KEY_UP, 0x54);
+        assert!(i.take_action(ControlAction::Quicksave));
+        assert!(!i.take_action(ControlAction::Quicksave), "taken once");
+        key(&mut i, KEY_DOWN, 0x60);
+        key(&mut i, KEY_DOWN, 0x54);
+        assert!(!i.take_action(ControlAction::Quicksave));
     }
 
     #[test]

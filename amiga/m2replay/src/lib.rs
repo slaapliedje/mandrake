@@ -114,36 +114,70 @@ pub fn restore(
     end_tick: u32,
     header: Option<&mandrake_rec::saved_game::SavedGameHeader>,
 ) -> u32 {
-    let observer = header
-        .map(|h| mandrake_sim::save_restore::SaveLoaded {
-            x: h.observer_x,
-            y: h.observer_y,
-            facing: h.observer_facing,
-            zoom: h.observer_zoom,
-        })
-        .unwrap_or_default();
-    let stopped = |sim: &Simulation| sim.ticks_stopped() || sim.engine_stop.is_some();
-    let mut queued = false;
-    let mut ticks = 0;
-    loop {
-        if sim.current_tick >= end_tick && !queued {
-            sim.end_saved_game_replay(observer);
-            sim.command_lead = mandrake_sim::LOCAL_COMMAND_LEAD;
-            sim.halt_on_stop = true;
-            queued = true;
+    let mut r = Restore::new(end_tick, header);
+    while !r.step(sim, None) {}
+    r.ticks
+}
+
+/// A saved game's replay done a slice at a time (the client's `restore_step`), so a progress
+/// screen can be drawn between slices.
+pub struct Restore {
+    pub end_tick: u32,
+    observer: mandrake_sim::save_restore::SaveLoaded,
+    queued: bool,
+    /// The ticks stepped so far.
+    pub ticks: u32,
+}
+
+impl Restore {
+    pub fn new(end_tick: u32, header: Option<&mandrake_rec::saved_game::SavedGameHeader>) -> Self {
+        let observer = header
+            .map(|h| mandrake_sim::save_restore::SaveLoaded {
+                x: h.observer_x,
+                y: h.observer_y,
+                facing: h.observer_facing,
+                zoom: h.observer_zoom,
+            })
+            .unwrap_or_default();
+        Self {
+            end_tick,
+            observer,
+            queued: false,
+            ticks: 0,
         }
-        if stopped(sim) || (queued && sim.save_loaded()) {
-            break;
-        }
-        step(sim);
-        ticks += 1;
     }
-    if !queued {
-        sim.end_saved_game_replay(observer);
+
+    fn queue(&mut self, sim: &mut Simulation) {
+        sim.end_saved_game_replay(self.observer);
         sim.command_lead = mandrake_sim::LOCAL_COMMAND_LEAD;
         sim.halt_on_stop = true;
+        self.queued = true;
     }
-    ticks
+
+    /// Steps ticks until `budget` has passed (at least one tick; all of them with `None`).
+    /// True once the game is handed to the player.
+    pub fn step(&mut self, sim: &mut Simulation, budget: Option<std::time::Duration>) -> bool {
+        let stopped = |sim: &Simulation| sim.ticks_stopped() || sim.engine_stop.is_some();
+        let started = std::time::Instant::now();
+        let mut stepped = 0;
+        loop {
+            if sim.current_tick >= self.end_tick && !self.queued {
+                self.queue(sim);
+            }
+            if stopped(sim) || (self.queued && sim.save_loaded()) {
+                if !self.queued {
+                    self.queue(sim);
+                }
+                return true;
+            }
+            if stepped > 0 && budget.is_some_and(|b| started.elapsed() >= b) {
+                return false;
+            }
+            step(sim);
+            self.ticks += 1;
+            stepped += 1;
+        }
+    }
 }
 
 /// Set a solo game of the map whose mesh tag is `mesh` up, as `mandrake-client --play` does

@@ -970,7 +970,30 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     trace("game loaded");
     if let Some((end, header)) = &restore {
         let t = Instant::now();
-        let ticks = m2replay::restore(&mut game.sim, *end, header.as_ref());
+        let mut r = m2replay::Restore::new(*end, header.as_ref());
+        match menus.as_deref_mut() {
+            // From the menus: their "Restoring" dialog and progress bar, on a screen of its own
+            // (the game's opens once the level is set up), between slices of the replay.
+            Some(m) => {
+                let mut frames: [Frame16; 3] = [0; 3].map(|_| Frame16::new(640, 480));
+                frames[2].clear();
+                let mut display = Screen::open(&frames[2])?;
+                let mut k = 0;
+                loop {
+                    let done = r.step(&mut game.sim, Some(Duration::from_millis(100)));
+                    m.restoring_frame(game.sim.current_tick, &mut frames[k]);
+                    display.present(&frames[k]);
+                    k = (k + 1) % 3;
+                    if done {
+                        break;
+                    }
+                }
+                drop(display);
+                m.restored();
+            }
+            None => while !r.step(&mut game.sim, None) {},
+        }
+        let ticks = r.ticks;
         println!(
             "restored to tick {}, seed {:#x} ({ticks} ticks replayed in {} ms)",
             game.sim.current_tick,
@@ -1567,6 +1590,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     // A snapshot the save prompt asked for, a save to make (both from the next frame drawn), and
     // whether `--save-at` has saved.
     let (mut want_snapshot, mut pending_save, mut save_test_done) = (false, None::<Vec<u8>>, false);
+    let mut pending_save_line: Option<&'static str> = None;
     let mut next_return = 2.0f32;
     let mut won = false;
     loop {
@@ -1615,6 +1639,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         let input = screen.poll();
         let overlay = menus.as_ref().is_some_and(|m| m.overlay_open());
         dialog_input.clear();
+        inp.clear_actions();
         while let Some(e) = screen.event() {
             if overlay {
                 dialog_input.push(e);
@@ -1660,8 +1685,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 m.overlay_frame(in_game, &dialog_input)
             } else if pause_now {
                 m.open_pause()
-            } else if o.save_at.is_some_and(|s| t >= s) && !save_test_done {
-                save_test_done = true;
+            } else if inp.take_action(mandrake_conf::controls::ControlAction::Quicksave)
+                || o.save_at.is_some_and(|s| t >= s) && !save_test_done
+            {
+                save_test_done |= o.save_at.is_some_and(|s| t >= s);
                 m.quicksave()
             } else {
                 m.idle()
@@ -1669,6 +1696,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             want_snapshot |= ask.snapshot;
             if ask.save.is_some() {
                 pending_save = ask.save.clone();
+                pending_save_line = ask.save_line;
             }
             if let Some(p) = ask.paused {
                 paused = p;
@@ -2328,6 +2356,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                             "saved at tick {}, seed {:#x}",
                             game.sim.current_tick, game.sim.rng.state
                         );
+                        if let (Some(line), Some(b)) = (pending_save_line.take(), bars.as_mut()) {
+                            let now = mandrake_sprites::media::local_time(game.sim.current_tick);
+                            b.hud.print_game_sound_line(line, now);
+                        }
                     }
                 }
             }

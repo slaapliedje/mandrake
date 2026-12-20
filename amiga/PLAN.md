@@ -980,10 +980,22 @@ same on the PC alone at tick 400. Revert to Last Save goes through the menus and
 snapshot in the save is the world view.
 
 Restoring replays the whole film: 531 ticks took 4.8 s on the V4 (9 ms a tick, the sim without
-drawing), so a save 20 minutes into a level would take about 5 minutes to restore. The client
-spreads the replay over frames with a progress bar; m2view replays it in one go, showing nothing
-meanwhile. Not yet: a quicksave key (the client has one in its controls), the replay's progress on
-screen, and saving during a network game.
+drawing), so a save 20 minutes into a level would take about 5 minutes to restore. Not yet:
+saving during a network game.
+
+Since 2026-12-19:
+- **Restore progress**: a restore from the menus (Open Saved Game, Revert to Last Save) replays in
+  100 ms slices (`m2replay::Restore`, the client's `restore_step`) on a screen of its own, which
+  shows the session's "Restoring "NAME"" dialog and its bar (`Menus::restoring_frame`, the
+  session's `GameEvent::Restoring`) until the game is handed over (`Menus::restored`: `Loaded`).
+  On the V4, a revert to tick 172 replayed in 2.5 s with the bar moving; play went on after it.
+  `--restore FILE` from the command line still replays in one go.
+- **Quicksave key**: the controls' Quicksave binding (F5; F12 does not exist on the Amiga), not
+  with Shift or Ctrl, as the client. Quicksave and the autosave print "Quicksave created." /
+  "Autosave created." on the console once written, as the client.
+- Seen once (2026-12-19), not again on the next run: entering l1 from the menus on the V4
+  panicked in `FastLandscape`'s check that every triangle's vertices exist. The same level
+  played with `--play village` ran. Perhaps related to the intermittent start-up hang.
 
 ## Scenery (2026-12-10)
 
