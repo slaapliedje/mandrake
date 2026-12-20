@@ -5,6 +5,7 @@
 
 use m2soft::fast::{Frame16, rgb565};
 use mandrake_hud::command_bar::{self, PromptTags};
+use mandrake_hud::console_menu::{self, MenuRow};
 use mandrake_hud::hud::{ConsoleRow, Hud};
 use mandrake_hud::{console, scores};
 use mandrake_tag::{Rect, font};
@@ -341,6 +342,11 @@ pub struct Overlays {
     /// for, and their band and text, as the client's `update_prompts`.
     prompt_key: Option<(u64, Rect)>,
     prompt: Option<Layer>,
+    /// The console's menu (teammates, alliances, inventory): the rows and frame its images were
+    /// made for, each row's rectangle, fill and text, and the band's and text's transparency now.
+    menu_key: Option<(Vec<MenuRow>, Rect)>,
+    menu: Vec<(Rect, Option<u16>, Text)>,
+    menu_shown: Option<(u16, u16)>,
 }
 
 /// Columns of a text image made per step: about 1-2 ms of a long line on the V4.
@@ -640,6 +646,33 @@ impl Overlays {
         }
     }
 
+    /// The console's menu to show this frame (`Play::menu_rows`), as the client's `MenuImages`:
+    /// its row images are made again only when the rows change.
+    pub fn set_menu(&mut self, hud: &Hud, menu: Option<(Vec<MenuRow>, u16, u16)>) {
+        let Some(((rows, band, text), tags)) = menu.zip(hud.prompt_tags()) else {
+            self.menu_shown = None;
+            return;
+        };
+        self.menu_shown = Some((band, text));
+        let key = (rows, hud.view_frame());
+        if self.menu_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.menu = key
+            .0
+            .iter()
+            .map(|row| {
+                let r = console_menu::row_rect(key.1, row);
+                (
+                    r,
+                    row.fill.map(colour565),
+                    Text::new(r.left, r.top, console_menu::row_rgba(tags, row)),
+                )
+            })
+            .collect();
+        self.menu_key = Some(key);
+    }
+
     fn update_prompt(&mut self, hud: &Hud) {
         let band = hud.prompt_band();
         let key = (hud.console.revision(), band);
@@ -687,6 +720,14 @@ impl Overlays {
         }
         if let Some(p) = &self.prompt {
             p.draw(dst, size);
+        }
+        if let Some((band, text)) = self.menu_shown {
+            for (r, colour, t) in &self.menu {
+                if let Some(c) = colour {
+                    fill(dst, size, *r, *c, alpha5(band));
+                }
+                t.draw(dst, size, mult(u32::from(text)));
+            }
         }
     }
 }

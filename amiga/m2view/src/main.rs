@@ -36,6 +36,7 @@
 //!              test it without a keyboard
 //!   --play-demo  with --play: drag a box around the units at 2 s and click the ground at 4 s
 //!   --key-at S:K[:H]  press the Amiga raw key K (hex) at S seconds, hold it H s (0.1)
+//!   --click-at S:X:Y  a left click at screen pixel X,Y at S seconds
 //!   --hud      the interface: the bars, the console lines, the score table and the overhead
 //!              map (default on)
 //!   --scores   show the score table all the time, as holding its key (default off: only when
@@ -63,6 +64,7 @@
 
 mod arne;
 mod bars;
+mod clicks;
 mod cutscene;
 mod input;
 mod map;
@@ -153,6 +155,8 @@ struct Opts {
     play_demo: bool,
     /// `--key-at SECONDS:RAWKEY[:HOLD]`: keys pressed at those times, held HOLD seconds (0.1).
     keys_at: Vec<(f32, u8, f32)>,
+    /// `--click-at SECONDS:X:Y`: left clicks at those times and screen pixels.
+    clicks_at: Vec<(f32, i16, i16)>,
     log: Option<String>,
     /// Skip off-screen units and objects before making their sprites.
     cull: bool,
@@ -240,6 +244,7 @@ fn parse_args() -> Result<Opts, String> {
         camera_demo: false,
         play_demo: false,
         keys_at: Vec::new(),
+        clicks_at: Vec::new(),
         log: None,
         cull: true,
         hud: true,
@@ -298,6 +303,15 @@ fn parse_args() -> Result<Opts, String> {
                     None => 0.1,
                 };
                 o.keys_at.push((t, k, hold));
+            }
+            "--click-at" => {
+                let v = val("--click-at")?;
+                let bad = "--click-at SECONDS:X:Y";
+                let mut f = v.split(':');
+                let t = f.next().and_then(|t| t.parse().ok()).ok_or(bad)?;
+                let x = f.next().and_then(|t| t.parse().ok()).ok_or(bad)?;
+                let y = f.next().and_then(|t| t.parse().ok()).ok_or(bad)?;
+                o.clicks_at.push((t, x, y));
             }
             "--no-sound" => o.sound = false,
             "--models" => {
@@ -1256,6 +1270,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         .map(mandrake_session::films::player_names)
         .unwrap_or_default();
     let mut overlays = overlay::Overlays::default();
+    let mut clicks = clicks::Clicks::default();
     let mut map = if o.hud {
         let t = Instant::now();
         let plugins: Vec<&str> = game.plugins.iter().map(String::as_str).collect();
@@ -1382,6 +1397,23 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         };
         demo_clicks.push(key(input::KEY_DOWN, t));
         demo_clicks.push(key(input::KEY_UP, t + hold));
+    }
+    for &(t, x, y) in &o.clicks_at {
+        for (dt, kind) in [
+            (0.0, input::MOVED),
+            (0.02, input::BUTTON_DOWN),
+            (0.1, input::BUTTON_UP),
+        ] {
+            demo_clicks.push((
+                t + dt,
+                input::Event {
+                    kind,
+                    code: 0,
+                    x,
+                    y,
+                },
+            ));
+        }
     }
     demo_clicks.sort_by(|a, b| a.0.total_cmp(&b.0));
     demo_clicks.reverse();
@@ -1676,14 +1708,49 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         while let Some(e) = screen.event() {
             if overlay {
                 dialog_input.push(e);
-            } else {
+            } else if !clicks.route(
+                &e,
+                bars.as_mut().map(|b| &mut b.hud),
+                map.as_mut(),
+                &inp.keys,
+                inp.buttons,
+            ) {
                 inp.handle(e);
+            }
+        }
+        let mut bar_pause = false;
+        for ev in std::mem::take(&mut clicks.events) {
+            println!("bar button: {ev:?}");
+            let shift = inp.keys.modifiers().shift;
+            let hud = bars.as_mut().map(|b| &mut b.hud);
+            match ev {
+                mandrake_hud::hud::HudEvent::Pause => bar_pause = true,
+                mandrake_hud::hud::HudEvent::Help { .. } => {}
+                mandrake_hud::hud::HudEvent::OverheadMap { shown } => {
+                    if let Some(m) = map.as_mut() {
+                        m.mm.set_visible(
+                            shown,
+                            mandrake_sprites::media::local_time(game.sim.current_tick),
+                        );
+                    }
+                }
+                mandrake_hud::hud::HudEvent::Command { kind } => {
+                    if let Some(p) = play.as_mut() {
+                        p.bar_click(kind, shift, &mut game.sim, hud);
+                    }
+                }
+                mandrake_hud::hud::HudEvent::Inventory { slot } => {
+                    if let Some(p) = play.as_mut() {
+                        p.inventory_select_slot(slot, shift, false, &mut game.sim, hud);
+                    }
+                }
             }
         }
         if let (Some(m), Some(in_game)) = (menus.as_deref_mut(), in_game.as_mut()) {
             let t = start.elapsed().as_secs_f32();
-            let pause_now =
-                input & 4 != 0 || o.pause_at.is_some_and(|p| t >= p && !pause_demo_done);
+            let pause_now = input & 4 != 0
+                || bar_pause
+                || o.pause_at.is_some_and(|p| t >= p && !pause_demo_done);
             if o.pause_at.is_some_and(|p| t >= p) {
                 pause_demo_done = true;
             }
@@ -1749,7 +1816,15 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             .last()
             .is_some_and(|(t, _)| *t <= start.elapsed().as_secs_f32())
         {
-            if let Some((_, e)) = demo_clicks.pop() {
+            if let Some((_, e)) = demo_clicks.pop()
+                && !clicks.route(
+                    &e,
+                    bars.as_mut().map(|b| &mut b.hud),
+                    map.as_mut(),
+                    &inp.keys,
+                    inp.buttons,
+                )
+            {
                 inp.handle(e);
             }
         }
@@ -1925,6 +2000,21 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                     game.mesh.terrain_height_at(half_w - x, z + half_d)
                 });
             }
+        }
+        // A click on the overhead map: the view's centre goes there (the client's
+        // `set_observer_location`).
+        if let Some(point) = clicks.look_at.take()
+            && !cam_control.user_camera_locked()
+        {
+            let mut loc = cam_control.observer(&observer, world_frame).location();
+            loc.point = point;
+            cam_control.set_observer_location(loc, &mut observer, world_frame);
+            observer.apply_to(&mut cam, |x, z| {
+                game.mesh.terrain_height_at(half_w - x, z + half_d)
+            });
+            prev_cam = cam.current_state();
+            user_camera = true;
+            println!("overhead map: view centre to {point:?}");
         }
         // Centring on the selection (H, or a preset's double tap): the client's `center_selection`.
         if let Some(in_view_test) = play.as_mut().and_then(|p| p.center.take())
@@ -2391,6 +2481,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             hud.update_scores(&game.sim, &names, o.scores);
             step(0);
             overlays.update(hud);
+            if let Some(p) = play.as_mut() {
+                p.sync_inventory_bar(&game.sim, Some(&mut *hud));
+                overlays.set_menu(hud, p.menu_rows(&game.sim, hud, &names));
+            }
             step(1);
             overlays.draw(hud, frame);
             step(2);

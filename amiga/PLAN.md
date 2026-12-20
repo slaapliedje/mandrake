@@ -1660,3 +1660,24 @@ Selection, and centring the camera on the selection (H held or tapped, and a pre
 tap, with its in-view test), as the client's `select_all` and `center_selection`. Checked on
 the PC and the V4 (22da: 21 units selected, camera centred). Still not done: detach, inventory,
 the ally menu.
+
+### Bar clicks, the map, detach, inventory and alliances (2026-12-19)
+
+- m2view had ignored clicks on the bars. Left clicks now go first to the status and command
+  bars (a button is tracked from press to release, as the client's `Hud::press`/`release`) and
+  to the overhead map (click or drag to move the view; Shift resizes it, Shift+Control resets
+  its zoom), before the selection machine (`clicks.rs`). Pause opens the pause menu (as Esc),
+  the map button hides and shows the map, command buttons run their bar actions, inventory
+  buttons pick the item. The map is drawn from the view frame's corner, so its hit test is too.
+- The console's menus moved from the client into `mandrake-hud::console_menu` (their timing,
+  rows and pictures; the client keeps its GPU images). m2view now has Detach Units (\; the
+  teammates' menu, picked by number), the Inventory key (I; the menu of items, picked by number,
+  Shift drops; or the inventory bar with `use_control_bar_inventory`) and the alliance menu
+  (from its bar action, picked by number), with a click ending the teammates' and alliances'
+  menus, as the client's. The menus are drawn by the overlay (`set_menu`).
+- `--click-at SECONDS:X:Y` clicks in a scripted run.
+- Checked on the PC and the V4 (22da: map button off and on, a map click moving the view).
+  Single-player 22da has no teammates and no items, so Detach and the inventory were only seen
+  to do nothing; their menus are untested on a real selection.
+- Not yet: the Help button (the hints dialog), Backquote for "no item" in the inventory menu,
+  the mouse wheel's inventory cycling.

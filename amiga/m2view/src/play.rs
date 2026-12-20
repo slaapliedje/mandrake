@@ -7,8 +7,12 @@ use mandrake_conf::controls::{ControlAction, Controls, RightClick};
 use mandrake_hud::attack_click;
 use mandrake_hud::bar_action::{BarOutcome, bar_tail, run_bar_action};
 use mandrake_hud::command_bar::{
-    BarAction, GENERAL_SCATTER, GENERAL_STOP, GENERAL_TAUNT, SELECTION_MODE_NORMAL,
-    SELECTION_MODE_PRESET,
+    self, BarAction, GENERAL_SCATTER, GENERAL_STOP, GENERAL_TAUNT, SELECTION_MODE_ALLY,
+    SELECTION_MODE_INVENTORY, SELECTION_MODE_NORMAL, SELECTION_MODE_PRESET, SelectionInventory,
+};
+use mandrake_hud::console_menu::{
+    self as cm, ConsoleMenu, DETACH_PROMPTS, MENU_ALLIANCES, MENU_INVENTORY,
+    MENU_INVENTORY_EAGER_FADE, MENU_TEAMMATES, MenuRow, SELECTION_MODE_DETACH,
 };
 use mandrake_hud::hud::Hud;
 use mandrake_hud::local_input::{PresetEffect, PresetPoll};
@@ -17,7 +21,9 @@ use mandrake_hud::selection_input::{
     self as si, ActionBuilder, InputAction, Outcome, PressContext, RightClickMode, SelectionMachine,
 };
 use mandrake_hud::selection_rules;
+use mandrake_hud::unit_info;
 use mandrake_sim::Simulation;
+use mandrake_sim::net_game::DetachUnits;
 use mandrake_sprites::interface_state::OrderFlagHide;
 use mandrake_sprites::media;
 use mandrake_sprites::move_marker::{self, LocalSprites, RemoveMode};
@@ -51,6 +57,9 @@ pub struct Play {
     /// A request to centre the camera on the selection, for the frame loop; `true` only when
     /// the selection is not already in view (the client's `center_selection(in_view_test)`).
     pub center: Option<bool>,
+    /// The console's menu above the view (teammates, alliances, inventory) and its fade.
+    menu: ConsoleMenu,
+    clock: std::time::Instant,
 }
 
 /// The HUD's selection mode (formation, special ability, presets), as the client's.
@@ -77,6 +86,8 @@ impl Play {
             voices: Vec::new(),
             order_hide: OrderFlagHide::default(),
             center: None,
+            menu: ConsoleMenu::default(),
+            clock: std::time::Instant::now(),
         }
     }
 
@@ -92,6 +103,13 @@ impl Play {
         let mode = mode_of(hud.as_deref());
         let (top, width, rows) = scene.window;
         let action = self.actions.poll(input.poll_state(scene.window));
+        // A click while the teammates' or the alliances' menu is up only ends the menu.
+        let menu_exit = matches!(mode, SELECTION_MODE_DETACH | SELECTION_MODE_ALLY)
+            && if self.machine.state() == si::State::Idle {
+                action.flags.test(si::LEFT_PRESSED) || action.flags.test(si::RIGHT_PRESSED)
+            } else {
+                action.flags.test(si::LEFT_HELD) || action.flags.test(si::RIGHT_HELD)
+            };
         let mut selection = self.selected.clone();
         let before = self.machine.state();
         let outcome = {
@@ -113,7 +131,11 @@ impl Play {
                 game_options_high: sim.game_options_high,
                 selection_mode: mode,
             };
-            m.update(&action, &mut world, &mut selection)
+            if menu_exit {
+                Outcome::None
+            } else {
+                m.update(&action, &mut world, &mut selection)
+            }
         };
         let f = action.flags;
         let mouse_busy = if before == si::State::Idle {
@@ -133,6 +155,13 @@ impl Play {
                 self.machine.state(),
                 action.cursor
             ));
+        }
+        if menu_exit {
+            self.clear_marks(sim, hud.as_deref_mut());
+            let at = self.menu_now();
+            self.menu.set(-1, at);
+            self.menu.follow_mode(SELECTION_MODE_NORMAL, at);
+            println!("menu selection mode ended by a mouse press");
         }
         if selection != self.selected {
             self.set_selection(sim, selection, hud.as_deref_mut());
@@ -171,6 +200,8 @@ impl Play {
                     self.set_selection(sim, Vec::new(), hud.as_deref_mut())
                 }
                 ControlAction::CenterSelection => {}
+                ControlAction::DetachUnits => self.detach_press(sim, hud.as_deref_mut()),
+                ControlAction::Inventory => self.inventory_press(input, sim, hud.as_deref_mut()),
                 _ => self.press(a, shift, input, sim, hud.as_deref_mut()),
             }
         }
@@ -310,6 +341,19 @@ impl Play {
                 if self.machine.state() != si::State::Idle && input.buttons != 0 {
                     return;
                 }
+                if mode == SELECTION_MODE_DETACH {
+                    self.detach_number(number, shift, sim, hud);
+                    return;
+                }
+                if mode == SELECTION_MODE_INVENTORY {
+                    let slot = if number == 9 {
+                        command_bar::INVENTORY_SLOT_NONE
+                    } else {
+                        number as i32
+                    };
+                    self.inventory_select_slot(slot, shift, true, sim, hud);
+                    return;
+                }
                 let p = self.preset_poll(input, sim, mode, 0);
                 self.machine.presets.number_press(number, shift, p)
             }
@@ -383,7 +427,14 @@ impl Play {
                     }
                 }
                 PresetEffect::Center { in_view_test } => self.center = Some(in_view_test),
-                PresetEffect::AllyPick { .. } => {}
+                PresetEffect::AllyPick { number, shift } => {
+                    let team =
+                        mandrake_hud::bar_action::ally_pick(sim, hud.as_deref_mut(), number, shift);
+                    if team.is_some() {
+                        self.ally_menu(false);
+                    }
+                    println!("ally: number {number} picks team {team:?}");
+                }
             }
         }
     }
@@ -434,8 +485,271 @@ impl Play {
                 );
                 println!("formation move for {} unit(s)", selection.len());
             }
+            BarOutcome::AllyMode => {
+                self.ally_menu(true);
+                println!("{action:?} for {} unit(s): ally mode", selection.len());
+            }
             outcome => println!("{action:?} for {} unit(s): {outcome:?}", selection.len()),
         }
+    }
+
+    /// A command bar button (the client's `hud_event` for `Command`).
+    pub fn bar_click(
+        &mut self,
+        kind: u8,
+        shift: bool,
+        sim: &mut Simulation,
+        hud: Option<&mut Hud>,
+    ) {
+        if let Some(action) = command_bar::bar_action(kind) {
+            self.bar(action, shift, sim, hud);
+        }
+    }
+
+    fn menu_now(&self) -> i32 {
+        self.clock.elapsed().as_millis() as i32
+    }
+
+    fn ally_menu(&mut self, open: bool) {
+        let at = self.menu_now();
+        if open {
+            self.menu.set(MENU_ALLIANCES, at);
+            self.menu.follow_mode(SELECTION_MODE_ALLY, at);
+        } else {
+            self.menu.set(-1, at);
+            self.menu.follow_mode(SELECTION_MODE_NORMAL, at);
+        }
+    }
+
+    /// Detach Units (the client's `detach_press`): straight to the one teammate, or the menu of
+    /// teammates to pick from by number.
+    fn detach_press(&mut self, sim: &mut Simulation, hud: Option<&mut Hud>) {
+        self.clear_marks_only(sim);
+        if self.selected.is_empty() || self.machine.looking() || sim.engine.mode == 0 {
+            return;
+        }
+        let monsters = unit_info::selected_monsters(&sim.engine, &self.selected);
+        let what = sim.detach_units(&monsters);
+        println!("detach units: {} selected, {what:?}", monsters.len());
+        match what {
+            DetachUnits::Nothing => {}
+            DetachUnits::To(player) => self.detach_to(player, sim, hud),
+            DetachUnits::Choose(_) => {
+                let at = self.menu_now();
+                if let Some(h) = hud {
+                    let (left, right) = h
+                        .prompt_tags()
+                        .map(|t| t.selection_prompts(DETACH_PROMPTS))
+                        .unwrap_or_default();
+                    h.console.set(&left, &right, SELECTION_MODE_DETACH);
+                }
+                self.menu.set(MENU_TEAMMATES, at);
+                self.menu.follow_mode(SELECTION_MODE_DETACH, at);
+            }
+        }
+    }
+
+    fn detach_to(&mut self, player: i16, sim: &mut Simulation, mut hud: Option<&mut Hud>) {
+        let look = self.machine.looking();
+        if self.selected.is_empty() || look {
+            return;
+        }
+        let monsters = unit_info::selected_monsters(&sim.engine, &self.selected);
+        let queued = sim.queue_detach(&monsters, player, look);
+        println!(
+            "detach units: {} unit(s) to player {player}, queued {queued}",
+            monsters.len()
+        );
+        let now = media::local_time(sim.current_tick);
+        let selection = self.selected.clone();
+        bar_tail(
+            sim,
+            hud.as_deref_mut(),
+            &mut self.marks,
+            &mut self.order_hide,
+            &selection,
+            now,
+        );
+        let at = self.menu_now();
+        self.menu.set(-1, at);
+        if player != sim.engine.local_player {
+            self.machine.stop_looking();
+            self.set_selection(sim, Vec::new(), hud);
+        }
+    }
+
+    fn detach_number(
+        &mut self,
+        number: usize,
+        shift: bool,
+        sim: &mut Simulation,
+        mut hud: Option<&mut Hud>,
+    ) {
+        let teammates = sim.teammates();
+        let Some(player) = cm::pick(&teammates, number, shift) else {
+            return;
+        };
+        self.detach_to(player, sim, hud.as_deref_mut());
+        self.clear_marks(sim, hud);
+        let at = self.menu_now();
+        self.menu.set(-1, at);
+    }
+
+    fn clear_marks_only(&mut self, sim: &mut Simulation) {
+        self.clear_marks(sim, None);
+    }
+
+    fn selection_inventory(&self, sim: &Simulation, hud: &Hud) -> Option<SelectionInventory> {
+        let monsters = unit_info::selected_monsters(&sim.engine, &self.selected);
+        SelectionInventory::from_selection(&sim.engine, &monsters, hud.tags_lookup(), false)
+    }
+
+    /// The Inventory key (the client's `inventory_press`): the inventory bar, or the console's
+    /// menu of the selection's items.
+    fn inventory_press(&mut self, input: &Input, sim: &mut Simulation, hud: Option<&mut Hud>) {
+        let Some(h) = hud else {
+            return;
+        };
+        if input.controls.options.use_control_bar_inventory {
+            let inv = self.selection_inventory(sim, h);
+            h.set_control_bar_inventory_items(inv);
+            h.toggle_control_bar_inventory();
+            return;
+        }
+        self.clear_marks_only(sim);
+        if self.selected.is_empty() || self.machine.looking() || sim.engine.mode == 0 {
+            return;
+        }
+        if self.selection_inventory(sim, h).is_none() {
+            return;
+        }
+        let (left, right) = h
+            .prompt_tags()
+            .map(|t| t.selection_prompts(command_bar::INVENTORY_STRINGS))
+            .unwrap_or_default();
+        h.console.set(&left, &right, SELECTION_MODE_INVENTORY);
+        let at = self.menu_now();
+        self.menu.set(MENU_INVENTORY, at);
+        self.menu.follow_mode(SELECTION_MODE_INVENTORY, at);
+    }
+
+    /// Makes `slot` the selection's active item, or drops it with `drop` (the client's
+    /// `inventory_select_slot`).
+    pub fn inventory_select_slot(
+        &mut self,
+        slot: i32,
+        drop: bool,
+        from_menu: bool,
+        sim: &mut Simulation,
+        mut hud: Option<&mut Hud>,
+    ) -> bool {
+        let inv = hud
+            .as_deref()
+            .and_then(|h| self.selection_inventory(sim, h));
+        let Some(inv) = inv.filter(|_| {
+            !self.selected.is_empty() && !self.machine.looking() && sim.engine.mode != 0
+        }) else {
+            if from_menu {
+                self.clear_marks(sim, hud);
+            }
+            return false;
+        };
+        if slot >= inv.items.len() as i32 || slot < command_bar::INVENTORY_SLOT_NONE {
+            return false;
+        }
+        let changed = !drop
+            || slot >= 0
+                && inv
+                    .items
+                    .get(slot as usize)
+                    .is_some_and(|item| item.droppable);
+        if changed {
+            let (projectile_definition, raw_slot) = if slot == command_bar::INVENTORY_SLOT_NONE {
+                (-1, -1)
+            } else {
+                let proj = inv.items[slot as usize].projectile;
+                let w = &sim.engine;
+                let first = unit_info::selected_monsters(w, &self.selected)
+                    .into_iter()
+                    .next()
+                    .and_then(|m| {
+                        w.combat(m).inventory.objects().iter().position(|&o| {
+                            w.projectiles.iter().any(|p| {
+                                p.object.index == i32::from(o)
+                                    && p.object.kind == 4
+                                    && p.definition == proj
+                            })
+                        })
+                    })
+                    .map_or(-1, |k| k as i16);
+                (w.projectile_definition_index(proj), first)
+            };
+            let unit_ids = self.selected.clone();
+            if drop {
+                sim.queue_local_inventory_drop(mandrake_sim::LocalInventoryDrop {
+                    projectile_definition,
+                    slot: raw_slot,
+                    unit_ids,
+                });
+            } else {
+                sim.queue_local_inventory(mandrake_sim::LocalInventory {
+                    projectile_definition,
+                    slot: raw_slot,
+                    unit_ids,
+                });
+            }
+            println!(
+                "inventory: {} slot {slot} (definition {projectile_definition}, raw slot {raw_slot})",
+                if drop { "drop" } else { "select" }
+            );
+        }
+        if from_menu {
+            self.clear_marks(sim, hud.as_deref_mut());
+            let at = self.menu_now();
+            if changed && !drop {
+                self.menu.set_inventory_eager_fade(slot, at);
+            } else {
+                self.menu.set(-1, at);
+            }
+            self.menu.follow_mode(SELECTION_MODE_NORMAL, at);
+        }
+        self.sync_inventory_bar(sim, hud);
+        changed
+    }
+
+    /// The inventory bar's items follow the selection (the client's `sync_control_bar_inventory`).
+    pub fn sync_inventory_bar(&self, sim: &Simulation, hud: Option<&mut Hud>) {
+        if let Some(h) = hud
+            && h.control_bar_inventory_open()
+        {
+            let inv = self.selection_inventory(sim, h);
+            h.set_control_bar_inventory_items(inv);
+        }
+    }
+
+    /// The console's menu to draw now: its rows and the band's and the text's transparency (the
+    /// client's part of `render` that picks them).
+    pub fn menu_rows(
+        &mut self,
+        sim: &Simulation,
+        hud: &Hud,
+        names: &[(mandrake_session::Text, mandrake_session::Text)],
+    ) -> Option<(Vec<MenuRow>, u16, u16)> {
+        let now = self.menu_now();
+        self.menu.follow_mode(hud.console.selection_mode, now);
+        let (mode, band, text) = self.menu.shown(now)?;
+        let w = &sim.engine;
+        let rows = match mode {
+            MENU_TEAMMATES => sim.statistics().map(|s| cm::menu_rows(w, s.statistics))?,
+            MENU_ALLIANCES => cm::alliance_menu_rows(w, names),
+            MENU_INVENTORY | MENU_INVENTORY_EAGER_FADE => {
+                let inv = self.selection_inventory(sim, hud)?;
+                let active = (mode == MENU_INVENTORY_EAGER_FADE).then(|| self.menu.eager_slot());
+                cm::inventory_menu_rows(&inv, active)
+            }
+            _ => return None,
+        };
+        Some((rows, band, text))
     }
 
     /// The selection band being dragged, in view-window pixels.

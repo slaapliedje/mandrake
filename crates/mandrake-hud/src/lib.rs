@@ -8,6 +8,7 @@ pub mod camera_control;
 pub mod carnage_report;
 pub mod command_bar;
 pub mod console;
+pub mod console_menu;
 pub mod game_speed;
 pub mod hud;
 pub mod key_bindings;
