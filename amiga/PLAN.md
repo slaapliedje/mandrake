@@ -1802,5 +1802,25 @@ PC's join_peer became the owner and never sends Start, so that lobby never start
   unchanged, so a build in `amiga/target` kept linking the old std (sockets "not supported").
   After changing `src-amiga`, delete `amiga/target/m68k-unknown-amigaos/release/build/std`.
 
-Next: the client's network screens and lockstep loop in m2view (shared crates first, as for the
-interface), then m2view joining the PC's game with its own sim (SYNC checks), then hosting.
+### m2view joins a network game (2026-12-20)
+
+`m2view DATA --net-join HOST:PORT [--net-name NAME]` (`m2view/src/net.rs`): joins, says Ready 2 s
+after the description (as the client), waits for the host's Start, then sets the game up from the
+host's new-game data (`m2replay::load_network`, the sim in network mode as a joiner). The lockstep
+is the shared `mandrake_session::net_game::NetLoop` with the session's sim adapters, as in the PC
+client's headless join: each frame the network is polled, the game speed's network pace says how
+many ticks may run, m2view runs them through its usual per-tick work, and the player's orders go
+out after the batch. The camera follows the local player's team.
+
+On the V4 against `mandrake --net-host 3453 --net-map 85gi --net-players 2 --headless` on the PC:
+the V4 is game player 1 (team 3), `--play-demo` selected 27 units and moved them (stamped by the
+host and back), 2,688 ticks in 90 s (the host's pace, no tick behind), 0 out of sync, and the host
+saw the V4 leave cleanly. 12.7 fps on Gimble (85gi): sprites 36.5 ms and sim 23.4 ms a frame,
+on a first run whose Maggie tiles were being built (11.6 s): the performance pass.
+
+- An `rcp` to RAM: once stalled (killed on the PC side after 200 s) and its stuck copy on the V4
+  blocked RAM: (every List or Type of it hung) until a cold reboot.
+
+Not done yet: the lobby screen (the menus' network dialogs), chat, joining a game in progress,
+network saves, game speed and pause in a network game, the end of the game (postgame), and
+hosting on the V4.

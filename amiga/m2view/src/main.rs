@@ -3,13 +3,16 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--models on|off] [--hud on|off] [--scores on|off] [--log FILE]
+//! m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --net-join HOST:PORT | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--models on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
 //!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
 //!              --difficulty 0-4 (default 2)
 //!   --restore FILE  restore a saved game (one from the game's `saved games` folder) and play on
+//!   --net-join HOST:PORT  join a network game hosted there (the PC client's `--net-host`, the
+//!              original game, or a dedicated server), say Ready, and play it once the host
+//!              starts it; --net-name NAME is the player's name (default "Apollo V4")
 //!   --save-at S  quicksave S seconds in (a test of saving)
 //!   --seed-at T  print the sim's random seed once tick T has run (to compare runs)
 //!   --seed N   the --play game's seed (otherwise from the clock)
@@ -71,6 +74,7 @@ mod input;
 mod map;
 mod menu;
 mod models;
+mod net;
 mod overlay;
 mod play;
 mod pointer;
@@ -129,6 +133,10 @@ struct Opts {
     play: Option<String>,
     /// `--restore`: a saved game to restore and play on.
     restore: Option<String>,
+    /// `--net-join HOST:PORT`: join this network game.
+    net_join: Option<String>,
+    /// `--net-name`: the player's name in a network game.
+    net_name: String,
     /// `--save-at`: quicksave this many seconds in.
     save_at: Option<f32>,
     /// `--seed-at`: print the sim's random seed once this tick has run.
@@ -208,6 +216,8 @@ fn parse_args() -> Result<Opts, String> {
         film: String::new(),
         play: None,
         restore: None,
+        net_join: None,
+        net_name: "Apollo V4".into(),
         save_at: None,
         seed_at: None,
         seed: None,
@@ -457,6 +467,8 @@ fn parse_args() -> Result<Opts, String> {
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
             "--play" => o.play = Some(val("--play")?),
             "--restore" => o.restore = Some(val("--restore")?),
+            "--net-join" => o.net_join = Some(val("--net-join")?),
+            "--net-name" => o.net_name = val("--net-name")?,
             "--look" => {
                 let v = val("--look")?;
                 let (x, y) = v.split_once(',').ok_or("--look X,Y")?;
@@ -480,8 +492,13 @@ fn parse_args() -> Result<Opts, String> {
             _ => pos.push(a),
         }
     }
-    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --restore SAVE | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--weather on|off] [--hud on|off] [--scores on|off] [--log FILE]";
-    let want = if o.play.is_some() || o.restore.is_some() || o.menu || o.cutscene.is_some() {
+    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --restore SAVE | --net-join HOST:PORT [--net-name NAME] | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--weather on|off] [--hud on|off] [--scores on|off] [--log FILE]";
+    let want = if o.play.is_some()
+        || o.restore.is_some()
+        || o.net_join.is_some()
+        || o.menu
+        || o.cutscene.is_some()
+    {
         1
     } else {
         2
@@ -974,7 +991,12 @@ enum Outcome {
 fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> {
     trace("start");
     // A game the player plays (a map, or a saved game restored), not a film.
-    let live = o.play.is_some() || o.restore.is_some();
+    let live = o.play.is_some() || o.restore.is_some() || o.net_join.is_some();
+    // A network game: joined (and started by its host) before anything else is loaded.
+    let joined = match &o.net_join {
+        Some(address) => Some(net::join(address, &o.net_name, Duration::from_secs(600))?),
+        None => None,
+    };
     let film = if live {
         Vec::new()
     } else {
@@ -988,6 +1010,17 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
     let mut solo_mesh = None;
     let mut restore = None;
     let mut game = match &o.play {
+        _ if joined.is_some() => {
+            let header = joined
+                .as_ref()
+                .map(net::Joined::film_header)
+                .unwrap_or_default();
+            m2replay::load_network(
+                Path::new(&o.data),
+                &header,
+                mandrake_sim::net_game::NetRole::Joiner,
+            )?
+        }
         _ if save.is_some() => {
             let saved =
                 m2replay::load_saved(Path::new(&o.data), save.as_deref().unwrap_or_default())?;
@@ -1021,6 +1054,16 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         None => m2replay::load(Path::new(&o.data), &film)?,
     };
     trace("game loaded");
+    let mut net = joined.map(net::Net::new);
+    if let Some(n) = net.as_mut() {
+        n.map_loaded();
+        println!(
+            "net: the map is loaded; local player {} (game player {})",
+            n.local_id,
+            game.sim.local_player()
+        );
+    }
+    let mut net_over_told = false;
     if let Some((end, header)) = &restore {
         let t = Instant::now();
         let mut r = m2replay::Restore::new(*end, header.as_ref());
@@ -1344,8 +1387,12 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         t2.elapsed().as_millis(),
         store.describe()
     );
-    // Team 0 is the recording player's, as the client's LOCAL_PLAYER_TEAM.
-    let team = o.team.unwrap_or(0);
+    // Team 0 is the recording player's, as the client's LOCAL_PLAYER_TEAM; in a network game,
+    // the local player's.
+    let team = o.team.unwrap_or_else(|| match net {
+        Some(_) => u8::try_from(game.sim.engine.local_team()).unwrap_or(0),
+        None => 0,
+    });
     println!(
         "setup {} ms, landscape {t_land} ms, Maggie tiles {t_tiles} ms; {} units, following team {team}",
         game.setup_ms,
@@ -1993,13 +2040,27 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         // second, instead of in one frame that runs two ticks.
         let ts = Instant::now();
         let mut stepped = 0;
+        // A network game: the stamped commands in, then the ticks its pace allows this frame.
+        let mut net_frame = None;
+        if let Some(n) = net.as_mut() {
+            if n.poll(&mut game.sim).host_lost && !n.ended() {
+                println!("net: the host is gone at tick {}", game.sim.current_tick);
+                break;
+            }
+            net_frame = Some(n.frame(&mut game.sim));
+        }
         let limit = if played + 2 * TICK < sim_clock {
             MAX_CATCH_UP
         } else {
             1
         };
-        while !ended && played + TICK <= sim_clock {
-            if stepped == limit {
+        while !ended
+            && match net_frame.as_mut() {
+                Some(f) => f.next_body(&mut net::SimNet(&mut game.sim)),
+                None => played + TICK <= sim_clock,
+            }
+        {
+            if net_frame.is_none() && stepped == limit {
                 if limit < MAX_CATCH_UP {
                     break;
                 }
@@ -2007,7 +2068,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 played = sim_clock;
                 break;
             }
-            if game.sim.ticks_stopped() || game.sim.engine_stop.is_some() {
+            if (net.is_none() && game.sim.ticks_stopped()) || game.sim.engine_stop.is_some() {
                 ended = true;
                 println!("film ended at tick {}", game.sim.current_tick);
                 break;
@@ -2120,6 +2181,29 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             }
             played += TICK;
             stepped += 1;
+        }
+        if let (Some(n), Some(f)) = (net.as_mut(), net_frame) {
+            if game.sim.game_over() {
+                game.sim.end_recording();
+            }
+            n.after_batch(&mut game.sim, f.step);
+            if game.sim.engine.game.game_over && !net_over_told {
+                net_over_told = true;
+                n.map_over();
+                println!("net: the game is over at tick {}", game.sim.current_tick);
+            }
+            if n.ended() || (net_over_told && n.end_given_up()) {
+                let (received, sent) = n.counts();
+                println!(
+                    "net: done at tick {}: {received} commands received, {sent} sent, {} out of sync",
+                    game.sim.current_tick,
+                    game.sim.out_of_sync.len()
+                );
+                if let Some(n) = net.take() {
+                    n.leave();
+                }
+                break;
+            }
         }
         sim_time += ts.elapsed();
 
@@ -2805,6 +2889,15 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             );
             window = (Instant::now(), frames);
         }
+    }
+    if let Some(n) = net.take() {
+        let (received, sent) = n.counts();
+        println!(
+            "net: left at tick {}: {received} commands received, {sent} sent, {} out of sync",
+            game.sim.current_tick,
+            game.sim.out_of_sync.len()
+        );
+        n.leave();
     }
     if let Some(s) = sound.as_mut() {
         s.stop();

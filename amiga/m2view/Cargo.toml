@@ -21,3 +21,4 @@ mandrake-conf.workspace = true
 mandrake-session.workspace = true
 mandrake-tag.workspace = true
 mandrake-math.workspace = true
+mandrake-net.workspace = true

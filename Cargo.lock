@@ -1626,6 +1626,7 @@ dependencies = [
  "mandrake-dialogs",
  "mandrake-hud",
  "mandrake-math",
+ "mandrake-net",
  "mandrake-rec",
  "mandrake-session",
  "mandrake-sim",

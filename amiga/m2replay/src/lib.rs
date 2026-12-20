@@ -70,6 +70,27 @@ pub fn load(data: &Path, film: &[u8]) -> Result<Game, String> {
     set_up(data, &plugins, sim, rec.header.mesh_tag_id, params)
 }
 
+/// Set a network game up from its film header (`mandrake_net::client::film` of the host's
+/// new-game data), as the client's `start_network_level` does: the sim in network mode as `role`.
+pub fn load_network(
+    data: &Path,
+    film: &[u8],
+    role: mandrake_sim::net_game::NetRole,
+) -> Result<Game, String> {
+    let rec = Recording::from_bytes(film).map_err(|e| format!("network game: {e}"))?;
+    let plugins: Vec<&str> = rec
+        .header
+        .active_plugins
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    println!("network game: plugins {plugins:?}");
+    let params = GameParameters::from_film(film).unwrap_or(GameParameters::COMMAND_LINE);
+    let sim = Simulation::network_game(film, role)
+        .map_err(|e| format!("the network game's start: {e}"))?;
+    set_up(data, &plugins, sim, rec.header.mesh_tag_id, params)
+}
+
 /// A saved game set up to be restored: the game as its film starts, the tick the save ends at,
 /// and its header (where the observer was).
 pub struct Saved {
