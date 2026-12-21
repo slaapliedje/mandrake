@@ -98,9 +98,8 @@ impl SpriteStore {
 
 pub const PAGE: u32 = 1024;
 pub(crate) const PAGE_LOG2: u16 = 10;
-const PAGE_BYTES: usize = (PAGE * PAGE / 2) as usize;
 
-/// Where an image lies in the pages.
+/// Where an image lies: its texture (`page`), its corner there and the texture's size (log2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
     pub(crate) page: u16,
@@ -108,6 +107,7 @@ pub(crate) struct Place {
     pub(crate) y: u16,
     pub(crate) w: u16,
     pub(crate) h: u16,
+    pub(crate) log2: u16,
 }
 
 const UNPLACED: Place = Place {
@@ -116,13 +116,66 @@ const UNPLACED: Place = Place {
     y: 0,
     w: 0,
     h: 0,
+    log2: 0,
 };
+
+/// How the images are laid out in Maggie textures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Packed into 1024x1024 pages.
+    Pages,
+    /// One texture an image, the smallest square that holds it (32 at least): Maggie's texture
+    /// cache then holds a small image whole, where a page's rows are 2 KB apart.
+    Own,
+    /// Images up to 64x64 in textures of their own, bigger ones packed into pages (a square of
+    /// their own wastes most memory on them).
+    Mixed,
+}
+
+/// A 16.16 texel coordinate or step as Maggie's 8:24 fraction of a texture `1 << log2` wide.
+#[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
+#[inline]
+pub(crate) fn mag(c: i32, log2: u16) -> u32 {
+    if log2 >= 8 {
+        (c >> (log2 - 8)) as u32
+    } else {
+        (c << (8 - log2)) as u32
+    }
+}
+
+/// Each image whose cell fits `max` in a texture of its own, the smallest power-of-two square
+/// (32..max) holding it; the rest are left unplaced.
+fn own_textures(sizes: &[(u32, u32)], max: u32) -> (Vec<Place>, usize) {
+    let mut n = 0u16;
+    let places = sizes
+        .iter()
+        .map(|&(w, h)| {
+            let side = cell(w).max(cell(h));
+            if w == 0 || h == 0 || side > max {
+                return UNPLACED;
+            }
+            let log2 = side.next_power_of_two().max(32).trailing_zeros() as u16;
+            n += 1;
+            Place {
+                page: n - 1,
+                x: 0,
+                y: 0,
+                w: w as u16,
+                h: h as u16,
+                log2,
+            }
+        })
+        .collect();
+    (places, usize::from(n))
+}
 
 /// Sprite images as Maggie textures.
 pub struct SpritePages {
     store: Vec<u8>,
     base: usize,
     pages: usize,
+    /// Each texture's byte offset from `base`, and its size (log2).
+    texs: Vec<(usize, u16)>,
     places: Vec<Place>,
     frames: Vec<u32>,
     #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
@@ -164,6 +217,7 @@ fn pack(sizes: &[(u32, u32)]) -> (Vec<Place>, usize) {
             y: y as u16,
             w: w as u16,
             h: h as u16,
+            log2: PAGE_LOG2,
         };
         used = true;
         x += cw;
@@ -258,9 +312,10 @@ fn encode_block(px: &[u32; 16]) -> [u8; 8] {
 }
 
 #[cfg(not(target_arch = "m68k"))]
-fn decode_page(page: &[u8]) -> Vec<u16> {
-    let blocks = (PAGE / 4) as usize;
-    let mut out = vec![TRANSPARENT; (PAGE * PAGE) as usize];
+fn decode_texture(page: &[u8], log2: u16) -> Vec<u16> {
+    let side = 1usize << log2;
+    let blocks = side / 4;
+    let mut out = vec![TRANSPARENT; side * side];
     for (n, blk) in page.as_chunks::<8>().0.iter().enumerate() {
         let c0 = u16::from_le_bytes([blk[0], blk[1]]);
         let c1 = u16::from_le_bytes([blk[2], blk[3]]);
@@ -273,8 +328,7 @@ fn decode_page(page: &[u8]) -> Vec<u16> {
                 continue;
             }
             let c = pal[k];
-            out[(by * 4 + i / 4) * PAGE as usize + bx * 4 + i % 4] =
-                texel565(&[c[0], c[1], c[2], 255]);
+            out[(by * 4 + i / 4) * side + bx * 4 + i % 4] = texel565(&[c[0], c[1], c[2], 255]);
         }
     }
     out
@@ -311,13 +365,63 @@ impl SpritePages {
         frame_images: Vec<u32>,
         cache_dir: Option<&std::path::Path>,
     ) -> Self {
-        let (places, pages) = pack(&images.iter().map(|&(w, h, _)| (w, h)).collect::<Vec<_>>());
-        let mut store = vec![0u8; pages * PAGE_BYTES + 32];
+        Self::build_as(images, frame_images, cache_dir, Layout::Pages)
+    }
+
+    /// As [`Self::build`], in `layout`.
+    pub fn build_as(
+        images: &[(u32, u32, &[u8])],
+        frame_images: Vec<u32>,
+        cache_dir: Option<&std::path::Path>,
+        layout: Layout,
+    ) -> Self {
+        let sizes: Vec<(u32, u32)> = images.iter().map(|&(w, h, _)| (w, h)).collect();
+        let (places, pages) = match layout {
+            Layout::Pages => pack(&sizes),
+            Layout::Own => own_textures(&sizes, PAGE),
+            Layout::Mixed => {
+                let (mut places, own) = own_textures(&sizes, 64);
+                // The rest packed into pages after the small textures.
+                let rest: Vec<(u32, u32)> = sizes
+                    .iter()
+                    .zip(&places)
+                    .map(|(&s, p)| if *p == UNPLACED { s } else { (0, 0) })
+                    .collect();
+                let (packed, pages) = pack(&rest);
+                for (p, q) in places.iter_mut().zip(packed) {
+                    if q != UNPLACED {
+                        *p = Place {
+                            page: q.page + own as u16,
+                            ..q
+                        };
+                    }
+                }
+                (places, own + pages)
+            }
+        };
+        // Each texture's size, and its offset (DXT1, half a byte a texel: every texture is a
+        // multiple of 512 bytes, so 32-byte alignment holds throughout).
+        let mut logs = vec![PAGE_LOG2; pages];
+        for pl in places.iter().filter(|p| **p != UNPLACED) {
+            logs[usize::from(pl.page)] = pl.log2;
+        }
+        let mut texs = Vec::with_capacity(pages);
+        let mut total = 0usize;
+        for &log2 in &logs {
+            texs.push((total, log2));
+            total += 1usize << (2 * log2 - 1);
+        }
+        let mut store = vec![0u8; total + 32];
         let base = store.as_ptr().align_offset(32);
-        let body = base..base + pages * PAGE_BYTES;
+        let body = base..base + total;
         let cache = cache_dir.map(|d| {
+            let prefix = match layout {
+                Layout::Pages => "m2sprites",
+                Layout::Own => "m2spriteo",
+                Layout::Mixed => "m2spritem",
+            };
             d.join(format!(
-                "m2sprites-{:016x}.bin",
+                "{prefix}-{:016x}.bin",
                 pages_key(images, &frame_images)
             ))
         });
@@ -329,15 +433,22 @@ impl SpritePages {
         if let Some(bytes) = cached {
             store[body].copy_from_slice(&bytes);
         } else {
-            let mut texels = vec![0u32; (PAGE * PAGE) as usize];
-            for page in 0..pages {
-                texels.fill(0);
-                for (&(w, _, px), pl) in images.iter().zip(&places) {
-                    if usize::from(pl.page) != page {
-                        continue;
-                    }
+            let mut by_tex: Vec<Vec<usize>> = vec![Vec::new(); pages];
+            for (i, pl) in places.iter().enumerate() {
+                if *pl != UNPLACED {
+                    by_tex[usize::from(pl.page)].push(i);
+                }
+            }
+            let mut texels = Vec::new();
+            for (t, &(off, log2)) in texs.iter().enumerate() {
+                let side = 1usize << log2;
+                texels.clear();
+                texels.resize(side * side, 0u32);
+                for &i in &by_tex[t] {
+                    let (w, _, px) = images[i];
+                    let pl = places[i];
                     for (r, row) in px.as_chunks::<4>().0.chunks_exact(w as usize).enumerate() {
-                        let at = (usize::from(pl.y) + r) * PAGE as usize + usize::from(pl.x);
+                        let at = (usize::from(pl.y) + r) * side + usize::from(pl.x);
                         for (d, p) in texels[at..at + w as usize].iter_mut().zip(row) {
                             if p[3] >= 128 {
                                 *d = 0x0100_0000
@@ -348,13 +459,12 @@ impl SpritePages {
                         }
                     }
                 }
-                let blocks = (PAGE / 4) as usize;
-                let out = &mut store[base + page * PAGE_BYTES..base + (page + 1) * PAGE_BYTES];
+                let blocks = side / 4;
+                let out = &mut store[base + off..base + off + side * side / 2];
                 for (n, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let (bx, by) = (n % blocks, n / blocks);
-                    let px: [u32; 16] = core::array::from_fn(|i| {
-                        texels[(by * 4 + i / 4) * PAGE as usize + bx * 4 + i % 4]
-                    });
+                    let px: [u32; 16] =
+                        core::array::from_fn(|i| texels[(by * 4 + i / 4) * side + bx * 4 + i % 4]);
                     *dst = encode_block(&px);
                 }
             }
@@ -364,13 +474,20 @@ impl SpritePages {
             }
         }
         #[cfg(not(target_arch = "m68k"))]
-        let decoded = (0..pages)
-            .map(|k| decode_page(&store[base + k * PAGE_BYTES..base + (k + 1) * PAGE_BYTES]))
+        let decoded = texs
+            .iter()
+            .map(|&(off, log2)| {
+                decode_texture(
+                    &store[base + off..base + off + (1usize << (2 * log2 - 1))],
+                    log2,
+                )
+            })
             .collect();
         Self {
             store,
             base,
             pages,
+            texs,
             places,
             frames: frame_images,
             sink: crate::maggie::sink(crate::maggie::SinkSlot::Sprites),
@@ -409,7 +526,7 @@ impl SpritePages {
 
     #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
     pub(crate) fn page_ptr(&self, page: u16) -> *const u8 {
-        self.store[self.base + usize::from(page) * PAGE_BYTES..].as_ptr()
+        self.store[self.base + self.texs[usize::from(page)].0..].as_ptr()
     }
 
     /// Send Maggie's last span tail to the sink: before the CPU reads the frame and before exit.
@@ -1308,10 +1425,11 @@ fn affine_quad_maggie(
         return Some(false);
     };
     let (du, dv) = (walk.du, walk.dv);
+    let k = pl.log2;
     w32(TEXTURE, pages.page_ptr(pl.page) as u32);
-    w16(TEX_SIZE, PAGE_LOG2);
-    w32(U_DELTA, (du >> 2) as u32);
-    w32(V_DELTA, (dv >> 2) as u32);
+    w16(TEX_SIZE, k);
+    w32(U_DELTA, mag(du, k));
+    w32(V_DELTA, mag(dv, k));
     w16(LIGHT, crate::fog::light());
     w32(LIGHT_RGBA, shade());
     match fast_band {
@@ -1342,8 +1460,8 @@ fn affine_quad_maggie(
             }
             // SAFETY: row y is in the frame and x0..x1 inside its width.
             w32(PIX_DEST, unsafe { base.add(row_px + x0 as usize) } as u32);
-            w32(U_COORD, (u >> 2) as u32);
-            w32(V_COORD, (v >> 2) as u32);
+            w32(U_COORD, mag(u, k));
+            w32(V_COORD, mag(v, k));
             w16(START_LENGTH, (x1 - x0) as u16);
         }
         row_px += fwu;
@@ -1438,9 +1556,9 @@ fn affine_triangle(
     if let (Sprites::Maggie(p), Some(pl)) = (src, place) {
         use crate::maggie::regs::*;
         w32(TEXTURE, p.page_ptr(pl.page) as u32);
-        w16(TEX_SIZE, PAGE_LOG2);
-        w32(U_DELTA, (du >> 2) as u32);
-        w32(V_DELTA, (dv >> 2) as u32);
+        w16(TEX_SIZE, pl.log2);
+        w32(U_DELTA, mag(du, pl.log2));
+        w32(V_DELTA, mag(dv, pl.log2));
         w16(LIGHT, crate::fog::light());
         w32(LIGHT_RGBA, shade());
     }
@@ -1498,8 +1616,8 @@ fn affine_triangle(
                     }
                     // SAFETY: row y is in the frame and x0..x1 inside its width.
                     w32(PIX_DEST, unsafe { base.add(row_px + x0 as usize) } as u32);
-                    w32(U_COORD, (u >> 2) as u32);
-                    w32(V_COORD, (v >> 2) as u32);
+                    w32(U_COORD, mag(u, pl.log2));
+                    w32(V_COORD, mag(v, pl.log2));
                     w16(START_LENGTH, (x1 - x0) as u16);
                 }
                 row_px += fwu;
@@ -1591,17 +1709,18 @@ fn strip_span(
                     None => w16(MODE, 0x0004),
                 }
                 w32(PIX_DEST, dest.as_mut_ptr() as u32);
-                w32(U_COORD, (pu >> 2) as u32);
-                w32(V_COORD, (pv >> 2) as u32);
+                w32(U_COORD, mag(pu, pl.log2));
+                w32(V_COORD, mag(pv, pl.log2));
                 w16(START_LENGTH, dest.len() as u16);
             }
             #[cfg(not(target_arch = "m68k"))]
             {
                 let page = p.decoded_page(pl.page);
+                let side = 1u32 << pl.log2;
                 let (mut u, mut v) = (pu, pv);
                 for (k, d) in dest.iter_mut().enumerate() {
-                    let t = page[((v >> 16) as u32 & (PAGE - 1)) as usize * PAGE as usize
-                        + ((u >> 16) as u32 & (PAGE - 1)) as usize];
+                    let t = page[((v >> 16) as u32 & (side - 1)) as usize * side as usize
+                        + ((u >> 16) as u32 & (side - 1)) as usize];
                     if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
                         *d = crate::shade::mul565(crate::fog::mul565(t, light), shade());
                     }
@@ -1672,9 +1791,9 @@ fn maggie_rect(
     {
         use crate::maggie::regs::*;
         w32(TEXTURE, p.page_ptr(pl.page) as u32);
-        w16(TEX_SIZE, PAGE_LOG2);
+        w16(TEX_SIZE, pl.log2);
         w16(MODE, 0x0004);
-        w32(U_DELTA, (du >> 2) as u32);
+        w32(U_DELTA, mag(du, pl.log2));
         w32(V_DELTA, 0);
         w16(LIGHT, crate::fog::light());
         w32(LIGHT_RGBA, shade());
@@ -1710,19 +1829,20 @@ fn maggie_rect(
                 None => w16(MODE, 0x0004),
             }
             w32(PIX_DEST, dest.as_mut_ptr() as u32);
-            w32(U_COORD, (u_start >> 2) as u32);
-            w32(V_COORD, (tv >> 2) as u32);
+            w32(U_COORD, mag(u_start, pl.log2));
+            w32(V_COORD, mag(tv, pl.log2));
             w16(START_LENGTH, len as u16);
         }
         #[cfg(not(target_arch = "m68k"))]
         {
             // The stand-in: point samples, wrapping at the page edge as Maggie does.
             let page = &p.decoded[usize::from(pl.page)];
-            let ty = ((tv >> 16) as u32 & (PAGE - 1)) as usize;
+            let side = 1u32 << pl.log2;
+            let ty = ((tv >> 16) as u32 & (side - 1)) as usize;
             let mut u = u_start;
             let zd = (z >> 16) as u16;
             for (k, d) in dest.iter_mut().enumerate() {
-                let t = page[ty * PAGE as usize + ((u >> 16) as u32 & (PAGE - 1)) as usize];
+                let t = page[ty * side as usize + ((u >> 16) as u32 & (side - 1)) as usize];
                 if t != TRANSPARENT && zrow.as_ref().is_none_or(|zr| zd <= zr[k]) {
                     *d = crate::shade::mul565(crate::fog::mul565(t, light), shade());
                 }
@@ -1731,8 +1851,6 @@ fn maggie_rect(
         }
         v = v.wrapping_add(r.dv);
     }
-    #[cfg(not(target_arch = "m68k"))]
-    let _ = PAGE_LOG2;
 }
 
 /// The interface rectangles among `billboards` (selection frames, health and mana bars, the
@@ -2075,6 +2193,45 @@ mod tests {
             .map(|i| (i % 64, i / 64, a.pixels()[i], b.pixels()[i]))
             .collect();
         assert!(diff.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn own_textures_draw_the_same_pixels_as_pages_and_the_cpu() {
+        // 9x6 texels of red, blue and holes: two colours a block, so DXT1 keeps them exact, in
+        // a 32x32 texture of its own.
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let rgba: Vec<u8> = (0..9 * 6)
+            .flat_map(|i| match (i % 9 + i / 9) % 3 {
+                0 => red,
+                1 => blue,
+                _ => [0; 4],
+            })
+            .collect();
+        let images = [(9, 6, rgba.as_slice())];
+        let store = SpriteStore::new(images, vec![0]);
+        let pages = SpritePages::build(&images, vec![0], None);
+        let own = SpritePages::build_as(&images, vec![0], None, Layout::Own);
+        assert_eq!(own.place(0).map(|p| (p.page, p.log2)), Some((0, 5)));
+        assert_eq!(own.bytes() - 32, 32 * 32 / 2);
+        let cpu = draw(Sprites::Cpu(&store));
+        assert!(cpu.pixels().iter().any(|&p| p != 0));
+        for maggie in [&pages, &own] {
+            let m = draw(Sprites::Maggie(maggie));
+            let diff = (0..64 * 64)
+                .filter(|&i| cpu.pixels()[i] != m.pixels()[i])
+                .count();
+            assert_eq!(diff, 0);
+        }
+    }
+
+    #[test]
+    fn maggie_coordinates_are_fractions_of_the_texture() {
+        for log2 in 5..=10u16 {
+            let side = 1i32 << log2;
+            assert_eq!(mag(side << 16, log2), 1 << 24);
+            assert_eq!(mag(1 << 16, log2), (1u32 << 24) >> log2);
+        }
+        assert_eq!(mag(-(1 << 16), 5), (-(1i32 << 19)) as u32);
     }
 
     #[test]

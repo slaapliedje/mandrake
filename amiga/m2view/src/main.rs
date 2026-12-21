@@ -49,6 +49,9 @@
 //!              map (default on)
 //!   --scores   show the score table all the time, as holding its key (default off: only when
 //!              the game shows it itself)
+//!   --sprite-layout  how Maggie holds the sprite images: `pages` (default), packed into
+//!              1024x1024 textures; `own`, a small texture each (its rows stay in Maggie's
+//!              texture cache); `mixed`, own textures up to 64x64 and pages for the rest
 //!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
 //!              made if missing)
 //!   --models   the map's 3D models (houses, walls), drawn by Maggie with a depth buffer that the
@@ -163,6 +166,8 @@ struct Opts {
     cache: Option<String>,
     /// Sprites through Maggie (the default) or copied by the CPU.
     cpu_sprites: bool,
+    /// How the sprite images are laid out in Maggie textures.
+    sprite_layout: m2soft::sprites::Layout,
     /// Landscape mip levels (Maggie's texSize | $10); off (the default) samples the full-size tiles.
     mip: bool,
     /// Tiles deeper than this many cells drawn simply (`--lod`); None: all in full.
@@ -242,6 +247,7 @@ fn parse_args() -> Result<Opts, String> {
         team: None,
         cache: None,
         cpu_sprites: false,
+        sprite_layout: m2soft::sprites::Layout::Pages,
         mip: false,
         // Tiles past 12 cells draw simplified (`FastLandscape::with_lod`): 1.1 ms less than 18
         // on cr01 for a picture that differs from it by under 1 level on average.
@@ -475,6 +481,14 @@ fn parse_args() -> Result<Opts, String> {
                     "maggie" => false,
                     "cpu" => true,
                     _ => return Err("--sprites maggie|cpu".into()),
+                }
+            }
+            "--sprite-layout" => {
+                o.sprite_layout = match val("--sprite-layout")?.as_str() {
+                    "pages" => m2soft::sprites::Layout::Pages,
+                    "own" => m2soft::sprites::Layout::Own,
+                    "mixed" => m2soft::sprites::Layout::Mixed,
+                    _ => return Err("--sprite-layout pages|own|mixed".into()),
                 }
             }
             "--team" => o.team = Some(val("--team")?.parse().map_err(|_| "--team")?),
@@ -865,7 +879,12 @@ enum SpriteSource {
 }
 
 impl SpriteSource {
-    fn new(builder: &SpriteAtlasBuilder, cpu: bool, cache: Option<&Path>) -> Self {
+    fn new(
+        builder: &SpriteAtlasBuilder,
+        cpu: bool,
+        layout: m2soft::sprites::Layout,
+        cache: Option<&Path>,
+    ) -> Self {
         let images: Vec<(u32, u32, &[u8])> = builder
             .images
             .iter()
@@ -879,7 +898,7 @@ impl SpriteSource {
         if cpu {
             Self::Cpu(SpriteStore::new(images, frames))
         } else {
-            Self::Maggie(SpritePages::build(&images, frames, cache))
+            Self::Maggie(SpritePages::build_as(&images, frames, cache, layout))
         }
     }
 
@@ -898,7 +917,7 @@ impl SpriteSource {
                 s.bytes() / 1024
             ),
             Self::Maggie(p) => format!(
-                "{} Maggie pages{}, {} KB, {} images too big",
+                "{} Maggie textures{}, {} KB, {} images too big",
                 p.page_count(),
                 if p.from_cache { " from the cache" } else { "" },
                 p.bytes() / 1024,
@@ -1204,7 +1223,7 @@ fn run(
     );
     let t_decode = t2.elapsed().as_millis();
     trace("sprite set built");
-    let store = SpriteSource::new(&builder, o.cpu_sprites, cache.as_deref());
+    let store = SpriteSource::new(&builder, o.cpu_sprites, o.sprite_layout, cache.as_deref());
     // Smoke and other soft images, blended by the CPU (Maggie cannot blend).
     let soft = m2soft::blend::SoftSprites::new(
         builder
@@ -2461,7 +2480,12 @@ fn run(
         let tsp = Instant::now();
         if let Some(new_rows) = sprites.set.team_cache_update(&game.sim) {
             let tt = Instant::now();
-            team_store = Some(SpriteSource::new(&new_rows, o.cpu_sprites, None));
+            team_store = Some(SpriteSource::new(
+                &new_rows,
+                o.cpu_sprites,
+                o.sprite_layout,
+                None,
+            ));
             println!(
                 "team colours {} ms: {}",
                 tt.elapsed().as_millis(),

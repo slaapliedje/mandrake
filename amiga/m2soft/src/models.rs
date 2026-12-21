@@ -1879,6 +1879,7 @@ impl<'a> Spans<'a> {
                 y: 0,
                 w: 0,
                 h: 0,
+                log2: crate::sprites::PAGE_LOG2,
             },
             zr,
         }

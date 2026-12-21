@@ -1904,3 +1904,22 @@ game 2 was down to timing. A host waiting at the barrier needs no pongs: a PC jo
   pages, or cache per image, in the performance pass.
 - The level rebuilds sprite pages mid-game when team colours change (`team_store`), without
   polling the network: on the V4 that could take long enough for the host to drop it.
+
+### Sprite textures of their own (2026-12-20)
+
+An Apollo engineer pointed out that a sprite in a texture of its own (a knight's frame in 64x64)
+stays in Maggie's texture cache, where in a 1024 page each row of DXT blocks is 2 KB from the
+next. `--sprite-layout own` gives every image the smallest square texture holding it (32..1024),
+`mixed` only those up to 64x64 (the rest stay packed in pages); `pages` stays the default. Each
+place now carries its texture's size, and the 16.16 texel coordinates are scaled to Maggie's
+8:24 fraction of that size (`sprites::mag`).
+
+Memory, Gimble (12,677 images): pages 12.8 MB, own 47.7 MB, mixed 20.8 MB. On the V4 (core 12900)
+with cr01: no measurable difference (draw 6.45 ms pages, 6.64 own; 14.9 against 14.0 fps): cr01
+draws 21 sprites, Maggie's share of the sprite time is about a millisecond, and the rest is CPU
+work (billboards 5.7 ms, the models step 5.6 ms with no triangles, glows and shadows 5.4 ms). One
+run of `own` hung before its first frame, right after building and writing its 34 MB cache; the
+next run from the cache was fine. To retest on a scene with many sprites.
+
+Core 12900: Maggie still does not blend through the mode bits (`magprobe deep1`), but flat 16-bit
+spans fill at 14-15 ns a pixel (43 on 12846).
