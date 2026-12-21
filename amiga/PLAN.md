@@ -1853,8 +1853,7 @@ its picture to `SHOT.postgame.ppm` and quits). The standings' Name column is bla
 - The PC client's `--net-time-limit` does not shorten its game: the description the joiner got
   said 18000 ticks, and the host itself played past tick 17000.
 
-Not done yet: the lobby after a game (the connection is left at the end; Restart
-can't work), saved player settings, chat during play, joining a game in progress, network saves,
+Not done yet: saved player settings, chat during play, joining a game in progress, network saves,
 pause and game speed in a network game.
 
 ### The V4 hosts (2026-12-20)
@@ -1871,3 +1870,37 @@ the V4 with the PC client joining over the LAN (`mandrake --net-join V4:3453 --h
 ticks at 14.9 fps, never behind, 0 out of sync on both; when the PC left, the V4 ran the end
 barrier and finished the level. The carnage report and postgame now get the players' and teams'
 names from the game's header (they were blank).
+
+### Back to the lobby after a game (2026-12-20)
+
+A finished network game hands its connection back to the menus (`Menus::net_resume`) instead of
+leaving, unless the host was lost; the level has already run the end barrier, so the session's
+MapOver is answered at once and the postgame polls the connection as the lobby does. The host's
+Restart (`NetRequest::Restart`, configuration code 100) takes everyone back to the lobby, where the
+next Start begins another game over the same connection (`NetLoop::begin_map`). The postgame keeps
+no simulation (the PC client keeps one for the co-op epilogue's forced end; not needed here).
+
+`--menu-net-minutes N` makes the hosting demo set Body Count for N minutes in the Options screen
+before the first game; the demos now play two games, the host pressing Restart in the first
+postgame (`SHOT.postgame.ppm`, `SHOT.postgame2.ppm`). Two m2views on the PC (1-minute games):
+four games back to back before the counter fix, each ending at tick 2100, 0 out of sync.
+On the V4 joining an m2view host on the PC (after the barrier fix below): two 1-minute games over
+one connection, both to tick 2100, 0 out of sync, 14.2 fps in the first (Gimble, about 130
+sprites drawn). The V4's test then kept joining again after the PC's test had quit (12 refused
+joins); the demos now end on the join-failed screen.
+
+
+The level now says "loaded" (answers the pre-game barrier) just before its main loop, not straight
+after the game data. On the V4 the menus could read the host's barrier message before handing over,
+so the level answered it about 15 s in, before its sprite pages (2.5 minutes uncached); the host
+started, its server expects pong answers, nothing answered them during the set-up, and it dropped
+the V4 within seconds (the V4 then saw "the host is gone" at tick 0). Whether this hit game 1 or
+game 2 was down to timing. A host waiting at the barrier needs no pongs: a PC joiner held back
+180 s there, polled transport and all, played both games.
+
+- A network game's sprite pages are never found in the cache: their pictures differ from game to
+  game (unit colour variants follow the game's seed, so the key is new each time), and the V4
+  rebuilds all 29 pages (15 MB, 2.5 minutes) for every game. Speed up the DXT1 encoding of the
+  pages, or cache per image, in the performance pass.
+- The level rebuilds sprite pages mid-game when team colours change (`team_store`), without
+  polling the network: on the V4 that could take long enough for the host to drop it.

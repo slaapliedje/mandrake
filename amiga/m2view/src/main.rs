@@ -16,6 +16,7 @@
 //!   --menu-net-join HOST:PORT  the menus go to Multiplayer, TCP/IP and Join by Address
 //!              themselves, then press Ready in the lobby (a test of the lobby screens)
 //!   --menu-net-host PORT  the same, hosting on PORT; Start once another player is in and ready
+//!   --menu-net-minutes N  with --menu-net-host: Body Count for N minutes (set in the Options)
 //!   --save-at S  quicksave S seconds in (a test of saving)
 //!   --seed-at T  print the sim's random seed once tick T has run (to compare runs)
 //!   --seed N   the --play game's seed (otherwise from the clock)
@@ -144,6 +145,8 @@ struct Opts {
     menu_net_join: Option<String>,
     /// `--menu-net-host PORT`: the menus host a game on PORT by themselves.
     menu_net_host: Option<u16>,
+    /// `--menu-net-minutes N`: the hosting demo plays Body Count for N minutes.
+    menu_net_minutes: Option<u16>,
     /// `--save-at`: quicksave this many seconds in.
     save_at: Option<f32>,
     /// `--seed-at`: print the sim's random seed once this tick has run.
@@ -227,6 +230,7 @@ fn parse_args() -> Result<Opts, String> {
         net_name: "Apollo V4".into(),
         menu_net_join: None,
         menu_net_host: None,
+        menu_net_minutes: None,
         save_at: None,
         seed_at: None,
         seed: None,
@@ -485,6 +489,13 @@ fn parse_args() -> Result<Opts, String> {
                         .map_err(|_| "--menu-net-host: a port number")?,
                 );
                 o.menu = true;
+            }
+            "--menu-net-minutes" => {
+                o.menu_net_minutes = Some(
+                    val("--menu-net-minutes")?
+                        .parse()
+                        .map_err(|_| "--menu-net-minutes: a number of minutes")?,
+                );
             }
             "--menu-net-join" => {
                 o.menu_net_join = Some(val("--menu-net-join")?);
@@ -1092,14 +1103,6 @@ fn run(
     };
     trace("game loaded");
     let mut net = joined.map(net::Net::new);
-    if let Some(n) = net.as_mut() {
-        n.map_loaded();
-        println!(
-            "net: the map is loaded; local player {} (game player {})",
-            n.local_id,
-            game.sim.local_player()
-        );
-    }
     let (mut net_over_told, mut net_done) = (false, false);
     if let Some((end, header)) = &restore {
         let t = Instant::now();
@@ -1795,6 +1798,19 @@ fn run(
     let mut next_return = 2.0f32;
     let mut overlay_before = false;
     let mut won = false;
+    // Loaded only now, with everything set up: the host starts the game when everyone has said
+    // so, and from then on expects answers to its pings, which nothing gives during the set-up
+    // (minutes on the V4 for a map whose sprite pages aren't cached). Said straight after the
+    // game data, a V4 that had already read the host's barrier answered it, and the host dropped
+    // it a few seconds into its sprite pages.
+    if let Some(n) = net.as_mut() {
+        n.map_loaded();
+        println!(
+            "net: the map is loaded; local player {} (game player {})",
+            n.local_id,
+            game.sim.local_player()
+        );
+    }
     loop {
         // `--win-after`: what a map's end-game action does for the player's victory (winner, a
         // 10-second end, then the victory code), so the campaign flow can be tested unattended.
@@ -2938,7 +2954,11 @@ fn run(
             game.sim.current_tick,
             game.sim.out_of_sync.len()
         );
-        n.leave();
+        match menus {
+            // A finished game with the host still there: the menus keep the connection.
+            Some(m) if net_done && !n.host_lost() => m.net_resume(n.into_core()),
+            _ => n.leave(),
+        }
     }
     if let Some(s) = sound.as_mut() {
         s.stop();
@@ -3193,6 +3213,7 @@ fn main() -> ExitCode {
         let mut menus = menu::Menus::open(&data, progress.as_deref())?;
         menus.net_demo = o.menu_net_join.clone();
         menus.net_demo_host = o.menu_net_host;
+        menus.net_demo_minutes = o.menu_net_minutes;
         // Carried from level to level of a campaign, as the client's `carried_rankings`.
         let mut rankings = Vec::new();
         let mut pause_tested = false;

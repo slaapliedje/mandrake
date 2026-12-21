@@ -12,8 +12,9 @@
 //! `NetLoop`), feed its events to the session's lobby and carry out the lobby's requests with the
 //! shared dispatcher (`mandrake_session::net_game::dispatch_menu_request`), as the client's
 //! `shell_net.rs` does. When the host starts the game the connection goes to the level
-//! (`Exit::Net`), which plays it (`net.rs`) and hands its end back (`Menus::net_game_over`). Not
-//! yet: hosting, and the lobby after a game (the connection is left at the game's end).
+//! (`Exit::Net`), which plays it (`net.rs`) and hands its end back (`Menus::net_game_over`) with
+//! the connection (`Menus::net_resume`), so the host's Restart in the postgame leads back to the
+//! lobby. The menus can also host (`Host Game`).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -196,12 +197,18 @@ pub struct Menus {
     /// standings).
     net: Option<NetLoop>,
     net_report: Option<mandrake_session::PostgameReport>,
+    /// The level ran the end barrier: the session's MapOver is answered at once.
+    net_end_done: bool,
     /// `--menu-net-join ADDR`: go through Multiplayer, TCP/IP and Join by Address to ADDR, then
     /// Ready in the lobby, for testing without a keyboard.
     pub net_demo: Option<String>,
     /// `--menu-net-host PORT`: host on PORT the same way, then press Start once another player is
     /// in and ready.
     pub net_demo_host: Option<u16>,
+    /// The hosting demo's game length (Body Count), set through the Options screen.
+    pub net_demo_minutes: Option<u16>,
+    /// The network demo's games so far (it plays two, with the host's Restart between them).
+    net_demo_games: u32,
 }
 
 /// The player for the multiplayer screens: the client's defaults (saved player settings are
@@ -361,8 +368,11 @@ impl Menus {
             overlay: (None, Vec::new()),
             net: None,
             net_report: None,
+            net_end_done: false,
             net_demo: None,
             net_demo_host: None,
+            net_demo_minutes: None,
+            net_demo_games: 0,
         })
     }
 
@@ -586,10 +596,17 @@ impl Menus {
     /// moves on to the postgame, whose standings are `end`'s report.
     pub fn net_game_over(&mut self, report: mandrake_session::PostgameReport) {
         self.net_report = Some(report.clone());
+        self.net_end_done = true;
         self.session.game_event(GameEvent::MapOver {
             report,
             veterans: Vec::new(),
         });
+    }
+
+    /// The level kept the connection after its game: the postgame polls it, and the host's
+    /// Restart goes back to the lobby over it.
+    pub(crate) fn net_resume(&mut self, core: NetLoop) {
+        self.net = Some(core);
     }
 
     /// The level the menus started is over: the session moves on to its debriefing.
@@ -619,9 +636,15 @@ pub fn run(
     let session = &mut menus.session;
     let net = &mut menus.net;
     let net_report = &mut menus.net_report;
+    let net_end_done = &mut menus.net_end_done;
     let net_demo = menus.net_demo.clone();
     let net_demo_host = menus.net_demo_host;
+    // The game length is set once, before the first game.
+    let mut net_demo_minutes = menus.net_demo_minutes.take();
+    let net_demo_games = &mut menus.net_demo_games;
     let mut net_demo_lobby: Option<Instant> = None;
+    // The screen the demo was on last, so each lobby and postgame gets its own wait.
+    let mut net_demo_on = 0u8;
     let tags = &menus.tags;
     let arne = (sound_on && !headless).then(ArneDevice::new);
     let mut sound = MenuSound::new(arne.clone(), data.to_path_buf(), None, seed);
@@ -740,6 +763,15 @@ pub fn run(
         // `--menu-net-join`: one step of the way to the lobby a frame, then Ready after 2 s there.
         if net_demo.is_some() || net_demo_host.is_some() {
             use mandrake_session::net::NetScreen;
+            let on = match session.screen() {
+                Screen::Net(NetScreen::Lobby(_)) => 1,
+                Screen::Net(NetScreen::Postgame(..)) => 2,
+                _ => 0,
+            };
+            if on != net_demo_on {
+                net_demo_on = on;
+                net_demo_lobby = None;
+            }
             let step = match session.screen() {
                 Screen::MainMenu(_) => Some(Action::Multiplayer),
                 Screen::Net(NetScreen::Player(_)) => Some(Action::ChooseOther),
@@ -757,6 +789,19 @@ pub fn run(
                         password: mandrake_session::Text::default(),
                     },
                 }),
+                // Hosting with a game length: the Options screen first, Body Count for that long.
+                Screen::Net(NetScreen::Lobby(l)) if l.lobby.host && net_demo_minutes.is_some() => {
+                    Some(Action::OpenOptions)
+                }
+                Screen::Net(NetScreen::GameOptions(g)) => match net_demo_minutes.take() {
+                    Some(minutes) => {
+                        let mut d = g.description.clone();
+                        d.parameters.game_type = 0;
+                        d.parameters.time_limit = i32::from(minutes) * 1800;
+                        Some(Action::SetGameOptions(Box::new(d)))
+                    }
+                    None => Some(Action::Ok),
+                },
                 // Hosting: Start once someone else is in and every joiner is ready.
                 Screen::Net(NetScreen::Lobby(l)) if l.lobby.host => {
                     let others = l.lobby.players.len() > 1;
@@ -783,16 +828,32 @@ pub fn run(
                         Action::SetReady(true)
                     })
                 }
-                // After the game: the postgame's picture, then the test is over.
+                // After a game: the postgame's picture; after the first, the host's Restart (back
+                // to the lobby for a second game), after the second the test is over.
                 Screen::Net(NetScreen::Postgame(..)) => {
                     let at = *net_demo_lobby.get_or_insert_with(Instant::now);
+                    let mut restart = false;
                     if at.elapsed() >= Duration::from_secs(3) {
-                        let post_shot = format!("{shot}.postgame.ppm");
+                        net_demo_lobby = Some(Instant::now() + Duration::from_secs(3600));
+                        *net_demo_games += 1;
+                        let post_shot = match *net_demo_games {
+                            1 => format!("{shot}.postgame.ppm"),
+                            n => format!("{shot}.postgame{n}.ppm"),
+                        };
                         let _ = std::fs::write(&post_shot, frames[back].ppm());
                         println!("menu: the postgame's picture is in {post_shot}");
-                        break Exit::Quit;
+                        if *net_demo_games >= 2 {
+                            break Exit::Quit;
+                        }
+                        restart = net_demo_host.is_some();
                     }
-                    None
+                    restart.then_some(Action::RestartNetGame)
+                }
+                // The connection failed or was lost (the other side's test may have ended first):
+                // the test is over, rather than joining again and again.
+                Screen::Net(NetScreen::JoinFailed(_)) => {
+                    println!("menu: net demo: the game is gone; the test ends");
+                    break Exit::Quit;
                 }
                 _ => None,
             };
@@ -863,9 +924,10 @@ pub fn run(
                         core.endpoint.leave();
                     }
                 }
-                // After a game the level ran the end barrier and left: the postgame goes on
-                // without the connection.
-                Request::Net(NetRequest::MapOver) if net.is_none() => {
+                // After a game the level has run the end barrier (and kept the connection, unless
+                // the host was lost): the postgame follows at once.
+                Request::Net(NetRequest::MapOver) if *net_end_done || net.is_none() => {
+                    *net_end_done = false;
                     session.game_event(GameEvent::Net(NetEvent::AllSynced));
                 }
                 Request::Net(NetRequest::Standings) => {

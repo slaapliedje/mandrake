@@ -227,4 +227,14 @@ impl Net {
     pub(crate) fn leave(self) {
         self.core.endpoint.leave();
     }
+
+    /// The game is over with the host still there: the connection goes back to the menus, for
+    /// the postgame and the host's Restart (back to the lobby).
+    pub(crate) fn into_core(self) -> NetLoop {
+        self.core
+    }
+
+    pub(crate) fn host_lost(&self) -> bool {
+        self.core.host_lost
+    }
 }
