@@ -1845,6 +1845,11 @@ client hosting 85gi: menus up in 1.9 s (with the plugin list and foundation chec
 in 2 ms, the lobby showed both players and the map, and 150 s of play at 15.1 fps with 0 out of
 sync. The pause menu opens over a network game but does not stop it.
 
+A full Body Count game on the PC (the host's `--net-game-type 0`; Last Man on the Hill never ends
+while nobody holds the flag) ran to its end at tick 18300: the end barrier on both sides, the
+carnage report, then the session's postgame with both players' standings (`--menu-net-join` saves
+its picture to `SHOT.postgame.ppm` and quits). The standings' Name column is blank: to look at.
+
 - The PC client's `--net-time-limit` does not shorten its game: the description the joiner got
   said 18000 ticks, and the host itself played past tick 17000.
 
