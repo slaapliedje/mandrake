@@ -1,14 +1,12 @@
 use std::net::SocketAddr;
 
 #[cfg(not(target_arch = "wasm32"))]
-use mandrake_net::endpoint::{Endpoint, HostOptions};
-#[cfg(not(target_arch = "wasm32"))]
-use mandrake_net::game_description::GameDescription;
+use mandrake_net::endpoint::Endpoint;
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::BarrierKind;
 #[cfg(not(target_arch = "wasm32"))]
-use mandrake_net::player_data::{JoinRequest, PlayerData, until_nul};
+use mandrake_net::player_data::JoinRequest;
 use mandrake_session::net::NetEvent;
 use mandrake_session::net_game::NetLoop;
 pub(crate) use mandrake_session::net_game::{dispatch_menu_request, send_owner_joiner_request};
@@ -198,21 +196,7 @@ pub(crate) fn poll_barrier_waiting(core: &NetLoop, last: &mut Option<i32>) -> Op
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_host_options(
-    player: PlayerData,
-    password: Vec<u8>,
-    description: GameDescription,
-) -> HostOptions {
-    HostOptions {
-        player: JoinRequest {
-            name: until_nul(&player.appearance.name).to_vec(),
-            password: Vec::new(),
-            player,
-        },
-        password,
-        description,
-    }
-}
+pub(crate) use mandrake_session::net::host_options as build_host_options;
 
 #[cfg(test)]
 mod tests {

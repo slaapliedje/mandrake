@@ -1264,6 +1264,24 @@ pub fn normalize_join_address(raw: &str, default_port: u16) -> String {
     trimmed.to_owned()
 }
 
+/// What a host plays as and offers, from the session's `NetRequest::Host`: the host's own
+/// player (named from its appearance) and the game's password and description.
+pub fn host_options(
+    player: mandrake_net::player_data::PlayerData,
+    password: Vec<u8>,
+    description: mandrake_net::game_description::GameDescription,
+) -> mandrake_net::endpoint::HostOptions {
+    mandrake_net::endpoint::HostOptions {
+        player: mandrake_net::player_data::JoinRequest {
+            name: mandrake_net::player_data::until_nul(&player.appearance.name).to_vec(),
+            password: Vec::new(),
+            player,
+        },
+        password,
+        description,
+    }
+}
+
 impl NetEvent {
     pub fn from_endpoint(event: &mandrake_net::endpoint::Event) -> Option<NetEvent> {
         use mandrake_net::endpoint::Event;

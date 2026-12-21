@@ -15,6 +15,7 @@
 //!              starts it; --net-name NAME is the player's name (default "Apollo V4")
 //!   --menu-net-join HOST:PORT  the menus go to Multiplayer, TCP/IP and Join by Address
 //!              themselves, then press Ready in the lobby (a test of the lobby screens)
+//!   --menu-net-host PORT  the same, hosting on PORT; Start once another player is in and ready
 //!   --save-at S  quicksave S seconds in (a test of saving)
 //!   --seed-at T  print the sim's random seed once tick T has run (to compare runs)
 //!   --seed N   the --play game's seed (otherwise from the clock)
@@ -141,6 +142,8 @@ struct Opts {
     net_name: String,
     /// `--menu-net-join ADDR`: the menus join ADDR by themselves (a test of the lobby).
     menu_net_join: Option<String>,
+    /// `--menu-net-host PORT`: the menus host a game on PORT by themselves.
+    menu_net_host: Option<u16>,
     /// `--save-at`: quicksave this many seconds in.
     save_at: Option<f32>,
     /// `--seed-at`: print the sim's random seed once this tick has run.
@@ -223,6 +226,7 @@ fn parse_args() -> Result<Opts, String> {
         net_join: None,
         net_name: "Apollo V4".into(),
         menu_net_join: None,
+        menu_net_host: None,
         save_at: None,
         seed_at: None,
         seed: None,
@@ -474,6 +478,14 @@ fn parse_args() -> Result<Opts, String> {
             "--restore" => o.restore = Some(val("--restore")?),
             "--net-join" => o.net_join = Some(val("--net-join")?),
             "--net-name" => o.net_name = val("--net-name")?,
+            "--menu-net-host" => {
+                o.menu_net_host = Some(
+                    val("--menu-net-host")?
+                        .parse()
+                        .map_err(|_| "--menu-net-host: a port number")?,
+                );
+                o.menu = true;
+            }
             "--menu-net-join" => {
                 o.menu_net_join = Some(val("--menu-net-join")?);
                 o.menu = true;
@@ -957,6 +969,7 @@ fn finish_level(
     sim: &mandrake_sim::Simulation,
     map: &str,
     alternative_next_level: bool,
+    names: &[(mandrake_session::Text, mandrake_session::Text)],
 ) -> LevelEnd {
     let files = mandrake_tag::engine_interface_tag_files(data, &[]);
     let lookup = files
@@ -974,7 +987,7 @@ fn finish_level(
         end,
         alternative_next_level,
         lookup.as_ref(),
-        &[],
+        names,
     );
     if let Err(e) = printed {
         println!("the carnage report wasn't printed: {e}");
@@ -1024,6 +1037,11 @@ fn run(
     };
     let mut solo_mesh = None;
     let mut restore = None;
+    // The players' and teams' names for the carnage report and the postgame, from the film's (or
+    // the network game's) header, as the client's.
+    let mut report_names = mandrake_session::films::read_header(&film)
+        .map(mandrake_session::films::player_names)
+        .unwrap_or_default();
     let mut game = match &o.play {
         _ if joined.is_some() => {
             let header = joined
@@ -1035,6 +1053,9 @@ fn run(
             } else {
                 mandrake_sim::net_game::NetRole::Joiner
             };
+            if let Some(h) = mandrake_session::films::read_header(&header) {
+                report_names = mandrake_session::films::player_names(h);
+            }
             m2replay::load_network(Path::new(&o.data), &header, role)?
         }
         _ if save.is_some() => {
@@ -1816,6 +1837,7 @@ fn run(
                 &game.sim,
                 &map,
                 alternative,
+                &report_names,
             ));
             println!("level over at tick {}", game.sim.current_tick);
             break;
@@ -3170,6 +3192,7 @@ fn main() -> ExitCode {
         let progress = progress_path(&o);
         let mut menus = menu::Menus::open(&data, progress.as_deref())?;
         menus.net_demo = o.menu_net_join.clone();
+        menus.net_demo_host = o.menu_net_host;
         // Carried from level to level of a campaign, as the client's `carried_rankings`.
         let mut rankings = Vec::new();
         let mut pause_tested = false;

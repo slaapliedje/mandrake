@@ -199,6 +199,9 @@ pub struct Menus {
     /// `--menu-net-join ADDR`: go through Multiplayer, TCP/IP and Join by Address to ADDR, then
     /// Ready in the lobby, for testing without a keyboard.
     pub net_demo: Option<String>,
+    /// `--menu-net-host PORT`: host on PORT the same way, then press Start once another player is
+    /// in and ready.
+    pub net_demo_host: Option<u16>,
 }
 
 /// The player for the multiplayer screens: the client's defaults (saved player settings are
@@ -242,6 +245,26 @@ fn networking(data: &Path) -> Networking {
         allow_downloads: false,
         server: None,
     }
+}
+
+/// Host a game on `port` (LAN mode: peers join by address). Peers can't fetch plugins from the
+/// V4 (that server needs threads).
+fn net_host(
+    port: u16,
+    password: Vec<u8>,
+    player: mandrake_net::player_data::PlayerData,
+    description: mandrake_net::game_description::GameDescription,
+) -> Result<NetLoop, String> {
+    let options = mandrake_session::net::host_options(player, password, description);
+    let clock = Instant::now();
+    let endpoint = mandrake_net::endpoint::Endpoint::host(port, options, 0)
+        .map_err(|e| format!("Couldn't host on port {port}: {e}"))?;
+    println!("net: hosting on {:?}", endpoint.listen_addr());
+    Ok(NetLoop::new(
+        endpoint,
+        Box::new(move || clock.elapsed()),
+        "net",
+    ))
 }
 
 /// Join by Address: the connection (blocking, up to the transport's connect timeout), or the
@@ -339,6 +362,7 @@ impl Menus {
             net: None,
             net_report: None,
             net_demo: None,
+            net_demo_host: None,
         })
     }
 
@@ -596,6 +620,7 @@ pub fn run(
     let net = &mut menus.net;
     let net_report = &mut menus.net_report;
     let net_demo = menus.net_demo.clone();
+    let net_demo_host = menus.net_demo_host;
     let mut net_demo_lobby: Option<Instant> = None;
     let tags = &menus.tags;
     let arne = (sound_on && !headless).then(ArneDevice::new);
@@ -713,16 +738,40 @@ pub fn run(
             session.act(Action::NarrationDone);
         }
         // `--menu-net-join`: one step of the way to the lobby a frame, then Ready after 2 s there.
-        if let Some(address) = &net_demo {
+        if net_demo.is_some() || net_demo_host.is_some() {
             use mandrake_session::net::NetScreen;
             let step = match session.screen() {
                 Screen::MainMenu(_) => Some(Action::Multiplayer),
                 Screen::Net(NetScreen::Player(_)) => Some(Action::ChooseOther),
                 Screen::Net(NetScreen::Protocol(_)) => Some(Action::Ok),
-                Screen::Net(NetScreen::HostOrJoin(_)) => Some(Action::JoinByAddress {
-                    address: mandrake_session::Text(address.as_bytes().to_vec()),
-                    password: mandrake_session::Text::default(),
+                Screen::Net(NetScreen::HostOrJoin(_)) => Some(match (&net_demo, net_demo_host) {
+                    (_, Some(port)) => Action::HostGame {
+                        name: mandrake_session::Text(b"Apollo V4 game".to_vec()),
+                        password: mandrake_session::Text::default(),
+                        port,
+                    },
+                    (address, None) => Action::JoinByAddress {
+                        address: mandrake_session::Text(
+                            address.as_deref().unwrap_or_default().as_bytes().to_vec(),
+                        ),
+                        password: mandrake_session::Text::default(),
+                    },
                 }),
+                // Hosting: Start once someone else is in and every joiner is ready.
+                Screen::Net(NetScreen::Lobby(l)) if l.lobby.host => {
+                    let others = l.lobby.players.len() > 1;
+                    let at = *net_demo_lobby.get_or_insert_with(Instant::now);
+                    (others
+                        && mandrake_session::net::may_start(l.lobby)
+                        && at.elapsed() >= Duration::from_secs(3))
+                    .then(|| {
+                        net_demo_lobby = Some(Instant::now() + Duration::from_secs(3600));
+                        let lobby_shot = format!("{shot}.lobby.ppm");
+                        let _ = std::fs::write(&lobby_shot, frames[back].ppm());
+                        println!("menu: the lobby's picture is in {lobby_shot}");
+                        Action::StartNetGame
+                    })
+                }
                 Screen::Net(NetScreen::Lobby(_)) => {
                     let at = *net_demo_lobby.get_or_insert_with(Instant::now);
                     (at.elapsed() >= Duration::from_secs(3)).then(|| {
@@ -795,11 +844,20 @@ pub fn run(
                         Err(e) => session.game_event(GameEvent::Net(e)),
                     }
                 }
-                Request::Net(NetRequest::Host { .. }) => {
-                    session.game_event(GameEvent::Net(NetEvent::HostFailed(
-                        mandrake_session::Text(b"Hosting isn't done on the V4 yet.".to_vec()),
-                    )));
-                }
+                Request::Net(NetRequest::Host {
+                    port,
+                    password,
+                    player,
+                    description,
+                }) => match net_host(port, password.0, *player, *description) {
+                    Ok(core) => {
+                        *net = Some(core);
+                        session.game_event(GameEvent::Net(NetEvent::Listening));
+                    }
+                    Err(reason) => session.game_event(GameEvent::Net(NetEvent::HostFailed(
+                        mandrake_session::Text(reason.into_bytes()),
+                    ))),
+                },
                 Request::Net(NetRequest::Leave) => {
                     if let Some(core) = net.take() {
                         core.endpoint.leave();

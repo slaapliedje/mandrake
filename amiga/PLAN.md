@@ -1853,6 +1853,21 @@ its picture to `SHOT.postgame.ppm` and quits). The standings' Name column is bla
 - The PC client's `--net-time-limit` does not shorten its game: the description the joiner got
   said 18000 ticks, and the host itself played past tick 17000.
 
-Not done yet: hosting on the V4, the lobby after a game (the connection is left at the end; Restart
+Not done yet: the lobby after a game (the connection is left at the end; Restart
 can't work), saved player settings, chat during play, joining a game in progress, network saves,
 pause and game speed in a network game.
+
+### The V4 hosts (2026-12-20)
+
+Host Game in m2view's menus opens a listener (`Endpoint::host`, LAN mode, the polled transport:
+the listener was already non-blocking and accepted game connections take the polled path) and the
+lobby runs as for a joiner; Start goes through the shared dispatcher, and the level plays the game
+as host (`NetRole::Host`). `mandrake_session::net::host_options` (moved from the client) builds what
+the host offers. Peers can't fetch plugins from a V4 host: the plugin server's worker thread
+doesn't start there, so that stream is dropped.
+
+`--menu-net-host PORT` hosts by itself and presses Start once another player is in and ready. On
+the V4 with the PC client joining over the LAN (`mandrake --net-join V4:3453 --headless`): 2594
+ticks at 14.9 fps, never behind, 0 out of sync on both; when the PC left, the V4 ran the end
+barrier and finished the level. The carnage report and postgame now get the players' and teams'
+names from the game's header (they were blank).
