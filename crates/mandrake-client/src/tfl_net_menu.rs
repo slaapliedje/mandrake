@@ -592,7 +592,13 @@ impl TflMenuNet {
                 }
             },
         };
-        dispatch_menu_request(core, request, false, "TFL net");
+        dispatch_menu_request(
+            core,
+            request,
+            false,
+            "TFL net",
+            crate::net_game::machine_ticks(),
+        );
         out
     }
 

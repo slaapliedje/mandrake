@@ -13,6 +13,8 @@
 //!   --net-join HOST:PORT  join a network game hosted there (the PC client's `--net-host`, the
 //!              original game, or a dedicated server), say Ready, and play it once the host
 //!              starts it; --net-name NAME is the player's name (default "Apollo V4")
+//!   --menu-net-join HOST:PORT  the menus go to Multiplayer, TCP/IP and Join by Address
+//!              themselves, then press Ready in the lobby (a test of the lobby screens)
 //!   --save-at S  quicksave S seconds in (a test of saving)
 //!   --seed-at T  print the sim's random seed once tick T has run (to compare runs)
 //!   --seed N   the --play game's seed (otherwise from the clock)
@@ -137,6 +139,8 @@ struct Opts {
     net_join: Option<String>,
     /// `--net-name`: the player's name in a network game.
     net_name: String,
+    /// `--menu-net-join ADDR`: the menus join ADDR by themselves (a test of the lobby).
+    menu_net_join: Option<String>,
     /// `--save-at`: quicksave this many seconds in.
     save_at: Option<f32>,
     /// `--seed-at`: print the sim's random seed once this tick has run.
@@ -218,6 +222,7 @@ fn parse_args() -> Result<Opts, String> {
         restore: None,
         net_join: None,
         net_name: "Apollo V4".into(),
+        menu_net_join: None,
         save_at: None,
         seed_at: None,
         seed: None,
@@ -469,6 +474,10 @@ fn parse_args() -> Result<Opts, String> {
             "--restore" => o.restore = Some(val("--restore")?),
             "--net-join" => o.net_join = Some(val("--net-join")?),
             "--net-name" => o.net_name = val("--net-name")?,
+            "--menu-net-join" => {
+                o.menu_net_join = Some(val("--menu-net-join")?);
+                o.menu = true;
+            }
             "--look" => {
                 let v = val("--look")?;
                 let (x, y) = v.split_once(',').ok_or("--look X,Y")?;
@@ -988,15 +997,21 @@ enum Outcome {
 
 /// `menus`: the level was started from the menus, whose session gets Esc (the pause menu) and
 /// draws its dialogs over the game.
-fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> {
+fn run(
+    o: Opts,
+    mut menus: Option<&mut menu::Menus>,
+    net_start: Option<net::NetStart>,
+) -> Result<Outcome, String> {
     trace("start");
-    // A game the player plays (a map, or a saved game restored), not a film.
-    let live = o.play.is_some() || o.restore.is_some() || o.net_join.is_some();
-    // A network game: joined (and started by its host) before anything else is loaded.
-    let joined = match &o.net_join {
-        Some(address) => Some(net::join(address, &o.net_name, Duration::from_secs(600))?),
-        None => None,
+    // A network game: started from the menus' lobby, or joined (and started by its host) before
+    // anything else is loaded.
+    let joined = match (net_start, &o.net_join) {
+        (Some(s), _) => Some(s),
+        (None, Some(address)) => Some(net::join(address, &o.net_name, Duration::from_secs(600))?),
+        (None, None) => None,
     };
+    // A game the player plays (a map, a saved game restored, a network game), not a film.
+    let live = o.play.is_some() || o.restore.is_some() || joined.is_some();
     let film = if live {
         Vec::new()
     } else {
@@ -1013,13 +1028,14 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
         _ if joined.is_some() => {
             let header = joined
                 .as_ref()
-                .map(net::Joined::film_header)
+                .map(net::NetStart::film_header)
                 .unwrap_or_default();
-            m2replay::load_network(
-                Path::new(&o.data),
-                &header,
-                mandrake_sim::net_game::NetRole::Joiner,
-            )?
+            let role = if joined.as_ref().is_some_and(|j| j.host) {
+                mandrake_sim::net_game::NetRole::Host
+            } else {
+                mandrake_sim::net_game::NetRole::Joiner
+            };
+            m2replay::load_network(Path::new(&o.data), &header, role)?
         }
         _ if save.is_some() => {
             let saved =
@@ -1063,7 +1079,7 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
             game.sim.local_player()
         );
     }
-    let mut net_over_told = false;
+    let (mut net_over_told, mut net_done) = (false, false);
     if let Some((end, header)) = &restore {
         let t = Instant::now();
         let mut r = m2replay::Restore::new(*end, header.as_ref());
@@ -1785,7 +1801,10 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 end_now,
             );
         }
-        if map_end.as_ref().is_some_and(|end| end.finished(end_now)) {
+        // A network game ends for us once its end barrier has run (or been given up on).
+        if map_end.as_ref().is_some_and(|end| end.finished(end_now))
+            && net.as_ref().is_none_or(|n| n.ended() || n.end_given_up())
+        {
             let map = bars
                 .as_ref()
                 .and_then(|b| b.hud.map_name(game.mesh.string_list_tag))
@@ -1998,7 +2017,8 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 pending_save = ask.save.clone();
                 pending_save_line = ask.save_line;
             }
-            if let Some(p) = ask.paused {
+            // A network game runs on under the dialogs (its pause is the host's, not done yet).
+            if let Some(p) = ask.paused.filter(|_| net.is_none()) {
                 paused = p;
                 println!("game {}", if p { "paused" } else { "resumed" });
             }
@@ -2192,17 +2212,16 @@ fn run(o: Opts, mut menus: Option<&mut menu::Menus>) -> Result<Outcome, String> 
                 n.map_over();
                 println!("net: the game is over at tick {}", game.sim.current_tick);
             }
-            if n.ended() || (net_over_told && n.end_given_up()) {
-                let (received, sent) = n.counts();
+            if (n.ended() || (net_over_told && n.end_given_up())) && !net_done {
+                net_done = true;
                 println!(
-                    "net: done at tick {}: {received} commands received, {sent} sent, {} out of sync",
-                    game.sim.current_tick,
-                    game.sim.out_of_sync.len()
+                    "net: the end barrier is over at tick {}",
+                    game.sim.current_tick
                 );
-                if let Some(n) = net.take() {
-                    n.leave();
+                // Without the level's fade (a film) there is nothing more to wait for.
+                if map_end.is_none() {
+                    break;
                 }
-                break;
             }
         }
         sim_time += ts.elapsed();
@@ -3145,11 +3164,12 @@ fn main() -> ExitCode {
             return play_cutscene(Path::new(&o.data), name, o.sound);
         }
         if !o.menu {
-            return run(o, None).map(drop);
+            return run(o, None, None).map(drop);
         }
         let data = Path::new(&o.data).to_path_buf();
         let progress = progress_path(&o);
         let mut menus = menu::Menus::open(&data, progress.as_deref())?;
+        menus.net_demo = o.menu_net_join.clone();
         // Carried from level to level of a campaign, as the client's `carried_rankings`.
         let mut rankings = Vec::new();
         let mut pause_tested = false;
@@ -3167,6 +3187,7 @@ fn main() -> ExitCode {
                 level.pause_at = None;
                 level.save_at = None;
             }
+            let mut net_start = None;
             let level = match exit {
                 menu::Exit::Play {
                     mesh,
@@ -3194,6 +3215,12 @@ fn main() -> ExitCode {
                     };
                     level
                 }
+                menu::Exit::Net(start) => {
+                    println!("menu: the network game starts");
+                    menus.front.forget_art();
+                    net_start = Some(*start);
+                    level
+                }
                 menu::Exit::Restore(save) => {
                     println!("menu: saved game {}", save.display());
                     menus.front.forget_art();
@@ -3203,15 +3230,26 @@ fn main() -> ExitCode {
                 menu::Exit::Film(film) => {
                     println!("menu: film {}", film.display());
                     level.film = film.to_string_lossy().into_owned();
-                    if matches!(run(level, None)?, Outcome::Quit) && o.seconds.is_some() {
+                    if matches!(run(level, None, None)?, Outcome::Quit) && o.seconds.is_some() {
                         return Ok(());
                     }
                     continue;
                 }
                 menu::Exit::Quit => return Ok(()),
             };
-            let end = run(level, Some(&mut menus))?;
+            let network = net_start.is_some();
+            let end = run(level, Some(&mut menus), net_start)?;
             trace("level freed");
+            if network {
+                // The network game's postgame (its standings), whatever ended it.
+                let report = match end {
+                    Outcome::Ended(end) => end.report,
+                    Outcome::Quit if o.seconds.is_some() => return Ok(()),
+                    _ => mandrake_session::PostgameReport::default(),
+                };
+                menus.net_game_over(report);
+                continue;
+            }
             match end {
                 Outcome::Ended(end) => {
                     let end = *end;

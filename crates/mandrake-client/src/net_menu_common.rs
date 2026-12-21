@@ -1,46 +1,23 @@
 use std::net::SocketAddr;
 
-use mandrake_net::endpoint::Joiner;
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::endpoint::{Endpoint, HostOptions};
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::game_description::GameDescription;
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::game_kind::GameKind;
-use mandrake_net::lobby::{BarrierKind, ChatTo, code};
-use mandrake_net::ours::Ours;
+use mandrake_net::lobby::BarrierKind;
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::player_data::{JoinRequest, PlayerData, until_nul};
-use mandrake_session::Request;
-use mandrake_session::net::{NetEvent, NetRequest};
+use mandrake_session::net::NetEvent;
 use mandrake_session::net_game::NetLoop;
-use tracing::{info, warn};
+pub(crate) use mandrake_session::net_game::{dispatch_menu_request, send_owner_joiner_request};
+use tracing::info;
 
 pub(crate) const TFL_CONNECT_FAILED: i32 = -4994;
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn normalize_join_address(raw: &str, default_port: u16) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.parse::<SocketAddr>().is_ok() {
-        return trimmed.to_owned();
-    }
-    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
-        return format!("[{trimmed}]:{default_port}");
-    }
-    if trimmed.starts_with('[') {
-        if trimmed.ends_with(']') {
-            return format!("{trimmed}:{default_port}");
-        }
-        return trimmed.to_owned();
-    }
-    if !trimmed.contains(':') {
-        return format!("{trimmed}:{default_port}");
-    }
-    trimmed.to_owned()
-}
+pub(crate) use mandrake_session::net::normalize_join_address;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum ConnectError {
@@ -234,139 +211,6 @@ pub(crate) fn build_host_options(
         },
         password,
         description,
-    }
-}
-
-pub(crate) fn send_owner_joiner_request(
-    joiner: &mut Joiner,
-    request: &NetRequest,
-    allow_force_end: bool,
-) -> bool {
-    match request {
-        NetRequest::Description(d) | NetRequest::Options(d) => {
-            joiner.send_ours(Ours::Description(d.to_bytes()))
-        }
-        NetRequest::Start { .. } | NetRequest::Restart => joiner.owner_configure(code::START, 0),
-        NetRequest::Kick(id) => match u16::try_from(*id) {
-            Ok(id) => joiner.send_ours(Ours::Boot { id }),
-            Err(_) => false,
-        },
-        NetRequest::Lock(locked) => joiner.send_ours(Ours::Lock { locked: *locked }),
-        NetRequest::Password(p) => joiner.send_ours(Ours::Password(p.0.clone())),
-        NetRequest::ForceEnd(kind) if allow_force_end => {
-            joiner.send_ours(Ours::ForceEnd { kind: *kind })
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn dispatch_owner_request(
-    core: &mut NetLoop,
-    request: &NetRequest,
-    allow_force_end: bool,
-    log_prefix: &str,
-) -> bool {
-    if core.endpoint.as_host_mut().is_some() || !core.endpoint.joiner().is_owner() {
-        return false;
-    }
-    let sent = send_owner_joiner_request(core.endpoint.joiner_mut(), request, allow_force_end);
-    core.endpoint.flush();
-    if sent {
-        info!("{log_prefix}: owner sent {request:?} to server");
-    }
-    sent
-}
-
-pub(crate) fn dispatch_endpoint_request(
-    core: &mut NetLoop,
-    request: NetRequest,
-    send_vets: bool,
-    log_prefix: &str,
-) {
-    let endpoint = &mut core.endpoint;
-    match request {
-        NetRequest::Ready(ready) => {
-            endpoint.joiner_mut().set_ready(ready);
-        }
-        NetRequest::TeamButton(chosen) => {
-            endpoint.joiner_mut().team_button(chosen);
-        }
-        NetRequest::TeamKick(id) => {
-            endpoint.joiner_mut().team_kick(id);
-        }
-        NetRequest::TeamLock => {
-            endpoint.joiner_mut().team_lock();
-        }
-        NetRequest::Chat(text) => {
-            if !endpoint.joiner_mut().chat(ChatTo::All, &text.0) {
-                warn!("{log_prefix}: chat line wasn't sent");
-            }
-        }
-        NetRequest::Description(d) => {
-            if let Some(host) = endpoint.as_host_mut() {
-                host.set_description(*d);
-            }
-        }
-        NetRequest::Options(d) => {
-            if let Some(host) = endpoint.as_host_mut() {
-                info!("{log_prefix}: host updated game options; clearing ready states");
-                host.set_options(*d);
-            }
-        }
-        NetRequest::Start { vets } => {
-            if let Some(host) = endpoint.as_host_mut() {
-                info!("{log_prefix}: host: Start");
-                host.set_after_game(vets.is_some());
-                host.set_vets(if send_vets { vets } else { None });
-                host.start(crate::net_game::machine_ticks());
-            }
-        }
-        NetRequest::Restart => {
-            if let Some(host) = endpoint.as_host_mut() {
-                info!("{log_prefix}: host: Restart Game");
-                host.restart_game();
-            }
-        }
-        NetRequest::Kick(id) => {
-            if let (Some(host), Ok(id)) = (endpoint.as_host_mut(), u8::try_from(id)) {
-                info!("{log_prefix}: host: boot player {id}");
-                host.boot(id);
-            }
-        }
-        NetRequest::Lock(locked) => {
-            if let Some(host) = endpoint.as_host_mut() {
-                host.set_accepting(!locked);
-            }
-        }
-        NetRequest::Password(password) => {
-            if let Some(host) = endpoint.as_host_mut() {
-                host.set_password(password.0);
-            }
-        }
-        other => warn!("{log_prefix}: unsupported request {other:?}"),
-    }
-    endpoint.flush();
-}
-
-pub(crate) fn dispatch_menu_request(
-    core: &mut NetLoop,
-    request: Request,
-    send_vets: bool,
-    log_prefix: &str,
-) {
-    match request {
-        Request::Net(r) if dispatch_owner_request(core, &r, false, log_prefix) => {}
-        Request::Net(NetRequest::Loaded) => core.map_loaded(),
-        Request::Net(NetRequest::MapOver) => core.map_over(),
-        Request::Net(r) => dispatch_endpoint_request(core, r, send_vets, log_prefix),
-        Request::NetChatTo(to, text) => {
-            let sent = core.endpoint.joiner_mut().chat(to, &text.0);
-            core.endpoint.flush();
-            if !sent {
-                warn!("{log_prefix}: chat to {to:?} wasn't sent");
-            }
-        }
-        _ => {}
     }
 }
 

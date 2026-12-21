@@ -408,6 +408,14 @@ end barriers may be answered; the end barrier is given up after `net_game::END_B
 `net_game::PollClock` turns elapsed time into 30 Hz polls and `net_game::machine_ticks` gives the
 machine tick count the game seeds use.
 
+The menus' side of a network game is shared too: `net_game::dispatch_menu_request` carries out the
+session's `Request::Net` and `Request::NetChatTo` on a `NetLoop` in the lobby (ready, chat,
+options, Start, kicks; `send_owner_joiner_request`, `dispatch_owner_request` and
+`dispatch_endpoint_request` are its parts), so any front end that holds a `NetLoop` gets the same
+lobby. The PC client's Myth II, TFL and Myth III menus and the V4's `m2view` use it.
+`net::plugin_infos` lists the installed plugins a client announces in `NetEvent::Available`, and
+`net::normalize_join_address` turns a typed Join by Address into `host:port`.
+
 ## TFL
 
 `mandrake_session::tfl::TflSession` is the same idea for Myth: The Fallen Lords' simpler menus, producing

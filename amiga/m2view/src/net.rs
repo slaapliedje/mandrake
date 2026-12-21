@@ -40,14 +40,15 @@ fn join_request(name: &str) -> JoinRequest {
     }
 }
 
-/// A game joined and started by its host: the connection, and the game's start.
-pub(crate) struct Joined {
-    endpoint: Endpoint,
-    clock: Instant,
+/// A network game its host has started: the lockstep loop on its connection, and the game's
+/// start (the same new-game data on every peer). From `--net-join` ([`join`]) or the menus.
+pub(crate) struct NetStart {
+    pub(crate) core: NetLoop,
     pub(crate) game: NewGameData,
+    pub(crate) host: bool,
 }
 
-impl Joined {
+impl NetStart {
     /// The film header the sim starts from.
     pub(crate) fn film_header(&self) -> Vec<u8> {
         mandrake_net::client::film(self.game.clone(), &[], 0, b"Network Game")
@@ -56,7 +57,7 @@ impl Joined {
 
 /// Joins the game at `address`, says Ready once its description is in, and waits (printing the
 /// lobby) until the host starts it or `timeout` runs out.
-pub(crate) fn join(address: &str, name: &str, timeout: Duration) -> Result<Joined, String> {
+pub(crate) fn join(address: &str, name: &str, timeout: Duration) -> Result<NetStart, String> {
     let host: SocketAddr = address
         .to_socket_addrs()
         .map_err(|e| format!("{address}: {e}"))?
@@ -101,16 +102,15 @@ pub(crate) fn join(address: &str, name: &str, timeout: Duration) -> Result<Joine
                             return Err(format!("net: no new-game data at the start: {other:?}"));
                         }
                     };
-                    endpoint.joiner_mut().new_map();
                     println!(
                         "net: the host starts the game: player {}, seed {:#x}",
                         endpoint.joiner().local_id().unwrap_or(0),
                         game.seed()
                     );
-                    return Ok(Joined {
-                        endpoint,
-                        clock,
+                    return Ok(NetStart {
+                        core: NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "net"),
                         game,
+                        host: false,
                     });
                 }
                 Event::BeginMidgame { .. } => {
@@ -154,11 +154,10 @@ pub(crate) struct Net {
 }
 
 impl Net {
-    pub(crate) fn new(j: Joined) -> Self {
-        let local_id = j.endpoint.joiner().local_id().unwrap_or(0);
-        let clock = j.clock;
-        let mut core = NetLoop::new(j.endpoint, Box::new(move || clock.elapsed()), "net");
+    pub(crate) fn new(start: NetStart) -> Self {
+        let mut core = start.core;
         core.begin_map();
+        let local_id = core.endpoint.joiner().local_id().unwrap_or(0);
         let poll_clock = PollClock::new(core.elapsed());
         Self {
             core,

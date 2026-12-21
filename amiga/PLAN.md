@@ -1824,3 +1824,30 @@ on a first run whose Maggie tiles were being built (11.6 s): the performance pas
 Not done yet: the lobby screen (the menus' network dialogs), chat, joining a game in progress,
 network saves, game speed and pause in a network game, the end of the game (postgame), and
 hosting on the V4.
+
+### The lobby from the menus (2026-12-20)
+
+Multiplayer in m2view's menus now works as in the PC client: the session's own screens (player,
+TCP/IP, Join by Address, the lobby with its players, ping, map preview and chat box), drawn by the
+dialogs. `menu.rs` holds the lobby's connection (a shared `NetLoop`, opened by
+`Endpoint::join`), feeds its events to the session (`NetEvent::from_endpoint`) and carries out the
+lobby's requests with the dispatcher the PC client used (moved to
+`mandrake_session::net_game::dispatch_menu_request`, with `send_owner_joiner_request`,
+`dispatch_owner_request` and `dispatch_endpoint_request`; the client's TFL and Myth III menus call
+the same). Also moved for both clients: `mandrake_session::net::plugin_infos` (the plugins a
+client announces) and `normalize_join_address`. When the host starts, the connection goes to the
+level (`Exit::Net`), which plays it as `--net-join` does; at its end the level runs the end
+barrier, leaves, and the menus go on to the postgame without the connection.
+
+`--menu-net-join HOST:PORT` walks the screens by itself (Multiplayer, TCP/IP, Join by Address,
+Ready after 3 s, saving the lobby's picture to `SHOT.lobby.ppm` first). On the V4 against the PC
+client hosting 85gi: menus up in 1.9 s (with the plugin list and foundation checksum), connected
+in 2 ms, the lobby showed both players and the map, and 150 s of play at 15.1 fps with 0 out of
+sync. The pause menu opens over a network game but does not stop it.
+
+- The PC client's `--net-time-limit` does not shorten its game: the description the joiner got
+  said 18000 ticks, and the host itself played past tick 17000.
+
+Not done yet: hosting on the V4, the lobby after a game (the connection is left at the end; Restart
+can't work), saved player settings, chat during play, joining a game in progress, network saves,
+pause and game speed in a network game.

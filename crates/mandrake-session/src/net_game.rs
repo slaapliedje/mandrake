@@ -1,10 +1,14 @@
 use std::time::Duration;
 
-use mandrake_net::endpoint::{Endpoint, Event, HostEvent};
-use mandrake_net::lobby::BarrierKind;
+use mandrake_net::endpoint::{Endpoint, Event, HostEvent, Joiner};
+use mandrake_net::lobby::{BarrierKind, ChatTo, code};
+use mandrake_net::ours::Ours;
 use mandrake_net::wire::Command;
 pub use mandrake_rec::CommandPacket;
 use tracing::{error, info, warn};
+
+use crate::Request;
+use crate::net::NetRequest;
 
 pub const END_BARRIER_WAIT: Duration = Duration::from_secs(30);
 pub const LEAD_LOG_TICKS: u32 = 300;
@@ -435,6 +439,143 @@ impl PollClock {
 
 pub fn machine_ticks(since_epoch: Duration) -> u32 {
     since_epoch.as_millis() as u32
+}
+
+/// A menu's network request carried out on the game's endpoint: an owner's request goes to our
+/// dedicated server, the rest to the endpoint (as host or joiner). Shared by every client's menus.
+pub fn send_owner_joiner_request(
+    joiner: &mut Joiner,
+    request: &NetRequest,
+    allow_force_end: bool,
+) -> bool {
+    match request {
+        NetRequest::Description(d) | NetRequest::Options(d) => {
+            joiner.send_ours(Ours::Description(d.to_bytes()))
+        }
+        NetRequest::Start { .. } | NetRequest::Restart => joiner.owner_configure(code::START, 0),
+        NetRequest::Kick(id) => match u16::try_from(*id) {
+            Ok(id) => joiner.send_ours(Ours::Boot { id }),
+            Err(_) => false,
+        },
+        NetRequest::Lock(locked) => joiner.send_ours(Ours::Lock { locked: *locked }),
+        NetRequest::Password(p) => joiner.send_ours(Ours::Password(p.0.clone())),
+        NetRequest::ForceEnd(kind) if allow_force_end => {
+            joiner.send_ours(Ours::ForceEnd { kind: *kind })
+        }
+        _ => false,
+    }
+}
+
+pub fn dispatch_owner_request(
+    core: &mut NetLoop,
+    request: &NetRequest,
+    allow_force_end: bool,
+    log_prefix: &str,
+) -> bool {
+    if core.endpoint.as_host_mut().is_some() || !core.endpoint.joiner().is_owner() {
+        return false;
+    }
+    let sent = send_owner_joiner_request(core.endpoint.joiner_mut(), request, allow_force_end);
+    core.endpoint.flush();
+    if sent {
+        info!("{log_prefix}: owner sent {request:?} to server");
+    }
+    sent
+}
+
+pub fn dispatch_endpoint_request(
+    core: &mut NetLoop,
+    request: NetRequest,
+    send_vets: bool,
+    log_prefix: &str,
+    machine_ticks: u32,
+) {
+    let endpoint = &mut core.endpoint;
+    match request {
+        NetRequest::Ready(ready) => {
+            endpoint.joiner_mut().set_ready(ready);
+        }
+        NetRequest::TeamButton(chosen) => {
+            endpoint.joiner_mut().team_button(chosen);
+        }
+        NetRequest::TeamKick(id) => {
+            endpoint.joiner_mut().team_kick(id);
+        }
+        NetRequest::TeamLock => {
+            endpoint.joiner_mut().team_lock();
+        }
+        NetRequest::Chat(text) => {
+            if !endpoint.joiner_mut().chat(ChatTo::All, &text.0) {
+                warn!("{log_prefix}: chat line wasn't sent");
+            }
+        }
+        NetRequest::Description(d) => {
+            if let Some(host) = endpoint.as_host_mut() {
+                host.set_description(*d);
+            }
+        }
+        NetRequest::Options(d) => {
+            if let Some(host) = endpoint.as_host_mut() {
+                info!("{log_prefix}: host updated game options; clearing ready states");
+                host.set_options(*d);
+            }
+        }
+        NetRequest::Start { vets } => {
+            if let Some(host) = endpoint.as_host_mut() {
+                info!("{log_prefix}: host: Start");
+                host.set_after_game(vets.is_some());
+                host.set_vets(if send_vets { vets } else { None });
+                host.start(machine_ticks);
+            }
+        }
+        NetRequest::Restart => {
+            if let Some(host) = endpoint.as_host_mut() {
+                info!("{log_prefix}: host: Restart Game");
+                host.restart_game();
+            }
+        }
+        NetRequest::Kick(id) => {
+            if let (Some(host), Ok(id)) = (endpoint.as_host_mut(), u8::try_from(id)) {
+                info!("{log_prefix}: host: boot player {id}");
+                host.boot(id);
+            }
+        }
+        NetRequest::Lock(locked) => {
+            if let Some(host) = endpoint.as_host_mut() {
+                host.set_accepting(!locked);
+            }
+        }
+        NetRequest::Password(password) => {
+            if let Some(host) = endpoint.as_host_mut() {
+                host.set_password(password.0);
+            }
+        }
+        other => warn!("{log_prefix}: unsupported request {other:?}"),
+    }
+    endpoint.flush();
+}
+
+pub fn dispatch_menu_request(
+    core: &mut NetLoop,
+    request: Request,
+    send_vets: bool,
+    log_prefix: &str,
+    machine_ticks: u32,
+) {
+    match request {
+        Request::Net(r) if dispatch_owner_request(core, &r, false, log_prefix) => {}
+        Request::Net(NetRequest::Loaded) => core.map_loaded(),
+        Request::Net(NetRequest::MapOver) => core.map_over(),
+        Request::Net(r) => dispatch_endpoint_request(core, r, send_vets, log_prefix, machine_ticks),
+        Request::NetChatTo(to, text) => {
+            let sent = core.endpoint.joiner_mut().chat(to, &text.0);
+            core.endpoint.flush();
+            if !sent {
+                warn!("{log_prefix}: chat to {to:?} wasn't sent");
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

@@ -520,7 +520,13 @@ impl M3MenuNet {
                 }
             },
         };
-        dispatch_menu_request(core, request, true, "m3 net");
+        dispatch_menu_request(
+            core,
+            request,
+            true,
+            "m3 net",
+            crate::net_game::machine_ticks(),
+        );
         out
     }
 

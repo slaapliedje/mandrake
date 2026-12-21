@@ -243,31 +243,7 @@ impl LiveRecording {
     }
 }
 
-pub(crate) fn plugin_infos(game_dir: &Path, names: &[String]) -> Vec<PluginInfo> {
-    let vfs = mandrake_common::game_vfs();
-    names
-        .iter()
-        .filter_map(|name| {
-            let files = mandrake_tag::engine_tag_files(game_dir, &[name.as_str()]);
-            if !files.missing_plugins.is_empty() {
-                return None;
-            }
-            let path = files.paths.last()?;
-            let file = mandrake_tag::TagArchive::open(vfs, &path.to_string_lossy()).ok()?;
-            let header = file.header();
-            let description = &header.description;
-            let len = description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(description.len());
-            Some(PluginInfo {
-                name: mandrake_tag::tag_files::plugin_name(path)?,
-                url: String::from_utf8_lossy(&description[..len]).into_owned(),
-                checksum: u32::from_be_bytes(header.checksum),
-            })
-        })
-        .collect()
-}
+pub(crate) use mandrake_session::net::plugin_infos;
 
 pub(crate) fn network_film(game: &NewGameData, commands: &[CommandPacket], tick: u32) -> Vec<u8> {
     let mut recorder = Recorder::new(game.clone(), &[]);

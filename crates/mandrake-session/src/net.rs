@@ -1208,6 +1208,62 @@ pub fn host_description(
     }
 }
 
+/// The named plugins of the game folder `game_dir` (those that open), with the URL in their
+/// archive's description and their checksum: what a client announces and records in films.
+pub fn plugin_infos(
+    game_dir: &std::path::Path,
+    names: &[String],
+) -> Vec<mandrake_rec::header::PluginInfo> {
+    let vfs = mandrake_common::game_vfs();
+    names
+        .iter()
+        .filter_map(|name| {
+            let files = mandrake_tag::engine_tag_files(game_dir, &[name.as_str()]);
+            if !files.missing_plugins.is_empty() {
+                return None;
+            }
+            let path = files.paths.last()?;
+            let file = mandrake_tag::TagArchive::open(vfs, &path.to_string_lossy()).ok()?;
+            let header = file.header();
+            let description = &header.description;
+            let len = description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(description.len());
+            Some(mandrake_rec::header::PluginInfo {
+                name: mandrake_tag::tag_files::plugin_name(path)?,
+                url: String::from_utf8_lossy(&description[..len]).into_owned(),
+                checksum: u32::from_be_bytes(header.checksum),
+            })
+        })
+        .collect()
+}
+
+/// An address typed in Join by Address as `host:port`: `default_port` when none is given
+/// (IPv6 literals bracketed).
+pub fn normalize_join_address(raw: &str, default_port: u16) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.parse::<std::net::SocketAddr>().is_ok() {
+        return trimmed.to_owned();
+    }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{trimmed}]:{default_port}");
+    }
+    if trimmed.starts_with('[') {
+        if trimmed.ends_with(']') {
+            return format!("{trimmed}:{default_port}");
+        }
+        return trimmed.to_owned();
+    }
+    if !trimmed.contains(':') {
+        return format!("{trimmed}:{default_port}");
+    }
+    trimmed.to_owned()
+}
+
 impl NetEvent {
     pub fn from_endpoint(event: &mandrake_net::endpoint::Event) -> Option<NetEvent> {
         use mandrake_net::endpoint::Event;

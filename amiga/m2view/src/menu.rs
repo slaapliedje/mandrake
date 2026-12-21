@@ -6,8 +6,14 @@
 //! The menus' music, narration and ambient loops play on an Arne voice (the client's
 //! `MenuSound`, from `mandrake-hud`); cutscenes play as `--cutscene` does (`cutscene.rs`). During
 //! a level the same session's dialogs (the pause menu, the mission objectives) are drawn over the
-//! game (`Menus::overlay_frame`, `Menus::draw_overlay`). Not yet: saving and loading games, and
-//! network games.
+//! game (`Menus::overlay_frame`, `Menus::draw_overlay`).
+//!
+//! Multiplayer (TCP/IP, Join by Address): the menus hold the game's connection (a shared
+//! `NetLoop`), feed its events to the session's lobby and carry out the lobby's requests with the
+//! shared dispatcher (`mandrake_session::net_game::dispatch_menu_request`), as the client's
+//! `shell_net.rs` does. When the host starts the game the connection goes to the level
+//! (`Exit::Net`), which plays it (`net.rs`) and hands its end back (`Menus::net_game_over`). Not
+//! yet: hosting, and the lobby after a game (the connection is left at the game's end).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,6 +28,9 @@ use mandrake_session::{
 };
 use mandrake_tag::TagLookup;
 use mandrake_tag::mesh_links::CampaignTags;
+
+use mandrake_session::net::{NetEvent, NetRequest, NetSettings, Networking, Plugin};
+use mandrake_session::net_game::NetLoop;
 
 use crate::arne::ArneDevice;
 use crate::cutscene;
@@ -45,6 +54,8 @@ pub enum Exit {
     Film(std::path::PathBuf),
     /// A saved game to restore (Open Saved Game, Revert to Last Save).
     Restore(std::path::PathBuf),
+    /// A network game its host started from the lobby.
+    Net(Box<crate::net::NetStart>),
     Quit,
 }
 
@@ -181,6 +192,91 @@ pub struct Menus {
     /// The open dialogs' layers in RGB565 at their place on the screen, and the dialogs' revision
     /// they show (converted again only when it changes).
     overlay: (Option<u64>, Vec<OverlayLayer>),
+    /// The network game in the lobby, and the last network game's report (for the postgame's
+    /// standings).
+    net: Option<NetLoop>,
+    net_report: Option<mandrake_session::PostgameReport>,
+    /// `--menu-net-join ADDR`: go through Multiplayer, TCP/IP and Join by Address to ADDR, then
+    /// Ready in the lobby, for testing without a keyboard.
+    pub net_demo: Option<String>,
+}
+
+/// The player for the multiplayer screens: the client's defaults (saved player settings are
+/// not kept yet).
+fn net_settings() -> NetSettings {
+    NetSettings {
+        name: mandrake_session::Text(b"Apollo V4".to_vec()),
+        team: mandrake_session::Text(b"\xd5s Team".to_vec()),
+        colors: [
+            0x5998, 0x08f3, 0x2f4b, 0x0000, 0xc424, 0x8cb2, 0x1a27, 0x0000,
+        ],
+        ..NetSettings::default()
+    }
+}
+
+/// What the session needs for Multiplayer: the player, the plugins in `data/plugins` and the
+/// tags' foundation checksum, as the client's `net_available`.
+fn networking(data: &Path) -> Networking {
+    let names: Vec<String> = std::fs::read_dir(data.join("plugins"))
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter_map(|e| mandrake_tag::tag_files::plugin_name(&e.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let plugins = mandrake_session::net::plugin_infos(data, &names)
+        .into_iter()
+        .map(|p| Plugin {
+            checksum: p.checksum,
+            name: mandrake_common::mac_roman::encode(&p.name),
+            url: mandrake_common::mac_roman::encode(&p.url),
+        })
+        .collect();
+    Networking {
+        settings: net_settings(),
+        plugins,
+        foundation_checksum: mandrake_tag::tagset::foundation_checksum_with_metaserver(data, None)
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        allow_downloads: false,
+        server: None,
+    }
+}
+
+/// Join by Address: the connection (blocking, up to the transport's connect timeout), or the
+/// event the session shows when it fails.
+fn net_join(
+    address: &[u8],
+    request: mandrake_net::player_data::JoinRequest,
+) -> Result<NetLoop, NetEvent> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    let text = mandrake_session::net::normalize_join_address(
+        &String::from_utf8_lossy(address),
+        mandrake_session::net::DEFAULT_PORT,
+    );
+    let host = text
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.find(SocketAddr::is_ipv4))
+        .ok_or(NetEvent::Unresolved)?;
+    println!("net: joining {host}");
+    let clock = Instant::now();
+    let endpoint = mandrake_net::endpoint::Endpoint::join(host, request, 0).map_err(|e| {
+        println!("net: joining {host}: {e}");
+        NetEvent::Unreachable {
+            error: e.raw_os_error().unwrap_or(-1),
+        }
+    })?;
+    println!(
+        "net: connected to {host} in {} ms",
+        clock.elapsed().as_millis()
+    );
+    Ok(NetLoop::new(
+        endpoint,
+        Box::new(move || clock.elapsed()),
+        "net",
+    ))
 }
 
 struct OverlayLayer {
@@ -225,7 +321,11 @@ impl Menus {
         let (front, catalog, tags) = dialogs(data, seed)?;
         trace("menu: session");
         let progress = read_progress(data, progress_file);
-        let session = Session::new(catalog, progress);
+        let mut session = Session::new(catalog, progress);
+        trace("menu: networking");
+        session.game_event(GameEvent::Net(NetEvent::Available(Box::new(networking(
+            data,
+        )))));
         println!("menus loaded in {} ms", t0.elapsed().as_millis());
         Ok(Self {
             front,
@@ -236,6 +336,9 @@ impl Menus {
             progress_file: progress_file.map(Path::to_path_buf),
             pending: Vec::new(),
             overlay: (None, Vec::new()),
+            net: None,
+            net_report: None,
+            net_demo: None,
         })
     }
 
@@ -401,8 +504,8 @@ impl Menus {
                     ask.save = Some(mandrake_session::saves::autosave_name(now, &zone));
                     ask.save_line = Some("Autosave created.");
                 }
-                // The level is already running.
-                Request::BeginPlay => {}
+                // The level is already running; a network level tells the host itself.
+                Request::BeginPlay | Request::Net(NetRequest::Loaded) => {}
                 other => println!("menu: {other:?} during play not handled yet"),
             }
         }
@@ -455,6 +558,16 @@ impl Menus {
         !self.overlay.1.is_empty()
     }
 
+    /// A network game the menus started is over (its end barrier run by the level): the session
+    /// moves on to the postgame, whose standings are `end`'s report.
+    pub fn net_game_over(&mut self, report: mandrake_session::PostgameReport) {
+        self.net_report = Some(report.clone());
+        self.session.game_event(GameEvent::MapOver {
+            report,
+            veterans: Vec::new(),
+        });
+    }
+
     /// The level the menus started is over: the session moves on to its debriefing.
     pub fn level_over(
         &mut self,
@@ -480,6 +593,10 @@ pub fn run(
     let progress_file = menus.progress_file.as_deref();
     let front = &mut menus.front;
     let session = &mut menus.session;
+    let net = &mut menus.net;
+    let net_report = &mut menus.net_report;
+    let net_demo = menus.net_demo.clone();
+    let mut net_demo_lobby: Option<Instant> = None;
     let tags = &menus.tags;
     let arne = (sound_on && !headless).then(ArneDevice::new);
     let mut sound = MenuSound::new(arne.clone(), data.to_path_buf(), None, seed);
@@ -595,11 +712,123 @@ pub fn run(
         if unbuilt {
             session.act(Action::NarrationDone);
         }
+        // `--menu-net-join`: one step of the way to the lobby a frame, then Ready after 2 s there.
+        if let Some(address) = &net_demo {
+            use mandrake_session::net::NetScreen;
+            let step = match session.screen() {
+                Screen::MainMenu(_) => Some(Action::Multiplayer),
+                Screen::Net(NetScreen::Player(_)) => Some(Action::ChooseOther),
+                Screen::Net(NetScreen::Protocol(_)) => Some(Action::Ok),
+                Screen::Net(NetScreen::HostOrJoin(_)) => Some(Action::JoinByAddress {
+                    address: mandrake_session::Text(address.as_bytes().to_vec()),
+                    password: mandrake_session::Text::default(),
+                }),
+                Screen::Net(NetScreen::Lobby(_)) => {
+                    let at = *net_demo_lobby.get_or_insert_with(Instant::now);
+                    (at.elapsed() >= Duration::from_secs(3)).then(|| {
+                        net_demo_lobby = Some(Instant::now() + Duration::from_secs(3600));
+                        // The lobby as it looked, for checking it without a screen.
+                        let lobby_shot = format!("{shot}.lobby.ppm");
+                        let _ = std::fs::write(&lobby_shot, frames[back].ppm());
+                        println!("menu: the lobby's picture is in {lobby_shot}");
+                        Action::SetReady(true)
+                    })
+                }
+                // After the game: the postgame's picture, then the test is over.
+                Screen::Net(NetScreen::Postgame(..)) => {
+                    let at = *net_demo_lobby.get_or_insert_with(Instant::now);
+                    if at.elapsed() >= Duration::from_secs(3) {
+                        let post_shot = format!("{shot}.postgame.ppm");
+                        let _ = std::fs::write(&post_shot, frames[back].ppm());
+                        println!("menu: the postgame's picture is in {post_shot}");
+                        break Exit::Quit;
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(a) = step {
+                println!("menu: net demo: {a:?}");
+                session.act(a);
+            }
+        }
+        // The lobby's connection: its events to the session.
+        if let Some(core) = net.as_mut() {
+            let (_, events) = core.poll_events(None, |_| {});
+            core.end_poll(None);
+            for e in &events {
+                if let Some(n) = NetEvent::from_endpoint(e) {
+                    session.game_event(GameEvent::Net(n));
+                }
+            }
+        }
         let mut chosen = None;
         let mut requests = std::mem::take(&mut menus.pending);
         requests.extend(session.take_requests());
         for request in requests {
             match request {
+                Request::LoadGame(game) if game.net.is_some() => {
+                    let start = game.net.expect("checked");
+                    match net.take() {
+                        Some(core) => {
+                            // The level answers the pre-game barrier itself; the session plays.
+                            session.game_event(GameEvent::Loaded);
+                            session.game_event(GameEvent::Net(NetEvent::AllSynced));
+                            chosen = Some(Exit::Net(Box::new(crate::net::NetStart {
+                                core,
+                                game: start.new_game_data,
+                                host: start.host,
+                            })));
+                        }
+                        None => session.game_event(GameEvent::Net(NetEvent::HostLost)),
+                    }
+                }
+                Request::SaveNetPlayer(_) => {}
+                // The lobby's map name, description and preview, from the tags.
+                Request::DescribeNetGame(mut game) => {
+                    films::FilmTags::new(tags).look_up(&mut game);
+                    session.game_event(GameEvent::Net(NetEvent::GameDescribed(game)));
+                }
+                Request::Net(NetRequest::Join { address, request }) => {
+                    match net_join(&address.0, *request) {
+                        Ok(core) => *net = Some(core),
+                        Err(e) => session.game_event(GameEvent::Net(e)),
+                    }
+                }
+                Request::Net(NetRequest::Host { .. }) => {
+                    session.game_event(GameEvent::Net(NetEvent::HostFailed(
+                        mandrake_session::Text(b"Hosting isn't done on the V4 yet.".to_vec()),
+                    )));
+                }
+                Request::Net(NetRequest::Leave) => {
+                    if let Some(core) = net.take() {
+                        core.endpoint.leave();
+                    }
+                }
+                // After a game the level ran the end barrier and left: the postgame goes on
+                // without the connection.
+                Request::Net(NetRequest::MapOver) if net.is_none() => {
+                    session.game_event(GameEvent::Net(NetEvent::AllSynced));
+                }
+                Request::Net(NetRequest::Standings) => {
+                    if let Some(report) = net_report.clone() {
+                        session.game_event(GameEvent::Net(NetEvent::Standings(Box::new(report))));
+                    }
+                }
+                r @ (Request::Net(_) | Request::NetChatTo(..)) => match net.as_mut() {
+                    Some(core) => mandrake_session::net_game::dispatch_menu_request(
+                        core,
+                        r,
+                        false,
+                        "net",
+                        mandrake_session::net_game::machine_ticks(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default(),
+                        ),
+                    ),
+                    None => println!("menu: {r:?} with no network game"),
+                },
                 Request::LoadGame(game) => {
                     chosen = Some(match game.film {
                         Some(film) if !game.restore => Exit::Film(film),
