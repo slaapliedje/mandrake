@@ -71,6 +71,8 @@
 //!   --fog      the map's fog: `engine` (default), the original's depth fog (the client's
 //!              `--fog engine`): a 4x4-pixel map of depths gives Maggie's light per span, then
 //!              one pass adds each cell's fog colour (`m2soft::fog`); `off`, none
+//!   --shadow-ammx  shadows mixed toward the map's dark colour with AMMX (`on`, default: four
+//!              pixels at a time) or with the integer kernel (`off`)
 //!   --fog-cell  the landscape's fog depths are found per `4` (default) or `8` pixels square; 8
 //!              costs a quarter of the cells (each spread to four 4x4 cells for the spans)
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
@@ -380,6 +382,14 @@ fn parse_args() -> Result<Opts, String> {
                     "off" => true,
                     _ => return Err("--fog engine|off".into()),
                 }
+            }
+            "--shadow-ammx" => {
+                let on = match val("--shadow-ammx")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--shadow-ammx on|off".into()),
+                };
+                m2soft::glow::AMMX_DARKEN.store(on, std::sync::atomic::Ordering::Relaxed);
             }
             "--fog-cell" => {
                 o.fog_cell8 = match val("--fog-cell")?.as_str() {

@@ -307,17 +307,42 @@ impl GlowMask {
                 let base = 2 * my * stride;
                 #[cfg(target_arch = "m68k")]
                 if light.darken && 2 * x1 <= stride {
+                    let row_bytes = if rows == 2 { 2 * stride as u32 } else { 0 };
+                    let px = pixels.as_mut_ptr().wrapping_add(base + 2 * x0);
+                    let (n, pairs) = (levels.len(), levels.len() / 2);
                     // SAFETY: the block's pixels, 2 * x0 .. 2 * x1 of one or two frame rows, are
-                    // inside the frame; `levels` is written for its length only.
+                    // inside the frame; `levels` is written for its length only. Pairs of
+                    // levels through AMMX (4 pixels a row each), an odd last one as before.
                     unsafe {
-                        m2soft_glow_darken(
-                            levels.as_mut_ptr(),
-                            levels.len() as u32,
-                            pixels.as_mut_ptr().add(base + 2 * x0),
-                            if rows == 2 { 2 * stride as u32 } else { 0 },
-                            light.ramp.as_ptr(),
-                            light.spread,
-                        );
+                        if AMMX_DARKEN.load(core::sync::atomic::Ordering::Relaxed) && pairs > 0 {
+                            m2soft_glow_darken2(
+                                levels.as_mut_ptr(),
+                                pairs as u32,
+                                px,
+                                row_bytes,
+                                light.ramp.as_ptr(),
+                                light.mix.as_ptr(),
+                            );
+                        } else if pairs > 0 {
+                            m2soft_glow_darken(
+                                levels.as_mut_ptr(),
+                                2 * pairs as u32,
+                                px,
+                                row_bytes,
+                                light.ramp.as_ptr(),
+                                light.spread,
+                            );
+                        }
+                        if n & 1 != 0 {
+                            m2soft_glow_darken(
+                                levels.as_mut_ptr().add(n - 1),
+                                1,
+                                px.add(2 * (n - 1)),
+                                row_bytes,
+                                light.ramp.as_ptr(),
+                                light.spread,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -606,6 +631,82 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    /// `m2soft_glow_darken` for `pairs` pairs of levels, through AMMX: each pair's four pixels
+    /// of a row are widened to 8-bit channels (`unpack1632`), each half scaled and the dark
+    /// colour's share added (`pmula`, by `mix`'s entry for its ramp value), and cut back
+    /// (`pack3216`).
+    fn m2soft_glow_darken2(
+        levels: *mut u8,
+        pairs: u32,
+        px: *mut u16,
+        row_bytes: u32,
+        ramp: *const u8,
+        mix: *const u32,
+    );
+}
+
+// AMMX by hand (encodings from the PRM, checked by ~/dev/vampire-probes/blendprobe on core 12900):
+//   load (a1),d4              $FE11 $0401
+//   unpack1632 d4,d2:d3       $FE04 $021E   (d2 the first two pixels)
+//   pmula (a5),d2,d2          $FE15 $2219
+//   pmula (a6),d3,d3          $FE16 $3319
+//   pack3216 d2,d3,(a1)       $FE11 $2307
+//   the same at (a3) for the second row: $FE13 $0401, $FE13 $2307
+// The ramp is at most 32, so an entry is at mix + 8 t.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".even",
+    ".globl m2soft_glow_darken2",
+    "m2soft_glow_darken2:",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    move.l 48(%sp),%a0",
+    "    move.l 52(%sp),%d7",
+    "    move.l 56(%sp),%a1",
+    "    move.l 60(%sp),%d5",
+    "    move.l 64(%sp),%a2",
+    "    move.l 68(%sp),%a4",
+    "    tst.l %d7",
+    "    beq.w 9f",
+    "1:  moveq #0,%d0",
+    "    moveq #0,%d1",
+    "    move.b (%a0),%d0",
+    "    move.b 1(%a0),%d1",
+    "    move.l %d0,%d6",
+    "    or.l %d1,%d6",
+    "    beq.s 8f",
+    "    clr.b (%a0)",
+    "    clr.b 1(%a0)",
+    "    move.b 0(%a2,%d0.l),%d0",
+    "    move.b 0(%a2,%d1.l),%d1",
+    "    move.l %d0,%d6",
+    "    or.l %d1,%d6",
+    "    beq.s 8f",
+    "    lea 0(%a4,%d0.l*8),%a5",
+    "    lea 0(%a4,%d1.l*8),%a6",
+    "    .short 0xfe11,0x0401",
+    "    .short 0xfe04,0x021e",
+    "    .short 0xfe15,0x2219",
+    "    .short 0xfe16,0x3319",
+    "    .short 0xfe11,0x2307",
+    "    tst.l %d5",
+    "    beq.s 8f",
+    "    lea 0(%a1,%d5.l),%a3",
+    "    .short 0xfe13,0x0401",
+    "    .short 0xfe04,0x021e",
+    "    .short 0xfe15,0x2219",
+    "    .short 0xfe16,0x3319",
+    "    .short 0xfe13,0x2307",
+    "8:  addq.l #2,%a0",
+    "    addq.l #8,%a1",
+    "    subq.l #1,%d7",
+    "    bne.s 1b",
+    "9:  movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    rts",
+);
+
+#[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
     ".even",
@@ -745,6 +846,33 @@ pub struct GlowLight {
     ramp: [u8; 256],
     /// Mix toward the colour instead of adding it: shadows.
     darken: bool,
+    /// For the AMMX darkening (`m2soft_glow_darken2`): for each ramp value t (32nds), twice the
+    /// pixel `pmula` takes: alpha (32 - t) * 8 (255 for t = 0: left as it is) and the colour
+    /// times t / 32 (8-bit channels, widened as `unpack1632` widens a pixel).
+    mix: [u32; 66],
+}
+
+/// Shadows through AMMX (`--shadow-ammx`); on by default.
+pub static AMMX_DARKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// `GlowLight::mix` for the colour `c` (RGB565).
+fn mix_table(c: u16) -> [u32; 66] {
+    let widen5 = |v: u32| (v << 3) | (v >> 2);
+    let widen6 = |v: u32| (v << 2) | (v >> 4);
+    let rgb = [
+        widen5(u32::from(c >> 11)),
+        widen6(u32::from((c >> 5) & 63)),
+        widen5(u32::from(c & 31)),
+    ];
+    let mut t = [0u32; 66];
+    for k in 0..33u32 {
+        let alpha = if k == 0 { 255 } else { (32 - k) * 8 };
+        let [r, g, b] = rgb.map(|v| (v * k) >> 5);
+        let e = alpha << 24 | r << 16 | g << 8 | b;
+        t[2 * k as usize] = e;
+        t[2 * k as usize + 1] = e;
+    }
+    t
 }
 
 impl GlowLight {
@@ -764,6 +892,7 @@ impl GlowLight {
             spread: crate::sprites::spread565(c),
             ramp,
             darken: false,
+            mix: mix_table(c),
         }
     }
 
@@ -780,6 +909,7 @@ impl GlowLight {
             spread: crate::sprites::spread565(c),
             ramp,
             darken: true,
+            mix: mix_table(c),
         }
     }
 }
