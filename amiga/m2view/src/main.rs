@@ -1491,6 +1491,8 @@ fn run(
     let (mut land_pixels, mut land_tris) = (0u64, 0u64);
     // CPU cycles (68k only): tiles, sort, triangles, and the frame clear.
     let mut land_cycles = [0u64; 4];
+    // Triangles sorted, and cycles rasterising the fog's depths.
+    let (mut land_sorted, mut land_fog) = (0u64, 0u64);
     let mut fog_cycles = 0u64;
     let mut fog_pass = fog.as_ref().map(|_| {
         let mut p = m2soft::fog::FogPass::new(w, h);
@@ -2501,6 +2503,8 @@ fn run(
         }
         land_pixels += ls.pixels;
         land_tris += u64::from(ls.triangles_drawn);
+        land_sorted += u64::from(ls.triangles_sorted);
+        land_fog += u64::from(ls.fog_cycles);
         draw_time += td.elapsed();
         ftrace("landscape drawn");
         let tsp = Instant::now();
@@ -3093,6 +3097,11 @@ fn run(
         land_pixels as f64 / f64::from(frames.max(1)),
         land_pixels as f64 / f64::from(frames.max(1)) / f64::from(w * view_h),
         land_tris as f64 / f64::from(frames.max(1))
+    );
+    println!(
+        "landscape: {:.0} triangles sorted a frame, fog depths {:.2} ms",
+        land_sorted as f64 / f64::from(frames.max(1)),
+        land_fog as f64 / 99_200.0 / f64::from(frames.max(1))
     );
     println!("clear skipped in {covered_frames} frames of {frames}");
     if wobble.is_some() {

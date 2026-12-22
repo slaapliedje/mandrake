@@ -331,9 +331,10 @@ impl FogPass {
 }
 
 /// After the landscape's triangles are rasterised with 8x8 cells: spread each cell to its four
-/// (in place, from the end: a cell's four never come before it), and set the 4x4 map for the
-/// spans. Nothing with 4x4 cells.
-pub fn raster_done() {
+/// and set the 4x4 map for the spans. The coarse rows are at the front of the map: from the last
+/// up, each is doubled into `row` and copied to its two rows (which start past every coarse row
+/// still to be read). Nothing with 4x4 cells.
+pub fn raster_done(row: &mut Vec<u32>) {
     let s = state();
     // SAFETY: one thread draws; `fine` was set by `begin` for this map, which holds w4 * h4.
     unsafe {
@@ -343,12 +344,17 @@ pub fn raster_done() {
         }
         let (w4, h4) = ((fine >> 16) as usize, (fine & 0xffff) as usize);
         let w8 = w4.div_ceil(2);
+        row.resize(2 * w8, 0);
         let map = (*s).map;
-        for y in (0..h4).rev() {
-            let src = map.add((y >> 1) * w8);
-            let dst = map.add(y * w4);
-            for x in (0..w4).rev() {
-                *dst.add(x) = *src.add(x >> 1);
+        for r in (0..h4.div_ceil(2)).rev() {
+            let src = core::slice::from_raw_parts(map.add(r * w8), w8);
+            for (pair, &e) in row.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                *pair = [e, e];
+            }
+            let y = 2 * r;
+            core::ptr::copy_nonoverlapping(row.as_ptr(), map.add(y * w4), w4);
+            if y + 1 < h4 {
+                core::ptr::copy_nonoverlapping(row.as_ptr(), map.add((y + 1) * w4), w4);
             }
         }
         (*s).map_row = (w4 * 4) as i32;

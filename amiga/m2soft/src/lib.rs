@@ -172,6 +172,8 @@ pub struct Stats {
     /// Fast path on the 68k: CPU cycles spent culling and transforming the tiles, sorting, and
     /// setting up and drawing the triangles (0 elsewhere).
     pub cycles: [u32; 3],
+    /// Fast path on the 68k: CPU cycles rasterising the fog's depths (inside the sorting's).
+    pub fog_cycles: u32,
 }
 
 /// The 68080's cycle counter (CCC, about 99 MHz); 0 elsewhere.

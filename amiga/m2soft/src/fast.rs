@@ -223,6 +223,8 @@ pub struct Scratch {
     todo_tri: Vec<u32>,
     tmp_key: Vec<u32>,
     tmp_tri: Vec<u32>,
+    /// A doubled row of the fog's coarse map (`fog::raster_done`).
+    fog_row: Vec<u32>,
 }
 
 /// A grid vertex this frame: clip position, screen position, clip-code bits (`OUT_*`), the depth
@@ -1375,6 +1377,7 @@ pub fn draw_landscape_split(
     // Those crossing the near plane or beyond the guard band are clipped first, as drawn (a far
     // triangle behind them would otherwise keep their cells).
     if crate::fog::on() {
+        let fc = crate::cycle_count();
         let vtx = &scratch.vtx;
         for &ti in &scratch.todo_tri {
             let t = fast.tris[ti as usize];
@@ -1429,7 +1432,8 @@ pub fn draw_landscape_split(
                 }
             }
         }
-        crate::fog::raster_done();
+        crate::fog::raster_done(&mut scratch.fog_row);
+        stats.fog_cycles = crate::cycle_count().wrapping_sub(fc);
     }
     // After the fog's raster, which wants every triangle farthest first.
     // The water's triangles first (stable: each part stays farthest first).
