@@ -65,6 +65,11 @@
 //!   --shadows  the units' shadows on the ground (default on)
 //!   --edge-scroll  the pointer at a screen edge moves the camera (default on; `off` for timing
 //!              runs, where a pointer left in a corner would scroll the camera off the film)
+//!   --rain     where the CPU's drops come from: `field` (default), the map's particle field
+//!              as the original lays it out (its tile repeated over the map, each copy of each
+//!              drop tested); `near`, a look for the V4: about as many drops as `field` shows,
+//!              each falling with the field's speed, wind and images, kept in view and placed
+//!              again when one leaves it (a fraction of the cost)
 //!   --rain-draw  how the drops are drawn: `cpu` (default), short blended lines straight into the
 //!              frame, found without the client's view region; `maggie`, the client's sprite
 //!              quads through Maggie, as before
@@ -225,6 +230,7 @@ struct Opts {
     edge_scroll: bool,
     /// `--rain-draw maggie`: the drops as the client's quads, through Maggie (default: CPU lines).
     rain_maggie: bool,
+    rain_near: bool,
     /// `--fog off`: no fog even where the map has some.
     fog_off: bool,
     /// `--fog-cell 8`.
@@ -281,6 +287,7 @@ fn parse_args() -> Result<Opts, String> {
         shadows: true,
         edge_scroll: true,
         rain_maggie: false,
+        rain_near: false,
         fog_off: false,
         fog_cell8: false,
         fog_keep: true,
@@ -408,6 +415,13 @@ fn parse_args() -> Result<Opts, String> {
                     "4" => false,
                     "8" => true,
                     _ => return Err("--fog-cell 4|8".into()),
+                }
+            }
+            "--rain" => {
+                o.rain_near = match val("--rain")?.as_str() {
+                    "field" => false,
+                    "near" => true,
+                    _ => return Err("--rain field|near".into()),
                 }
             }
             "--rain-draw" => {
@@ -1725,6 +1739,7 @@ fn run(
     let mut glow_cycles = [0u64; 3];
     // The rain's screen_streaks: cycles, and particles alive.
     let mut streak_stats = [0u64; 2];
+    let mut near_rain = mandrake_sprites::particles::NearRain::new(0x5eed_4a1e);
     // The billboards' parts: units (and markers), static scenery, dynamic scenery.
     let mut bb_parts = [0u64; 3];
     // Cycles spent on glows found off screen, and on those laid.
@@ -2674,19 +2689,38 @@ fn run(
             };
             let sc = m2soft::cycle_count();
             streak_stats[1] += field.active().max(0) as u64;
-            field.screen_streaks(
-                &view,
-                &ground,
-                p,
-                animator.fraction(),
-                game.sim.engine.wind.as_ref().map(|w| w.velocity),
-                (
-                    i32::from(game.mesh.cell_width) << 9,
-                    i32::from(game.mesh.cell_height) << 9,
-                ),
-                RAIN_REACH,
-                &mut streaks,
-            );
+            let wind = game.sim.engine.wind.as_ref().map(|w| w.velocity);
+            if o.rain_near {
+                // About as many drops in view as the field shows on cr01 (90 for 47 particles).
+                let count = field.active().max(0) as usize * 2;
+                let time =
+                    i64::from(game.sim.current_tick) * 65536 + i64::from(animator.fraction());
+                near_rain.streaks(
+                    field,
+                    &view,
+                    &ground,
+                    p,
+                    time,
+                    wind,
+                    RAIN_REACH,
+                    count,
+                    &mut streaks,
+                );
+            } else {
+                field.screen_streaks(
+                    &view,
+                    &ground,
+                    p,
+                    animator.fraction(),
+                    wind,
+                    (
+                        i32::from(game.mesh.cell_width) << 9,
+                        i32::from(game.mesh.cell_height) << 9,
+                    ),
+                    RAIN_REACH,
+                    &mut streaks,
+                );
+            }
             streak_stats[0] += u64::from(m2soft::cycle_count().wrapping_sub(sc));
         }
         // The view region is built only when there are particles to list (it costs ~16 ms).

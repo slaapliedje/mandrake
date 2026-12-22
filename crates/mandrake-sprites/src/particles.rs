@@ -470,8 +470,6 @@ impl ParticleField {
             let hi = (e + far).min(size - 1).max(0) / side;
             lo..=hi
         };
-        let scale = sprites.scale;
-        let scaled = |word: i16| (i32::from(word) * scale) >> 8;
         // What doesn't depend on the tile, once per particle: its position between ticks, its
         // image and that image's rectangle, its streak's direction, and its offset in view
         // coordinates (the view transform is linear: a drop's view coordinates are its tile's
@@ -484,51 +482,16 @@ impl ParticleField {
                 let v = p.velocity[k].wrapping_add(wind_v[k]);
                 moved[k] = p.position[k] + ((i64::from(v) * i64::from(fraction)) >> 32) as i32;
             }
-            let (view_index, frame) = if def.first_bitmap {
-                (0, 0)
-            } else {
-                (p.view, p.frame)
-            };
-            let Some(index) = sprites.index(view_index, frame) else {
+            let Some(mut q) = self.prepare(p, sprites, wind) else {
                 continue;
             };
-            let Some(bitmap) = sprites.bitmaps[index].as_ref() else {
-                continue;
-            };
-            let rect = bitmap.rect;
-            let rect = [
-                scaled(rect.left),
-                scaled(rect.right),
-                scaled(rect.top),
-                scaled(rect.bottom),
-            ];
-            let direction = if bitmap.flags & INSTANCE_FLAG_VELOCITY_ALIGNED == 0 {
-                None
-            } else {
-                let v = match wind {
-                    None => p.velocity,
-                    Some(w) => [w[0], w[1], p.velocity[2].wrapping_add(w[2])],
-                };
-                let [vx, vy, vz] = v.map(|c| (c >> 16) as f32);
-                let len = (vx * vx + vy * vy + vz * vz).sqrt();
-                if len == 0.0 {
-                    continue;
-                }
-                Some([vx / len, vy / len, vz / len])
-            };
-            let offset = ints.view_coords_i([
+            q.moved = moved;
+            q.offset = ints.view_coords_i([
                 eye_i[0] + moved[0],
                 eye_i[1] + moved[1],
                 eye_i[2] + moved[2],
             ]);
-            drops.push(Prepared {
-                moved,
-                offset,
-                index,
-                rect,
-                direction,
-                mirror: bitmap.flags & 1 != 0,
-            });
+            drops.push(q);
         }
         // The drops by where they are in the tile, on a grid of BUCKETS x BUCKETS: a repeat
         // only partly in view then walks the drops of its parts in view (most repeats are cut
@@ -568,16 +531,6 @@ impl ParticleField {
             })
             .collect();
         let focal16 = (view.focal * 16.0) as i32;
-        // View coordinates to the view's pixels (`None` behind the eye): the region view's
-        // projection, in integers up to one divide (the renderer's, through a closure, cost a
-        // call and a float transform for each end of each drop drawn).
-        let (cxf, cyf) = (view.center[0] as f32, view.center[1] as f32);
-        let to_screen = |[r, u, d]: [i32; 3]| {
-            (d < 0).then(|| {
-                let k = view.focal / -d as f32;
-                [cxf + r as f32 * k, cyf - u as f32 * k]
-            })
-        };
         let [cx16, cy16] = view.center.map(|c| c * 16);
         let [w16, h16] = view.size.map(|c| c * 16);
         for ty in tiles(ey, map.1) {
@@ -651,36 +604,8 @@ impl ParticleField {
                                 / (def.fade_end - def.fade_start) as f32;
                             transparency = (f * 65536.0).min(65535.0) as u16;
                         }
-                        let shape = match q.direction {
-                            None => {
-                                // The screen rectangle of `particle_surface_with`, about the
-                                // projected centre.
-                                let Some([sx, sy]) = to_screen(ints.view_coords_i(world)) else {
-                                    continue;
-                                };
-                                StreakShape::Sprite {
-                                    x: [sx + left_e as f32 * k, sx + right_e as f32 * k],
-                                    y: [sy - top_e as f32 * k, sy - bottom_e as f32 * k],
-                                    mirror: q.mirror,
-                                }
-                            }
-                            Some(u) => {
-                                let end = |a: i32| {
-                                    let a = a as f32;
-                                    to_screen(ints.view_coords_i([
-                                        world[0] - (a * u[0]) as i32,
-                                        world[1] - (a * u[1]) as i32,
-                                        world[2] - (a * u[2]) as i32,
-                                    ]))
-                                };
-                                let (Some(a), Some(b)) = (end(left_e), end(right_e)) else {
-                                    continue;
-                                };
-                                StreakShape::Line {
-                                    ends: [a, b],
-                                    width: (top_e - bottom_e) as f32 * k,
-                                }
-                            }
+                        let Some(shape) = streak_shape(&ints, view, q, world, k) else {
+                            continue;
                         };
                         out.push(ScreenStreak {
                             bitmap: q.index as u16,
@@ -691,6 +616,315 @@ impl ParticleField {
                     }
                 }
             }
+        }
+    }
+}
+
+impl ParticleField {
+    /// A live particle's image, rectangle and streak direction (`moved` and `offset` zero).
+    fn prepare(
+        &self,
+        p: &Particle,
+        sprites: &ParticleSprites,
+        wind: Option<[i32; 3]>,
+    ) -> Option<Prepared> {
+        let def = &self.definition;
+        let (view_index, frame) = if def.first_bitmap {
+            (0, 0)
+        } else {
+            (p.view, p.frame)
+        };
+        let index = sprites.index(view_index, frame)?;
+        let bitmap = sprites.bitmaps[index].as_ref()?;
+        let scaled = |word: i16| (i32::from(word) * sprites.scale) >> 8;
+        let rect = bitmap.rect;
+        let rect = [
+            scaled(rect.left),
+            scaled(rect.right),
+            scaled(rect.top),
+            scaled(rect.bottom),
+        ];
+        let direction = if bitmap.flags & INSTANCE_FLAG_VELOCITY_ALIGNED == 0 {
+            None
+        } else {
+            let v = match wind {
+                None => p.velocity,
+                Some(w) => [w[0], w[1], p.velocity[2].wrapping_add(w[2])],
+            };
+            let [vx, vy, vz] = v.map(|c| (c >> 16) as f32);
+            let len = (vx * vx + vy * vy + vz * vz).sqrt();
+            if len == 0.0 {
+                return None;
+            }
+            Some([vx / len, vy / len, vz / len])
+        };
+        Some(Prepared {
+            moved: [0; 3],
+            offset: [0; 3],
+            index,
+            rect,
+            direction,
+            mirror: bitmap.flags & 1 != 0,
+        })
+    }
+}
+
+/// A drop's shape on the screen at `world`, `k` = focal / its distance ahead.
+fn streak_shape(
+    ints: &mandrake_view::view_region::ViewIntegers<'_>,
+    view: &RegionView,
+    q: &Prepared,
+    world: [i32; 3],
+    k: f32,
+) -> Option<StreakShape> {
+    // View coordinates to the view's pixels (`None` behind the eye): the region view's
+    // projection, one divide (the renderer's, through a closure, cost a call and a float
+    // transform for each end of each drop drawn).
+    let (cxf, cyf) = (view.center[0] as f32, view.center[1] as f32);
+    let to_screen = |[r, u, d]: [i32; 3]| {
+        (d < 0).then(|| {
+            let k = view.focal / -d as f32;
+            [cxf + r as f32 * k, cyf - u as f32 * k]
+        })
+    };
+    let [left_e, right_e, top_e, bottom_e] = q.rect;
+    Some(match q.direction {
+        None => {
+            // The screen rectangle of `particle_surface_with`, about the projected centre.
+            let [sx, sy] = to_screen(ints.view_coords_i(world))?;
+            StreakShape::Sprite {
+                x: [sx + left_e as f32 * k, sx + right_e as f32 * k],
+                y: [sy - top_e as f32 * k, sy - bottom_e as f32 * k],
+                mirror: q.mirror,
+            }
+        }
+        Some(u) => {
+            // Float coordinates through `view_coords`'s cheap conversion (a plain `as` costs
+            // float compares on the 68080).
+            let w = [world[0] as f32, world[1] as f32, world[2] as f32];
+            let end = |a: i32| {
+                let a = a as f32;
+                to_screen(ints.view_coords([w[0] - a * u[0], w[1] - a * u[1], w[2] - a * u[2]]))
+            };
+            StreakShape::Line {
+                ends: [end(left_e)?, end(right_e)?],
+                width: (top_e - bottom_e) as f32 * k,
+            }
+        }
+    })
+}
+
+/// The V4's rain: a fixed number of the field's drops kept in front of the camera. Each falls
+/// with a live particle's speed and image (and the wind); one that leaves the view, falls into
+/// the ground or goes past the fade is placed again at a random point in view. The original's
+/// field repeats its tile over the whole map and tests every copy of every drop (on cr01 about
+/// 1,400 a frame for 90 on screen); this projects only the drops it keeps. A look for the V4,
+/// not the original's method: where the drops are differs, how many, how they look and fall
+/// does not.
+pub struct NearRain {
+    drops: Vec<NearDrop>,
+    random: LocalRandom,
+    /// The time of the last call, in 65536ths of a tick.
+    last: Option<i64>,
+}
+
+struct NearDrop {
+    world: [f32; 3],
+    /// World units a tick.
+    velocity: [f32; 3],
+    image: Prepared,
+}
+
+impl NearRain {
+    pub fn new(seed: u32) -> Self {
+        Self {
+            drops: Vec::new(),
+            random: LocalRandom::new(seed),
+            last: None,
+        }
+    }
+
+    fn unit(&mut self) -> f32 {
+        f32::from(self.random.next_u16()) / 65536.0
+    }
+
+    /// Keeps `count` drops falling in view and lists them as [`ParticleField::screen_streaks`]
+    /// does. `time` is the game time in 65536ths of a tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn streaks(
+        &mut self,
+        field: &ParticleField,
+        view: &RegionView,
+        ground: &dyn Fn(i32, i32) -> i32,
+        sprites: &ParticleSprites,
+        time: i64,
+        wind: Option<[i32; 3]>,
+        reach: i32,
+        count: usize,
+        out: &mut Vec<ScreenStreak>,
+    ) {
+        out.clear();
+        let def = &field.definition;
+        let fades = def.flags & FLAG_FADES != 0;
+        let far = if fades { def.fade_end } else { reach };
+        let near = def.min_depth.max(1);
+        if far <= near {
+            return;
+        }
+        let ticks = self
+            .last
+            .map_or(0.0, |l| ((time - l).clamp(0, 8 << 16)) as f32 / 65536.0);
+        self.last = Some(time);
+        let ints = view.integers();
+        let (top, floor) = (i32::from(def.top) as f32, i32::from(def.floor) as f32);
+        let live: Vec<&Particle> = field.particles[..field.end]
+            .iter()
+            .filter(|p| p.used)
+            .collect();
+        if live.is_empty() {
+            self.drops.clear();
+            return;
+        }
+        let wind_v = wind.unwrap_or([0; 3]);
+        self.drops.truncate(count);
+        let [cx16, cy16] = view.center.map(|c| c * 16);
+        let [w16, h16] = view.size.map(|c| c * 16);
+        let focal16 = (view.focal * 16.0) as i32;
+        let mut k = 0;
+        // Placing a drop can fail (no rain where the view looks), so tries are limited a frame.
+        let mut tries = 8 * count + 16;
+        // The ground's height where the view's centre meets it, for placing drops.
+        let plane = {
+            let a = &view.axes;
+            let at = |d: f32| [0, 1, 2].map(|c| view.eye[c] - d * a[2][c]);
+            let below = |p: [f32; 3]| p[2] < ground(p[0] as i32, p[1] as i32) as f32;
+            let (mut lo, mut hi) = (near as f32, far as f32);
+            if below(at(hi)) {
+                for _ in 0..8 {
+                    let mid = 0.5 * (lo + hi);
+                    if below(at(mid)) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+            }
+            let p = at(lo);
+            ground(p[0] as i32, p[1] as i32) as f32
+        };
+        let (near_f, far_f) = (near as f32, far as f32);
+        let h = view.size[1] as f32;
+        // How far a ray rises or falls a unit ahead gives where it meets the ground, taken as
+        // flat at that height.
+        let ray_end = |dz: f32| {
+            if dz < 0.0 {
+                ((view.eye[2] - plane) / -dz).clamp(near_f, far_f)
+            } else {
+                far_f
+            }
+        };
+        // The rain in front of each band of screen rows (the cube of how far its rays reach),
+        // summed: new drops pick a band from it.
+        const BANDS: usize = 32;
+        let mut cdf = [0f32; BANDS + 1];
+        for b in 0..BANDS {
+            let sy = (0.5 - (b as f32 + 0.5) / BANDS as f32) * 0.9 * h;
+            let a = &view.axes;
+            let share = (ray_end(sy * a[1][2] / view.focal - a[2][2]) - near_f) / (far_f - near_f);
+            cdf[b + 1] = cdf[b] + share * share * share;
+        }
+        let pick = |cdf: &[f32; BANDS + 1], r: f32| {
+            (cdf[BANDS] > 0.0).then(|| cdf[1..].iter().position(|&c| r < c).unwrap_or(BANDS - 1))
+        };
+        while k < count {
+            if k == self.drops.len() {
+                if tries == 0 {
+                    break;
+                }
+                tries -= 1;
+                // A new drop at a random point in view: a row band in proportion to the rain in
+                // front of it, then a distance whose density grows with its square (the largest
+                // of three draws): together they fill the view's volume evenly.
+                let Some(band) = pick(&cdf, self.unit() * cdf[BANDS]) else {
+                    break;
+                };
+                let sy = (0.5 - (band as f32 + self.unit()) / BANDS as f32) * 0.9 * h;
+                let sx = (self.unit() - 0.5) * 0.9 * view.size[0] as f32;
+                let a = &view.axes;
+                let ray = [
+                    (sx * a[0][0] + sy * a[1][0]) / view.focal - a[2][0],
+                    (sx * a[0][1] + sy * a[1][1]) / view.focal - a[2][1],
+                    (sx * a[0][2] + sy * a[1][2]) / view.focal - a[2][2],
+                ];
+                let end = ray_end(ray[2]);
+                let u = self.unit().max(self.unit()).max(self.unit());
+                let d = near_f + u * (end - near_f);
+                let world = [
+                    view.eye[0] + d * ray[0],
+                    view.eye[1] + d * ray[1],
+                    view.eye[2] + d * ray[2],
+                ];
+                if world[2] < floor
+                    || world[2] > top
+                    || world[2]
+                        < ground(
+                            mandrake_view::f32_to_i32(world[0]),
+                            mandrake_view::f32_to_i32(world[1]),
+                        ) as f32
+                {
+                    continue;
+                }
+                let p = live[(usize::from(self.random.next_u16()) * live.len()) >> 16];
+                let Some(image) = field.prepare(p, sprites, wind) else {
+                    continue;
+                };
+                let velocity =
+                    [0, 1, 2].map(|c| p.velocity[c].wrapping_add(wind_v[c]) as f32 / 65536.0);
+                self.drops.push(NearDrop {
+                    world,
+                    velocity,
+                    image,
+                });
+            }
+            let q = &mut self.drops[k];
+            for c in 0..3 {
+                q.world[c] += q.velocity[c] * ticks;
+            }
+            let world = [
+                mandrake_view::f32_to_i32(q.world[0]),
+                mandrake_view::f32_to_i32(q.world[1]),
+                mandrake_view::f32_to_i32(q.world[2]),
+            ];
+            let [right, up, depth] = ints.view_coords_i(world);
+            let ahead = -depth;
+            let [left_e, right_e, top_e, bottom_e] = q.image.rect;
+            let gone = ahead <= near
+                || ahead >= far
+                || world[2] < ground(world[0], world[1])
+                || (right + left_e) * focal16 <= -cx16 * ahead
+                || (right + right_e) * focal16 >= (w16 - cx16) * ahead
+                || (up + top_e) * focal16 >= cy16 * ahead
+                || (up + bottom_e) * focal16 <= (cy16 - h16) * ahead;
+            if gone {
+                self.drops.swap_remove(k);
+                continue;
+            }
+            let mut transparency = 0;
+            if fades && ahead > def.fade_start {
+                let f = (ahead - def.fade_start) as f32 / (def.fade_end - def.fade_start) as f32;
+                transparency = (f * 65536.0).min(65535.0) as u16;
+            }
+            if let Some(shape) =
+                streak_shape(&ints, view, &q.image, world, view.focal / ahead as f32)
+            {
+                out.push(ScreenStreak {
+                    bitmap: q.image.index as u16,
+                    transparency,
+                    depth: ahead,
+                    shape,
+                });
+            }
+            k += 1;
         }
     }
 }

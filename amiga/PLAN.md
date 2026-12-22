@@ -1941,3 +1941,16 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   change are now a 257-entry table (bit-identical, tested for every i16): 1.2 -> 1.1 ms a tick.
   Holding the clock across one update (one timer.device read a tick instead of one per channel
   query) changed nothing, so it was not kept. Sounds decode the first time they play (cached).
+- Effects' costs in cr01 (each turned off alone, 30 s): fog 8.6 ms a frame, rain 5.4, glows and
+  shadows 5.8; all four off 30.1 fps against 17.1. Maggie on core 12900 still has no blending
+  (`magprobe deep1`: every blend mode gives the copy pixel), and cr01's fog adds colour to every
+  cell, so the add pass cannot skip any.
+- `--rain near` (m2view): a look for the V4. About as many drops as the field shows (twice its
+  live particles) kept falling in view, each with a live particle's image, speed and the wind;
+  one that leaves the view or falls into the ground is placed again: a row band picked in
+  proportion to the rain in front of it (rays meet the ground taken as flat where the view's
+  centre meets it), a distance with density growing as its square. Placing at random points
+  first threw away ~190 drops a frame (4-8 ms). V4, cr01: streaks 2.8 -> 1.8 ms, 17.5 -> 17.9
+  fps; screenshots side by side look alike. Default stays `field`.
+- Both rains: the streak ends go through `view_coords`' cheap float conversion (a plain `as` is
+  float compares on the 68080): `field` 2.9 -> 2.8 ms.
