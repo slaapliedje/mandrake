@@ -254,6 +254,9 @@ pub fn state() -> *mut FogState {
     }
 }
 
+/// What the fog's depths depend on: the view, the fog, the frame size and the cell size.
+type ViewKey = ([[f32; 4]; 4], usize, u32, usize, bool);
+
 /// The map: a table entry a 4x4 pixels (66 KB at 640x416, inside the data cache).
 pub struct FogPass {
     map: Vec<u32>,
@@ -265,7 +268,7 @@ pub struct FogPass {
     /// front of `map` and spread to their four by [`raster_done`].
     cell8: bool,
     /// The last frame's view, fog, frame size and cells (see `begin_view`).
-    last: Option<([[f32; 4]; 4], usize, u32, usize, bool)>,
+    last: Option<ViewKey>,
     keep: bool,
 }
 

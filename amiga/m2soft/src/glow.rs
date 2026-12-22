@@ -891,7 +891,9 @@ pub struct GlowLight {
     darken: bool,
     /// For the AMMX darkening (`m2soft_glow_darken2`): for each ramp value t (32nds), twice the
     /// pixel `pmula` takes: alpha (32 - t) * 8 (255 for t = 0: left as it is) and the colour
-    /// times t / 32 (8-bit channels, widened as `unpack1632` widens a pixel).
+    /// times t / 32 (8-bit channels, widened as `unpack1632` widens a pixel). Read only by
+    /// the 68k kernel.
+    #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
     mix: [u32; 66],
 }
 

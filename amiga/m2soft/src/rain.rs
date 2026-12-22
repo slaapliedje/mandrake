@@ -243,8 +243,118 @@ fn line(
     line_with(px, size, ends, width, ink, opacity, true)
 }
 
+/// `a / b` rounded down and up (`b` != 0).
+fn div_floor(a: i32, b: i32) -> i32 {
+    let q = a / b;
+    if (a % b != 0) && ((a < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+fn div_ceil(a: i32, b: i32) -> i32 {
+    let q = a / b;
+    if (a % b != 0) && ((a < 0) == (b < 0)) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// The steps `i` (0..=n) at which `p + s i` (16.16) lies in `lo..=hi` (whole pixels).
+fn clip_steps(p: i32, s: i32, lo: i32, hi: i32, i: &mut [i32; 2]) {
+    let (lo, hi) = ((lo << 16) - p, (hi << 16) - p);
+    if s == 0 {
+        if lo > 0 || hi < 0 {
+            *i = [1, 0];
+        }
+    } else if s > 0 {
+        i[0] = i[0].max(div_ceil(lo, s));
+        i[1] = i[1].min(div_floor(hi, s));
+    } else {
+        i[0] = i[0].max(div_ceil(hi, s));
+        i[1] = i[1].min(div_floor(lo, s));
+    }
+}
+
 /// [`line`]; `kernel` false draws with the Rust loop even on the 68k (for [`selftest`]).
+///
+/// Set up in whole numbers: the ends become 16.16 once and are clipped on the very steps the
+/// pixel loop takes (float rounding and saturating casts cost about 10 µs a line on the V4).
+/// Ends further off the screen than that format holds take [`line_float`].
 fn line_with(
+    px: &mut [u16],
+    (w, h): (i32, i32),
+    [a, b]: [[f32; 2]; 2],
+    width: f32,
+    (colours, cover): (&[u32], &[u8]),
+    opacity: u32,
+    kernel: bool,
+) -> u32 {
+    // |v| >= 8192, infinite or not a number, from the exponent (float compares are slow).
+    let far = |v: f32| (v.to_bits() >> 23) & 0xff >= 127 + 13;
+    if far(a[0]) || far(a[1]) || far(b[0]) || far(b[1]) {
+        return line_float(px, (w, h), [a, b], width, (colours, cover), opacity, kernel);
+    }
+    let fix = |v: f32| mandrake_view::f32_to_i32(v * 65536.0);
+    let (ax, ay) = (fix(a[0]), fix(a[1]));
+    let (dx, dy) = (fix(b[0]) - ax, fix(b[1]) - ay);
+    let n = ((dx.abs().max(dy.abs()) + 0xffff) >> 16).max(1);
+    let opacity = (opacity * mandrake_view::f32_to_i32(width.clamp(0.0, 1.0) * 256.0) as u32) >> 8;
+    let thick = mandrake_view::f32_to_i32(width + 0.5).clamp(1, 4);
+    let steep = dy.abs() >= dx.abs();
+    let first = -(thick - 1) / 2;
+    let (lo, hi) = (-first, (thick - 1) + first);
+    let (x_range, y_range) = if steep {
+        ((lo, w - 1 - hi), (0, h - 1))
+    } else {
+        ((0, w - 1), (lo, h - 1 - hi))
+    };
+    let (sx, sy) = (dx / n, dy / n);
+    let mut i = [0, n];
+    // Most lines lie wholly on the screen: no clipping (each takes four divides). The last
+    // step lies between the ends, since the steps are rounded towards zero.
+    let inside = |v: i32, (lo, hi): (i32, i32)| v >= lo << 16 && v <= hi << 16;
+    if !(inside(ax, x_range)
+        && inside(ax + dx, x_range)
+        && inside(ay, y_range)
+        && inside(ay + dy, y_range))
+    {
+        clip_steps(ax, sx, x_range.0, x_range.1, &mut i);
+        clip_steps(ay, sy, y_range.0, y_range.1, &mut i);
+    }
+    let [i0, i1] = i;
+    if i1 < i0 {
+        return 0;
+    }
+    let last = cover.len() as i32 - 1;
+    let cstep = (last << 16) / n;
+    let across = if steep { 1 } else { w };
+    let run = Run {
+        start: first * across,
+        pitch: w,
+        x: ax + 0x8000 + sx * i0,
+        y: ay + 0x8000 + sy * i0,
+        sx,
+        sy,
+        c: cstep * i0,
+        cstep,
+        count: (i1 - i0 + 1) as u32,
+        opacity,
+        across,
+        thick,
+    };
+    let steps = if kernel {
+        run.draw(px, colours, cover)
+    } else {
+        run.draw_rust(px, colours, cover)
+    };
+    steps * thick as u32
+}
+
+/// [`line_with`] set up in floats, for ends far off the screen.
+fn line_float(
     px: &mut [u16],
     (w, h): (i32, i32),
     [a, b]: [[f32; 2]; 2],
@@ -582,6 +692,37 @@ fn sprite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole-number set-up stays inside the frame for lines anywhere around it, and takes
+    /// about as many steps as the float one.
+    #[test]
+    fn whole_number_set_up_matches_the_float_one() {
+        let mut seed = 0x2545_f491u32;
+        let mut next = move |m: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % m.max(1)
+        };
+        let colours = vec![spread565(0xffff); 16];
+        let cover = vec![32u8; 16];
+        let (w, h) = (64i32, 48i32);
+        let mut frame = vec![0u16; (w * h) as usize];
+        let at = |v: u32| v as f32 / 8.0 - 60.0;
+        for _ in 0..20_000 {
+            let a = [at(next(1500)), at(next(1300))];
+            let b = [at(next(1500)), at(next(1300))];
+            let width = next(40) as f32 / 10.0;
+            let ink = (colours.as_slice(), cover.as_slice());
+            let i = line_with(&mut frame, (w, h), [a, b], width, ink, 200, false);
+            let f = line_float(&mut frame, (w, h), [a, b], width, ink, 200, false);
+            let thick = ((width + 0.5).clamp(1.0, 4.0)) as u32;
+            assert!(
+                i.abs_diff(f) <= 2 * thick,
+                "{a:?} {b:?} {width}: {i} against {f}"
+            );
+        }
+    }
 
     /// An 8x2 drop image: columns 0-3 white and opaque in one row, 4-7 grey in both.
     fn image() -> Vec<u8> {

@@ -1954,3 +1954,10 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   fps; screenshots side by side look alike. Default stays `field`.
 - Both rains: the streak ends go through `view_coords`' cheap float conversion (a plain `as` is
   float compares on the 68080): `field` 2.9 -> 2.8 ms.
+- Rain lines (`m2soft::rain::line_with`): set up in whole numbers (16.16 ends, clipped on the
+  very steps the kernel takes, with integer floor/ceil divides), and not clipped at all when both
+  ends are on the screen (most lines); ends past 8,192 pixels keep the float set-up. V4, cr01
+  with `--rain near`: rain drawing 1.95 -> 1.44 ms a frame (m2view now prints it). The pixel
+  kernel is about 63 cycles a step at 2.25 pixels a step: instruction-bound, not cache misses.
+  `touch` 0, 3 or 6 rows ahead changed nothing on core 12900 (1.62-1.64 ms each), consistent
+  with the knowledge base listing it as not implemented on 12889.

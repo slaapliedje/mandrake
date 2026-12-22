@@ -1370,7 +1370,7 @@ fn run(
             a
         });
     let mut streaks = Vec::new();
-    let (mut rain_drops, mut rain_pixels) = (0u64, 0u64);
+    let (mut rain_drops, mut rain_pixels, mut rain_cycles) = (0u64, 0u64, 0u64);
     drop(builder);
     let tex = game
         .tag(*b".256", game.mesh.landscape_tag)
@@ -2886,7 +2886,9 @@ fn run(
             ));
         }
         if let Some(art) = &rain_art {
+            let rc = m2soft::cycle_count();
             let r = m2soft::rain::draw_rain(frame, &streaks, art);
+            rain_cycles += u64::from(m2soft::cycle_count().wrapping_sub(rc));
             rain_drops += u64::from(r.drops);
             rain_pixels += u64::from(r.pixels);
         }
@@ -3140,9 +3142,10 @@ fn run(
     );
     if rain_art.is_some() {
         println!(
-            "rain per frame: {:.0} drops, {:.0} pixels (CPU)",
+            "rain per frame: {:.0} drops, {:.0} pixels (CPU), drawn in {:.2} ms",
             rain_drops as f64 / f64::from(frames.max(1)),
-            rain_pixels as f64 / f64::from(frames.max(1))
+            rain_pixels as f64 / f64::from(frames.max(1)),
+            rain_cycles as f64 / 99_200.0 / f64::from(frames.max(1))
         );
     }
     println!(
