@@ -374,8 +374,15 @@ pub fn raster_done() {
 pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32, y2: f32, w2: f32) {
     let s = state();
     // SAFETY: one thread draws.
-    let (map, table, map_row, rows, k) =
-        unsafe { ((*s).map, (*s).table, (*s).map_row, (*s).map_rows, (*s).cell_inv) };
+    let (map, table, map_row, rows, k) = unsafe {
+        (
+            (*s).map,
+            (*s).table,
+            (*s).map_row,
+            (*s).map_rows,
+            (*s).cell_inv,
+        )
+    };
     if map.is_null() || table.is_null() {
         return;
     }
