@@ -3052,6 +3052,26 @@ fn run(
         glow_cycles[1] as f64 / 99_200.0 / f64::from(frames.max(1)),
         glow_cycles[2] as f64 / 99_200.0 / f64::from(frames.max(1))
     );
+    for (name, m) in [("glow", &glow_mask), ("shadow", &shadow_mask)] {
+        if let Some(m) = m {
+            let f = f64::from(frames.max(1));
+            println!(
+                "{name} mask: {:.1} rows, {:.1} pixels walked, {:.1} triangle glows a frame",
+                m.walked[0] as f64 / f,
+                m.walked[1] as f64 / f,
+                m.walked[2] as f64 / f
+            );
+            let p = m.parts.map(|c| c as f64 / 99.2 / f);
+            println!(
+                "{name} add, us a frame: cull {:.0}, image cache {:.0}, corners {:.0}, stamp {:.0}",
+                p[0], p[1], p[2], p[3]
+            );
+            println!(
+                "{name} row kernel: {:.0} us a frame",
+                m.walked[3] as f64 / 99.2 / f
+            );
+        }
+    }
     println!(
         "glow cost: {:.1} us off screen, {:.1} us laid, each",
         glow_each[0] as f64 / 99.2 / (glow_count - glow_laid).max(1) as f64,

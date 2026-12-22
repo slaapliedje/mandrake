@@ -52,6 +52,10 @@ pub struct GlowMask {
     /// The glows' bordered images by source (see `Padded`): a unit's shadow is the same image
     /// from frame to frame, so it is built once.
     padded: FastMap<(usize, u32, u16, u16), Padded>,
+    /// Statistics: rows and pixels the flat glows walked, and the triangle glows laid.
+    pub walked: [u64; 4],
+    /// Statistics: CPU cycles in `add`'s parts (cull, image cache, corners, stamp).
+    pub parts: [u64; 4],
 }
 
 /// An overlay's shade levels with a border of zeros all round, so that the bilinear sampling
@@ -65,11 +69,17 @@ struct Padded {
     up: Vec<u8>,
 }
 
-/// A checksum of an image's bytes, a word at a time (cheap beside comparing them).
+/// A checksum of an image's bytes: of at most 64 words spread over it and its last bytes (an
+/// image is checked every frame it is drawn, and a whole one cost ~60 us on the V4; it only has
+/// to tell a cached image from another that came back at the same address).
 fn checksum(b: &[u8]) -> u32 {
     let (words, rest) = b.as_chunks::<4>();
     let mut h = b.len() as u32;
-    for w in words {
+    let step = words.len().div_ceil(64).max(1);
+    for w in words.iter().step_by(step) {
+        h = (h.rotate_left(5) ^ u32::from_le_bytes(*w)).wrapping_mul(0x2722_0a95);
+    }
+    if let Some(w) = words.last() {
         h = (h.rotate_left(5) ^ u32::from_le_bytes(*w)).wrapping_mul(0x2722_0a95);
     }
     for &x in rest {
@@ -93,6 +103,8 @@ impl GlowMask {
             block: width.div_ceil(32).max(1),
             sides: [[0.0; 4]; 4],
             padded: FastMap::default(),
+            walked: [0; 4],
+            parts: [0; 4],
         }
     }
 
@@ -149,6 +161,7 @@ impl GlowMask {
         }
         // Projected straight into the mask's half-size screen.
         let size = (self.width, self.height);
+        let c0 = crate::cycle_count();
         // Off screen, judged by a sphere around its middle against the view's sides: one
         // height lookup and four dot products for the many glows out of view.
         let mid = ground(
@@ -164,6 +177,8 @@ impl GlowMask {
         {
             return None;
         }
+        let c1 = crate::cycle_count();
+        self.parts[0] += u64::from(c1.wrapping_sub(c0));
         let stride = w as usize + 2;
         let source = &glow.pixels[..(w * h) as usize];
         // Kept by image alone: a fading glow's intensity changes from frame to frame, so it is
@@ -209,6 +224,8 @@ impl GlowMask {
             };
             padded.insert(key, Padded { sum, pad, up });
         }
+        let c2 = crate::cycle_count();
+        self.parts[1] += u64::from(c2.wrapping_sub(c1));
         let entry = &padded[&key];
         let pad = &entry.pad;
         let intensity = u32::from(glow.intensity);
@@ -243,6 +260,8 @@ impl GlowMask {
                     None => all = false,
                 }
             }
+            let c3 = crate::cycle_count();
+            self.parts[2] += u64::from(c3.wrapping_sub(c2));
             if all {
                 let [o, pu, pv, pd] = corners;
                 let up = Up {
@@ -252,10 +271,12 @@ impl GlowMask {
                     intensity,
                 };
                 let touched = self.stamp(&up, o, pu, pv, pd);
+                self.parts[3] += u64::from(crate::cycle_count().wrapping_sub(c3));
                 self.padded = padded;
                 return Some(touched);
             }
         }
+        self.walked[2] += 1;
         let nx = ((w + PIECE - 1) / PIECE).clamp(1, MAX_PIECES);
         let ny = ((h + PIECE - 1) / PIECE).clamp(1, MAX_PIECES);
         // The grid's corners on screen, with their overlay coordinates.
@@ -418,9 +439,13 @@ impl GlowMask {
             let (b0, b1) = inside(v_row, sv, vh, n);
             let (i0, i1) = (a0.max(b0), a1.min(b1));
             let at = py as usize * fw + x0 as usize;
+            self.walked[0] += 1;
             if i0 < i1 {
+                self.walked[1] += (i1 - i0) as u64;
                 let row = &mut self.levels[at + i0 as usize..at + i1 as usize];
+                let rc = crate::cycle_count();
                 touched += row_add(row, src, (u_row + su * i0, v_row + sv * i0), (su, sv));
+                self.walked[3] += u64::from(crate::cycle_count().wrapping_sub(rc));
                 self.mark(py as usize, (x0 + i0) as u32, (x0 + i1) as u32);
             }
             u_row += su_row;
@@ -567,7 +592,8 @@ unsafe extern "C" {
 }
 
 // `Up::sample` (the byte at (v >> 15, u >> 15) of the doubled image, times the intensity), added
-// saturating.
+// saturating. Returns the samples walked (the host's `row_add` counts those above zero: here
+// that cost more than the add).
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
@@ -584,9 +610,28 @@ core::arch::global_asm!(
     "    move.l 68(%sp),%a1",
     "    move.l 72(%sp),%d6",
     "    moveq #15,%d3",
-    "    sub.l %a3,%a3",
+    "    move.l %d7,%a3",
     "    tst.l %d7",
     "    beq.s 9f",
+    // Full intensity (shadows): the sample added as it is, no multiply and no branch.
+    "    cmp.l #0xff00,76(%sp)",
+    "    bcs.s 1f",
+    "5:  move.l %d5,%d1",
+    "    move.l %d4,%d0",
+    "    asr.l %d3,%d1",
+    "    asr.l %d3,%d0",
+    "    mulu.w %d6,%d1",
+    "    add.l %a5,%d5",
+    "    add.l %a4,%d4",
+    "    add.l %d0,%d1",
+    "    move.b (%a0),%d2",
+    "    add.b 0(%a1,%d1.l),%d2",
+    "    scs %d1",
+    "    or.b %d1,%d2",
+    "    move.b %d2,(%a0)+",
+    "    subq.l #1,%d7",
+    "    bne.s 5b",
+    "    bra.s 9f",
     "1:  move.l %d5,%d1",
     "    asr.l %d3,%d1",
     "    mulu.w %d6,%d1",
@@ -595,17 +640,15 @@ core::arch::global_asm!(
     "    add.l %d0,%d1",
     "    moveq #0,%d0",
     "    move.b 0(%a1,%d1.l),%d0",
+    "    beq.s 2f",
     "    mulu.w 78(%sp),%d0",
     "    swap %d0",
     "    move.b (%a0),%d2",
     "    add.b %d0,%d2",
     "    scs %d1",
     "    or.b %d1,%d2",
-    "    move.b %d2,(%a0)+",
-    "    tst.b %d0",
-    "    sne %d1",
-    "    extb.l %d1",
-    "    sub.l %d1,%a3",
+    "    move.b %d2,(%a0)",
+    "2:  addq.l #1,%a0",
     "    add.l %a4,%d4",
     "    add.l %a5,%d5",
     "    subq.l #1,%d7",
