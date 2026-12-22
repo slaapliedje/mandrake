@@ -290,6 +290,14 @@ pub fn spatialize(
 }
 
 pub fn device_gain(attenuated: i16) -> f32 {
+    // The curve takes 257 values (it clamps to 0..=256), so they are worked out once: each
+    // takes two f64 `powf`s, which the 68k does in software.
+    static TABLE: std::sync::OnceLock<[f32; 257]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| device_gain_curve(i as i16)))
+        [attenuated.clamp(0, 256) as usize]
+}
+
+fn device_gain_curve(attenuated: i16) -> f32 {
     let g = (attenuated as f32 * 0.00390625).clamp(0.0, 1.0) as f64;
     let exponent = ((-(-3.0 - 2.0 * g.powf(0.125))) as f32 / 6.0) as f64;
     g.powf(exponent) as f32
@@ -2314,6 +2322,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(m.one_shot(c).unwrap().object, None);
+    }
+
+    #[test]
+    fn device_gain_table_matches_the_curve_for_every_volume() {
+        for a in i16::MIN..=i16::MAX {
+            assert_eq!(
+                device_gain(a).to_bits(),
+                device_gain_curve(a).to_bits(),
+                "{a}"
+            );
+        }
     }
 
     #[test]

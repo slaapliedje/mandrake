@@ -1936,3 +1936,8 @@ spans fill at 14-15 ns a pixel (43 on 12846).
 - Short spans and CPU overlap (`magprobe ovl2`): CPU work between spans is free only up to about
   31 ns x length - 450 ns; the landscape's spans average about 15 px, so there's little to gain
   past what `m2soft_pend_row` already overlaps.
+- Sound (1.2 ms a tick in cr01): the sound manager's update is 0.84 of it, the sim's
+  `drain_sequence_sounds` 0.2. Nothing large: `device_gain`'s two software `powf`s per volume
+  change are now a 257-entry table (bit-identical, tested for every i16): 1.2 -> 1.1 ms a tick.
+  Holding the clock across one update (one timer.device read a tick instead of one per channel
+  query) changed nothing, so it was not kept. Sounds decode the first time they play (cached).
