@@ -61,25 +61,68 @@ impl Simulation {
             return;
         }
         let monsters = &self.engine.monsters;
-        // For each id: its first monster, and its first monster that is modelled.
-        // Sized up front: grown from empty, its resizes were a measurable share of the 68k's tick.
-        let mut found: crate::entities::UnitIdMap<(usize, Option<usize>)> =
-            crate::entities::UnitIdMap::with_capacity_and_hasher(
-                monsters.len(),
-                Default::default(),
-            );
-        for (i, m) in monsters.iter().enumerate() {
-            let Some(id) = m.unit_key() else {
-                continue;
-            };
-            let e = found.entry(id).or_insert((i, None));
-            if e.1.is_none() && m.unmodelled.is_none() {
-                e.1 = Some(i);
+        // For each id: its first monster, and its first monster that is modelled. Unit ids are
+        // usually a compact range, so a table indexed by id (rebuilt each tick, read once a unit)
+        // does it; a hash map is kept for a spread of ids. Either way only the order of `each`
+        // calls could differ, and that follows `self.units` as before.
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        for m in monsters {
+            if let Some(id) = m.unit_key() {
+                lo = lo.min(id);
+                hi = hi.max(id);
+            }
+        }
+        if lo > hi {
+            return;
+        }
+        const NONE: u32 = u32::MAX;
+        let span = (hi - lo) as usize + 1;
+        let mut table: Vec<(u32, u32)> = Vec::new();
+        let mut found: crate::entities::UnitIdMap<(usize, Option<usize>)> = Default::default();
+        if span <= 4 * monsters.len() + 256 {
+            table.resize(span, (NONE, NONE));
+            for (i, m) in monsters.iter().enumerate() {
+                let Some(id) = m.unit_key() else {
+                    continue;
+                };
+                let e = &mut table[(id - lo) as usize];
+                if e.0 == NONE {
+                    e.0 = i as u32;
+                }
+                if e.1 == NONE && m.unmodelled.is_none() {
+                    e.1 = i as u32;
+                }
+            }
+        } else {
+            // Sized up front: grown from empty, its resizes were a measurable share of the 68k's
+            // tick.
+            found.reserve(monsters.len());
+            for (i, m) in monsters.iter().enumerate() {
+                let Some(id) = m.unit_key() else {
+                    continue;
+                };
+                let e = found.entry(id).or_insert((i, None));
+                if e.1.is_none() && m.unmodelled.is_none() {
+                    e.1 = Some(i);
+                }
             }
         }
         for (&id, unit) in &self.units {
-            let Some(&(first, Some(modelled))) = found.get(&id) else {
-                continue;
+            let (first, modelled) = if table.is_empty() {
+                let Some(&(first, Some(modelled))) = found.get(&id) else {
+                    continue;
+                };
+                (first, modelled)
+            } else {
+                let Some(&(first, modelled)) =
+                    id.checked_sub(lo).and_then(|k| table.get(k as usize))
+                else {
+                    continue;
+                };
+                if modelled == NONE {
+                    continue;
+                }
+                (first as usize, modelled as usize)
             };
             let (f, o) = (&monsters[first], &monsters[modelled].object);
             if o.sequence == 0xff {

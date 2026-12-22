@@ -682,21 +682,30 @@ impl UnitAnimator {
 
     fn update_strides(&mut self) {
         let tick = self.live.tick.max(0) as u32;
-        self.strides
-            .retain(|id, _| self.live.units.contains_key(id));
-        for (&id, live) in &self.live.units {
-            let tpf = self
-                .engine
-                .as_ref()
+        let (live, engine, strides) = (&self.live, self.engine.as_ref(), &mut self.strides);
+        strides.retain(|id, _| live.units.contains_key(id));
+        for (&id, m) in &live.units {
+            let identifier = i64::from(id);
+            // A unit still at its stride's end keeps the stride (`Stride::next` returns it
+            // unchanged): most units, most ticks. The rest are updated in place.
+            let stride = strides.get_mut(&id);
+            if let Some(s) = &stride
+                && s.identifier == identifier
+                && s.to == m.world
+            {
+                continue;
+            }
+            let tpf = engine
                 .and_then(|e| e.unit(id))
                 .map(|u| u.object.ticks_per_frame)
-                .or_else(|| self.live.ticks_per_frame.get(&id).copied())
+                .or_else(|| live.ticks_per_frame.get(&id).copied())
                 .unwrap_or(1);
-            let next = match self.strides.get(&id).copied() {
-                Some(s) => s.next(i64::from(id), live.world, tpf, tick, MYTH2_STRIDE_JUMP),
-                None => Stride::start(i64::from(id), live.world, tick),
-            };
-            self.strides.insert(id, next);
+            match stride {
+                Some(s) => *s = s.next(identifier, m.world, tpf, tick, MYTH2_STRIDE_JUMP),
+                None => {
+                    strides.insert(id, Stride::start(identifier, m.world, tick));
+                }
+            }
         }
     }
 

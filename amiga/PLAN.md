@@ -1923,3 +1923,16 @@ next run from the cache was fine. To retest on a scene with many sprites.
 
 Core 12900: Maggie still does not blend through the mode bits (`magprobe deep1`), but flat 16-bit
 spans fill at 14-15 ns a pixel (43 on 12846).
+
+## The animator's tick (2026-12-22)
+- Its cost grows with every unit in the sim (several hundred in cr01), not with the units drawn: about
+  1 µs a unit per step. pcstack under `observe`: strides 2.0% of the run (the `IdMap` insert alone
+  1.1%), the sim's `unit_shapes` 0.8% (a hash map over all monsters each tick), motions 1.0%.
+- Strides are updated in place, and only for units that moved (`Stride::next` returns an unmoved
+  unit's stride unchanged). `unit_shapes` finds each id's monsters with a table indexed by id
+  (a hash map only for a spread of ids).
+- V4, cr01, two runs: observe 2.67 -> 1.61/1.66 ms a tick, 16.9 -> 17.6/17.4 fps. Film check (cr01
+  to 18,000 ticks, 23b1 to 13,200): same draws, same per-unit draw logs, same end states.
+- Short spans and CPU overlap (`magprobe ovl2`): CPU work between spans is free only up to about
+  31 ns x length - 450 ns; the landscape's spans average about 15 px, so there's little to gain
+  past what `m2soft_pend_row` already overlaps.
