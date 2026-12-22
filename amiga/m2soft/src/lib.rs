@@ -174,6 +174,8 @@ pub struct Stats {
     pub cycles: [u32; 3],
     /// Fast path on the 68k: CPU cycles rasterising the fog's depths (inside the sorting's).
     pub fog_cycles: u32,
+    /// Of those, the cycles and count of triangles clipped first (near plane or guard band).
+    pub fog_clipped: [u32; 2],
 }
 
 /// The 68080's cycle counter (CCC, about 99 MHz); 0 elsewhere.

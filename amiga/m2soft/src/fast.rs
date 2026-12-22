@@ -1376,7 +1376,7 @@ pub fn draw_landscape_split(
     // Fog: the triangles' depths into the map, farthest first (the spans' light comes from it).
     // Those crossing the near plane or beyond the guard band are clipped first, as drawn (a far
     // triangle behind them would otherwise keep their cells).
-    if crate::fog::on() {
+    if crate::fog::needs_raster() {
         let fc = crate::cycle_count();
         let vtx = &scratch.vtx;
         for &ti in &scratch.todo_tri {
@@ -1409,6 +1409,8 @@ pub fn draw_landscape_split(
                 );
             }
             if (va.code | vb.code | vc.code) & OUT_SLOW != 0 {
+                let sc = crate::cycle_count();
+                stats.fog_clipped[1] += 1;
                 let corner = |v: &Vtx| ClipVertex {
                     pos: v.clip,
                     uv: [0.0; 2],
@@ -1430,6 +1432,7 @@ pub fn draw_landscape_split(
                         sp[0], sp[1], p.pos[3], sq[0], sq[1], q.pos[3], sr[0], sr[1], r.pos[3],
                     );
                 }
+                stats.fog_clipped[0] += crate::cycle_count().wrapping_sub(sc);
             }
         }
         crate::fog::raster_done(&mut scratch.fog_row);

@@ -161,7 +161,8 @@ pub struct FogState {
     pub map_row: i32,
     pub cur: *const u32,
     pub map_rows: i32,
-    pub pad: u32,
+    /// 52: non-zero when this frame keeps the last frame's map (the view has not changed).
+    pub reuse: u32,
     /// 56: `m2soft_mag_rows`'s pixel row and its step.
     pub y: i32,
     pub ystep: i32,
@@ -183,12 +184,28 @@ core::arch::global_asm!(
     ".globl m2soft_fog",
     "m2soft_fog:",
     "    .space 64",
+    // Statistics: rows and cells the raster walked.
+    ".globl m2soft_fog_count",
+    "m2soft_fog_count:",
+    "    .space 8",
     ".text",
 );
 
 #[cfg(target_arch = "m68k")]
 unsafe extern "C" {
     static mut m2soft_fog: FogState;
+    static mut m2soft_fog_count: [u32; 2];
+}
+
+/// Statistics (68k): the rows and cells the fog's raster has walked so far.
+pub fn raster_counts() -> [u32; 2] {
+    #[cfg(target_arch = "m68k")]
+    // SAFETY: one thread draws.
+    unsafe {
+        (&raw const m2soft_fog_count).read()
+    }
+    #[cfg(not(target_arch = "m68k"))]
+    [0; 2]
 }
 
 #[cfg(not(target_arch = "m68k"))]
@@ -207,7 +224,7 @@ const OFF: FogState = FogState {
     map_row: 0,
     cur: core::ptr::null(),
     map_rows: 0,
-    pad: 0,
+    reuse: 0,
     y: 0,
     ystep: 0,
 };
@@ -247,6 +264,9 @@ pub struct FogPass {
     /// Rasterise the landscape's depths at 8x8 pixels: a quarter of the cells, written to the
     /// front of `map` and spread to their four by [`raster_done`].
     cell8: bool,
+    /// The last frame's view, fog, frame size and cells (see `begin_view`).
+    last: Option<([[f32; 4]; 4], usize, u32, usize, bool)>,
+    keep: bool,
 }
 
 impl FogPass {
@@ -258,7 +278,51 @@ impl FogPass {
             h4,
             row: vec![0; w4 * 4],
             cell8: false,
+            last: None,
+            keep: true,
         }
+    }
+
+    /// Keep the last frame's map while the view matrix is the same (`true`, the default): the
+    /// landscape's depths change only with the camera (the water's wobble aside).
+    pub fn set_keep(&mut self, on: bool) {
+        self.keep = on;
+    }
+
+    /// [`FogPass::begin`] for a frame seen through `view` (the view-projection matrix's
+    /// columns): when it is the last frame's, with the same fog and cells, the map is kept and
+    /// the landscape's raster skipped.
+    pub fn begin_view(&mut self, fog: &Fog, frame: &mut Frame16, view: &[[f32; 4]; 4]) {
+        let key = (
+            *view,
+            fog.table.as_ptr() as usize,
+            frame.width,
+            frame.pixels_mut().len(),
+            self.cell8,
+        );
+        let same = self.keep && self.last == Some(key);
+        self.last = Some(key);
+        if !same {
+            self.begin(fog, frame);
+            return;
+        }
+        let (s, base) = (state(), frame.pixels_mut().as_ptr());
+        // SAFETY: one thread draws; the map and its size are the last frame's.
+        unsafe {
+            (*s).on = 1;
+            (*s).table = fog.table.as_ptr();
+            (*s).base = base;
+            (*s).width = frame.width as i32;
+            (*s).map = self.map.as_mut_ptr();
+            (*s).map_row = (self.w4 * 4) as i32;
+            (*s).map_rows = self.h4 as i32;
+            (*s).cell = 4.0;
+            (*s).cell_fx = 16384.0;
+            (*s).cell_inv = 0.25;
+            (*s).fine = 0;
+            (*s).reuse = 1;
+        }
+        clear_entry();
     }
 
     /// Rasterise the landscape's depths at 8x8 pixels (`true`) or 4x4 (`false`, the default).
@@ -280,6 +344,7 @@ impl FogPass {
         // SAFETY: one thread draws.
         unsafe {
             (*s).on = 1;
+            (*s).reuse = 0;
             (*s).table = fog.table.as_ptr();
             (*s).base = base;
             (*s).width = frame.width as i32;
@@ -328,6 +393,12 @@ impl FogPass {
             add_row(row, &self.row[..w]);
         }
     }
+}
+
+/// Whether this frame's landscape must be rasterised into the map (fog on, the map not kept).
+pub fn needs_raster() -> bool {
+    // SAFETY: one thread draws.
+    unsafe { (*state()).on != 0 && (*state()).reuse == 0 }
 }
 
 /// After the landscape's triangles are rasterised with 8x8 cells: spread each cell to its four
@@ -782,7 +853,8 @@ core::arch::global_asm!(
     "    move.l m2soft_fog+8,%a5",
     "    move.l 0(%sp),%a6",
     // The rows.
-    "10: move.l %d6,%d0",
+    "10: addq.l #1,m2soft_fog_count",
+    "    move.l %d6,%d0",
     "    swap %d0",
     "    clr.w %d0",
     "    add.l #0x8000,%d0",
@@ -815,6 +887,7 @@ core::arch::global_asm!(
     "    move.l 12(%sp),%d1",
     "14: sub.l %d0,%d1",
     "    ble.s 19f",
+    "    add.l %d1,m2soft_fog_count+4",
     "    lea (%a4,%d0.l*4),%a0",
     "    muls.l 0(%sp),%d0",
     "    add.l %a3,%d0",
@@ -1200,5 +1273,34 @@ mod tests {
         assert_eq!(px[127], add);
         assert!(!on());
         assert_eq!(super::light(), 0xffff);
+    }
+
+    #[test]
+    fn the_map_is_kept_while_the_view_is_unchanged() {
+        let fog = Fog::new([65535; 3], 0.0001).unwrap();
+        let mut frame = Frame16::new(16, 8);
+        let mut pass = FogPass::new(16, 8);
+        let (a, mut b) = ([[1.0f32; 4]; 4], [[1.0f32; 4]; 4]);
+        pass.begin_view(&fog, &mut frame, &a);
+        assert!(needs_raster());
+        raster_tri(-50.0, -50.0, 20.0, -50.0, 100.0, 20.0, 100.0, -50.0, 20.0);
+        let kept = pass.map.clone();
+        end();
+        // The same view: nothing to rasterise, the map as it was.
+        pass.begin_view(&fog, &mut frame, &a);
+        assert!(!needs_raster());
+        assert_eq!(pass.map, kept);
+        end();
+        // Another view: cleared and rasterised again.
+        b[3][0] = 2.0;
+        pass.begin_view(&fog, &mut frame, &b);
+        assert!(needs_raster());
+        assert_ne!(pass.map, kept);
+        end();
+        // Kept off: every frame rasterised.
+        pass.set_keep(false);
+        pass.begin_view(&fog, &mut frame, &b);
+        assert!(needs_raster());
+        end();
     }
 }

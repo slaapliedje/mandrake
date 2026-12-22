@@ -73,6 +73,8 @@
 //!              one pass adds each cell's fog colour (`m2soft::fog`); `off`, none
 //!   --shadow-ammx  shadows mixed toward the map's dark colour with AMMX (`on`, default: four
 //!              pixels at a time) or with the integer kernel (`off`)
+//!   --fog-keep  keep the fog's depth map from the last frame while the view is unchanged (`on`,
+//!              default) or rasterise it every frame (`off`)
 //!   --fog-cell  the landscape's fog depths are found per `4` (default) or `8` pixels square; 8
 //!              costs a quarter of the cells (each spread to four 4x4 cells for the spans)
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
@@ -227,6 +229,8 @@ struct Opts {
     fog_off: bool,
     /// `--fog-cell 8`.
     fog_cell8: bool,
+    /// `--fog-keep off`: rasterise the fog's depths every frame.
+    fog_keep: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -279,6 +283,7 @@ fn parse_args() -> Result<Opts, String> {
         rain_maggie: false,
         fog_off: false,
         fog_cell8: false,
+        fog_keep: true,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -390,6 +395,13 @@ fn parse_args() -> Result<Opts, String> {
                     _ => return Err("--shadow-ammx on|off".into()),
                 };
                 m2soft::glow::AMMX_DARKEN.store(on, std::sync::atomic::Ordering::Relaxed);
+            }
+            "--fog-keep" => {
+                o.fog_keep = match val("--fog-keep")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--fog-keep on|off".into()),
+                }
             }
             "--fog-cell" => {
                 o.fog_cell8 = match val("--fog-cell")?.as_str() {
@@ -1493,10 +1505,12 @@ fn run(
     let mut land_cycles = [0u64; 4];
     // Triangles sorted, and cycles rasterising the fog's depths.
     let (mut land_sorted, mut land_fog) = (0u64, 0u64);
+    let mut land_fog_clip = [0u64; 2];
     let mut fog_cycles = 0u64;
     let mut fog_pass = fog.as_ref().map(|_| {
         let mut p = m2soft::fog::FogPass::new(w, h);
         p.set_cell8(o.fog_cell8);
+        p.set_keep(o.fog_keep);
         p
     });
     // --cover-check: frames with undrawn pixels, their total and the most in one frame.
@@ -2456,7 +2470,7 @@ fn run(
         land_cycles[3] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
         covered_frames += u32::from(covered);
         if let (Some(f), Some(p)) = (&fog, &mut fog_pass) {
-            p.begin(f, frame);
+            p.begin_view(f, frame, &vp.cols);
         }
         // The models' reflections, drawn between the landscape's water and its dry land.
         let mut reflect = |frame: &mut Frame16| {
@@ -2505,6 +2519,8 @@ fn run(
         land_tris += u64::from(ls.triangles_drawn);
         land_sorted += u64::from(ls.triangles_sorted);
         land_fog += u64::from(ls.fog_cycles);
+        land_fog_clip[0] += u64::from(ls.fog_clipped[0]);
+        land_fog_clip[1] += u64::from(ls.fog_clipped[1]);
         draw_time += td.elapsed();
         ftrace("landscape drawn");
         let tsp = Instant::now();
@@ -3099,9 +3115,17 @@ fn run(
         land_tris as f64 / f64::from(frames.max(1))
     );
     println!(
-        "landscape: {:.0} triangles sorted a frame, fog depths {:.2} ms",
+        "landscape: {:.0} triangles sorted a frame, fog depths {:.2} ms ({:.1} clipped first, {:.2} ms)",
         land_sorted as f64 / f64::from(frames.max(1)),
-        land_fog as f64 / 99_200.0 / f64::from(frames.max(1))
+        land_fog as f64 / 99_200.0 / f64::from(frames.max(1)),
+        land_fog_clip[1] as f64 / f64::from(frames.max(1)),
+        land_fog_clip[0] as f64 / 99_200.0 / f64::from(frames.max(1))
+    );
+    let rc = m2soft::fog::raster_counts();
+    println!(
+        "fog raster: {:.0} rows, {:.0} cells a frame",
+        f64::from(rc[0]) / f64::from(frames.max(1)),
+        f64::from(rc[1]) / f64::from(frames.max(1))
     );
     println!("clear skipped in {covered_frames} frames of {frames}");
     if wobble.is_some() {
