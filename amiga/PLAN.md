@@ -1961,3 +1961,12 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   kernel is about 63 cycles a step at 2.25 pixels a step: instruction-bound, not cache misses.
   `touch` 0, 3 or 6 rows ahead changed nothing on core 12900 (1.62-1.64 ms each), consistent
   with the knowledge base listing it as not implemented on 12889.
+- Fog from the spans (tried 2026-12-22, not kept): each landscape triangle's fog light as a plane
+  through its corners (Maggie's light and light step per span), and the spans writing the map's
+  cells on each cell's middle row, in place of the depth raster and the per-span map lookup. It
+  looked the same, but cost more. V4, cr01, triangle phase: fog off 11.9 ms; raster and lookup
+  (`--fog-from raster`, kept) 14.4; spans 22.4, of which the map writes about 4 ms (no light
+  step: no change). The landscape's span loop is partly CPU-bound (11.9 ms for 275,000 pixels,
+  where Maggie alone would take about 8.5), so per-span work is not hidden behind Maggie, and the
+  raster, writing each cell once in a tight loop, is the cheaper way to fill the map. The per-span
+  lookup costs about 2.6 ms; the raster 1.7 on average (kept while the camera holds still).
