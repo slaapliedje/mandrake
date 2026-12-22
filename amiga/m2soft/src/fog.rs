@@ -146,7 +146,12 @@ pub struct FogState {
     pub add: u16,
     /// 8
     pub table: *const u32,
-    pub unused: [u32; 4],
+    /// 12: the raster's cell in pixels, 16.16 cell units a pixel, cells a pixel (f32s: 4 or 8).
+    pub cell: f32,
+    pub cell_fx: f32,
+    pub cell_inv: f32,
+    /// 24: with 8x8 cells, the 4x4 map's columns << 16 | rows (0 with 4x4 cells).
+    pub fine: u32,
     /// 28: the frame's view (a span's x and y from its address) and its row length in pixels.
     pub base: *const u16,
     pub width: i32,
@@ -192,7 +197,10 @@ const OFF: FogState = FogState {
     light: 0xffff,
     add: 0,
     table: core::ptr::null(),
-    unused: [0; 4],
+    cell: 4.0,
+    cell_fx: 16384.0,
+    cell_inv: 0.25,
+    fine: 0,
     base: core::ptr::null(),
     width: 0,
     map: core::ptr::null_mut(),
@@ -236,6 +244,9 @@ pub struct FogPass {
     h4: usize,
     /// One map row's colours, each four times: a pixel row's to add.
     row: Vec<u16>,
+    /// Rasterise the landscape's depths at 8x8 pixels: a quarter of the cells, written to the
+    /// front of `map` and spread to their four by [`raster_done`].
+    cell8: bool,
 }
 
 impl FogPass {
@@ -246,7 +257,14 @@ impl FogPass {
             w4,
             h4,
             row: vec![0; w4 * 4],
+            cell8: false,
         }
+    }
+
+    /// Rasterise the landscape's depths at 8x8 pixels (`true`) or 4x4 (`false`, the default).
+    /// The spans' light and the colour pass still read a 4x4 map.
+    pub fn set_cell8(&mut self, on: bool) {
+        self.cell8 = on;
     }
 
     /// Start drawing `frame` with `fog`: the map holds the nearest entry (no fog) until the
@@ -257,17 +275,34 @@ impl FogPass {
         if w4 * h4 > self.map.len() {
             return;
         }
-        self.map[..w4 * h4].fill(fog.table[0]);
         let (s, base) = (state(), frame.pixels_mut().as_ptr());
+        let coarse = self.cell8;
         // SAFETY: one thread draws.
         unsafe {
             (*s).on = 1;
             (*s).table = fog.table.as_ptr();
             (*s).base = base;
             (*s).width = frame.width as i32;
-            (*s).map = self.map.as_mut_ptr();
-            (*s).map_row = (w4 * 4) as i32;
-            (*s).map_rows = h4 as i32;
+            if coarse {
+                let (w8, h8) = (w4.div_ceil(2), h4.div_ceil(2));
+                self.map[..w8 * h8].fill(fog.table[0]);
+                (*s).map = self.map.as_mut_ptr();
+                (*s).map_row = (w8 * 4) as i32;
+                (*s).map_rows = h8 as i32;
+                (*s).cell = 8.0;
+                (*s).cell_fx = 8192.0;
+                (*s).cell_inv = 0.125;
+                (*s).fine = (w4 << 16 | h4) as u32;
+            } else {
+                self.map[..w4 * h4].fill(fog.table[0]);
+                (*s).map = self.map.as_mut_ptr();
+                (*s).map_row = (w4 * 4) as i32;
+                (*s).map_rows = h4 as i32;
+                (*s).cell = 4.0;
+                (*s).cell_fx = 16384.0;
+                (*s).cell_inv = 0.25;
+                (*s).fine = 0;
+            }
         }
         self.w4 = w4;
         self.h4 = h4;
@@ -295,6 +330,36 @@ impl FogPass {
     }
 }
 
+/// After the landscape's triangles are rasterised with 8x8 cells: spread each cell to its four
+/// (in place, from the end: a cell's four never come before it), and set the 4x4 map for the
+/// spans. Nothing with 4x4 cells.
+pub fn raster_done() {
+    let s = state();
+    // SAFETY: one thread draws; `fine` was set by `begin` for this map, which holds w4 * h4.
+    unsafe {
+        let fine = (*s).fine;
+        if fine == 0 || (*s).on == 0 {
+            return;
+        }
+        let (w4, h4) = ((fine >> 16) as usize, (fine & 0xffff) as usize);
+        let w8 = w4.div_ceil(2);
+        let map = (*s).map;
+        for y in (0..h4).rev() {
+            let src = map.add((y >> 1) * w8);
+            let dst = map.add(y * w4);
+            for x in (0..w4).rev() {
+                *dst.add(x) = *src.add(x >> 1);
+            }
+        }
+        (*s).map_row = (w4 * 4) as i32;
+        (*s).map_rows = h4 as i32;
+        (*s).cell = 4.0;
+        (*s).cell_fx = 16384.0;
+        (*s).cell_inv = 0.25;
+        (*s).fine = 0;
+    }
+}
+
 /// Rasterise a landscape triangle (screen corners x, y at depths w, as scalars: an array argument is
 /// a memcpy through the GCC backend) into the map: each cell
 /// whose centre it covers gets the entry of its depth there, the table place interpolated over
@@ -309,20 +374,13 @@ impl FogPass {
 pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32, y2: f32, w2: f32) {
     let s = state();
     // SAFETY: one thread draws.
-    let (map, table, map_row, rows) =
-        unsafe { ((*s).map, (*s).table, (*s).map_row, (*s).map_rows) };
+    let (map, table, map_row, rows, k) =
+        unsafe { ((*s).map, (*s).table, (*s).map_row, (*s).map_rows, (*s).cell_inv) };
     if map.is_null() || table.is_null() {
         return;
     }
-    // Cell units (a cell is 4 pixels).
-    let (x0, y0, x1, y1, x2, y2) = (
-        x0 * 0.25,
-        y0 * 0.25,
-        x1 * 0.25,
-        y1 * 0.25,
-        x2 * 0.25,
-        y2 * 0.25,
-    );
+    // Cell units (a cell is 4 or 8 pixels).
+    let (x0, y0, x1, y1, x2, y2) = (x0 * k, y0 * k, x1 * k, y1 * k, x2 * k, y2 * k);
     let (ax, ay, bx, by) = (x1 - x0, y1 - y0, x2 - x0, y2 - y0);
     let det = ax * by - bx * ay;
     // Front faces have a negative area (y down); also drops slivers.
@@ -434,7 +492,7 @@ pub fn raster_tri(x0: f32, y0: f32, w0: f32, x1: f32, y1: f32, w1: f32, x2: f32,
 // `raster_tri` for the 68080 (`m2soft_fog_raster(a, b, c)`, the corners' `Vtx`: clip w at 12,
 // screen x, y at 16, 20). GCC's float set-up waited on each result (~1,300 cycles a triangle);
 // here the set-up is ordered by hand and the walk is in integers. Corners as 16.16 cell units
-// (x * 16384, rounded); the plane per cell in 24.8 table places; float constants as bits.
+// (x * 16384 or 8192 by the cell, rounded); the plane per cell in 24.8 table places; float constants as bits.
 // Scratch on the stack: 0 ldx, 4 ldy, 8 map row bytes, 12 columns, 16 b's y (0x7fffffff once
 // the short edge has turned), 20 b's x, 24 slope bc, 28 slope ac, 32 end row, 36 first row,
 // 40 and 44 the corners' lowest and highest places.
@@ -463,20 +521,20 @@ core::arch::global_asm!(
     // The corners in 16.16 cells: d2/d3 a, d4/d5 b, d6/d7 c.
     "    fmove.x %fp0,%fp6",
     "    fmove.x %fp1,%fp7",
-    "    fmul.s #0x46800000,%fp6",
-    "    fmul.s #0x46800000,%fp7",
+    "    fmul.s m2soft_fog+16,%fp6",
+    "    fmul.s m2soft_fog+16,%fp7",
     "    fmove.l %fp6,%d2",
     "    fmove.l %fp7,%d3",
     "    fmove.x %fp2,%fp6",
     "    fmove.x %fp3,%fp7",
-    "    fmul.s #0x46800000,%fp6",
-    "    fmul.s #0x46800000,%fp7",
+    "    fmul.s m2soft_fog+16,%fp6",
+    "    fmul.s m2soft_fog+16,%fp7",
     "    fmove.l %fp6,%d4",
     "    fmove.l %fp7,%d5",
     "    fmove.x %fp4,%fp6",
     "    fmove.x %fp5,%fp7",
-    "    fmul.s #0x46800000,%fp6",
-    "    fmul.s #0x46800000,%fp7",
+    "    fmul.s m2soft_fog+16,%fp6",
+    "    fmul.s m2soft_fog+16,%fp7",
     "    fmove.l %fp6,%d6",
     "    fmove.l %fp7,%d7",
     // Edges in pixels and the area; front faces are negative (y down), slivers dropped.
@@ -541,7 +599,7 @@ core::arch::global_asm!(
     "    sub.l %a3,%d1",
     "    sub.l %a3,%d0",
     // The plane: dl/dx = (al by - bl ay) / det, dl/dy = (bl ax - al bx) / det, in 24.8 (as the
-    // places) per cell (x4: the edges are in pixels).
+    // places) per cell (x the cell: the edges are in pixels).
     "    fmove.s #0x3f800000,%fp7",
     "    fdiv.x %fp6,%fp7",
     "    fmove.l %d1,%fp6",
@@ -556,8 +614,8 @@ core::arch::global_asm!(
     "    fsub.x %fp2,%fp3",
     "    fmul.x %fp7,%fp6",
     "    fmul.x %fp7,%fp3",
-    "    fmul.s #0x40800000,%fp6",
-    "    fmul.s #0x40800000,%fp3",
+    "    fmul.s m2soft_fog+12,%fp6",
+    "    fmul.s m2soft_fog+12,%fp3",
     "    fmove.l %fp6,%d0",
     "    fmove.l %fp3,%d1",
     "    cmp.l #30720,%d0",
@@ -574,9 +632,9 @@ core::arch::global_asm!(
     "    move.l #-30720,%d1",
     "2:  move.l %d0,0(%sp)",
     "    move.l %d1,4(%sp)",
-    // At cell (0, 0)'s centre: a3 = p0 + ldx (0.5 - x0 / 4) + ldy (0.5 - y0 / 4).
-    "    fmul.s #0x3e800000,%fp0",
-    "    fmul.s #0x3e800000,%fp1",
+    // At cell (0, 0)'s centre: a3 = p0 + ldx (0.5 - x0 / cell) + ldy (0.5 - y0 / cell).
+    "    fmul.s m2soft_fog+20,%fp0",
+    "    fmul.s m2soft_fog+20,%fp1",
     "    fmove.s #0x3f000000,%fp2",
     "    fmove.s #0x3f000000,%fp3",
     "    fsub.x %fp0,%fp2",

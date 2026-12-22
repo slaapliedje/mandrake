@@ -71,6 +71,8 @@
 //!   --fog      the map's fog: `engine` (default), the original's depth fog (the client's
 //!              `--fog engine`): a 4x4-pixel map of depths gives Maggie's light per span, then
 //!              one pass adds each cell's fog colour (`m2soft::fog`); `off`, none
+//!   --fog-cell  the landscape's fog depths are found per `4` (default) or `8` pixels square; 8
+//!              costs a quarter of the cells (each spread to four 4x4 cells for the spans)
 #![cfg_attr(target_arch = "m68k", feature(asm_experimental_arch))]
 
 mod arne;
@@ -221,6 +223,8 @@ struct Opts {
     rain_maggie: bool,
     /// `--fog off`: no fog even where the map has some.
     fog_off: bool,
+    /// `--fog-cell 8`.
+    fog_cell8: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -272,6 +276,7 @@ fn parse_args() -> Result<Opts, String> {
         edge_scroll: true,
         rain_maggie: false,
         fog_off: false,
+        fog_cell8: false,
         cover_check: false,
         camera_demo: false,
         play_demo: false,
@@ -374,6 +379,13 @@ fn parse_args() -> Result<Opts, String> {
                     "engine" => false,
                     "off" => true,
                     _ => return Err("--fog engine|off".into()),
+                }
+            }
+            "--fog-cell" => {
+                o.fog_cell8 = match val("--fog-cell")?.as_str() {
+                    "4" => false,
+                    "8" => true,
+                    _ => return Err("--fog-cell 4|8".into()),
                 }
             }
             "--rain-draw" => {
@@ -1470,7 +1482,11 @@ fn run(
     // CPU cycles (68k only): tiles, sort, triangles, and the frame clear.
     let mut land_cycles = [0u64; 4];
     let mut fog_cycles = 0u64;
-    let mut fog_pass = fog.as_ref().map(|_| m2soft::fog::FogPass::new(w, h));
+    let mut fog_pass = fog.as_ref().map(|_| {
+        let mut p = m2soft::fog::FogPass::new(w, h);
+        p.set_cell8(o.fog_cell8);
+        p
+    });
     // --cover-check: frames with undrawn pixels, their total and the most in one frame.
     let mut uncovered = (0u32, 0u64, 0usize);
     // Frames whose clear was skipped (`covers_view`), and of those (--cover-check) how many had

@@ -1429,6 +1429,7 @@ pub fn draw_landscape_split(
                 }
             }
         }
+        crate::fog::raster_done();
     }
     // After the fog's raster, which wants every triangle farthest first.
     // The water's triangles first (stable: each part stays farthest first).
