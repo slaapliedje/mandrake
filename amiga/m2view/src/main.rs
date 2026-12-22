@@ -1725,6 +1725,8 @@ fn run(
     let mut glow_cycles = [0u64; 3];
     // The rain's screen_streaks: cycles, and particles alive.
     let mut streak_stats = [0u64; 2];
+    // The billboards' parts: units (and markers), static scenery, dynamic scenery.
+    let mut bb_parts = [0u64; 3];
     // Cycles spent on glows found off screen, and on those laid.
     let mut glow_each = [0u64; 2];
     // The map's scenery, as the client's `refresh_static_scenery`: the static billboards made once
@@ -2567,6 +2569,7 @@ fn run(
         ftrace("drawn world built");
         billboards.clear();
         ground_overlays.clear();
+        let bc = m2soft::cycle_count();
         generate_unit_billboards_into(
             &game.mesh,
             &world,
@@ -2593,6 +2596,8 @@ fn run(
             let now = mandrake_sprites::media::local_time(game.sim.current_tick);
             billboards.extend(sprites.marker_billboards(&p.marks, now, &game.sim));
         }
+        let bc1 = m2soft::cycle_count();
+        bb_parts[0] += u64::from(bc1.wrapping_sub(bc));
         // Scenery near the screen: a narrower margin than the units' (every listed sprite is
         // sorted and placed in the engine's view, drawn or not). A sprite stands up from its
         // position, so more is kept below the screen than above it.
@@ -2618,6 +2623,8 @@ fn run(
         } else {
             billboards.extend(scenery.iter().copied());
         }
+        let bc2 = m2soft::cycle_count();
+        bb_parts[1] += u64::from(bc2.wrapping_sub(bc1));
         let (dynamic, _, _) = if !o.scenery {
             Default::default()
         } else {
@@ -2645,6 +2652,7 @@ fn run(
             dynamic.retain(|b| near_screen(b.position));
         }
         billboards.append(&mut dynamic);
+        bb_parts[2] += u64::from(m2soft::cycle_count().wrapping_sub(bc2));
         // The CPU's rain: the drops as lines on the screen, drawn after the sprites.
         streaks.clear();
         if let Some(field) = particle_field.as_ref().filter(|f| f.active() > 0)
@@ -3127,6 +3135,15 @@ fn run(
         streak_stats[0] as f64 / 99_200.0 / f64::from(frames.max(1)),
         streak_stats[1] as f64 / f64::from(frames.max(1))
     );
+    {
+        let f = 99_200.0 * f64::from(frames.max(1));
+        println!(
+            "billboards, ms a frame: units {:.2}, static scenery {:.2}, dynamic scenery {:.2}",
+            bb_parts[0] as f64 / f,
+            bb_parts[1] as f64 / f,
+            bb_parts[2] as f64 / f
+        );
+    }
     println!("clear skipped in {covered_frames} frames of {frames}");
     if wobble.is_some() {
         println!(
