@@ -437,15 +437,13 @@ impl ParticleField {
     ///   hidden behind hills.
     ///
     /// On cr01 the result is the client's list less the drops inside the ground, give or take a
-    /// few at the screen's edges. `map` is the map's size in world units. `project` takes a world
-    /// point to the renderer's screen (pixels in the view; `None` behind the eye): the region
-    /// view's own projection, used for the culling, has the centre objects use, a few pixels
-    /// off the camera's.
+    /// few at the screen's edges. `map` is the map's size in world units. The drops are placed
+    /// with the region view's projection (pixels in the view), which has the centre objects use,
+    /// a few pixels off the camera's: unnoticeable for rain, and much cheaper on the V4.
     #[allow(clippy::too_many_arguments)]
     pub fn screen_streaks(
         &self,
         view: &RegionView,
-        project: &dyn Fn([i32; 3]) -> Option<[f32; 2]>,
         ground: &dyn Fn(i32, i32) -> i32,
         sprites: &ParticleSprites,
         fraction: i32,
@@ -532,11 +530,56 @@ impl ParticleField {
                 mirror: bitmap.flags & 1 != 0,
             });
         }
-        let (vw, vh) = (view.size[0] as f32, view.size[1] as f32);
+        // The drops by where they are in the tile, on a grid of BUCKETS x BUCKETS: a repeat
+        // only partly in view then walks the drops of its parts in view (most repeats are cut
+        // by the view's sides, and testing every drop of each cost ~1.7 ms on the V4).
+        const BUCKETS: i32 = 4;
+        let bucket_of = |m: [i32; 3]| {
+            let b = |c: i32| (c * BUCKETS / side.max(1)).clamp(0, BUCKETS - 1);
+            (b(m[1]) * BUCKETS + b(m[0])) as usize
+        };
+        let mut starts = [0u32; (BUCKETS * BUCKETS) as usize + 1];
+        for q in &drops {
+            starts[bucket_of(q.moved) + 1] += 1;
+        }
+        for k in 1..starts.len() {
+            starts[k] += starts[k - 1];
+        }
+        let mut order = vec![0u32; drops.len()];
+        let mut fill = starts;
+        for (i, q) in drops.iter().enumerate() {
+            let b = bucket_of(q.moved);
+            order[fill[b] as usize] = i as u32;
+            fill[b] += 1;
+        }
+        // A bucket's sphere: its quarter of the tile (with room for drops a tick's fall past
+        // its edges) and the field's height.
+        let part = side / BUCKETS;
+        let b_radius = part * 3 / 4 + part / 2 + (top - floor) / 2;
+        let b_margin = (b_radius as f32 * (1.0 + slope)) as i32;
+        let b_centres: Vec<[i32; 3]> = (0..BUCKETS * BUCKETS)
+            .map(|b| {
+                let (bx, by) = (b % BUCKETS, b / BUCKETS);
+                ints.view_coords_i([
+                    eye_i[0] + bx * part + part / 2,
+                    eye_i[1] + by * part + part / 2,
+                    eye_i[2] + (top + floor) / 2,
+                ])
+            })
+            .collect();
         let focal16 = (view.focal * 16.0) as i32;
+        // View coordinates to the view's pixels (`None` behind the eye): the region view's
+        // projection, in integers up to one divide (the renderer's, through a closure, cost a
+        // call and a float transform for each end of each drop drawn).
+        let (cxf, cyf) = (view.center[0] as f32, view.center[1] as f32);
+        let to_screen = |[r, u, d]: [i32; 3]| {
+            (d < 0).then(|| {
+                let k = view.focal / -d as f32;
+                [cxf + r as f32 * k, cyf - u as f32 * k]
+            })
+        };
         let [cx16, cy16] = view.center.map(|c| c * 16);
         let [w16, h16] = view.size.map(|c| c * 16);
-        let top_margin = vh * -0.1;
         for ty in tiles(ey, map.1) {
             for tx in tiles(ex, map.0) {
                 let (ox, oy) = (tx * side, ty * side);
@@ -550,83 +593,102 @@ impl ParticleField {
                     continue;
                 }
                 let base = ints.view_coords_i([ox, oy, 0]);
-                for q in &drops {
-                    let depth = base[2] + q.offset[2];
-                    if depth >= -def.min_depth || depth <= -far {
-                        continue;
-                    }
-                    let world = [ox + q.moved[0], oy + q.moved[1], q.moved[2]];
-                    if world[0] >= map.0 || world[1] >= map.1 {
-                        continue;
-                    }
-                    // The original's cull (`particle_surface_with`): the image's upright
-                    // rectangle, even for a streak, wholly inside the view. Its screen edges
-                    // are `centre + edge * focal / ahead`; multiplied through by `ahead` (> 0)
-                    // the tests are integer compares (float ones cost ~15 cycles on the 68080,
-                    // and most drops end here). Focal and centre in 16ths of a pixel.
-                    let [right, up] = [base[0] + q.offset[0], base[1] + q.offset[1]];
-                    let [left_e, right_e, top_e, bottom_e] = q.rect;
-                    let ahead = -depth;
-                    if (right + left_e) * focal16 <= -cx16 * ahead
-                        || (right + right_e) * focal16 >= (w16 - cx16) * ahead
-                        || (up + top_e) * focal16 >= cy16 * ahead
-                        || (up + bottom_e) * focal16 <= (cy16 - h16) * ahead
+                for (b, c) in b_centres.iter().enumerate() {
+                    let (r, d) = (base[0] + c[0], base[2] + c[2]);
+                    let ahead = -d;
+                    if ahead + b_radius < def.min_depth
+                        || ahead - b_radius > far
+                        || r.abs() > (ahead.max(0) as f32 * slope) as i32 + b_margin
                     {
                         continue;
                     }
-                    let k = view.focal / ahead as f32;
-                    let floor_z = ground(world[0], world[1]);
-                    if world[2] < floor_z {
-                        continue;
-                    }
-                    let ground_seen = project([world[0], world[1], floor_z])
-                        .is_some_and(|[x, y]| x > 0.0 && x < vw && y > top_margin && y < vh);
-                    if !ground_seen {
-                        continue;
-                    }
-                    let mut transparency = 0;
-                    if fades && -depth > def.fade_start {
-                        let f = (-depth - def.fade_start) as f32
-                            / (def.fade_end - def.fade_start) as f32;
-                        transparency = (f * 65536.0).min(65535.0) as u16;
-                    }
-                    let shape = match q.direction {
-                        None => {
-                            // The screen rectangle of `particle_surface_with`, about the
-                            // projected centre.
-                            let Some([sx, sy]) = project(world) else {
-                                continue;
-                            };
-                            StreakShape::Sprite {
-                                x: [sx + left_e as f32 * k, sx + right_e as f32 * k],
-                                y: [sy - top_e as f32 * k, sy - bottom_e as f32 * k],
-                                mirror: q.mirror,
-                            }
+                    for &i in &order[starts[b] as usize..starts[b + 1] as usize] {
+                        let q = &drops[i as usize];
+                        let depth = base[2] + q.offset[2];
+                        if depth >= -def.min_depth || depth <= -far {
+                            continue;
                         }
-                        Some(u) => {
-                            let end = |a: i32| {
-                                let a = a as f32;
-                                project([
-                                    world[0] - (a * u[0]) as i32,
-                                    world[1] - (a * u[1]) as i32,
-                                    world[2] - (a * u[2]) as i32,
-                                ])
-                            };
-                            let (Some(a), Some(b)) = (end(left_e), end(right_e)) else {
-                                continue;
-                            };
-                            StreakShape::Line {
-                                ends: [a, b],
-                                width: (top_e - bottom_e) as f32 * k,
-                            }
+                        let world = [ox + q.moved[0], oy + q.moved[1], q.moved[2]];
+                        if world[0] >= map.0 || world[1] >= map.1 {
+                            continue;
                         }
-                    };
-                    out.push(ScreenStreak {
-                        bitmap: q.index as u16,
-                        transparency,
-                        depth: ahead,
-                        shape,
-                    });
+                        // The original's cull (`particle_surface_with`): the image's upright
+                        // rectangle, even for a streak, wholly inside the view. Its screen edges
+                        // are `centre + edge * focal / ahead`; multiplied through by `ahead` (> 0)
+                        // the tests are integer compares (float ones cost ~15 cycles on the 68080,
+                        // and most drops end here). Focal and centre in 16ths of a pixel.
+                        let [right, up] = [base[0] + q.offset[0], base[1] + q.offset[1]];
+                        let [left_e, right_e, top_e, bottom_e] = q.rect;
+                        let ahead = -depth;
+                        if (right + left_e) * focal16 <= -cx16 * ahead
+                            || (right + right_e) * focal16 >= (w16 - cx16) * ahead
+                            || (up + top_e) * focal16 >= cy16 * ahead
+                            || (up + bottom_e) * focal16 <= (cy16 - h16) * ahead
+                        {
+                            continue;
+                        }
+                        let k = view.focal / ahead as f32;
+                        let floor_z = ground(world[0], world[1]);
+                        if world[2] < floor_z {
+                            continue;
+                        }
+                        // The ground point on the screen (x in (0, w), y in (-h / 10, h)), tested
+                        // in integers like the rectangle above: the renderer's projection cost a
+                        // float divide and a call for each of the many drops that end here.
+                        let [gr, gu, gd] = ints.view_coords_i([world[0], world[1], floor_z]);
+                        let ga = -gd;
+                        let ground_seen = ga > 0
+                            && gr * focal16 > -cx16 * ga
+                            && gr * focal16 < (w16 - cx16) * ga
+                            && gu * focal16 < (cy16 + h16 / 10) * ga
+                            && gu * focal16 > (cy16 - h16) * ga;
+                        if !ground_seen {
+                            continue;
+                        }
+                        let mut transparency = 0;
+                        if fades && -depth > def.fade_start {
+                            let f = (-depth - def.fade_start) as f32
+                                / (def.fade_end - def.fade_start) as f32;
+                            transparency = (f * 65536.0).min(65535.0) as u16;
+                        }
+                        let shape = match q.direction {
+                            None => {
+                                // The screen rectangle of `particle_surface_with`, about the
+                                // projected centre.
+                                let Some([sx, sy]) = to_screen(ints.view_coords_i(world)) else {
+                                    continue;
+                                };
+                                StreakShape::Sprite {
+                                    x: [sx + left_e as f32 * k, sx + right_e as f32 * k],
+                                    y: [sy - top_e as f32 * k, sy - bottom_e as f32 * k],
+                                    mirror: q.mirror,
+                                }
+                            }
+                            Some(u) => {
+                                let end = |a: i32| {
+                                    let a = a as f32;
+                                    to_screen(ints.view_coords_i([
+                                        world[0] - (a * u[0]) as i32,
+                                        world[1] - (a * u[1]) as i32,
+                                        world[2] - (a * u[2]) as i32,
+                                    ]))
+                                };
+                                let (Some(a), Some(b)) = (end(left_e), end(right_e)) else {
+                                    continue;
+                                };
+                                StreakShape::Line {
+                                    ends: [a, b],
+                                    width: (top_e - bottom_e) as f32 * k,
+                                }
+                            }
+                        };
+                        out.push(ScreenStreak {
+                            bitmap: q.index as u16,
+                            transparency,
+                            depth: ahead,
+                            shape,
+                        });
+                    }
                 }
             }
         }

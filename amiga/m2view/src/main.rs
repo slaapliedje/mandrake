@@ -1723,6 +1723,8 @@ fn run(
     let mut shadow_mask = None::<m2soft::glow::GlowMask>;
     let (mut glow_count, mut glow_laid, mut glow_pixels) = (0u64, 0u64, 0u64);
     let mut glow_cycles = [0u64; 3];
+    // The rain's screen_streaks: cycles, and particles alive.
+    let mut streak_stats = [0u64; 2];
     // Cycles spent on glows found off screen, and on those laid.
     let mut glow_each = [0u64; 2];
     // The map's scenery, as the client's `refresh_static_scenery`: the static billboards made once
@@ -2655,15 +2657,6 @@ fn run(
                 (w, h),
                 (view_top as i32, (h - view_top - view_h) as i32),
             );
-            // The sprites' projection (`m2soft::sprites`), so drops sit where its quads did.
-            let world = mandrake_view::model_surfaces::WorldFrame::new(
-                game.mesh.cell_width,
-                game.mesh.cell_height,
-            );
-            let project = |e: [i32; 3]| {
-                let q = world.from_engine([e[0] as f32, e[1] as f32, e[2] as f32]);
-                m2soft::sprites::screen_point(&vp, q, (w, view_h))
-            };
             // The ground's height at a point: the height of its cell's corner (a drop below it is
             // inside the hill).
             let ground = |x: i32, y: i32| {
@@ -2671,9 +2664,10 @@ fn run(
                     .elevation_at((x >> 9) as usize, (y >> 9) as usize)
                     .map_or(i32::MIN, i32::from)
             };
+            let sc = m2soft::cycle_count();
+            streak_stats[1] += field.active().max(0) as u64;
             field.screen_streaks(
                 &view,
-                &project,
                 &ground,
                 p,
                 animator.fraction(),
@@ -2685,6 +2679,7 @@ fn run(
                 RAIN_REACH,
                 &mut streaks,
             );
+            streak_stats[0] += u64::from(m2soft::cycle_count().wrapping_sub(sc));
         }
         // The view region is built only when there are particles to list (it costs ~16 ms).
         if let Some(field) = particle_field.as_ref().filter(|f| f.active() > 0)
@@ -3126,6 +3121,11 @@ fn run(
         "fog raster: {:.0} rows, {:.0} cells a frame",
         f64::from(rc[0]) / f64::from(frames.max(1)),
         f64::from(rc[1]) / f64::from(frames.max(1))
+    );
+    println!(
+        "rain streaks: {:.2} ms a frame, {:.0} particles alive",
+        streak_stats[0] as f64 / 99_200.0 / f64::from(frames.max(1)),
+        streak_stats[1] as f64 / f64::from(frames.max(1))
     );
     println!("clear skipped in {covered_frames} frames of {frames}");
     if wobble.is_some() {
