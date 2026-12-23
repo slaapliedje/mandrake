@@ -527,7 +527,8 @@ impl Simulation {
                 let w = &self.engine;
                 let selection: Vec<usize> = attackers
                     .iter()
-                    .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+                    .copied()
+                    .filter_map(w.monster_index_finder())
                     .collect();
                 let r = match w.monster_index_by_identifier(first as u16) {
                     Some(t) if !selection.is_empty() => Some(

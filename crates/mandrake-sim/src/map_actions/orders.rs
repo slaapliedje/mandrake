@@ -477,7 +477,7 @@ impl MapActions {
         let obfa: Vec<usize> = self
             .combined(i, b"obfa", TYPE_MONSTERS, 0x7e)
             .into_iter()
-            .filter_map(|id| ctx.world.monster_index_by_identifier(id as u16))
+            .filter_map(ctx.world.monster_index_finder())
             .collect();
         if !obfa.is_empty() {
             let a = ctx.world.centerpoint(&subjects);
@@ -754,7 +754,7 @@ impl MapActions {
         let mut targets: Vec<usize> = self
             .combined(i, b"obje", TYPE_MONSTERS, 0x7e)
             .into_iter()
-            .filter_map(|t| ctx.world.monster_index_by_identifier(t as u16))
+            .filter_map(ctx.world.monster_index_finder())
             .collect();
         let max = if ctx.world.formation_globals.gameplay_version < 0x515 {
             0x1e

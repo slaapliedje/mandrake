@@ -474,7 +474,8 @@ impl MapActions {
         let w = &*ctx.world;
         let indexes = |ids: &[i32]| -> Vec<usize> {
             ids.iter()
-                .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+                .copied()
+                .filter_map(w.monster_index_finder())
                 .filter(|&m| w.monsters[m].flags & 0x4000_0000 == 0)
                 .collect()
         };

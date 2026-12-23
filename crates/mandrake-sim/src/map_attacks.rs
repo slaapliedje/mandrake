@@ -251,7 +251,7 @@ impl MapActions {
         let objects: Vec<usize> = self
             .combined(i, b"obje", TYPE_MONSTERS, 0x190)
             .into_iter()
-            .filter_map(|id| w.monster_index_by_identifier(id as u16))
+            .filter_map(w.monster_index_finder())
             .collect();
         state.last = match melee_decision(w, &subjects, &objects, &state) {
             MeleeDecision::None => -1,

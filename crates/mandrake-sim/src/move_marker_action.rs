@@ -60,7 +60,8 @@ impl MapActions {
 
 fn identifiers_to_indexes(w: &EngineWorld, ids: &[i32]) -> Vec<usize> {
     ids.iter()
-        .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+        .copied()
+        .filter_map(w.monster_index_finder())
         .collect()
 }
 

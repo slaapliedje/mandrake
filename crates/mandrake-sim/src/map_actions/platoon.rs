@@ -46,7 +46,7 @@ impl MapActions {
         }
         let subjects: Vec<usize> = ids
             .into_iter()
-            .filter_map(|id| ctx.world.monster_index_by_identifier(id as u16))
+            .filter_map(ctx.world.monster_index_finder())
             .collect();
         let center = ctx.world.centerpoint(&subjects);
         let old = self.long(i, b"#sub", TYPE_INTEGER).unwrap_or(-1);

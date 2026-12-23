@@ -200,7 +200,7 @@ impl MapActions {
             let enemies: Vec<usize> = self
                 .combined(i, b"enem", TYPE_MONSTERS, 0x190)
                 .into_iter()
-                .filter_map(|id| w.monster_index_by_identifier(id as u16))
+                .filter_map(w.monster_index_finder())
                 .collect();
             if same {
                 if subjects.len() != enemies.len() || !subjects.iter().all(|s| enemies.contains(s))
@@ -496,7 +496,7 @@ impl MapActions {
             let scan_all = listed.is_empty();
             let enemies: Vec<usize> = listed
                 .into_iter()
-                .filter_map(|id| w.monster_index_by_identifier(id as u16))
+                .filter_map(w.monster_index_finder())
                 .collect();
             ok = false;
             'subjects: for &s in &subjects {

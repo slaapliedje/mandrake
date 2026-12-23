@@ -172,7 +172,8 @@ impl MapActions {
         }
         let monsters: Vec<usize> = subjects
             .iter()
-            .filter_map(|&id| ctx.world.monster_index_by_identifier(id as u16))
+            .copied()
+            .filter_map(ctx.world.monster_index_finder())
             .collect();
         if self.has(i, b"elim")
             && let Some(&first) = monsters.first()

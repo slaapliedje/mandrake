@@ -79,7 +79,7 @@ impl MapActions {
         let target: Vec<usize> = self
             .combined(i, b"invi", TYPE_MONSTERS, 1)
             .into_iter()
-            .filter_map(|id| ctx.world.monster_index_by_identifier(id as u16))
+            .filter_map(ctx.world.monster_index_finder())
             .collect();
         if target.len() != 1 {
             return None;

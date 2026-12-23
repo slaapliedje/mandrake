@@ -110,7 +110,8 @@ impl MapActions {
         let subject_ids = self.combined(owner, b"subj", TYPE_MONSTERS, max_subjects);
         let monsters: Vec<usize> = subject_ids
             .iter()
-            .filter_map(|&id| ctx.world.monster_index_by_identifier(id as u16))
+            .copied()
+            .filter_map(ctx.world.monster_index_finder())
             .collect();
         let old_subs = self.indexed(i, b"subs", TYPE_INTEGER, 0).unwrap_or(-1);
 

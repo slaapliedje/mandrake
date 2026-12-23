@@ -24,7 +24,7 @@ impl MapActions {
         let subjects: Vec<i32> = self
             .combined(i, b"subj", TYPE_MONSTERS, MAX_SUBJECTS)
             .into_iter()
-            .filter_map(|id| ctx.world.monster_index_by_identifier(id as u16))
+            .filter_map(ctx.world.monster_index_finder())
             .filter(|&m| ctx.world.monsters[m].flags & 0x4000_0000 == 0)
             .map(|m| i32::from(ctx.world.monsters[m].identifier))
             .collect();

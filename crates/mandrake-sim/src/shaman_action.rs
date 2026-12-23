@@ -8,7 +8,7 @@ pub const SHAMAN_HEALING: u32 = 2;
 
 fn present(w: &EngineWorld, ids: Vec<i32>) -> Vec<usize> {
     ids.into_iter()
-        .filter_map(|id| w.monster_index_by_identifier(id as u16))
+        .filter_map(w.monster_index_finder())
         .filter(|&m| w.monsters[m].flags & LEFT_THE_MESH == 0)
         .collect()
 }

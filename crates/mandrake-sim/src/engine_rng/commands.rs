@@ -131,6 +131,19 @@ impl EngineWorld {
         self.monsters.iter().position(|m| m.identifier as u16 == id)
     }
 
+    /// `monster_index_by_identifier` for many ids in a row: copies the identifiers out once, so
+    /// each id is searched in a packed list instead of across the monster records. Same results.
+    pub fn monster_index_finder<T: Into<i64>>(&self) -> impl Fn(T) -> Option<usize> + use<T> {
+        let ids: Vec<u16> = self.monsters.iter().map(|m| m.identifier as u16).collect();
+        move |id| {
+            let id = id.into() as u16;
+            if id == 0 {
+                return None;
+            }
+            ids.iter().position(|&x| x == id)
+        }
+    }
+
     pub fn monster_flags_by_identifier(&self, id: u16) -> u32 {
         self.monster_index_by_identifier(id)
             .map_or(0, |i| self.monsters[i].flags)

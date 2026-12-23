@@ -509,7 +509,8 @@ impl Simulation {
         let monsters: Vec<usize> = ids
             .iter()
             .take(max)
-            .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+            .copied()
+            .filter_map(w.monster_index_finder())
             .collect();
         let monsters = w.filter_command_monsters(&monsters, -1, player);
         let t = engine_move::trig_tables();
@@ -793,7 +794,8 @@ impl Simulation {
             let monsters: Vec<usize> = unit_ids
                 .iter()
                 .take(0x7e)
-                .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+                .copied()
+                .filter_map(w.monster_index_finder())
                 .collect();
             let mut rng = engine_rng::EngineRng {
                 rng: &mut rng_state,
@@ -854,7 +856,8 @@ impl Simulation {
             let monsters: Vec<usize> = unit_ids
                 .iter()
                 .take(0x7e)
-                .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+                .copied()
+                .filter_map(w.monster_index_finder())
                 .collect();
             w.execute_movement_command(&monsters, points, header, -1, player)
         });

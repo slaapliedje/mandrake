@@ -65,7 +65,7 @@ impl MapActions {
         let subjects: Vec<usize> = self
             .combined(i, b"subj", TYPE_MONSTERS, MAX_SUBJECTS)
             .into_iter()
-            .filter_map(|id| ctx.world.monster_index_by_identifier(id as u16))
+            .filter_map(ctx.world.monster_index_finder())
             .collect();
         if subjects.is_empty() {
             return Ok(0);

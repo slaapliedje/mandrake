@@ -161,7 +161,8 @@ impl Simulation {
         let w = &self.engine;
         let monsters: Vec<usize> = unit_ids
             .iter()
-            .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+            .copied()
+            .filter_map(w.monster_index_finder())
             .collect();
         w.movement_command_destinations(&monsters, points, header)
     }

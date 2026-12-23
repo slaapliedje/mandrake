@@ -1977,3 +1977,27 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   is set aside (it divided once a span in `m2soft_fog_light`, now gone). V4, cr01: triangle phase
   14.4 -> 12.65 ms, 17.3 -> 18.0 fps; with weather off 18.1 -> 18.8 fps. Same picture (a far
   band of the screen changes from run to run with either build).
+
+## The sim's step (2026-12-23)
+
+- Profiled with call stacks on the V4 (cr01, `--rain near`): the step is about 4.7 ms a tick,
+  spread thinly over per-monster work. `update_monster` 1.3 ms (mostly the two `collections`
+  hash lookups), the monster index rebuild 0.7 (its loop reads positions in cell order, so cache
+  misses), the command stage 0.4, `tick_artifact_timer` 0.4 (the call alone: nearly every
+  monster leaves at the first test), map actions 0.4 on average.
+- Every 32nd tick (65, 97, ...) the step takes 14-15 ms: the map's trigger scripts run then
+  (`MapActions::update` -> `trigger`). About 10 ms of script work: `test_units` 4.7 ms (its
+  parameter lookups through `MapActions::find`, about 750 a spike over 8,500 parameters, 1.8
+  ms; `subjects` 1.6), `platoon` 1.7, spatial groups 1.2, `own_lists` 0.7.
+- Unit lookups by identifier scanned the 164-byte monster records one id at a time (about 290
+  a spike, ~46 records each, nearly all cache misses). `EngineWorld::monster_index_finder`
+  copies the identifiers out once and searches the packed list; the 22 places that look up a
+  list of ids use it (same results, same order). V4, cr01, frame-pointer builds: step 4.66 ->
+  3.98 ms a tick, 18.6 -> 19.0 fps (plain build: 3.82 ms, 19.5-19.6 fps). Most of the gain is in
+  ordinary ticks; the 32-tick spike drops only about 1 ms. Film check (cr01 to 18,000, 23b1 to
+  13,200): identical draw logs and end states, no sync errors.
+- Left: the spike's remaining 10 ms needs a cache of `find`'s answers, which every parameter
+  write (about 20 places, some of them upstream's) would have to clear, as `forget_links` does
+  for the link order.
+- Seen once: the first run of a fresh build stopped at `m2soft::fast`'s vertex-index assertion
+  (landscape set-up, before the first frame); the next two runs of the same binary were fine.

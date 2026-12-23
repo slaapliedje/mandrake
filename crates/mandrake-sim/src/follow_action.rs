@@ -96,7 +96,8 @@ impl MapActions {
         }
         let objects: Vec<usize> = listed
             .iter()
-            .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+            .copied()
+            .filter_map(w.monster_index_finder())
             .filter(|&m| w.monsters[m].mode != MODE_INCAPACITATED)
             .collect();
         if subjects.is_empty() {

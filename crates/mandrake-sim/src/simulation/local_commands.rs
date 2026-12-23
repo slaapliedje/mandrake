@@ -9,7 +9,8 @@ impl Simulation {
         let w = &self.engine;
         let selection: Vec<usize> = unit_ids
             .iter()
-            .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+            .copied()
+            .filter_map(w.monster_index_finder())
             .collect();
         w.local_movement_header(&selection, facing)
     }
@@ -24,7 +25,8 @@ impl Simulation {
         let w = &self.engine;
         let selection: Vec<usize> = unit_ids
             .iter()
-            .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+            .copied()
+            .filter_map(w.monster_index_finder())
             .collect();
         let sent = w.local_move_click(
             &mut self.local_waypoints,
@@ -54,7 +56,8 @@ impl Simulation {
             let selection: Vec<usize> = command
                 .unit_ids
                 .iter()
-                .filter_map(|&id| w.monster_index_by_identifier(id as u16))
+                .copied()
+                .filter_map(w.monster_index_finder())
                 .collect();
             match w.pair_local_movement(&selection, &command.points, command.header) {
                 Ok(pair) => pair.map(|(order, centre)| {
@@ -101,7 +104,8 @@ impl Simulation {
         {
             let index = |ids: &[u32]| -> Vec<usize> {
                 ids.iter()
-                    .filter_map(|&id| self.engine.monster_index_by_identifier(id as u16))
+                    .copied()
+                    .filter_map(self.engine.monster_index_finder())
                     .collect()
             };
             let (attackers, targets) = (index(&command.unit_ids), index(&command.target_ids));
