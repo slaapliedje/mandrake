@@ -240,7 +240,7 @@ impl EngineWorld {
                 mv.ticks_per_frame = src.object.ticks_per_frame;
             }
         }
-        let tc = self.combat(t);
+        let tc = *self.combat(t);
         let sc = self.combat_mut(s);
         sc.battles = tc.battles;
         sc.name_index = tc.name_index;

@@ -1632,7 +1632,7 @@ impl<'r> WorldHooks<'_, 'r> {
         if atk.miss_fraction > r {
             return Ok(false);
         }
-        let c = self.world.combat(i);
+        let c = *self.world.combat(i);
         let mut velocity = i32::from(c.velocity);
         let m = &mut self.world.monsters[i];
         m.flags |= 0x2000;

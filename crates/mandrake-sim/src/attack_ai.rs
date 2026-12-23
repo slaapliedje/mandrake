@@ -226,12 +226,16 @@ pub struct Inventory {
     pub slots: [i16; 9],
 }
 
+impl Inventory {
+    pub const EMPTY: Self = Self {
+        len: 0,
+        slots: [-1; 9],
+    };
+}
+
 impl Default for Inventory {
     fn default() -> Self {
-        Self {
-            len: 0,
-            slots: [-1; 9],
-        }
+        Self::EMPTY
     }
 }
 
@@ -253,42 +257,48 @@ impl Inventory {
 
 impl Default for MonsterCombat {
     fn default() -> Self {
-        Self {
-            target: -1,
-            pending: -1,
-            location: (0, 0),
-            velocity: 0,
-            elevation: 0,
-            flight_time: 0,
-            aim: (0, 0),
-            location_z: 0,
-            byte_8d: 0,
-            experience: 0,
-            battles: 0,
-            custom_name: [0; 18],
-            name_index: 0,
-            ammunition: 0,
-            mana: 0,
-            carried: -1,
-            pick_up: (0, 0),
-            special: -1,
-            artifact_timer: 0,
-            inventory_size: 0,
-            inventory: Inventory::default(),
-            unit: (0, -1),
-            attacker: -1,
-            held_unit: -1,
-            confusion: 0,
-            local_group: None,
-            marker_flags: 0,
-            own_definition: None,
-        }
+        Self::DEFAULT
     }
 }
 
+impl MonsterCombat {
+    pub const DEFAULT: Self = Self {
+        target: -1,
+        pending: -1,
+        location: (0, 0),
+        velocity: 0,
+        elevation: 0,
+        flight_time: 0,
+        aim: (0, 0),
+        location_z: 0,
+        byte_8d: 0,
+        experience: 0,
+        battles: 0,
+        custom_name: [0; 18],
+        name_index: 0,
+        ammunition: 0,
+        mana: 0,
+        carried: -1,
+        pick_up: (0, 0),
+        special: -1,
+        artifact_timer: 0,
+        inventory_size: 0,
+        inventory: Inventory::EMPTY,
+        unit: (0, -1),
+        attacker: -1,
+        held_unit: -1,
+        confusion: 0,
+        local_group: None,
+        marker_flags: 0,
+        own_definition: None,
+    };
+}
+
 impl crate::engine_rng::EngineWorld {
-    pub fn combat(&self, i: usize) -> MonsterCombat {
-        self.combat.get(i).copied().unwrap_or_default()
+    /// A monster's combat record, or the default one if it has none yet. A reference: the
+    /// record is large, and most callers read one field.
+    pub fn combat(&self, i: usize) -> &MonsterCombat {
+        self.combat.get(i).unwrap_or(&MonsterCombat::DEFAULT)
     }
 
     pub fn own_definition(&self, i: usize) -> usize {

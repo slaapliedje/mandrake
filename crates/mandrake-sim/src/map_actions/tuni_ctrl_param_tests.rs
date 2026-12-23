@@ -472,7 +472,7 @@ fn ctrl_overhead_text_params_are_accepted_without_sim_or_rng_effect() {
     let mut w = world(vec![m0]);
     w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
     let before_mon = w.monsters[0].clone();
-    let before_combat = w.combat(0);
+    let before_combat = *w.combat(0);
 
     let (r, unchanged) = run_action(
         action(

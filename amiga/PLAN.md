@@ -1996,6 +1996,14 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   3.98 ms a tick, 18.6 -> 19.0 fps (plain build: 3.82 ms, 19.5-19.6 fps). Most of the gain is in
   ordinary ticks; the 32-tick spike drops only about 1 ms. Film check (cr01 to 18,000, 23b1 to
   13,200): identical draw logs and end states, no sync errors.
+- `EngineWorld::combat(i)` returned a copy of the monster's whole combat record (about 100
+  bytes) for every field read, 178 places in the sim plus the interface and sprites. It returns a
+  reference now (a const default record for monsters without one); three places that keep the
+  record while changing the world copy it explicitly. V4, cr01, two runs each: step 3.81 -> 3.59
+  ms a tick, the animator's observe 1.73 -> 1.62, 19.5 -> 20.0 fps. Film check: identical.
+- A cache of `find`'s answers was looked at and not done: its loop is already one name compare
+  per parameter (~11 a call), so a cache would save about 1.5 ms of the spike, against changing
+  about 35 write sites in shared code.
 - Left: the spike's remaining 10 ms needs a cache of `find`'s answers, which every parameter
   write (about 20 places, some of them upstream's) would have to clear, as `forget_links` does
   for the link order.
