@@ -1970,3 +1970,10 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   where Maggie alone would take about 8.5), so per-span work is not hidden behind Maggie, and the
   raster, writing each cell once in a tight loop, is the cheaper way to fill the map. The per-span
   lookup costs about 2.6 ms; the raster 1.7 on average (kept while the camera holds still).
+- The landscape's span loop is CPU-bound (its profile is flat over its instructions; no stall at
+  the start write). Trimmed (2026-12-22): fog on or off is decided once on entry (two copies of
+  the loop), the fog's map row is kept in a6 and stepped every fourth row (it was a multiply and
+  three memory stores a row), and `m2soft_pend_row` keeps its half's map row from when the half
+  is set aside (it divided once a span in `m2soft_fog_light`, now gone). V4, cr01: triangle phase
+  14.4 -> 12.65 ms, 17.3 -> 18.0 fps; with weather off 18.1 -> 18.8 fps. Same picture (a far
+  band of the screen changes from run to run with either build).

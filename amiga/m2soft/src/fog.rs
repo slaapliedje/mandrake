@@ -136,7 +136,7 @@ pub fn mul565(c: u16, light: u16) -> u16 {
 }
 
 /// What the span writers read. Keep the layout: the assembly reads it (`fast.rs`'s
-/// `m2soft_mag_rows` and `m2soft_fog_light`).
+/// `m2soft_mag_rows` and `m2soft_pend_row`).
 #[repr(C)]
 pub struct FogState {
     /// 0: non-zero while a frame is drawn with fog.
@@ -155,15 +155,15 @@ pub struct FogState {
     /// 28: the frame's view (a span's x and y from its address) and its row length in pixels.
     pub base: *const u16,
     pub width: i32,
-    /// 36: the map (table entries, one a 4x4 pixels), its row length in bytes, `m2soft_mag_rows`'s
-    /// row of it, its rows.
+    /// 36: the map (table entries, one a 4x4 pixels), its row length in bytes, (unused), its
+    /// rows.
     pub map: *mut u32,
     pub map_row: i32,
     pub cur: *const u32,
     pub map_rows: i32,
     /// 52: non-zero when this frame keeps the last frame's map (the view has not changed).
     pub reuse: u32,
-    /// 56: `m2soft_mag_rows`'s pixel row and its step.
+    /// 56: `m2soft_mag_rows`'s rows left in its map row; (unused).
     pub y: i32,
     pub ystep: i32,
 }
