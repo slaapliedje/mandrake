@@ -2001,6 +2001,11 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   reference now (a const default record for monsters without one); three places that keep the
   record while changing the world copy it explicitly. V4, cr01, two runs each: step 3.81 -> 3.59
   ms a tick, the animator's observe 1.73 -> 1.62, 19.5 -> 20.0 fps. Film check: identical.
+- The monster index rebuild (tried 2026-12-23, not kept): an insertion sort from the last
+  tick's link order (only monsters that changed cell move, to the end) and one pass over the
+  records instead of three. The rebuild's own samples halved (704 -> 389 in 30 s, frame-pointer
+  build), but the plain build's step went 3.59 -> 3.67 ms a tick, in both orders of an A/B, and
+  the untouched animator slowed by 0.03 ms too: code placement cost more than the rebuild saved.
 - A cache of `find`'s answers was looked at and not done: its loop is already one name compare
   per parameter (~11 a call), so a cache would save about 1.5 ms of the spike, against changing
   about 35 write sites in shared code.
