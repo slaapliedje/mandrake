@@ -2067,6 +2067,11 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   samples in its own function, but builds with them ran 23b1's step 0.2-0.3 ms slower in three
   A/B pairs (unchanged functions such as `animate_object` took 2-3 times the samples: layout or
   cache effects on the 68080). Small sim changes need an A/B on the V4, not just a profile.
+- Kept: the shadow stamp's row spans are stepped (`RowInside`: a quotient and remainder per bound,
+  one divide per box instead of four a row). 23b1: stamp 1.24 -> 1.11 ms a frame.
+- Looked at and left: the collision refresh (already tuned; what remains is walking the units, and
+  rebuilding less needs a units-changed signal from the sim) and the sound manager's update (no
+  part above about 0.1 ms a tick).
 - Not done: skipping the unchanged collision-list rebuilds. 23b1's are unchanged only because its
   units stand still; in a moving battle the list changes every tick, and dirty tracking would
   reach all through the sim.

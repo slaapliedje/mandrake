@@ -406,8 +406,9 @@ impl GlowMask {
             return 0;
         }
         // The box in integers: the corners as 16.16 screen positions.
-        let fx = [o[0], pu[0], pv[0], pd[0]].map(to_fix);
-        let fy = [o[1], pu[1], pv[1], pd[1]].map(to_fix);
+        // Written out: `.map` compiled to calls of a generic array map on the 68k.
+        let fx = [to_fix(o[0]), to_fix(pu[0]), to_fix(pv[0]), to_fix(pd[0])];
+        let fy = [to_fix(o[1]), to_fix(pu[1]), to_fix(pv[1]), to_fix(pd[1])];
         let lo = |v: &[i32; 4]| v[0].min(v[1]).min(v[2]).min(v[3]);
         let hi = |v: &[i32; 4]| v[0].max(v[1]).max(v[2]).max(v[3]);
         // The first pixel whose centre is at or past a 16.16 position: ceil(x - 0.5).
@@ -433,10 +434,13 @@ impl GlowMask {
         let fw = self.width as usize;
         let mut touched = 0;
         let n = x1 - x0;
+        let rows = y1 - y0;
+        let mut ua = RowInside::new(u_row, su, su_row, uw, n, rows);
+        let mut va = RowInside::new(v_row, sv, sv_row, vh, n, rows);
         for py in y0..y1 {
             // Only the row's pixels inside the image (most of a slanting shadow's box is not).
-            let (a0, a1) = inside(u_row, su, uw, n);
-            let (b0, b1) = inside(v_row, sv, vh, n);
+            let (a0, a1) = ua.next(u_row, su, uw, n);
+            let (b0, b1) = va.next(v_row, sv, vh, n);
             let (i0, i1) = (a0.max(b0), a1.min(b1));
             let at = py as usize * fw + x0 as usize;
             self.walked[0] += 1;
@@ -840,6 +844,98 @@ core::arch::global_asm!(
     "    rts",
 );
 
+/// `floor((a + k * b) / c)` for k = 0, 1, 2...: a quotient and remainder stepped exactly, one
+/// divide for all rows.
+#[derive(Clone, Copy)]
+struct FloorSteps {
+    q: i32,
+    r: i32,
+    dq: i32,
+    dr: i32,
+    c: i32,
+}
+
+impl FloorSteps {
+    fn new(a: i32, b: i32, c: i32) -> Self {
+        Self {
+            q: a.div_euclid(c),
+            r: a.rem_euclid(c),
+            dq: b.div_euclid(c),
+            dr: b.rem_euclid(c),
+            c,
+        }
+    }
+
+    #[inline]
+    fn step(&mut self) {
+        self.q += self.dq;
+        self.r += self.dr;
+        if self.r >= self.c {
+            self.q += 1;
+            self.r -= self.c;
+        }
+    }
+}
+
+/// [`inside`] for each row of a box, where the row's start moves by `row_step`: the bounds are
+/// floors of linear functions of the row, stepped without the four divides a row. Boxes whose
+/// values could come near overflow (where `inside` saturates), or with a zero step, are left
+/// to `inside`.
+enum RowInside {
+    Each,
+    Stepped {
+        start_over: FloorSteps,
+        rest_over: FloorSteps,
+        rising: bool,
+    },
+}
+
+impl RowInside {
+    fn new(start: i32, step: i32, row_step: i32, limit: u32, n: i32, rows: i32) -> Self {
+        const SAFE: i64 = 1 << 29;
+        let end = i64::from(start) + i64::from(row_step) * i64::from(rows);
+        if step == 0
+            || i64::from(step).abs() >= SAFE
+            || i64::from(start).abs() >= SAFE
+            || end.abs() >= SAFE
+            || i64::from(limit) >= SAFE
+            || n <= 0
+        {
+            return Self::Each;
+        }
+        let last = limit as i32 - 1;
+        let c = step.abs();
+        Self::Stepped {
+            start_over: FloorSteps::new(start, row_step, c),
+            rest_over: FloorSteps::new(last - start, -row_step, c),
+            rising: step > 0,
+        }
+    }
+
+    /// This row's span (`start`, `step`, `limit` and `n` are this row's arguments to `inside`),
+    /// then on to the next row.
+    #[inline]
+    fn next(&mut self, start: i32, step: i32, limit: u32, n: i32) -> (i32, i32) {
+        match self {
+            Self::Each => inside(start, step, limit, n),
+            Self::Stepped {
+                start_over,
+                rest_over,
+                rising,
+            } => {
+                let (lo, hi) = if *rising {
+                    (-start_over.q, rest_over.q)
+                } else {
+                    (-rest_over.q, start_over.q)
+                };
+                start_over.step();
+                rest_over.step();
+                (lo.max(0), hi.saturating_add(1).clamp(0, n))
+            }
+        }
+    }
+}
+
 /// The steps `i` in `0..n` for which `start + step * i` is in `0..limit`, as `[first, end)`.
 fn inside(start: i32, step: i32, limit: u32, n: i32) -> (i32, i32) {
     // In 32 bits: a 64-bit divide is a library call on the 68k (four a row cost more than the
@@ -1027,6 +1123,33 @@ fn add565(d: u16, add: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stepped_rows_match_inside() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = |m: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 4) % m
+        };
+        for _ in 0..4000 {
+            let sign = |v: i32, b: u32| if b == 0 { v } else { -v };
+            let limit = (next(256) + 1) << 16;
+            let step = sign(next(3 << 16) as i32, next(2)) * [1, 1, 0][next(3) as usize];
+            let row_step = sign(next(4 << 16) as i32, next(2));
+            let start = sign(next(300 << 16) as i32, next(2));
+            let (n, rows) = (next(640) as i32 + 1, next(200) as i32 + 1);
+            let mut r = RowInside::new(start, step, row_step, limit, n, rows);
+            let mut s = start;
+            for k in 0..rows {
+                assert_eq!(
+                    r.next(s, step, limit, n),
+                    inside(s, step, limit, n),
+                    "start {start} step {step} row step {row_step} limit {limit} row {k}"
+                );
+                s += row_step;
+            }
+        }
+    }
 
     #[test]
     fn glows_out_of_view_are_skipped_and_in_view_laid() {
