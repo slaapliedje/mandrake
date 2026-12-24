@@ -225,9 +225,10 @@ pub fn push_object_instances_with_rows<S: ObjectSprites + ?Sized>(
     rows: &EngineViewRows,
     out: &mut Vec<BillboardInstance>,
 ) {
-    let Some(mut draw) = object_draw(v, frame, rows) else {
+    let mut draw = ObjectDraw::default();
+    if !object_draw_into(v, frame, rows, &mut draw) {
         return;
-    };
+    }
     if let Some(m) = &v.monster {
         let Some(own) = draw.own.as_mut() else {
             return;
@@ -241,9 +242,17 @@ pub fn push_object_instances_with_rows<S: ObjectSprites + ?Sized>(
             }
         }
     }
-    out.extend(draw.copy);
-    out.extend(draw.own);
-    out.extend(draw.reflection);
+    push_kept(out, &draw.copy);
+    push_kept(out, &draw.own);
+    push_kept(out, &draw.reflection);
+}
+
+/// Appends a kept instance with one copy (`extend` of an `Option` moves it through
+/// temporaries, a memcpy call each on the 68k).
+pub fn push_kept(out: &mut Vec<BillboardInstance>, b: &Option<BillboardInstance>) {
+    if let Some(b) = b {
+        out.extend_from_slice(std::slice::from_ref(b));
+    }
 }
 
 #[cfg(all(test, feature = "slow-tests"))]
@@ -329,6 +338,32 @@ pub fn object_draw<S: ObjectSprites + ?Sized>(
     frame: &ObjectFrame<'_, S>,
     rows: &EngineViewRows,
 ) -> Option<ObjectDraw> {
+    let mut draw = ObjectDraw::default();
+    object_draw_in(v, frame, rows, &mut draw)?;
+    Some(draw)
+}
+
+/// As `object_draw`, into `out` (reused by the caller): false when nothing is drawn. The
+/// instances are built where they are kept: each move of one is a memcpy call on the 68k.
+pub fn object_draw_into<S: ObjectSprites + ?Sized>(
+    v: &DrawnObject,
+    frame: &ObjectFrame<'_, S>,
+    rows: &EngineViewRows,
+    out: &mut ObjectDraw,
+) -> bool {
+    out.copy = None;
+    out.own = None;
+    out.reflection = None;
+    out.whole = false;
+    object_draw_in(v, frame, rows, out).is_some()
+}
+
+fn object_draw_in<S: ObjectSprites + ?Sized>(
+    v: &DrawnObject,
+    frame: &ObjectFrame<'_, S>,
+    rows: &EngineViewRows,
+    out: &mut ObjectDraw,
+) -> Option<()> {
     let sprites = frame.sprites;
     if v.hidden || v.sequence == 0xff || (frame.stopped && v.kind == ObjectKind::Projectile) {
         return None;
@@ -392,34 +427,33 @@ pub fn object_draw<S: ObjectSprites + ?Sized>(
         let base = own_tint(base);
         let rect = InstanceRect::from_sprite(world_size, base.anchor);
         let quad = |reflection| VelocityQuad::new(rows, v.velocity, rect, v.scale, reflection);
-        let mut draw = ObjectDraw::default();
         if draws
             .as_ref()
             .is_none_or(|(_, d)| d.draw != media::MediaDraw::Hidden)
         {
-            draw.own = Some(quad(false).instance(base, false));
+            out.own = Some(quad(false).instance(base, false));
         }
         let surface = match &draws {
             Some((m, d)) => d.reflection.map(|(surface, _, _)| (surface, tint(m))),
             None => sprites.surface_reflection(v).map(|r| (r.surface, r.tint)),
         };
         if let Some((surface, tint)) = surface {
-            draw.reflection = Some(
+            out.reflection = Some(
                 quad(true)
                     .instance(reflected_origin(base, surface, frame.axes.1), true)
                     .with_shade(tint),
             );
         }
-        return Some(draw);
+        return Some(());
     }
 
     let k = sprites.size_factor(v);
-    let mut inst = atlas.create_instance_with_world_size(
+    let inst = out.own.insert(atlas.create_instance_with_world_size(
         atlas_index,
         position,
         [sprite.world_size[0] * k, sprite.world_size[1] * k],
         flip_x,
-    )?;
+    )?);
     if instance_flags & 1 != 0 {
         inst.anchor[0] = 1.0 - inst.anchor[0];
     }
@@ -434,28 +468,39 @@ pub fn object_draw<S: ObjectSprites + ?Sized>(
     if transparency != 0 {
         inst.tint[3] *= mandrake_view::media::surface_opacity(transparency);
     }
-    let inst = own_tint(inst);
-    Some(match draws() {
+    match media {
+        _ if v.shading_slot != 0 => crate::scenery::apply_slot_tint(
+            inst,
+            v.shading_slot,
+            sprites.table_core(v),
+            media.map_or_else(Default::default, |m| m.global_tint),
+            media.map_or_else(Default::default, |m| m.reflection_slot),
+        ),
+        Some(m) => crate::scenery::apply_slot0_tint(inst, core, m.global_tint),
+        None => {}
+    }
+    match draws() {
         Some((m, d)) => {
-            let i = m.instances(inst, &d, scale, || tint(m));
-            ObjectDraw {
-                copy: i.copy,
-                own: i.own,
-                reflection: i.reflection,
-                whole: d.draw == media::MediaDraw::Whole,
-            }
+            m.instances_in_place(
+                &mut out.copy,
+                &mut out.own,
+                &mut out.reflection,
+                &d,
+                scale,
+                || tint(m),
+            );
+            out.whole = d.draw == media::MediaDraw::Whole;
         }
-        None => ObjectDraw {
-            reflection: sprites.surface_reflection(v).map(|r| {
+        None => {
+            out.reflection = sprites.surface_reflection(v).map(|r| {
                 inst.reflection(
                     f32::from(r.surface) / MarkerEntry::WORLD_ONE,
                     media::MapMedia::ripple_render(r.ripple, scale),
                     r.clip,
                     r.tint,
                 )
-            }),
-            own: Some(inst),
-            ..ObjectDraw::default()
-        },
-    })
+            });
+        }
+    }
+    Some(())
 }

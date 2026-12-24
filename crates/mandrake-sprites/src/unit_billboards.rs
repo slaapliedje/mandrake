@@ -3,8 +3,8 @@ use crate::interface_state;
 use crate::media;
 use crate::object_bounds;
 use crate::object_sprites::{
-    DrawnObject, OUTER_RING_OPACITY, ObjectKind, ObjectSprites, drawn_at_point, drawn_point,
-    object_draw,
+    DrawnObject, OUTER_RING_OPACITY, ObjectDraw, ObjectKind, ObjectSprites, drawn_at_point,
+    drawn_point, object_draw, object_draw_into, push_kept,
 };
 use crate::overlays::{
     object_overlay, object_selection_overlays, unit_overlay, unit_selection_overlays,
@@ -318,6 +318,7 @@ pub fn generate_unit_billboards_into(
         }
     }
 
+    let mut draw = ObjectDraw::default();
     for o in &view.monsters {
         if let Some(region) = region
             && let Some(m) = &o.monster
@@ -356,9 +357,9 @@ pub fn generate_unit_billboards_into(
             }
             continue;
         }
-        let Some(mut draw) = object_draw(o, &object_frame, &view_rows) else {
+        if !object_draw_into(o, &object_frame, &view_rows, &mut draw) {
             continue;
-        };
+        }
         if let Some(m) = &o.monster {
             let Some(own) = draw.own.as_mut() else {
                 continue;
@@ -372,8 +373,8 @@ pub fn generate_unit_billboards_into(
                 }
             }
         }
-        instances.extend(draw.copy);
-        instances.extend(draw.own);
+        push_kept(instances, &draw.copy);
+        push_kept(instances, &draw.own);
         if let Some(m) = &o.monster
             && let Some(unit) = view.unit(m.id)
         {
@@ -419,7 +420,7 @@ pub fn generate_unit_billboards_into(
                 ));
             }
         }
-        instances.extend(draw.reflection);
+        push_kept(instances, &draw.reflection);
     }
 
     let mut shadow_slot = 0usize;

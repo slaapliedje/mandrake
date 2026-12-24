@@ -418,15 +418,19 @@ impl Simulation {
     }
 
     pub fn projectiles_in_flight(&self) -> Vec<ProjectileView> {
-        let mut v: Vec<ProjectileView> = self
-            .combat
-            .flight
-            .flights
+        let flights = &self.combat.flight.flights;
+        // Ordered by record through small keys, then built in that order: sorting the views
+        // themselves moves each one several times (a memcpy call apiece on the 68k).
+        let mut order: Vec<(i32, u32)> = flights
             .iter()
-            .map(|p| self.record_view(p))
+            .enumerate()
+            .map(|(i, p)| (p.index, i as u32))
             .collect();
-        v.sort_by_key(|p| p.record);
-        v
+        order.sort_unstable();
+        order
+            .iter()
+            .map(|&(_, i)| self.record_view(&flights[i as usize]))
+            .collect()
     }
 
     pub fn projectile_views(&self) -> Vec<ProjectileView> {

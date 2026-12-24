@@ -600,6 +600,76 @@ impl MapMedia {
         // the 68k, and most objects need none.
         tint: impl Fn() -> [u8; 8],
     ) -> MediaInstances {
+        let mut out = MediaInstances {
+            copy: None,
+            own: Some(sprite),
+            reflection: None,
+        };
+        self.instances_in_place(
+            &mut out.copy,
+            &mut out.own,
+            &mut out.reflection,
+            draws,
+            scale,
+            tint,
+        );
+        out
+    }
+
+    /// As `instances`, with the sprite already in `own` and changed there: each move of a whole
+    /// instance is a memcpy call on the 68k.
+    pub fn instances_in_place(
+        &self,
+        copy: &mut Option<BillboardInstance>,
+        own: &mut Option<BillboardInstance>,
+        reflection: &mut Option<BillboardInstance>,
+        draws: &ObjectMediaDraws,
+        scale: u16,
+        tint: impl Fn() -> [u8; 8],
+    ) {
+        *copy = None;
+        let Some(sprite) = own.as_mut() else {
+            *reflection = None;
+            return;
+        };
+        *reflection = draws.reflection.map(|(surface, clip, ripple)| {
+            let ripple = Self::ripple_render(ripple, scale);
+            let mut reflection = sprite.reflection(world_to_render(surface), ripple, clip, tint());
+            reflection.tint[3] = self.reflection_opacity(sprite.tint[3], draws.draw);
+            reflection
+        });
+        match draws.draw {
+            MediaDraw::Dry => {}
+            MediaDraw::Clipped { surface } => {
+                sprite.set_media_clip(world_to_render(surface));
+                *copy = Some(sprite.submerged_copy(media::SUBMERGED_COPY_TRANSPARENCY));
+            }
+            MediaDraw::ClippedShaded { surface } => {
+                sprite.set_media_clip(world_to_render(surface));
+                sprite.apply_shade(tint());
+            }
+            MediaDraw::ClippedNoCopy { surface } => {
+                sprite.set_media_clip(world_to_render(surface));
+            }
+            MediaDraw::Translucent { transparency } => {
+                sprite.tint[3] *= media::surface_opacity(transparency);
+            }
+            MediaDraw::Whole => {
+                sprite.apply_shade(tint());
+                sprite.tint[3] *= media::surface_opacity(SUBMERGED_WHOLE_TRANSPARENCY);
+            }
+            MediaDraw::Hidden => *own = None,
+        }
+    }
+
+    #[cfg(test)]
+    fn instances_by_value(
+        &self,
+        sprite: BillboardInstance,
+        draws: &ObjectMediaDraws,
+        scale: u16,
+        tint: impl Fn() -> [u8; 8],
+    ) -> MediaInstances {
         let (own, copy) = match draws.draw {
             MediaDraw::Dry => (Some(sprite), None),
             MediaDraw::Clipped { surface } => {
@@ -799,10 +869,9 @@ mod tests {
         assert_eq!(local_time(30), 31);
     }
 
-    #[test]
-    fn map_media_caches_zero_fraction_reflection_shader() {
+    fn test_mesh() -> MeshTag {
         let tag = FourCC::new(*b"test");
-        let mesh = MeshTag {
+        MeshTag {
             mesh_id: tag,
             landscape_tag: tag,
             media_tag: FourCC::new(*b"none"),
@@ -827,7 +896,49 @@ mod tests {
             next_mesh_id: None,
             landscape_shading: mandrake_tag::LandscapeShading::default(),
             reverb: None,
+        }
+    }
+
+    #[test]
+    fn instances_in_place_match_the_value_builder() {
+        let map = MapMedia::load(&[], &test_mesh(), &[]);
+        let sprite = BillboardInstance {
+            position: [1.0, 2.5, 3.0],
+            flags: 0,
+            size: [0.5, 1.0],
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            tint: [1.0, 0.9, 0.8, 0.7],
+            anchor: [0.5, 1.0],
+            media: [0.0; 4],
+            shade_kpqr: [0.0; 4],
+            shade_xyz: [0.0, 0.0, 0.0, 0.25],
         };
+        let tint = || [10, 20, 30, 40, 50, 60, 70, 80];
+        let draws = [
+            MediaDraw::Dry,
+            MediaDraw::Clipped { surface: 700 },
+            MediaDraw::ClippedShaded { surface: -300 },
+            MediaDraw::ClippedNoCopy { surface: 1200 },
+            MediaDraw::Translucent {
+                transparency: 0x4000,
+            },
+            MediaDraw::Whole,
+            MediaDraw::Hidden,
+        ];
+        for draw in draws {
+            for reflection in [None, Some((900, true, 3)), Some((-100, false, 0))] {
+                let d = ObjectMediaDraws { draw, reflection };
+                let want = map.instances_by_value(sprite, &d, 0x100, tint);
+                let got = map.instances(sprite, &d, 0x100, tint);
+                assert_eq!(got, want, "{draw:?} {reflection:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn map_media_caches_zero_fraction_reflection_shader() {
+        let mesh = test_mesh();
         let mut map = MapMedia::load(&[], &mesh, &[]);
         let slot = ShadingSlot {
             kind: 1,

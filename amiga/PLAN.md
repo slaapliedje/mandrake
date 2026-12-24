@@ -2055,3 +2055,10 @@ spans fill at 14-15 ns a pixel (43 on 12846).
 - Shadows: the stamp costs 1.2 ms a frame for 2,600 mask pixels; the row kernel is 0.67 ms of
   it, so about half is per-row setup (`inside`'s four divides, `mark`) for 110 rows.
 - `pcsamp.py --callers REGEX` (new) lists the nearest callers of the matching sampled functions.
+- Kept: the unit sprites are built in place (`object_draw_into`, `MapMedia::instances_in_place`,
+  `push_kept`) and the flight views are ordered through 8-byte keys instead of sorting the views.
+  23b1: billboards 4.10 -> 3.73 ms a frame, drawn_world 3.17 -> 2.93, sprites 13.3 -> 12.7; fps
+  unchanged (19.9, the sim limits it). Frames identical on the PC; film check clean.
+- Not done: skipping the unchanged collision-list rebuilds. 23b1's are unchanged only because its
+  units stand still; in a moving battle the list changes every tick, and dirty tracking would
+  reach all through the sim.

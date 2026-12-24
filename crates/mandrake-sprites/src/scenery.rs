@@ -12,36 +12,50 @@ use crate::media::{CoreRef, CoreTint};
 use crate::unit_anim::FrameVisual;
 
 pub fn with_slot0_tint(
-    sprite: BillboardInstance,
+    mut sprite: BillboardInstance,
     core: CoreRef,
     global: CoreTint,
 ) -> BillboardInstance {
+    apply_slot0_tint(&mut sprite, core, global);
+    sprite
+}
+
+pub fn apply_slot0_tint(sprite: &mut BillboardInstance, core: CoreRef, global: CoreTint) {
     let tint = core.resolve(global);
     let shade = mandrake_view::media::slot0_tint(tint.fraction, tint.color);
-    if shade == mandrake_view::media::SLOT0_IDENTITY {
-        sprite
-    } else {
-        sprite.with_shade(shade)
+    if shade != mandrake_view::media::SLOT0_IDENTITY {
+        sprite.apply_shade(shade);
     }
 }
 
 pub fn with_slot_tint(
-    sprite: BillboardInstance,
+    mut sprite: BillboardInstance,
     slot: u8,
     core: CoreRef,
     global: CoreTint,
     slot3: mandrake_view::media::ShadingSlot,
 ) -> BillboardInstance {
+    apply_slot_tint(&mut sprite, slot, core, global, slot3);
+    sprite
+}
+
+pub fn apply_slot_tint(
+    sprite: &mut BillboardInstance,
+    slot: u8,
+    core: CoreRef,
+    global: CoreTint,
+    slot3: mandrake_view::media::ShadingSlot,
+) {
     if slot == 0 {
-        return with_slot0_tint(sprite, core, global);
+        return apply_slot0_tint(sprite, core, global);
     }
     let tint = core.resolve(global);
-    sprite.with_shade(mandrake_view::media::slot_tint(
+    sprite.apply_shade(mandrake_view::media::slot_tint(
         slot,
         tint.fraction,
         tint.color,
         slot3,
-    ))
+    ));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

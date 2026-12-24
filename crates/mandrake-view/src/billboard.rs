@@ -495,9 +495,13 @@ impl BillboardInstance {
     }
 
     pub fn with_media_clip(mut self, surface_y: f32) -> Self {
+        self.set_media_clip(surface_y);
+        self
+    }
+
+    pub fn set_media_clip(&mut self, surface_y: f32) {
         self.flags |= BILLBOARD_FLAG_MEDIA_CLIP;
         self.media[0] = surface_y;
-        self
     }
 
     pub fn with_shade(mut self, tint: [u8; 8]) -> Self {
