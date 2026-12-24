@@ -2032,3 +2032,7 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   the large far triangles show sawtooth seams, and units, trees and rain lose the fog the add
   pass gave them. A clean version (band per span from the depth map, in the three span kernels,
   plus a fog pass over sprite pixels) would remove only the add pass, about 2.5-3 ms: dropped.
+- Coarser far landscape (V4, cr01, same build): `--lod 12` (the default) 351 triangles, triangle
+  phase 12.63 ms, 20.0 fps; `--lod 8` 279 triangles, 12.11 ms, 20.6 fps; `--lod 6` the same as 8.
+  The phase follows the pixels (275,000, about 44 ns each), not the triangles: a coarser far
+  level would not pay.
