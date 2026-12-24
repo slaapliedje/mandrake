@@ -2036,3 +2036,22 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   phase 12.63 ms, 20.0 fps; `--lod 8` 279 triangles, 12.11 ms, 20.6 fps; `--lod 6` the same as 8.
   The phase follows the pixels (275,000, about 44 ns each), not the triangles: a coarser far
   level would not pay.
+
+## 23b1's frame (2026-12-23)
+
+- 23b1 on the V4 with the current build: 19.8 fps (cr01 19.4). Per frame: sim 20.4 ms (1.43 ticks:
+  step 9.7 ms a tick, observe 2.1, tick_units 0.7, sound 1.4), landscape 12.9 (triangles 9.9),
+  sprites 13.3 (drawn_world 3.2, billboards 4.1, glows and shadows 4.1, sort 0.7, draw 1.0),
+  interface 2.9. Even at one tick a frame that adds up to about 43 ms (23 fps), so 30 fps here
+  needs about 10 ms off.
+- Unlike cr01, 23b1 is limited by the sim. Stack profile (pcstack, 30 s): the sim step is 29% of
+  the run, and `update_projectile_flight` alone is 17.4%: `FlightProjectile::update` 7.8%
+  (`move_object` 3.7, `trail` 2.0), `refresh_collision_objects_with` 4.3%, and the loop itself 3.6%.
+- The collision list is rebuilt 2,980 times in 1,199 ticks (PC count), and 2,978 of the rebuilds
+  find nothing changed: the whole cost is building the list to compare it. Living units' hash-map
+  walk is a third of it.
+- Billboards: 65 a frame, about 60 us each (`object_draw` and its inlined parts, `object_shadow`,
+  and copying the 136-byte `BillboardInstance` about: memcpy under the billboards is 1.7% of the run).
+- Shadows: the stamp costs 1.2 ms a frame for 2,600 mask pixels; the row kernel is 0.67 ms of
+  it, so about half is per-row setup (`inside`'s four divides, `mark`) for 110 rows.
+- `pcsamp.py --callers REGEX` (new) lists the nearest callers of the matching sampled functions.

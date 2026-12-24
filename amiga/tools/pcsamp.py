@@ -38,6 +38,7 @@ ap.add_argument('--bucket', type=int, default=32)
 ap.add_argument('--rust-o', help='rust.o kept by the linker (AMIGA_LINK_KEEP=1): its local symbols name functions the final link dropped')
 ap.add_argument('--crate', action='store_true', help='also total the samples by crate')
 ap.add_argument('--inclusive', type=int, default=0, help='PCS2: list the N heaviest functions counting everything they call')
+ap.add_argument('--callers', action='append', default=[], help='PCS2: for samples whose sampled function matches this, count the nearest caller outside the match')
 ap.add_argument('--under', action='append', default=[], help='PCS2: split the samples under the outermost function matching this by its callees')
 ap.add_argument('--dump', help='write each kept sample as "OFFSET<tab>FUNCTION" (OFFSET in hunk 0, -1 outside the program) for further analysis')
 o = ap.parse_args()
@@ -98,7 +99,7 @@ def frames(k):
         out.append(fname(r - 2) or '(outside)')
     return out
 
-if depth and (o.inclusive or o.under):
+if depth and (o.inclusive or o.under or o.callers):
     total_ = len(pcs) or 1
     if o.inclusive:
         inc = {}
@@ -120,6 +121,18 @@ if depth and (o.inclusive or o.under):
             by[child] = by.get(child, 0) + 1
             tot_ += 1
         print('\nunder /%s/: %d samples (%.1f%% of the run)' % (pat_, tot_, 100.0 * tot_ / total_))
+        for nm_, c in sorted(by.items(), key=lambda kv: -kv[1])[:25]:
+            print('%6.2f%%  %7d  %s' % (100.0 * c / total_, c, nm_[:150]))
+    for pat_ in o.callers:
+        rx = re.compile(pat_)
+        by, tot_ = {}, 0
+        for k in range(len(pcs)):
+            f = frames(k)
+            if not rx.search(f[0]): continue
+            caller = next((nm_ for nm_ in f[1:] if not rx.search(nm_)), '(none)')
+            by[caller] = by.get(caller, 0) + 1
+            tot_ += 1
+        print('\ncallers of /%s/: %d samples (%.1f%% of the run)' % (pat_, tot_, 100.0 * tot_ / total_))
         for nm_, c in sorted(by.items(), key=lambda kv: -kv[1])[:25]:
             print('%6.2f%%  %7d  %s' % (100.0 * c / total_, c, nm_[:150]))
     sys.exit(0)
