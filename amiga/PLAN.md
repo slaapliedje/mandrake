@@ -2059,6 +2059,14 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   `push_kept`) and the flight views are ordered through 8-byte keys instead of sorting the views.
   23b1: billboards 4.10 -> 3.73 ms a frame, drawn_world 3.17 -> 2.93, sprites 13.3 -> 12.7; fps
   unchanged (19.9, the sim limits it). Frames identical on the PC; film check clean.
+- Kept: the projectiles' ground height is read straight from `FlightTerrain`'s corners (three
+  corners, no closures): 23b1's step 10.03 -> 9.45 ms a tick, sim 20.9 -> 19.75 ms a frame,
+  19.8 -> 20.3 fps (A/B, two pairs). Film check clean.
+- Measured and not kept: counting the used record slots in 32-bit halves and splitting the count
+  from the lowest free index, and growing the flight loop's index table in steps. Each saves
+  samples in its own function, but builds with them ran 23b1's step 0.2-0.3 ms slower in three
+  A/B pairs (unchanged functions such as `animate_object` took 2-3 times the samples: layout or
+  cache effects on the 68080). Small sim changes need an A/B on the V4, not just a profile.
 - Not done: skipping the unchanged collision-list rebuilds. 23b1's are unchanged only because its
   units stand still; in a moving battle the list changes every tick, and dirty tracking would
   reach all through the sim.

@@ -165,7 +165,55 @@ impl FlightTerrain {
             .unwrap_or_default()
     }
 
+    /// `get_mesh_height` over this grid, read directly: the generic version's closures and
+    /// corner table cost about 390 cycles a call on the 68k, and every projectile asks once or
+    /// more each tick. Falls back to it for a grid shorter than its size.
     pub fn height_with(&self, x: i32, y: i32, mode: MeshHeightMode) -> i32 {
+        let (w, h) = (self.width, self.height);
+        let c = &self.corners;
+        if w <= 0 || h <= 0 || c.len() != (w as usize) * (h as usize) {
+            return self.height_generic(x, y, mode);
+        }
+        let clamp = |v: i32, n: i32| v.clamp(0, n - 1) as usize;
+        let (w, cx, cy) = (w as usize, clamp(x >> 9, w), clamp(y >> 9, h));
+        let cx1 = if cx + 1 < w { cx + 1 } else { cx };
+        let cy1 = if cy + 1 < h as usize { cy + 1 } else { cy };
+        let (row0, row1) = (cy * w, cy1 * w);
+        let c00 = c[row0 + cx];
+        if c00.2 & 0x4000 != 0 {
+            return mandrake_tag::mesh::MESH_HEIGHT_VOID;
+        }
+        let pick = |k: MeshHeightCorner| -> i32 {
+            let media = match mode {
+                MeshHeightMode::Surface => k.2 & 0x1800 != 0,
+                MeshHeightMode::Physical => false,
+                MeshHeightMode::Media => true,
+            };
+            i32::from(if media { k.1 } else { k.0 })
+        };
+        let (fx, fy) = (x & 0x1ff, y & 0x1ff);
+        let (h0, h1, h2, fxp, fyp) = if (x ^ y) & 0x200 == 0 {
+            if fx >= fy {
+                (c[row0 + cx1], c00, c[row1 + cx1], 0x200 - fx, fy)
+            } else {
+                (c[row1 + cx], c[row1 + cx1], c00, fx, 0x200 - fy)
+            }
+        } else if fy >= 0x200 - fx {
+            (
+                c[row1 + cx1],
+                c[row1 + cx],
+                c[row0 + cx1],
+                0x200 - fx,
+                0x200 - fy,
+            )
+        } else {
+            (c00, c[row0 + cx1], c[row1 + cx], fx, fy)
+        };
+        let (h0, h1, h2) = (pick(h0), pick(h1), pick(h2));
+        h0 + ((fxp * (h1 - h0) + fyp * (h2 - h0)) >> 9)
+    }
+
+    fn height_generic(&self, x: i32, y: i32, mode: MeshHeightMode) -> i32 {
         get_mesh_height(
             self.width.max(0) as usize,
             self.height.max(0) as usize,
@@ -1826,6 +1874,42 @@ impl crate::record_list::RecordIndex for FlightProjectile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_height_matches_get_mesh_height() {
+        let (w, h) = (7, 5);
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let corners: Vec<MeshHeightCorner> = (0..w * h)
+            .map(|_| {
+                let flags = [0, 0x800, 0x1000, 0x1800, 0x4000, 0][next() as usize % 6];
+                (
+                    (next() % 4000) as i16 - 2000,
+                    (next() % 4000) as i16 - 2000,
+                    flags,
+                )
+            })
+            .collect();
+        let t = FlightTerrain::new(w, h, corners);
+        for _ in 0..20_000 {
+            let x = (next() % (w as u32 * 512 + 2048)) as i32 - 1024;
+            let y = (next() % (h as u32 * 512 + 2048)) as i32 - 1024;
+            for mode in [
+                MeshHeightMode::Surface,
+                MeshHeightMode::Physical,
+                MeshHeightMode::Media,
+            ] {
+                assert_eq!(
+                    t.height_with(x, y, mode),
+                    t.height_generic(x, y, mode),
+                    "{x} {y} {mode:?}"
+                );
+            }
+        }
+    }
 
     fn arrow_def() -> FlightDefinition {
         FlightDefinition {
