@@ -2075,3 +2075,16 @@ spans fill at 14-15 ns a pixel (43 on 12846).
 - Not done: skipping the unchanged collision-list rebuilds. 23b1's are unchanged only because its
   units stand still; in a moving battle the list changes every tick, and dirty tracking would
   reach all through the sim.
+- Kept: the overhead map no longer compares the whole explored grid with the animator's each tick
+  (`Map::after_tick`, ~0.5 ms a tick in 23b1, memcmp 1.4% of the run): `Visibility` counts the
+  commits that add explored cells (`explored_rev`), and the map copies only when it moves. 23b1,
+  two A/B pairs: observe (which times the map's update too) 2.17 -> 1.64 ms a tick, sim 19.5 ->
+  18.4 ms a frame, 20.3 -> 20.8 fps.
+- The "models" figure in m2view's report covers the glows' and shadows' laying and colouring
+  too (23b1: 2.86 + 1.01 ms of its 4 ms; the models themselves draw nothing there).
+- Glows and shadows cost about 150 us each laid (17 a frame in 23b1), spread thinly over the
+  setup (cull, image cache, checksum, corners, row bookkeeping). The per-row timer and `mark`'s
+  two divides (now a column table) were not it: stamp 1.11 -> 1.06 ms, laying unchanged.
+- Measured and not kept: ordering the flight views through a table by record instead of sorting
+  keys (sort 0.8% of the run in the profile). drawn_world did not get faster (2.90 -> 2.95 ms);
+  the step and the shadows moved by 0.3-0.4 ms each in opposite directions (layout).

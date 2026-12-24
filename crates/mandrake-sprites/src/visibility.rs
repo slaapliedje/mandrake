@@ -76,6 +76,9 @@ pub struct Visibility {
     accumulating: Vec<u32>,
     pub visible: Vec<u32>,
     pub explored: Vec<u32>,
+    /// Counts the commits that added explored cells: a copy of `explored` is up to date while
+    /// this is unchanged (comparing the grids cost ~0.5 ms a tick on the V4).
+    explored_rev: u64,
     pub center: (i16, i16),
     sum: (i32, i32),
     count: u16,
@@ -96,6 +99,7 @@ impl Visibility {
             accumulating: vec![0; words],
             visible: vec![0; words],
             explored: vec![0; words],
+            explored_rev: 0,
             center: (0, 0),
             sum: (0, 0),
             count: 0,
@@ -122,9 +126,7 @@ impl Visibility {
             let n = self.count as i16 as i32;
             self.center = ((self.sum.0 / n) as i16, (self.sum.1 / n) as i16);
         }
-        for (e, a) in self.explored.iter_mut().zip(&self.accumulating) {
-            *e |= *a;
-        }
+        self.add_explored();
         std::mem::swap(&mut self.accumulating, &mut self.visible);
         self.accumulating.fill(0);
         self.reset_counters();
@@ -229,13 +231,28 @@ impl Visibility {
             let n = self.count as i16 as i32;
             self.center = ((self.sum.0 / n) as i16, (self.sum.1 / n) as i16);
         }
-        for (e, a) in self.explored.iter_mut().zip(&self.accumulating) {
-            *e |= *a;
-        }
+        self.add_explored();
         std::mem::swap(&mut self.accumulating, &mut self.visible);
         let fill = if option_4 { 0 } else { u32::MAX };
         self.accumulating.fill(fill);
         self.reset_counters();
+    }
+
+    /// Adds the cells seen this frame to the explored ones.
+    fn add_explored(&mut self) {
+        let mut added = 0;
+        for (e, a) in self.explored.iter_mut().zip(&self.accumulating) {
+            added |= *a & !*e;
+            *e |= *a;
+        }
+        if added != 0 {
+            self.explored_rev += 1;
+        }
+    }
+
+    /// Changes each time cells are added to `explored`.
+    pub fn explored_rev(&self) -> u64 {
+        self.explored_rev
     }
 
     fn reset_counters(&mut self) {
@@ -606,6 +623,25 @@ mod tests {
         }
         let rem = v - r * r;
         if r < rem { r + 1 } else { r }
+    }
+
+    #[test]
+    fn explored_rev_moves_only_when_cells_are_added() {
+        let mut v = Visibility::new(64, 64);
+        let r0 = v.explored_rev();
+        v.commit_frame(None);
+        assert_eq!(v.explored_rev(), r0, "nothing seen");
+        v.rasterize_cell(0, 20, 20);
+        v.commit_frame(None);
+        let r1 = v.explored_rev();
+        assert_ne!(r1, r0, "new cells");
+        assert!(v.is_explored(20, 20));
+        v.rasterize_cell(0, 20, 20);
+        v.commit_frame(None);
+        assert_eq!(v.explored_rev(), r1, "the same cells again");
+        v.rasterize_cell(0, 50, 50);
+        v.commit_frame(None);
+        assert_ne!(v.explored_rev(), r1, "more cells");
     }
 
     #[test]

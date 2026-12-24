@@ -47,13 +47,16 @@ pub struct GlowMask {
     /// ends of a row leave the middle unvisited.
     rows: Vec<u32>,
     block: u32,
+    /// Each mask column's block (`column / block`): two divides a row cost more than the row's
+    /// pixels on the 68k.
+    block_of: Vec<u8>,
     /// The view's four sides as planes in the renderer's frame (normalised, inside positive).
     sides: [[f32; 4]; 4],
     /// The glows' bordered images by source (see `Padded`): a unit's shadow is the same image
     /// from frame to frame, so it is built once.
     padded: FastMap<(usize, u32, u16, u16), Padded>,
     /// Statistics: rows and pixels the flat glows walked, and the triangle glows laid.
-    pub walked: [u64; 4],
+    pub walked: [u64; 3],
     /// Statistics: CPU cycles in `add`'s parts (cull, image cache, corners, stamp).
     pub parts: [u64; 4],
 }
@@ -101,9 +104,12 @@ impl GlowMask {
             levels: vec![0; (width * height) as usize],
             rows: vec![0; height as usize],
             block: width.div_ceil(32).max(1),
+            block_of: (0..width)
+                .map(|x| (x / width.div_ceil(32).max(1)) as u8)
+                .collect(),
             sides: [[0.0; 4]; 4],
             padded: FastMap::default(),
-            walked: [0; 4],
+            walked: [0; 3],
             parts: [0; 4],
         }
     }
@@ -119,7 +125,10 @@ impl GlowMask {
     #[inline]
     fn mark(&mut self, y: usize, first: u32, end: u32) {
         if first < end {
-            let (a, b) = (first / self.block, (end - 1) / self.block);
+            let (a, b) = (
+                u32::from(self.block_of[first as usize]),
+                u32::from(self.block_of[end as usize - 1]),
+            );
             // Bits a..=b (b < 32).
             self.rows[y] |= (u32::MAX >> (31 - b)) & (u32::MAX << a);
         }
@@ -447,9 +456,7 @@ impl GlowMask {
             if i0 < i1 {
                 self.walked[1] += (i1 - i0) as u64;
                 let row = &mut self.levels[at + i0 as usize..at + i1 as usize];
-                let rc = crate::cycle_count();
                 touched += row_add(row, src, (u_row + su * i0, v_row + sv * i0), (su, sv));
-                self.walked[3] += u64::from(crate::cycle_count().wrapping_sub(rc));
                 self.mark(py as usize, (x0 + i0) as u32, (x0 + i1) as u32);
             }
             u_row += su_row;

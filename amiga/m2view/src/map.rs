@@ -17,6 +17,8 @@ pub struct Map {
     /// Counts the ticks the explored cells changed: the map skips a rebuild that would find
     /// them, and its window, as at the last (`OverheadMap::explored_rev`).
     explored_rev: u64,
+    /// The animator's `Visibility::explored_rev` when its explored cells were last copied.
+    seen_rev: Option<u64>,
     key: Option<(u64, bool, i32, i32)>,
     /// RGB565 per bitmap pixel; `None` where the bitmap is empty (index 0).
     pixels: Vec<Option<u16>>,
@@ -52,6 +54,7 @@ impl Map {
             tick_view: None,
             blip_tick: None,
             explored_rev: 0,
+            seen_rev: None,
             key: None,
             pixels: Vec::new(),
             scaled: Scaled::default(),
@@ -70,9 +73,12 @@ impl Map {
     ) {
         let vis = &mut self.mm.vis;
         vis.visible.clone_from(&seen.visible);
-        if vis.explored != seen.explored {
-            vis.explored.clone_from(&seen.explored);
-            self.explored_rev += 1;
+        if self.seen_rev != Some(seen.explored_rev()) || vis.explored.len() != seen.explored.len() {
+            self.seen_rev = Some(seen.explored_rev());
+            if vis.explored != seen.explored {
+                vis.explored.clone_from(&seen.explored);
+                self.explored_rev += 1;
+            }
         }
         self.mm.map.explored_rev = Some(self.explored_rev);
         vis.center = seen.center;

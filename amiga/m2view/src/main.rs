@@ -3125,10 +3125,6 @@ fn run(
                 "{name} add, us a frame: cull {:.0}, image cache {:.0}, corners {:.0}, stamp {:.0}",
                 p[0], p[1], p[2], p[3]
             );
-            println!(
-                "{name} row kernel: {:.0} us a frame",
-                m.walked[3] as f64 / 99.2 / f
-            );
         }
     }
     println!(
