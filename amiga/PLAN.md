@@ -2014,3 +2014,21 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   for the link order.
 - Seen once: the first run of a fresh build stopped at `m2soft::fast`'s vertex-index assertion
   (landscape set-up, before the first frame); the next two runs of the same binary were fine.
+
+## Where cr01's frame goes, and fog bands (2026-12-23, not kept)
+
+- cr01 on the V4, 19.9 fps (50 ms a frame): game ticks 10.7 ms a frame (about 1.5 ticks: step
+  3.6, animator 1.6, units 0.7, sound 1.1 a tick), landscape 19.0 (triangles 12.6, tiles 2.7,
+  sort and fog depths 1.9, clear 0.9), sprites 17.2 (the fog add pass 3.5 of its "draw" 6.3; its
+  "models" 4.5 is the glows and shadows, cr01 draws no model), interface 2.1.
+- `--fog off` against `engine`, same build: 24.1 against 19.9 fps. The fog's own work is 6.2 ms a
+  frame: depth raster 1.13, the spans' light lookup 1.47, the add pass 3.48 (a plain read and
+  write of the frame is 2.9).
+- The sim's `update_monster` is flat (no 64-byte piece above 35 samples in 30 s); its hash
+  lookups are not a cost. The monster loop's one hot spot is the miss on each 164-byte record.
+- Tried: pre-fogged copies of the landscape tiles (`--fog bands`, 16 copies, each made in a few
+  ms by mixing every DXT1 block's two end colours toward the fog's: a texel is a fixed mix of
+  them, and the landscape's light is full, its shading in the texels). With a band per triangle
+  the large far triangles show sawtooth seams, and units, trees and rain lose the fog the add
+  pass gave them. A clean version (band per span from the depth map, in the three span kernels,
+  plus a fog pass over sprite pixels) would remove only the add pass, about 2.5-3 ms: dropped.
