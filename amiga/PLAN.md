@@ -2152,3 +2152,16 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   20.4 fps (2.44 -> 2.03 ms). `glowtest time-full`: 785 -> 324 us for its large shadows.
 - A game-sized overlay (13 rows, 214 pixels) now costs ~9,150 cycles: kernel 3,900, image cache
   1,600, row-bound setup 1,250, corners 870. Tried without gain: fewer divides in the setup.
+
+## The landscape's fog lookup (2026-12-25)
+
+- The span loop with fog (`m2soft_mag_rows`, `m2soft_pend_row`) loaded each span's light through
+  an index made by the instruction just before, which stalls the 68080. The index is now made
+  first, the texture multiplies fill the gap, and the light goes from the map to Maggie in one
+  `move.w`. V4, cr01, two pairs: triangle phase 12.8 -> 12.3 ms, 20.35 -> 20.7 fps. Same picture
+  (but for the far band that changes from run to run with either build).
+- Tried, not kept: the frame clear is skipped in every frame of 23b1 but none of cr01, whose view's
+  far corner lands on the map's edge, so `covers_view` cannot prove it (`--cover-check`: no pixel is
+  undrawn). Proving the view in 4x4 patches and clearing only the others left 2 of 16 to clear, but
+  16 proofs cost 1.6 ms, twice the whole clear. With 6 proofs, kept while the camera holds still,
+  the phase went 0.88 -> 0.37 ms, and the frame rate only 20.7 -> 20.8.
