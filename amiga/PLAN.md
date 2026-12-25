@@ -2165,3 +2165,11 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   undrawn). Proving the view in 4x4 patches and clearing only the others left 2 of 16 to clear, but
   16 proofs cost 1.6 ms, twice the whole clear. With 6 proofs, kept while the camera holds still,
   the phase went 0.88 -> 0.37 ms, and the frame rate only 20.7 -> 20.8.
+- The far band that changes from run to run is water: its wobble, and the fog map kept from the
+  frame the camera stopped on, are at another step each run (one colour step in 4x4 cells). With
+  `--fog-keep off` and the same last tick, frames are byte-identical, from either build.
+- The fog raster's cell loop had the same stall, once a cell; each cell's table place is now made
+  one cell before its load. V4, cr01: 5.15 -> 4.7 ms for a frame that rasters (`--fog-keep off`; a
+  moving camera), 1.10 -> 1.01 on average with the camera mostly still (no change in fps there).
+- The other kernels, by a script over the disassembly: no such stall in the sprite, shadow, fog add
+  and model loops; one in the radix sort's histogram, for ~400 keys a frame (not worth it).
