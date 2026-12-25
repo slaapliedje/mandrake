@@ -19,6 +19,9 @@ const MAX_PIECES: i32 = 4;
 /// Glows and shadows at most this many overlay pixels a side (three cells) are laid flat
 /// ([`GlowMask::stamp`]); the units' shadows are 8-20.
 const FLAT_MAX: i32 = 24;
+/// Bytes a row of a flat one's doubled image (`Padded::up`): a power of two past `2 * FLAT_MAX`,
+/// for the 68k's kernel to index without a multiply.
+const UP_ROW: usize = 64;
 /// Cells added to a glow's reach when testing it against the view (the ground under its corners
 /// can be higher or lower than under its middle).
 const SLOPE_MARGIN: f32 = 1.0;
@@ -55,8 +58,12 @@ pub struct GlowMask {
     /// The glows' bordered images by source (see `Padded`): a unit's shadow is the same image
     /// from frame to frame, so it is built once.
     padded: FastMap<(usize, u32, u16, u16), Padded>,
+    /// Walk the flat glows' rows in Rust even where there is a kernel for them (to check it).
+    pub plain_rows: bool,
     /// Statistics: rows and pixels the flat glows walked, and the triangle glows laid.
     pub walked: [u64; 3],
+    /// Statistics: flat glows stamped by the 68k's kernel.
+    pub kernel: u32,
     /// Statistics: CPU cycles in `add`'s parts (cull, image cache, corners, stamp).
     pub parts: [u64; 4],
 }
@@ -109,7 +116,9 @@ impl GlowMask {
                 .collect(),
             sides: [[0.0; 4]; 4],
             padded: FastMap::default(),
+            plain_rows: false,
             walked: [0; 3],
+            kernel: 0,
             parts: [0; 4],
         }
     }
@@ -119,6 +128,11 @@ impl GlowMask {
         let l = self.levels.iter().map(|&v| u64::from(v)).sum();
         let r = self.rows.iter().map(|&r| u64::from(r.count_ones())).sum();
         (l, r)
+    }
+
+    /// For tests: the levels and the rows' touched blocks.
+    pub fn contents(&self) -> (&[u8], &[u32]) {
+        (&self.levels, &self.rows)
     }
 
     /// Marks columns `[first, end)` of row `y` as touched.
@@ -221,10 +235,10 @@ impl GlowMask {
                     h,
                     intensity: 0x1_0000,
                 };
-                let mut up = Vec::with_capacity((4 * w * h) as usize);
-                for y in 0..2 * h {
-                    for x in 0..2 * w {
-                        up.push(src.sample((2 * x + 1) << 14, (2 * y + 1) << 14));
+                let mut up = vec![0u8; UP_ROW * 2 * h as usize];
+                for (y, row) in up.as_chunks_mut::<UP_ROW>().0.iter_mut().enumerate() {
+                    for (x, d) in row.iter_mut().enumerate().take(2 * w as usize) {
+                        *d = src.sample((2 * x as i32 + 1) << 14, (2 * y as i32 + 1) << 14);
                     }
                 }
                 up
@@ -252,21 +266,23 @@ impl GlowMask {
             let cell = UNITS_PER_PIXEL as f32 / 512.0;
             // The renderer's frame runs x against the world's x and z along its y, a cell a
             // unit (`MeshTag::marker_world_position`). The corners (0, 0), (w, 0), (0, h),
-            // (w, h), in a loop: a closure returning them came out wrong for the 68k
-            // (`amiga/rust/bugs/f32-array-closure.md`).
+            // (w, h) are the middle's clip position plus or minus half the overlay's two sides
+            // in clip space: one projection for the four.
+            let (hw, hh) = (w as f32 * 0.5 * cell, h as f32 * 0.5 * cell);
+            let (cu, cv, m) = (&vp.cols[0], &vp.cols[2], crate::sprites::clip(vp, mid));
             let mut corners = [[0.0f32; 2]; 4];
             let mut all = true;
+            let (sw, sh) = (size.0 as f32 * 0.5, size.1 as f32 * 0.5);
             for (k, c) in corners.iter_mut().enumerate() {
-                let du = if k & 1 != 0 { w } else { 0 } * 2 - w;
-                let dv = if k & 2 != 0 { h } else { 0 } * 2 - h;
-                let p = [
-                    mid[0] - du as f32 * 0.5 * cell,
-                    mid[1],
-                    mid[2] + dv as f32 * 0.5 * cell,
-                ];
-                match screen_point(vp, p, size) {
-                    Some(q) => *c = q,
-                    None => all = false,
+                let su = if k & 1 != 0 { -hw } else { hw };
+                let sv = if k & 2 != 0 { hh } else { -hh };
+                let q = |r: usize| m[r] + su * cu[r] + sv * cv[r];
+                let qw = q(3);
+                if qw > crate::sprites::MIN_W {
+                    let iw = 1.0 / qw;
+                    *c = [(q(0) * iw + 1.0) * sw, (1.0 - q(1) * iw) * sh];
+                } else {
+                    all = false;
                 }
             }
             let c3 = crate::cycle_count();
@@ -443,9 +459,54 @@ impl GlowMask {
         let fw = self.width as usize;
         let mut touched = 0;
         let n = x1 - x0;
+        // Seen square to the map, a coordinate is the same all along a row: the rows it leaves
+        // out go first, and the others need no test for it.
+        let (mut y0, mut y1) = (y0, y1);
+        for (step, start, row_step, limit) in [(su, u_row, su_row, uw), (sv, v_row, sv_row, vh)] {
+            if step == 0 {
+                let (r0, r1) = inside(start, row_step, limit, y1 - y0);
+                if r0 >= r1 {
+                    return 0;
+                }
+                y1 = y0 + r1;
+                y0 += r0;
+                u_row += su_row * r0;
+                v_row += sv_row * r0;
+                // Both steps cannot be 0 (`det`), so `start` above is still the first row's.
+                break;
+            }
+        }
         let rows = y1 - y0;
         let mut ua = RowInside::new(u_row, su, su_row, uw, n, rows);
         let mut va = RowInside::new(v_row, sv, sv_row, vh, n, rows);
+        #[cfg(target_arch = "m68k")]
+        if !self.plain_rows
+            && let (Some((la, ha)), Some((lb, hb))) = (ua.bounds(), va.bounds())
+        {
+            let mut r = StampRows {
+                low: [la, lb],
+                high: [ha, hb],
+                n,
+                rows,
+                at: [u_row.wrapping_mul(2), v_row.wrapping_mul(KERNEL_V)],
+                step: [su.wrapping_mul(2), sv.wrapping_mul(KERNEL_V)],
+                row_step: [su_row.wrapping_mul(2), sv_row.wrapping_mul(KERNEL_V)],
+                levels: self.levels[y0 as usize * fw + x0 as usize..].as_mut_ptr(),
+                pitch: fw as u32,
+                marks: self.rows[y0 as usize..].as_mut_ptr(),
+                block_of: self.block_of[x0 as usize..].as_ptr(),
+                src: src.pixels.as_ptr(),
+                intensity: src.intensity,
+                walked: 0,
+            };
+            // SAFETY: the box x0..x0 + n, y0..y1 is inside the mask, so every level, mark and
+            // column the kernel touches is; the bounds keep every sample inside the image.
+            unsafe { m2soft_glow_stamp(&mut r) };
+            self.kernel += 1;
+            self.walked[0] += rows as u64;
+            self.walked[1] += u64::from(r.walked);
+            return r.walked;
+        }
         for py in y0..y1 {
             // Only the row's pixels inside the image (most of a slanting shadow's box is not).
             let (a0, a1) = ua.next(u_row, su, uw, n);
@@ -551,7 +612,6 @@ impl GlowMask {
 
 /// Adds the image's samples along a row (`uv` and its `step` in 16.16 image pixels, every
 /// sample inside the image) to `row`, saturating; the count of samples above zero.
-#[cfg(not(target_arch = "m68k"))]
 fn row_add(row: &mut [u8], src: &Up<'_>, (mut u, mut v): (i32, i32), (su, sv): (i32, i32)) -> u32 {
     let mut touched = 0;
     for d in row {
@@ -567,104 +627,247 @@ fn row_add(row: &mut [u8], src: &Up<'_>, (mut u, mut v): (i32, i32), (su, sv): (
 }
 
 #[cfg(target_arch = "m68k")]
-fn row_add(row: &mut [u8], src: &Up<'_>, (u, v): (i32, i32), (su, sv): (i32, i32)) -> u32 {
-    // SAFETY: every sample is inside the image, so `Up::sample`'s index is inside it; `row` is
-    // written for its length only.
-    unsafe {
-        m2soft_glow_row(
-            row.as_mut_ptr(),
-            row.len() as u32,
-            u,
-            v,
-            su,
-            sv,
-            src.pixels.as_ptr(),
-            2 * src.w as u32,
-            src.intensity,
-        )
-    }
-}
-
-#[cfg(target_arch = "m68k")]
 unsafe extern "C" {
-    /// `row_add`; `stride` is the doubled image's row (twice the image's width), `intensity`
-    /// at most 0xffff.
-    fn m2soft_glow_row(
-        row: *mut u8,
-        n: u32,
-        u: i32,
-        v: i32,
-        su: i32,
-        sv: i32,
-        src: *const u8,
-        stride: u32,
-        intensity: u32,
-    ) -> u32;
+    /// `GlowMask::stamp`'s rows: each row's span from the stepped bounds, its samples added
+    /// (`row_add`) and its blocks marked. It steps the fields of `r` as it goes.
+    fn m2soft_glow_stamp(r: *mut StampRows);
 }
 
-// `Up::sample` (the byte at (v >> 15, u >> 15) of the doubled image, times the intensity), added
-// saturating. Returns the samples walked (the host's `row_add` counts those above zero: here
-// that cost more than the add).
+/// What `m2soft_glow_stamp` works from (it knows the fields' offsets).
+#[cfg(target_arch = "m68k")]
+#[repr(C)]
+struct StampRows {
+    low: [FloorSteps; 2],
+    high: [FloorSteps; 2],
+    n: i32,
+    rows: i32,
+    at: [i32; 2],
+    step: [i32; 2],
+    row_step: [i32; 2],
+    levels: *mut u8,
+    pitch: u32,
+    marks: *mut u32,
+    block_of: *const u8,
+    src: *const u8,
+    intensity: u32,
+    walked: u32,
+}
+
+/// The kernel's scale for v: its integer part is then an offset into the doubled image (whose
+/// low bits, below `UP_ROW`, are masked off), as twice u's is a column. Steps can wrap: the
+/// samples themselves are inside the image, so their positions come out right.
+#[cfg(target_arch = "m68k")]
+const KERNEL_V: i32 = 2 * UP_ROW as i32;
+
+// A row at a time through a call cost several times its pixels: the spans are ~17 pixels. An
+// index the ALU has just made stalls the load that uses it, so four are made before four loads;
+// the four levels are then added at once: `paddusb d2,d3,d3` ($FE02 $3314).
+// d3: the row's first pixel, d4: its last, then the count.
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
     ".even",
-    ".globl m2soft_glow_row",
-    "m2soft_glow_row:",
+    ".globl m2soft_glow_stamp",
+    "m2soft_glow_stamp:",
     "    movem.l %d2-%d7/%a2-%a5,-(%sp)",
-    "    move.l 44(%sp),%a0",
-    "    move.l 48(%sp),%d7",
-    "    move.l 52(%sp),%d4",
-    "    move.l 56(%sp),%d5",
-    "    move.l 60(%sp),%a4",
-    "    move.l 64(%sp),%a5",
-    "    move.l 68(%sp),%a1",
-    "    move.l 72(%sp),%d6",
-    "    moveq #15,%d3",
-    "    move.l %d7,%a3",
-    "    tst.l %d7",
-    "    beq.s 9f",
-    // Full intensity (shadows): the sample added as it is, no multiply and no branch.
-    "    cmp.l #0xff00,76(%sp)",
-    "    bcs.s 1f",
-    "5:  move.l %d5,%d1",
-    "    move.l %d4,%d0",
-    "    asr.l %d3,%d1",
-    "    asr.l %d3,%d0",
-    "    mulu.w %d6,%d1",
-    "    add.l %a5,%d5",
-    "    add.l %a4,%d4",
-    "    add.l %d0,%d1",
-    "    move.b (%a0),%d2",
-    "    add.b 0(%a1,%d1.l),%d2",
-    "    scs %d1",
-    "    or.b %d1,%d2",
-    "    move.b %d2,(%a0)+",
-    "    subq.l #1,%d7",
-    "    bne.s 5b",
-    "    bra.s 9f",
-    "1:  move.l %d5,%d1",
-    "    asr.l %d3,%d1",
-    "    mulu.w %d6,%d1",
-    "    move.l %d4,%d0",
-    "    asr.l %d3,%d0",
-    "    add.l %d0,%d1",
+    "    move.l 44(%sp),%a2",
+    "    move.l 128(%a2),%a1",
+    "    move.l 96(%a2),%a3",
+    "    move.l 100(%a2),%a5",
+    "    moveq #-64,%d7",
+    "1:  moveq #0,%d3",
+    "    move.l 0(%a2),%d0",
+    "    move.l 4(%a2),%d1",
+    "    move.l %d0,%d2",
+    "    add.l 8(%a2),%d2",
+    "    add.l 12(%a2),%d1",
+    "    cmp.l 16(%a2),%d1",
+    "    blt.s 7f",
+    "    addq.l #1,%d2",
+    "    sub.l 16(%a2),%d1",
+    "7:  move.l %d2,0(%a2)",
+    "    move.l %d1,4(%a2)",
+    "    cmp.l %d3,%d0",
+    "    bge.s 7f",
+    "    move.l %d0,%d3",
+    "7:",
+    "    move.l 20(%a2),%d0",
+    "    move.l 24(%a2),%d1",
+    "    move.l %d0,%d2",
+    "    add.l 28(%a2),%d2",
+    "    add.l 32(%a2),%d1",
+    "    cmp.l 36(%a2),%d1",
+    "    blt.s 7f",
+    "    addq.l #1,%d2",
+    "    sub.l 36(%a2),%d1",
+    "7:  move.l %d2,20(%a2)",
+    "    move.l %d1,24(%a2)",
+    "    cmp.l %d3,%d0",
+    "    bge.s 7f",
+    "    move.l %d0,%d3",
+    "7:",
+    "    neg.l %d3",
+    "    move.l 80(%a2),%d4",
+    "    subq.l #1,%d4",
+    "    move.l 40(%a2),%d0",
+    "    move.l 44(%a2),%d1",
+    "    move.l %d0,%d2",
+    "    add.l 48(%a2),%d2",
+    "    add.l 52(%a2),%d1",
+    "    cmp.l 56(%a2),%d1",
+    "    blt.s 7f",
+    "    addq.l #1,%d2",
+    "    sub.l 56(%a2),%d1",
+    "7:  move.l %d2,40(%a2)",
+    "    move.l %d1,44(%a2)",
+    "    cmp.l %d4,%d0",
+    "    bge.s 7f",
+    "    move.l %d0,%d4",
+    "7:",
+    "    move.l 60(%a2),%d0",
+    "    move.l 64(%a2),%d1",
+    "    move.l %d0,%d2",
+    "    add.l 68(%a2),%d2",
+    "    add.l 72(%a2),%d1",
+    "    cmp.l 76(%a2),%d1",
+    "    blt.s 7f",
+    "    addq.l #1,%d2",
+    "    sub.l 76(%a2),%d1",
+    "7:  move.l %d2,60(%a2)",
+    "    move.l %d1,64(%a2)",
+    "    cmp.l %d4,%d0",
+    "    bge.s 7f",
+    "    move.l %d0,%d4",
+    "7:",
+    "    sub.l %d3,%d4",
+    "    bmi.w 6f",
+    "    addq.l #1,%d4",
+    "    add.l %d4,136(%a2)",
+    // The row's blocks: bits block_of[first] ..= block_of[last].
+    "    move.l 124(%a2),%a0",
+    "    add.l %d3,%a0",
     "    moveq #0,%d0",
-    "    move.b 0(%a1,%d1.l),%d0",
-    "    beq.s 2f",
-    "    mulu.w 78(%sp),%d0",
-    "    swap %d0",
-    "    move.b (%a0),%d2",
-    "    add.b %d0,%d2",
-    "    scs %d1",
-    "    or.b %d1,%d2",
-    "    move.b %d2,(%a0)",
-    "2:  addq.l #1,%a0",
-    "    add.l %a4,%d4",
-    "    add.l %a5,%d5",
-    "    subq.l #1,%d7",
-    "    bne.s 1b",
-    "9:  move.l %a3,%d0",
+    "    move.b (%a0),%d0",
+    "    add.l %d4,%a0",
+    "    moveq #0,%d1",
+    "    move.b -1(%a0),%d1",
+    "    moveq #-1,%d2",
+    "    lsl.l %d0,%d2",
+    "    moveq #31,%d0",
+    "    sub.l %d1,%d0",
+    "    moveq #-1,%d1",
+    "    lsr.l %d0,%d1",
+    "    and.l %d1,%d2",
+    "    move.l 120(%a2),%a0",
+    "    or.l %d2,(%a0)",
+    "    move.l 112(%a2),%a0",
+    "    add.l %d3,%a0",
+    "    lea 0(%a0,%d4.l),%a4",
+    "    move.l %a3,%d0",
+    "    muls.l %d3,%d0",
+    "    add.l 88(%a2),%d0",
+    "    move.l %a5,%d1",
+    "    muls.l %d3,%d1",
+    "    add.l 92(%a2),%d1",
+    // Full intensity (shadows): the samples as they are.
+    "    cmp.l #0xff00,132(%a2)",
+    "    bcs.w 4f",
+    "    subq.l #4,%d4",
+    "    bmi.w 5f",
+    "3:",
+    "    move.l %d1,%d2",
+    "    move.l %d0,%d6",
+    "    swap %d2",
+    "    swap %d6",
+    "    and.l %d7,%d2",
+    "    add.l %a5,%d1",
+    "    add.l %a3,%d0",
+    "    add.w %d6,%d2",
+    "    move.l %d1,%d3",
+    "    move.l %d0,%d6",
+    "    swap %d3",
+    "    swap %d6",
+    "    and.l %d7,%d3",
+    "    add.l %a5,%d1",
+    "    add.l %a3,%d0",
+    "    add.w %d6,%d3",
+    "    move.l %d1,%d4",
+    "    move.l %d0,%d6",
+    "    swap %d4",
+    "    swap %d6",
+    "    and.l %d7,%d4",
+    "    add.l %a5,%d1",
+    "    add.l %a3,%d0",
+    "    add.w %d6,%d4",
+    "    move.l %d1,%d5",
+    "    move.l %d0,%d6",
+    "    swap %d5",
+    "    swap %d6",
+    "    and.l %d7,%d5",
+    "    add.l %a5,%d1",
+    "    add.l %a3,%d0",
+    "    add.w %d6,%d5",
+    "    move.b 0(%a1,%d2.w),%d2",
+    "    lsl.l #8,%d2",
+    "    move.b 0(%a1,%d3.w),%d2",
+    "    lsl.l #8,%d2",
+    "    move.b 0(%a1,%d4.w),%d2",
+    "    lsl.l #8,%d2",
+    "    move.l (%a0),%d3",
+    "    move.b 0(%a1,%d5.w),%d2",
+    "    .short 0xfe02,0x3314",
+    "    move.l %d3,(%a0)+",
+    "    move.l %a4,%d2",
+    "    sub.l %a0,%d2",
+    "    subq.l #4,%d2",
+    "    bpl.w 3b",
+    "5:  cmp.l %a4,%a0",
+    "    bcc.s 6f",
+    "2:",
+    "    move.l %d1,%d2",
+    "    move.l %d0,%d6",
+    "    swap %d2",
+    "    swap %d6",
+    "    and.l %d7,%d2",
+    "    add.l %a5,%d1",
+    "    add.l %a3,%d0",
+    "    add.w %d6,%d2",
+    "    move.b (%a0),%d3",
+    "    add.b 0(%a1,%d2.w),%d3",
+    "    scs %d2",
+    "    or.b %d2,%d3",
+    "    move.b %d3,(%a0)+",
+    "    cmp.l %a4,%a0",
+    "    bcs.s 2b",
+    "    bra.s 6f",
+    "4:",
+    "    move.l %d1,%d2",
+    "    move.l %d0,%d6",
+    "    swap %d2",
+    "    swap %d6",
+    "    and.l %d7,%d2",
+    "    add.l %a5,%d1",
+    "    add.l %a3,%d0",
+    "    add.w %d6,%d2",
+    "    moveq #0,%d3",
+    "    move.b 0(%a1,%d2.w),%d3",
+    "    mulu.w 134(%a2),%d3",
+    "    swap %d3",
+    "    add.b (%a0),%d3",
+    "    scs %d2",
+    "    or.b %d2,%d3",
+    "    move.b %d3,(%a0)+",
+    "    cmp.l %a4,%a0",
+    "    bcs.s 4b",
+    "6:  move.l 104(%a2),%d0",
+    "    add.l %d0,88(%a2)",
+    "    move.l 108(%a2),%d0",
+    "    add.l %d0,92(%a2)",
+    "    move.l 116(%a2),%d0",
+    "    add.l %d0,112(%a2)",
+    "    addq.l #4,120(%a2)",
+    "    subq.l #1,84(%a2)",
+    "    bne.w 1b",
     "    movem.l (%sp)+,%d2-%d7/%a2-%a5",
     "    rts",
 );
@@ -854,6 +1057,7 @@ core::arch::global_asm!(
 /// `floor((a + k * b) / c)` for k = 0, 1, 2...: a quotient and remainder stepped exactly, one
 /// divide for all rows.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct FloorSteps {
     q: i32,
     r: i32,
@@ -886,9 +1090,10 @@ impl FloorSteps {
 
 /// [`inside`] for each row of a box, where the row's start moves by `row_step`: the bounds are
 /// floors of linear functions of the row, stepped without the four divides a row. Boxes whose
-/// values could come near overflow (where `inside` saturates), or with a zero step, are left
-/// to `inside`.
+/// values could come near overflow (where `inside` saturates) are left to `inside`.
 enum RowInside {
+    /// The coordinate does not change along a row, and every row's is inside.
+    All,
     Each,
     Stepped {
         start_over: FloorSteps,
@@ -899,10 +1104,12 @@ enum RowInside {
 
 impl RowInside {
     fn new(start: i32, step: i32, row_step: i32, limit: u32, n: i32, rows: i32) -> Self {
+        if step == 0 {
+            return Self::All;
+        }
         const SAFE: i64 = 1 << 29;
         let end = i64::from(start) + i64::from(row_step) * i64::from(rows);
-        if step == 0
-            || i64::from(step).abs() >= SAFE
+        if i64::from(step).abs() >= SAFE
             || i64::from(start).abs() >= SAFE
             || end.abs() >= SAFE
             || i64::from(limit) >= SAFE
@@ -919,11 +1126,40 @@ impl RowInside {
         }
     }
 
+    /// The stepped bounds as the kernel takes them: a row's first pixel is minus the first's
+    /// quotient, its last the second's.
+    #[cfg(target_arch = "m68k")]
+    fn bounds(&self) -> Option<(FloorSteps, FloorSteps)> {
+        let flat = |q| FloorSteps {
+            q,
+            r: 0,
+            dq: 0,
+            dr: 0,
+            c: 1,
+        };
+        match *self {
+            // From 0 on, to past any row's end.
+            Self::All => Some((flat(0), flat(i32::MAX))),
+            Self::Each => None,
+            Self::Stepped {
+                start_over,
+                rest_over,
+                rising: true,
+            } => Some((start_over, rest_over)),
+            Self::Stepped {
+                start_over,
+                rest_over,
+                rising: false,
+            } => Some((rest_over, start_over)),
+        }
+    }
+
     /// This row's span (`start`, `step`, `limit` and `n` are this row's arguments to `inside`),
     /// then on to the next row.
     #[inline]
     fn next(&mut self, start: i32, step: i32, limit: u32, n: i32) -> (i32, i32) {
         match self {
+            Self::All => (0, n),
             Self::Each => inside(start, step, limit, n),
             Self::Stepped {
                 start_over,
@@ -1084,10 +1320,14 @@ struct Up<'a> {
 impl Up<'_> {
     /// The image at `(u, v)` (16.16 image pixels, inside it): the doubled image's nearest byte.
     #[inline]
-    #[cfg_attr(target_arch = "m68k", allow(dead_code))]
     fn sample(&self, u: i32, v: i32) -> u8 {
         let (x, y) = ((u >> 15) as usize, (v >> 15) as usize);
-        ((u32::from(self.pixels[y * 2 * self.w as usize + x]) * self.intensity) >> 16) as u8
+        let level = self.pixels[y * UP_ROW + x];
+        // Full strength (shadows) is the image as it is.
+        if self.intensity >= 0xff00 {
+            return level;
+        }
+        ((u32::from(level) * self.intensity) >> 16) as u8
     }
 }
 
@@ -1141,7 +1381,8 @@ mod tests {
         for _ in 0..4000 {
             let sign = |v: i32, b: u32| if b == 0 { v } else { -v };
             let limit = (next(256) + 1) << 16;
-            let step = sign(next(3 << 16) as i32, next(2)) * [1, 1, 0][next(3) as usize];
+            // (A step of 0 is `stamp`'s to handle, before the rows.)
+            let step = sign(next(3 << 16) as i32 + 1, next(2));
             let row_step = sign(next(4 << 16) as i32, next(2));
             let start = sign(next(300 << 16) as i32, next(2));
             let (n, rows) = (next(640) as i32 + 1, next(200) as i32 + 1);
@@ -1252,7 +1493,7 @@ mod tests {
             intensity: 0x1_0000,
         };
         let up: Vec<u8> = (0..2 * h)
-            .flat_map(|y| (0..2 * w).map(move |x| (x, y)))
+            .flat_map(|y| (0..UP_ROW as i32).map(move |x| (x.min(2 * w - 1), y)))
             .map(|(x, y)| src.sample((2 * x + 1) << 14, (2 * y + 1) << 14))
             .collect();
         let up = Up {

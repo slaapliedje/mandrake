@@ -2136,3 +2136,19 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   17.9 -> 18.5 ms. Dropped for good.
 - To judge a small change apart from layout, time old against new under two orders
   (`AMIGA_TEXT_ORDER=FILE`) and keep it only if it wins in both.
+
+### Shadows and glows: one kernel for all rows (2026-12-25)
+
+- `m2soft_glow_stamp` walks a flat overlay's rows itself (spans, samples, touched blocks); Rust only
+  sets it up. Before, each row went through a Rust span and a call that saved ten registers. Four
+  image offsets are made before four loads (an index fresh from the ALU stalls the load using it),
+  the doubled image has 64-byte rows (no multiply), and four levels are added by one `paddusb`: 7
+  cycles a pixel in `~/dev/vampire-probes/glowprobe.c`, against about 25 for the plain loop.
+- A view square to the map gives a zero step along the rows, which always fell back to the plain
+  walk: the rows outside are now trimmed first, and the kernel takes the rest.
+- The four corners come from one projection and the overlay's two sides in clip space.
+- `glowtest check` on the V4 lays 3,012 random overlays through the kernel and the plain walk: no
+  byte differs. Two A/B pairs each: 23b1 21.7 -> 22.15 fps (laying 2.42 -> 2.05 ms), cr01 20.0 ->
+  20.4 fps (2.44 -> 2.03 ms). `glowtest time-full`: 785 -> 324 us for its large shadows.
+- A game-sized overlay (13 rows, 214 pixels) now costs ~9,150 cycles: kernel 3,900, image cache
+  1,600, row-bound setup 1,250, corners 870. Tried without gain: fewer divides in the setup.

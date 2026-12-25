@@ -40,7 +40,7 @@ const NOT_DRAWN: u32 = FLAG_INTERFACE | FLAG_ARROW | FLAG_REFLECTION;
 /// Drawn as a quad of four world corners, not a screen rectangle.
 const QUAD_FLAGS: u32 = FLAG_CONNECTOR | FLAG_VELOCITY_QUAD | FLAG_WORLD_QUAD;
 /// Nearer than this (in clip w) a sprite is not drawn, as in the shader.
-const MIN_W: f32 = 34.0 / 512.0;
+pub(crate) const MIN_W: f32 = 34.0 / 512.0;
 /// An opaque texel that would read as the transparent key takes this value instead.
 pub(crate) const TRANSPARENT: u16 = 0;
 const NEAR_BLACK: u16 = 0x0020;
@@ -604,7 +604,7 @@ pub fn screen_point(vp: &Mat4, p: [f32; 3], (w, h): (u32, u32)) -> Option<[f32; 
     })
 }
 
-fn clip(vp: &Mat4, p: [f32; 3]) -> [f32; 4] {
+pub(crate) fn clip(vp: &Mat4, p: [f32; 3]) -> [f32; 4] {
     let c = &vp.cols;
     let mut out = [0.0; 4];
     for (r, o) in out.iter_mut().enumerate() {

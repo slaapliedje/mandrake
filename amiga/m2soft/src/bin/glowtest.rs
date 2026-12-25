@@ -3,7 +3,87 @@ use m2soft::fast::Frame16;
 use m2soft::glow::{Glow, GlowLight, GlowMask};
 use mandrake_view::camera::Mat4;
 
+/// `glowtest check`: overlays of random sizes under random views, their rows walked by the 68k's
+/// kernel and by the plain code into two masks, which must come out the same.
+fn check() {
+    let mut seed = 0x1234_5678u32;
+    let mut next = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % n
+    };
+    let (mut fast, mut plain) = (GlowMask::new(640, 420), GlowMask::new(640, 420));
+    plain.plain_rows = true;
+    let (mut laid, mut wrong, mut shown) = (0, 0, 0);
+    for _ in 0..200 {
+        // A third of the views square to the map.
+        let turn = next(6283) as f32 / 1000.0;
+        let (s, c) = match next(6) {
+            0 => (0.0, 1.0),
+            1 => (1.0, 0.0),
+            _ => turn.sin_cos(),
+        };
+        let (near, tilt) = (1.0 + next(40) as f32 / 10.0, 0.2 + next(70) as f32 / 100.0);
+        let vp = Mat4 {
+            cols: [
+                [c, s * tilt, s * 0.4, s * 0.6],
+                [0.0, 0.8, -0.3, -0.6],
+                [-s, c * tilt, c * 0.4, c * 0.6],
+                [0.0, 0.0, 2.0, near],
+            ],
+        };
+        fast.begin(&vp);
+        plain.begin(&vp);
+        for _ in 0..20 {
+            let (w, h) = (1 + next(24), 1 + next(24));
+            let pixels: Vec<u8> = (0..w * h).map(|_| next(256) as u8).collect();
+            let g = Glow {
+                x: next(4096) as i32 - 2048,
+                y: next(4096) as i32 - 2048,
+                width: w as u16,
+                height: h as u16,
+                pixels: &pixels,
+                intensity: [0xffff, 0xff00, 0xfeff, 0x8000, 0x0100][next(5) as usize],
+            };
+            let ground = |x: i32, y: i32| [-(x as f32) / 512.0, 0.0, y as f32 / 512.0];
+            let a = fast.add(&vp, &g, &ground);
+            let b = plain.add(&vp, &g, &ground);
+            laid += u32::from(a.is_some_and(|n| n > 0));
+            wrong += u32::from(a.is_some() != b.is_some());
+            if shown < 6
+                && let Some(i) = fast
+                    .contents()
+                    .0
+                    .iter()
+                    .zip(plain.contents().0)
+                    .position(|(a, b)| a != b)
+            {
+                shown += 1;
+                let (f, p) = (fast.contents().0, plain.contents().0);
+                let row = |v: &[u8]| v[i..(i + 8).min(v.len())].to_vec();
+                println!(
+                    "{w}x{h} at {:#x}: level {i}, {:?} for {:?}",
+                    g.intensity,
+                    row(f),
+                    row(p)
+                );
+            }
+        }
+        wrong += u32::from(fast.contents() != plain.contents());
+        let mut frame = Frame16::new(640, 420);
+        let light = GlowLight::darken([20, 10, 40], 1.0 / 40.0);
+        fast.apply(&mut frame, &light);
+        plain.apply(&mut frame, &light);
+    }
+    println!(
+        "check: {laid} overlays laid, {} by the kernel, {wrong} differences, walked {:?} and {:?}",
+        fast.kernel, fast.walked, plain.walked
+    );
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("check") {
+        return check();
+    }
     // A tilted view over the ground (the renderer's y up, z away).
     let vp = Mat4 {
         cols: [
@@ -71,7 +151,9 @@ fn main() {
     let (mut laid, mut touched) = (0, 0);
     // `glowtest time`: the cost of laying them, from the 68080's cycle counter (an instruction
     // the emulator's 68040 does not have; it reads 0 off the 68k).
-    let timed = std::env::args().nth(1).as_deref() == Some("time");
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    let timed = arg.starts_with("time");
+    let faded = arg != "time-full";
     let clock = || if timed { m2soft::cycle_count() } else { 0 };
     let t0 = clock();
     for gy in (-2048..2048).step_by(350) {
@@ -82,7 +164,7 @@ fn main() {
                 width: 18,
                 height: 16,
                 pixels: &shadow,
-                intensity: 0xe000,
+                intensity: if faded { 0xe000 } else { 0xffff },
             };
             if let Some(n) = mask.add(&vp, &g, &ground) {
                 laid += 1;
@@ -109,6 +191,11 @@ fn main() {
     if !timed {
         return;
     }
+    println!(
+        "us in all: cull, image, corners, stamp {:?}; rows, pixels, triangle ones {:?}",
+        mask.parts.map(|c| (c as f64 / 99.2) as u32),
+        mask.walked
+    );
     println!(
         "laying {:.1} us a shadow, darkening {:.1} us in all",
         us(t1.wrapping_sub(t0)) / f64::from(laid.max(1)),
