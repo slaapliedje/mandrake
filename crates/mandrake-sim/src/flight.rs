@@ -2893,12 +2893,22 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         desc: &crate::projectile_groups::ProjectileDescriptor,
     ) -> Result<(), Unmodelled> {
         self.force();
-        self.mutated_world = true;
         let tick = self.tick;
-        self.with_reserved_record(p.index, |sim| {
+        let adds_only_itself = (self.sim.engine.catalog.projectiles)
+            .get(&desc.definition)
+            .is_some_and(|d| d.flags & crate::projectile_groups::CREATION_TOUCHES_WORLD == 0);
+        let records_before = self.sim.combat.flight.flights.len();
+        let r = self.with_reserved_record(p.index, |sim| {
             let mut w = crate::projectile_groups::SimSpawn::of_record(sim, p, tick);
             crate::projectile_groups::new_projectile(&mut w, desc).map(|_| ())
-        })
+        });
+        // A trail piece that is not solid is not in the collision list, so the list stays good.
+        let added = self.sim.combat.flight.flights.get(records_before..);
+        let solid = |o: &crate::engine_rng::EngineObject| !o.no_shape && o.flags & 0x600 == 0x400;
+        self.mutated_world |= r.is_err()
+            || !adds_only_itself
+            || added.is_none_or(|a| a.iter().any(|q| q.shape.as_ref().is_some_and(solid)));
+        r
     }
     fn game_options_high(&self) -> u16 {
         self.sim.game_options_high

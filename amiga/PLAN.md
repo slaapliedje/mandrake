@@ -2088,3 +2088,18 @@ spans fill at 14-15 ns a pixel (43 on 12846).
 - Measured and not kept: ordering the flight views through a table by record instead of sorting
   keys (sort 0.8% of the run in the profile). drawn_world did not get faster (2.90 -> 2.95 ms);
   the step and the shadows moved by 0.3-0.4 ms each in opposite directions (layout).
+
+### 23b1's every-other-tick cost (2026-12-24)
+
+- Odd steps in 23b1's battle took 6-15 ms more than even ones, the same in every run. Not the
+  monsters (flat): about 14 trailing projectiles in flight each drop a trail piece every other
+  tick, and each piece marked the collision list stale, so the next one rebuilt it: 14 rebuilds
+  on those ticks, 1-2 on the others.
+- A trail piece now marks the list stale only if it can be in it (it is solid) or its creation
+  touches more than its own record (`CREATION_TOUCHES_WORLD`). Film check: same draws and end
+  states for cr01 and 23b1.
+- V4, two alternating pairs: step 9.4 -> 8.15 ms, sim per frame 18.6 -> 16.6, 20.7 -> 21.35 fps;
+  battle steps (ticks 760-865) mean 19.0 -> 15.0 ms, worst 37 -> 28. Sprites read 0.7 ms higher
+  in the new build, half of it in glow laying, which did not change (code layout, or other frames
+  drawn).
+- Still there: every 32nd step costs 6-10 ms more in 23b1's battle; not investigated.

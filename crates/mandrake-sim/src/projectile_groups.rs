@@ -848,6 +848,10 @@ impl NewProjectileDef {
     }
 }
 
+/// The definition flags under which [`new_projectile`] touches more than the record it adds: a
+/// target search or mark, lightning, and a record that detonates or is deleted at its creation.
+pub(crate) const CREATION_TOUCHES_WORLD: u32 = 0xc300_2000;
+
 pub fn new_projectile(
     w: &mut dyn ProjectileWorld,
     desc: &ProjectileDescriptor,
