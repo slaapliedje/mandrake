@@ -2189,3 +2189,15 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   compares with the plain rule).
 - The first version saved only 0.15 ms: `iter().zip().all()` became calls on the 68k. Written out:
   2.70 -> 1.48 ms, cr01 20.8 -> 21.4 fps (two pairs). Look for `jsr` in a hot loop's disassembly.
+
+### Units and effects kept near the screen (2026-12-26)
+
+- `on_screen`, the filter for units and effects, kept everything out to twice the view's half-size
+  on every side. Now 1.4 at the sides and 1.8 below; still 2.0 above, for the ground glow of
+  something flying out of view. 23b1: 57 effects a frame -> 35 (32 with the scenery's margin).
+- Nothing in view is lost: over 19,500 frames on the PC, none of the 453,447 effects now left out
+  had a sprite (its box doubled) or a ground overlay touching the screen. cr01 leaves out nothing.
+- V4, 23b1, two pairs: sprites 11.85 -> 10.2 ms a frame, 22.05 -> 23.4 fps.
+- Tried and dropped: one lookup of a unit's visual in place of four (sequence, flags, scale).
+  cr01's units went 1.35 -> 1.41 ms, same fps. About 7,000 cycles a unit remain, spread thin over
+  many small functions.

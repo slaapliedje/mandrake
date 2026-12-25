@@ -2565,13 +2565,15 @@ fn run(
         animator.set_fraction(frame_fraction(if ended { 1.0 } else { ahead }));
         let mut t = Instant::now();
         // Units and objects (projectiles, effects) that project well outside the screen are not
-        // drawn: their sprites are not made (a margin of half the screen each way, for sprites
-        // standing up from their feet and for wide ones).
+        // drawn: their sprites are not made. The margin at the sides and below is for sprites
+        // standing up from their feet and for wide ones; above, it is wider, for the glow on the
+        // ground under something flying out of view.
         let on_screen = |p: [f32; 3]| {
             let m = &vp.cols;
             let c = |r: usize| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r];
             let w = c(3);
-            w > 0.0 && c(0).abs() <= 2.0 * w && c(1).abs() <= 2.0 * w
+            let y = c(1);
+            w > 0.0 && c(0).abs() <= 1.4 * w && y <= 2.0 * w && y >= -1.8 * w
         };
         drawn_world_kept_into(
             &game.sim,
