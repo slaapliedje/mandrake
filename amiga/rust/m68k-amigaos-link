@@ -58,7 +58,10 @@ for f in $inputs; do
     esac
 done
 
-"$G/m68k-amigaos-ld" -m m68kelf -r -T "$HERE/merge.ld" --gc-sections -u _main \
+# Hot functions first and together (amiga/tools/textorder.py says why); AMIGA_TEXT_ORDER names
+# another list, or /dev/null for none.
+sed 's/.*/*(&)/' "${AMIGA_TEXT_ORDER:-$HERE/hot-order.txt}" > "$tmp/hot.ld"
+"$G/m68k-amigaos-ld" -L "$tmp" -m m68kelf -r -T "$HERE/merge.ld" --gc-sections -u _main \
     -o "$tmp/rust.o" $objs --start-group $arcs --end-group
 # The C runtime's __muldi3 (68080 MULU.L) replaces compiler_builtins' generic one.
 # compiler_builtins' software rounding loses to amiga_rt.c's fintrz versions (amiga_math.h).

@@ -2103,3 +2103,30 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   in the new build, half of it in glow laying, which did not change (code layout, or other frames
   drawn).
 - Still there: every 32nd step costs 6-10 ms more in 23b1's battle; not investigated.
+
+### Function order, and 23b1's every-32nd-tick cost (2026-12-24)
+
+- **Where functions sit in memory matters as much as their code.** Identical source ran 23b1's game
+  step in 8.15 to 9.97 ms depending only on the link layout (likely the 32 KB instruction cache: the
+  busy functions are several times that). Measured on the V4, 23b1, two pairs each:
+
+  | layout | step | sprites | glow laying | fps |
+  |---|---|---|---|---|
+  | link order (0f3bb1f) | 8.15 | 13.4 | 3.2 | 21.4 |
+  | every function on a 64-byte line (`-falign-functions=64`) | 9.97 | 12.2 | 2.6 | 20.6 |
+  | hot functions by phase and density | 8.85 | 13.0 | 2.5 | 21.0 |
+  | hot functions next to their callers | 9.05 | 12.3 | 2.4 | 21.45 |
+  | the same, but the sim left in its own order (kept) | 8.33 | 12.5 | 2.4 | 21.85 |
+
+- The kept order is `amiga/rust/hot-order.txt`, written by `amiga/tools/textorder.py` from a pcstack
+  profile and applied by `m68k-amigaos-link` (`AMIGA_TEXT_ORDER=/dev/null` turns it off). Names that
+  no longer exist are ignored, so it goes stale slowly; redo it after large changes.
+- With all hot functions ordered, builds with and without a small sim change differed by 0.02-0.1 ms
+  a step, against 0.2 unordered. The sim is not in the kept list, so sim A/Bs can still move.
+- **Every 32nd tick** runs the map scripts, about 7 ms in 23b1: scripts 3.4, spatial groups 2, the
+  rest the monster index and bookkeeping. `own_lists` and `combined` no longer build a list to filter,
+  the second-level group search reads a compact table, and a run of appended parameters no longer
+  copies the list or sums the parameter pool each time. Those ticks: 17.4 to 16.9 ms. The rest is
+  spread thin.
+- Tried and dropped: a buffer-reusing `monsters_in_cell_box`. Combat uses it too, and the build with
+  it ran ordinary battle steps 0.6 ms slower.
