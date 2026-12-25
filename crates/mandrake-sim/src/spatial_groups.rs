@@ -56,7 +56,7 @@ fn window(cell: i32, size: i32) -> i32 {
 pub fn build_spatial_groups(w: &EngineWorld) -> Vec<SpatialGroup> {
     let n = w.monsters.len();
     let mut grouped = vec![false; n];
-    let mut groups = Vec::new();
+    let mut groups = Vec::with_capacity(w.spatial_groups.len());
     let mut pool = 0i32;
     let (cw, ch) = w.mesh_cells;
     let eligible = |i: usize| {
@@ -136,6 +136,11 @@ fn members_touch(w: &EngineWorld, a: &SpatialGroup, b: &SpatialGroup) -> bool {
 pub fn build_second_level(w: &EngineWorld, groups: &mut [SpatialGroup], mut pool: i32) {
     let t = trig_tables();
     let mut taken = vec![false; groups.len()];
+    // What the search over every pair of groups reads, close together.
+    let keys: Vec<(i16, i16, usize, (i32, i32))> = groups
+        .iter()
+        .map(|g| (g.team, g.radius, g.definition, g.center))
+        .collect();
     let mut records = 0;
     for seed in 0..groups.len() {
         if taken[seed] {
@@ -178,16 +183,16 @@ pub fn build_second_level(w: &EngineWorld, groups: &mut [SpatialGroup], mut pool
             fc = fc.wrapping_add(i32::from(t.cosine[a]).wrapping_mul(s));
             fs = fs.wrapping_add(i32::from(t.sine[a]).wrapping_mul(s));
             for j in g + 1..groups.len() {
-                let o = &groups[j];
-                if taken[j] || o.team != team || o.definition == definition {
+                let (o_team, o_radius, o_definition, o_center) = keys[j];
+                if taken[j] || o_team != team || o_definition == definition {
                     continue;
                 }
                 let near = isqrt_distance2d_less_than(
-                    o.center.0.wrapping_sub(center.0),
-                    o.center.1.wrapping_sub(center.1),
-                    i32::from(o.radius) + radius + SUPERGROUP_MARGIN,
+                    o_center.0.wrapping_sub(center.0),
+                    o_center.1.wrapping_sub(center.1),
+                    i32::from(o_radius) + radius + SUPERGROUP_MARGIN,
                 );
-                if !near || !members_touch(w, &groups[g], o) {
+                if !near || !members_touch(w, &groups[g], &groups[j]) {
                     continue;
                 }
                 taken[j] = true;

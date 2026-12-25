@@ -227,11 +227,15 @@ impl SubjectFilters {
 }
 
 pub(crate) fn parameter_bytes(p: &MapActionParameter) -> i32 {
+    parameter_bytes_of(p.kind, p.count)
+}
+
+fn parameter_bytes_of(kind: i16, count: i16) -> i32 {
     let width = PARAMETER_TYPE_WIDTHS
-        .get(p.kind as usize)
+        .get(kind as usize)
         .copied()
         .unwrap_or(1) as i32;
-    8 + ((i32::from(p.count.max(0)) * width + 3) & !3)
+    8 + ((i32::from(count.max(0)) * width + 3) & !3)
 }
 
 impl MapActions {
@@ -273,17 +277,26 @@ impl MapActions {
     }
 
     pub(crate) fn append_parameter(&mut self, action: usize, element: &[i32]) {
+        self.append_parameter_counted(action, element, &mut None);
+    }
+
+    /// `append_parameter` for a run of appends to one action: `used` keeps the pool's use between
+    /// them, so that it is summed once. Start with `None`; change no other parameter in between.
+    fn append_parameter_counted(&mut self, action: usize, element: &[i32], used: &mut Option<i32>) {
         let Some(last) = self.actions[action].parameters.last() else {
             return;
         };
-        let mut grown = last.clone();
-        grown.count += 1;
-        let grown_bytes = parameter_bytes(&grown) - parameter_bytes(last);
-        if grown_bytes > 0
-            && self.parameter_pool_used() + self.action_bytes(action) + grown_bytes
-                >= PARAMETER_POOL_SIZE
-        {
-            return;
+        let grown_bytes = parameter_bytes_of(last.kind, last.count + 1) - parameter_bytes(last);
+        if grown_bytes > 0 {
+            let before =
+                used.unwrap_or_else(|| self.parameter_pool_used() + self.action_bytes(action));
+            *used = Some(before);
+            if before + grown_bytes >= PARAMETER_POOL_SIZE {
+                return;
+            }
+            // The action's own bytes count twice when it is also in the pool's sum.
+            let live = self.actions[action].identifier != 0;
+            *used = Some(before + grown_bytes * (1 + i32::from(live)));
         }
         let p = self.actions[action].parameters.last_mut().expect("checked");
         p.count += 1;
@@ -308,7 +321,9 @@ impl MapActions {
         if !self.replace_parameter(target, name, kind) {
             return Ok(0);
         }
-        let element = |r: &Record| -> Result<Vec<i32>, Unmodelled> {
+        let mut used = None;
+        let width = if kind == TYPE_POINT { 2 } else { 1 };
+        let element = |r: &Record| -> Result<[i32; 2], Unmodelled> {
             if kind == TYPE_POINT {
                 let Some(p) = r.point else {
                     return Err(Unmodelled::new(
@@ -316,16 +331,16 @@ impl MapActions {
                         "geom: the point of a bmon / team / mons record (stack garbage)",
                     ));
                 };
-                Ok(vec![p.0, p.1])
+                Ok([p.0, p.1])
             } else {
-                Ok(vec![i32::from(r.id)])
+                Ok([i32::from(r.id), 0])
             }
         };
         if !rand {
             let (mut left, mut written) = (max, 0);
             for r in records.iter().filter(|r| r.inside == want) {
                 if left > 0 {
-                    self.append_parameter(target, &element(r)?);
+                    self.append_parameter_counted(target, &element(r)?[..width], &mut used);
                     written += 1;
                 }
                 left = left.wrapping_sub(1);
@@ -344,7 +359,7 @@ impl MapActions {
             left -= 1;
         }
         for &k in &list[..picks as usize] {
-            self.append_parameter(target, &element(&records[k])?);
+            self.append_parameter_counted(target, &element(&records[k])?[..width], &mut used);
         }
         Ok(picks)
     }
@@ -804,4 +819,106 @@ pub fn unit_markers(mesh: &mandrake_tag::MeshTag) -> Vec<UnitMarker> {
             created: false,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine_rng::{EngineRng, EngineWorld, SiteCounts};
+    use mandrake_math::BungieRng;
+
+    fn parameter(kind: i16, name: &[u8; 4], values: Vec<i32>) -> MapActionParameter {
+        MapActionParameter {
+            kind,
+            count: (values.len() / MapActionParameter::scalars_per_element(kind)) as i16,
+            name: FourCC::new(*name),
+            values,
+        }
+    }
+
+    fn script(identifier: u16, filler: usize) -> MapActions {
+        let mut a = MapActions::default();
+        for (identifier, n) in [(1u16, filler), (identifier, 3)] {
+            a.actions.push(crate::map_actions::MapAction {
+                identifier,
+                kind: 0,
+                tag: 0,
+                flags: 0,
+                delay: 0,
+                delay_range: 0,
+                time: 0,
+                parameters: vec![parameter(TYPE_INTEGER, b"fill", vec![0; n])],
+            });
+        }
+        a
+    }
+
+    /// The pool rule spelled out: every append sums the whole pool again.
+    fn append_plainly(a: &mut MapActions, element: &[i32]) {
+        let last = a.actions[1].parameters.last().expect("a parameter");
+        let mut grown = last.clone();
+        grown.count += 1;
+        let bytes = parameter_bytes(&grown) - parameter_bytes(last);
+        if bytes > 0 && a.parameter_pool_used() + a.action_bytes(1) + bytes >= PARAMETER_POOL_SIZE {
+            return;
+        }
+        let p = a.actions[1].parameters.last_mut().expect("a parameter");
+        p.count += 1;
+        p.values.extend_from_slice(element);
+    }
+
+    #[test]
+    fn a_run_of_appends_stops_where_single_appends_do() {
+        for identifier in [0, 2] {
+            for kind in [TYPE_MONSTERS, TYPE_POINT, TYPE_INTEGER] {
+                // The filler leaves room for some of the appends, not all.
+                let mut a = script(identifier, (PARAMETER_POOL_SIZE / 4) as usize - 60);
+                assert!(a.replace_parameter(1, u32::from_be_bytes(*b"outp"), kind));
+                let mut b = a.clone();
+                let width = MapActionParameter::scalars_per_element(kind);
+                let mut used = None;
+                for v in 0..200 {
+                    a.append_parameter_counted(1, &[v, -v][..width], &mut used);
+                    append_plainly(&mut b, &[v, -v][..width]);
+                }
+                let got = a.actions[1].parameters.last().expect("a parameter");
+                let count = got.count;
+                assert!(count > 0 && count < 200, "{identifier} {kind}: {count}");
+                assert_eq!(got, b.actions[1].parameters.last().expect("a parameter"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_holds_one_value_a_unit_and_two_a_point() {
+        let records: Vec<Record> = (0..6)
+            .map(|k| Record {
+                id: 10 + k,
+                point: Some((i32::from(k), -i32::from(k))),
+                inside: k != 2,
+            })
+            .collect();
+        for rand in [false, true] {
+            for (kind, width) in [(TYPE_MONSTERS, 1), (TYPE_POINT, 2)] {
+                let mut a = script(2, 4);
+                let (mut rng, mut sites) = (BungieRng::new(7), SiteCounts::default());
+                let mut world = EngineWorld::default();
+                let mut ctx = MapActionContext {
+                    world: &mut world,
+                    rng: &mut EngineRng {
+                        rng: &mut rng,
+                        sites: &mut sites,
+                    },
+                    time: 0,
+                };
+                let name = u32::from_be_bytes(*b"outp");
+                let n = a
+                    .write_selection(rand, 1, name, kind, &records, 4, true, &mut ctx)
+                    .expect("no stop");
+                assert_eq!(n, 4);
+                let p = a.actions[1].parameters.last().expect("a parameter");
+                assert_eq!((p.count, p.values.len()), (4, 4 * width));
+            }
+        }
+    }
 }

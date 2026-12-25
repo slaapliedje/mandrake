@@ -724,9 +724,21 @@ impl MapActions {
 
     pub fn combined(&self, action: usize, name: &[u8; 4], kind: i16, max: usize) -> Vec<i32> {
         let mut out = Vec::new();
-        for r in self.iterate(action, 0, Some(tag(name)), Some(kind)) {
-            let p = self.param(r);
-            let per = MapActionParameter::scalars_per_element(p.kind);
+        let mut stack = [0usize; 64];
+        let len = self.links_from(action, &mut stack);
+        let matches = |p: &&MapActionParameter| {
+            p.name.0 == *name && p.kind == kind && p.count > 0 && !Self::is_link(p)
+        };
+        let per = MapActionParameter::scalars_per_element(kind);
+        for p in stack[..len]
+            .iter()
+            .flat_map(|&a| self.actions[a].parameters.iter().filter(matches))
+        {
+            if per == 1 {
+                let room = max.saturating_sub(out.len());
+                out.extend_from_slice(&p.values[..p.values.len().min(room)]);
+                continue;
+            }
             for chunk in p.values.chunks(per) {
                 if out.len() / per >= max {
                     return out;
@@ -738,10 +750,11 @@ impl MapActions {
     }
 
     fn own_lists(&self, action: usize, names: &[&[u8; 4]]) -> Vec<(u32, Vec<i32>)> {
-        self.iterate(action, ITER_NO_LINKS, None, None)
-            .into_iter()
-            .map(|r| self.param(r))
+        self.actions[action]
+            .parameters
+            .iter()
             .filter(|p| names.iter().any(|n| tag(n) == u32::from_be_bytes(p.name.0)))
+            .filter(|p| p.count > 0)
             .map(|p| {
                 (
                     u32::from_be_bytes(p.name.0),
