@@ -2130,3 +2130,9 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   spread thin.
 - Tried and dropped: a buffer-reusing `monsters_in_cell_box`. Combat uses it too, and the build with
   it ran ordinary battle steps 0.6 ms slower.
+- Retried the slot count and the stepped index table (dropped on 2026-12-24 as possible layout
+  noise) under two layouts, two pairs each, 23b1: the step was slower in both (8.42 -> 8.50 ms with
+  the kept order, 9.09 -> 9.29 with the sim ordered too), ordinary battle steps 14.6 -> 15.6 and
+  17.9 -> 18.5 ms. Dropped for good.
+- To judge a small change apart from layout, time old against new under two orders
+  (`AMIGA_TEXT_ORDER=FILE`) and keep it only if it wins in both.
