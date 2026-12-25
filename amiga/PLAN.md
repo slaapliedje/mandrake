@@ -2173,3 +2173,19 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   moving camera), 1.10 -> 1.01 on average with the camera mostly still (no change in fps there).
 - The other kernels, by a script over the disassembly: no such stall in the sprite, shadow, fog add
   and model loops; one in the radix sort's histogram, for ~400 keys a frame (not worth it).
+
+### Finding the rain drops (2026-12-25)
+
+- Asked first: would keeping the static scenery's sprites between frames pay? No: listing them is
+  0.24 ms a frame in cr01. The unexplained 2.7 ms of the "billboards" timer was `screen_streaks`,
+  the search for the rain drops in view (the drawing is another 1.4 ms).
+- On cr01 (counted on the PC) a frame looked at 100 repeats of the field, 361 grid parts and 979
+  drops, of which 798 reached the screen-rectangle test (six multiplies), 132 passed it and 81 were
+  drawn.
+- The depth and rectangle tests are linear in the view coordinates, so each is now a number of the
+  drop's own against a limit of its repeat's: six compares a drop. The largest numbers of a grid
+  part, or of the whole field, reject it whole, in place of the float bounding spheres. Same drops
+  in the same order (compared with the old function over 3,000 random cameras; the test that stays
+  compares with the plain rule).
+- The first version saved only 0.15 ms: `iter().zip().all()` became calls on the 68k. Written out:
+  2.70 -> 1.48 ms, cr01 20.8 -> 21.4 fps (two pairs). Look for `jsr` in a hot loop's disassembly.

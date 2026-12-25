@@ -459,11 +459,6 @@ impl ParticleField {
         let ints = view.integers();
         let wind_v = wind.unwrap_or([0; 3]);
         let side = self.side;
-        let (floor, top) = (i32::from(def.floor), i32::from(def.top));
-        // A repeat's bounding sphere, and the view's half width as a slope.
-        let radius = side * 3 / 4 + (top - floor) / 2;
-        let slope = view.size[0] as f32 * 0.5 / view.focal;
-        let margin = (radius as f32 * (1.0 + slope)) as i32;
         let [ex, ey] = [view.eye[0] as i32, view.eye[1] as i32];
         let tiles = |e: i32, size: i32| {
             let lo = (e - far).max(0) / side;
@@ -480,7 +475,10 @@ impl ParticleField {
             let mut moved = [0i32; 3];
             for k in 0..3 {
                 let v = p.velocity[k].wrapping_add(wind_v[k]);
-                moved[k] = p.position[k] + ((i64::from(v) * i64::from(fraction)) >> 32) as i32;
+                // `v * fraction >> 32`, without the 68k's 64-bit multiply call (`fraction` is a
+                // part of 65536).
+                let low = ((v as u32 & 0xffff) * fraction as u32) >> 16;
+                moved[k] = p.position[k] + (((v >> 16) * fraction + low as i32) >> 16);
             }
             let Some(mut q) = self.prepare(p, sprites, wind) else {
                 continue;
@@ -493,10 +491,33 @@ impl ParticleField {
             ]);
             drops.push(q);
         }
-        // The drops by where they are in the tile, on a grid of BUCKETS x BUCKETS: a repeat
-        // only partly in view then walks the drops of its parts in view (most repeats are cut
-        // by the view's sides, and testing every drop of each cost ~1.7 ms on the V4).
+        if drops.is_empty() {
+            return;
+        }
+        // The original's cull (`particle_surface_with`): the image's upright rectangle, even for
+        // a streak, wholly inside the view. A screen edge is `centre + edge * focal / ahead`;
+        // multiplied through by `ahead` (> 0), each test is a sum of view coordinates > 0. So is
+        // each limit on the depth. The sums are linear, so each is a part of the drop's own plus
+        // one of its tile's: the tests are six compares a drop, and the largest of a group's
+        // parts rejects the whole group. Focal and centre in 16ths of a pixel.
+        let focal16 = (view.focal * 16.0) as i32;
+        let [cx16, cy16] = view.center.map(|c| c * 16);
+        let [w16, h16] = view.size.map(|c| c * 16);
+        let sums = |[right, up, depth]: [i32; 3], [left_e, right_e, top_e, bottom_e]: [i32; 4]| {
+            let ahead = -depth;
+            [
+                ahead,
+                -ahead,
+                (right + left_e) * focal16 + cx16 * ahead,
+                (w16 - cx16) * ahead - (right + right_e) * focal16,
+                cy16 * ahead - (up + top_e) * focal16,
+                (up + bottom_e) * focal16 - (cy16 - h16) * ahead,
+            ]
+        };
+        // The drops by where they are in the tile, on a grid of BUCKETS x BUCKETS: a repeat only
+        // partly in view then walks the drops of its parts in view.
         const BUCKETS: i32 = 4;
+        const SUMS: usize = 6;
         let bucket_of = |m: [i32; 3]| {
             let b = |c: i32| (c * BUCKETS / side.max(1)).clamp(0, BUCKETS - 1);
             (b(m[1]) * BUCKETS + b(m[0])) as usize
@@ -508,78 +529,55 @@ impl ParticleField {
         for k in 1..starts.len() {
             starts[k] += starts[k - 1];
         }
-        let mut order = vec![0u32; drops.len()];
+        let mut order = vec![([0i32; SUMS], 0u32); drops.len()];
         let mut fill = starts;
+        let mut most = [i32::MIN; SUMS];
+        let mut bucket_most = [[i32::MIN; SUMS]; (BUCKETS * BUCKETS) as usize];
         for (i, q) in drops.iter().enumerate() {
             let b = bucket_of(q.moved);
-            order[fill[b] as usize] = i as u32;
+            let own = sums(q.offset, q.rect);
+            for k in 0..SUMS {
+                most[k] = most[k].max(own[k]);
+                bucket_most[b][k] = bucket_most[b][k].max(own[k]);
+            }
+            order[fill[b] as usize] = (own, i as u32);
             fill[b] += 1;
         }
-        // A bucket's sphere: its quarter of the tile (with room for drops a tick's fall past
-        // its edges) and the field's height.
-        let part = side / BUCKETS;
-        let b_radius = part * 3 / 4 + part / 2 + (top - floor) / 2;
-        let b_margin = (b_radius as f32 * (1.0 + slope)) as i32;
-        let b_centres: Vec<[i32; 3]> = (0..BUCKETS * BUCKETS)
-            .map(|b| {
-                let (bx, by) = (b % BUCKETS, b / BUCKETS);
-                ints.view_coords_i([
-                    eye_i[0] + bx * part + part / 2,
-                    eye_i[1] + by * part + part / 2,
-                    eye_i[2] + (top + floor) / 2,
-                ])
-            })
-            .collect();
-        let focal16 = (view.focal * 16.0) as i32;
-        let [cx16, cy16] = view.center.map(|c| c * 16);
-        let [w16, h16] = view.size.map(|c| c * 16);
         for ty in tiles(ey, map.1) {
             for tx in tiles(ex, map.0) {
                 let (ox, oy) = (tx * side, ty * side);
-                let [r, _, d] =
-                    ints.view_coords_i([ox + side / 2, oy + side / 2, (top + floor) / 2]);
-                let ahead = -d;
-                if ahead + radius < def.min_depth
-                    || ahead - radius > far
-                    || r.abs() > (ahead.max(0) as f32 * slope) as i32 + margin
-                {
+                let base = ints.view_coords_i([ox, oy, 0]);
+                let [near, end, left, right, top, bottom] = sums(base, [0; 4]);
+                let (near, end) = (def.min_depth - near, -far - end);
+                let (left, right, top, bottom) = (-left, -right, -top, -bottom);
+                // Written out: an iterator's `all` became calls on the 68k. Those that reject the
+                // most come first.
+                let inside = |own: &[i32; SUMS]| {
+                    own[4] > top
+                        && own[5] > bottom
+                        && own[2] > left
+                        && own[3] > right
+                        && own[0] > near
+                        && own[1] > end
+                };
+                if !inside(&most) {
                     continue;
                 }
-                let base = ints.view_coords_i([ox, oy, 0]);
-                for (b, c) in b_centres.iter().enumerate() {
-                    let (r, d) = (base[0] + c[0], base[2] + c[2]);
-                    let ahead = -d;
-                    if ahead + b_radius < def.min_depth
-                        || ahead - b_radius > far
-                        || r.abs() > (ahead.max(0) as f32 * slope) as i32 + b_margin
-                    {
+                for (b, bucket) in bucket_most.iter().enumerate() {
+                    if !inside(bucket) {
                         continue;
                     }
-                    for &i in &order[starts[b] as usize..starts[b + 1] as usize] {
-                        let q = &drops[i as usize];
-                        let depth = base[2] + q.offset[2];
-                        if depth >= -def.min_depth || depth <= -far {
+                    for (own, i) in &order[starts[b] as usize..starts[b + 1] as usize] {
+                        if !inside(own) {
                             continue;
                         }
+                        let q = &drops[*i as usize];
+                        let depth = base[2] + q.offset[2];
                         let world = [ox + q.moved[0], oy + q.moved[1], q.moved[2]];
                         if world[0] >= map.0 || world[1] >= map.1 {
                             continue;
                         }
-                        // The original's cull (`particle_surface_with`): the image's upright
-                        // rectangle, even for a streak, wholly inside the view. Its screen edges
-                        // are `centre + edge * focal / ahead`; multiplied through by `ahead` (> 0)
-                        // the tests are integer compares (float ones cost ~15 cycles on the 68080,
-                        // and most drops end here). Focal and centre in 16ths of a pixel.
-                        let [right, up] = [base[0] + q.offset[0], base[1] + q.offset[1]];
-                        let [left_e, right_e, top_e, bottom_e] = q.rect;
                         let ahead = -depth;
-                        if (right + left_e) * focal16 <= -cx16 * ahead
-                            || (right + right_e) * focal16 >= (w16 - cx16) * ahead
-                            || (up + top_e) * focal16 >= cy16 * ahead
-                            || (up + bottom_e) * focal16 <= (cy16 - h16) * ahead
-                        {
-                            continue;
-                        }
                         let k = view.focal / ahead as f32;
                         let floor_z = ground(world[0], world[1]);
                         if world[2] < floor_z {
@@ -1811,6 +1809,111 @@ mod tests {
             eye: [0.0, -2048.0, 0.0],
             ..view()
         }
+    }
+
+    /// A camera at `eye`, turned `yaw` and looking down by `pitch`.
+    fn view_turned(eye: [f32; 3], yaw: f32, pitch: f32) -> RegionView {
+        let ((sy, cy), (sp, cp)) = (yaw.sin_cos(), pitch.sin_cos());
+        RegionView {
+            eye,
+            axes: [
+                [cy, sy, 0.0],
+                [-sy * sp, cy * sp, cp],
+                [sy * cp, -cy * cp, sp],
+            ],
+            ..view()
+        }
+    }
+
+    #[test]
+    fn the_streaks_are_every_repeat_s_drops_in_view() {
+        let s = sprites(INSTANCE_FLAG_VELOCITY_ALIGNED);
+        let mut field = ParticleField::for_map(rain(), SHAPE, 0xffff, 5);
+        let map = (128 << 9, 96 << 9);
+        let ground = |x: i32, y: i32| ((x >> 5) ^ (y >> 6)) & 0x1ff;
+        let mut random = LocalRandom::new(77);
+        let mut unit = || f32::from(random.next_u16()) / 65536.0;
+        let mut listed = 0;
+        for step in 0..60 {
+            field.update(1, 0xffff, None);
+            let eye = [
+                unit() * map.0 as f32,
+                unit() * map.1 as f32,
+                1024.0 + unit() * 4096.0,
+            ];
+            let view = view_turned(eye, unit() * 6.3, unit() * 1.2);
+            let fraction = (unit() * 65536.0) as i32;
+            let wind = (step % 2 == 0).then_some([3 << 16, -5 << 16, 0]);
+            let mut out = Vec::new();
+            field.screen_streaks(&view, &ground, &s, fraction, wind, map, 18432, &mut out);
+            // The same by the rule itself, drop by drop.
+            let ints = view.integers();
+            let (f, [cx, cy]) = ((view.focal * 16.0) as i64, view.center.map(i64::from));
+            let [w, h] = view.size.map(i64::from);
+            let eye_i = view.eye.map(|v| v as i32);
+            let mut expected = Vec::new();
+            let columns = (map.0 - 1) / field.side + 1;
+            for tile in 0..columns * ((map.1 - 1) / field.side + 1) {
+                let o = [tile % columns * field.side, tile / columns * field.side, 0];
+                // Only the repeats within the fade distance of the eye along the map's axes.
+                if (0..2).any(|k| {
+                    o[k] > eye_i[k] + 18432 || o[k] + field.side <= (eye_i[k] - 18432).max(0)
+                }) {
+                    continue;
+                }
+                let base = ints.view_coords_i(o);
+                for p in field.particles.iter().filter(|p| p.used) {
+                    let Some(q) = field.prepare(p, &s, wind) else {
+                        continue;
+                    };
+                    let moved = [0, 1, 2].map(|k| {
+                        let v = p.velocity[k] + wind.map_or(0, |w| w[k]);
+                        p.position[k] + ((i64::from(v) * i64::from(fraction)) >> 32) as i32
+                    });
+                    let own = ints.view_coords_i([0, 1, 2].map(|k| eye_i[k] + moved[k]));
+                    let [right, up, depth] = [0, 1, 2].map(|k| i64::from(base[k] + own[k]));
+                    let ahead = -depth;
+                    let [l, r, t, b] = q.rect.map(i64::from);
+                    let at = [o[0] + moved[0], o[1] + moved[1], moved[2]];
+                    if ahead <= 2048
+                        || ahead >= 18432
+                        || at[0] >= map.0
+                        || at[1] >= map.1
+                        || (right + l) * f <= -cx * 16 * ahead
+                        || (right + r) * f >= (w - cx) * 16 * ahead
+                        || (up + t) * f >= cy * 16 * ahead
+                        || (up + b) * f <= (cy - h) * 16 * ahead
+                    {
+                        continue;
+                    }
+                    let floor = ground(at[0], at[1]);
+                    let [gr, gu, gd] = ints.view_coords_i([at[0], at[1], floor]).map(i64::from);
+                    if at[2] < floor
+                        || gd >= 0
+                        || gr * f <= cx * 16 * gd
+                        || gr * f >= (cx - w) * 16 * gd
+                        || gu * f >= -(cy * 16 + h * 16 / 10) * gd
+                        || gu * f <= -(cy - h) * 16 * gd
+                    {
+                        continue;
+                    }
+                    let Some(shape) = streak_shape(&ints, &view, &q, at, view.focal / ahead as f32)
+                    else {
+                        continue;
+                    };
+                    expected.push((ahead as i32, format!("{shape:?}")));
+                }
+            }
+            let mut out: Vec<_> = out
+                .iter()
+                .map(|d| (d.depth, format!("{:?}", d.shape)))
+                .collect();
+            out.sort();
+            expected.sort();
+            assert_eq!(out, expected);
+            listed += out.len();
+        }
+        assert!(listed > 1000, "{listed}");
     }
 
     #[test]
