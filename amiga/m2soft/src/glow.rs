@@ -22,6 +22,9 @@ const FLAT_MAX: i32 = 24;
 /// Bytes a row of a flat one's doubled image (`Padded::up`): a power of two past `2 * FLAT_MAX`,
 /// for the 68k's kernel to index without a multiply.
 const UP_ROW: usize = 64;
+/// From this intensity up an image is laid as it is. A shadow under a standing unit has 0xfeff:
+/// scaled by it, every level would only lose one to rounding.
+const FULL_INTENSITY: u32 = 0xfe00;
 /// Cells added to a glow's reach when testing it against the view (the ground under its corners
 /// can be higher or lower than under its middle).
 const SLOPE_MARGIN: f32 = 1.0;
@@ -77,6 +80,9 @@ struct Padded {
     /// nearest, it stands in for the bilinear sample at a fraction of the cost (within a
     /// quarter of a texel's step).
     up: Vec<u8>,
+    /// A large one's texels whose bilinear sample can be above zero: by its top-left texel's
+    /// place in `pad`, the four texels or-ed together.
+    any: Vec<u8>,
     /// A large one's grid pieces (`grid`) that sample anything but zero, a bit each, by rows.
     used: u16,
 }
@@ -260,9 +266,16 @@ impl GlowMask {
             {
                 row[..w as usize].copy_from_slice(src_row);
             }
-            let up = if w <= FLAT_MAX && h <= FLAT_MAX {
+            let flat = w <= FLAT_MAX && h <= FLAT_MAX;
+            let any = if flat {
+                Vec::new()
+            } else {
+                any_of_four(&pad, stride)
+            };
+            let up = if flat {
                 let src = Src {
                     pixels: &pad,
+                    any: &any,
                     stride,
                     w,
                     h,
@@ -279,7 +292,16 @@ impl GlowMask {
                 Vec::new()
             };
             let used = used_pieces(source, w, h);
-            padded.insert(key, Padded { sum, pad, up, used });
+            padded.insert(
+                key,
+                Padded {
+                    sum,
+                    pad,
+                    up,
+                    any,
+                    used,
+                },
+            );
         }
         let c2 = crate::cycle_count();
         self.parts[1] += u64::from(c2.wrapping_sub(c1));
@@ -288,6 +310,7 @@ impl GlowMask {
         let intensity = u32::from(glow.intensity);
         let src = Src {
             pixels: pad,
+            any: &entry.any,
             stride,
             w,
             h,
@@ -376,15 +399,18 @@ impl GlowMask {
         for my in 0..self.rows.len() {
             let mut bits = core::mem::take(&mut self.rows[my]);
             while bits != 0 {
-                let b = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let (x0, x1) = (b * block, ((b + 1) * block).min(mw));
+                // Neighbouring blocks go in one run: each run is a call.
+                let b = bits.trailing_zeros();
+                let n = (bits >> b).trailing_ones();
+                bits &= !((u32::MAX >> (32 - n)) << b);
+                let (b, n) = (b as usize, n as usize);
+                let (x0, x1) = (b * block, ((b + n) * block).min(mw));
                 if x0 >= x1 {
                     continue;
                 }
                 let at = my * mw;
                 let levels = &mut self.levels[at + x0..at + x1];
-                // The block's two frame rows (the last may be past the frame's bottom), the
+                // The run's two frame rows (the last may be past the frame's bottom), the
                 // mask's levels read once for both.
                 let rows = if 2 * my + 1 < fh { 2 } else { 1 };
                 let base = 2 * my * stride;
@@ -393,7 +419,7 @@ impl GlowMask {
                     let row_bytes = if rows == 2 { 2 * stride as u32 } else { 0 };
                     let px = pixels.as_mut_ptr().wrapping_add(base + 2 * x0);
                     let (n, pairs) = (levels.len(), levels.len() / 2);
-                    // SAFETY: the block's pixels, 2 * x0 .. 2 * x1 of one or two frame rows, are
+                    // SAFETY: the run's pixels, 2 * x0 .. 2 * x1 of one or two frame rows, are
                     // inside the frame; `levels` is written for its length only. Pairs of
                     // levels through AMMX (4 pixels a row each), an odd last one as before.
                     unsafe {
@@ -533,7 +559,7 @@ impl GlowMask {
                 marks: self.rows[y0 as usize..].as_mut_ptr(),
                 block_of: self.block_of[x0 as usize..].as_ptr(),
                 src: src.pixels.as_ptr(),
-                intensity: src.intensity,
+                intensity: src.intensity >> 8,
                 walked: 0,
             };
             // SAFETY: the box x0..x0 + n, y0..y1 is inside the mask, so every level, mark and
@@ -596,40 +622,43 @@ impl GlowMask {
             )
         };
         let ((udx, udy), (vdx, vdy)) = (grad(2), grad(3));
-        // The edges' x per y: the long one (0 to 2) and the two short ones.
-        let slope = |a: &[f32; 4], b: &[f32; 4]| {
-            let dy = b[1] - a[1];
-            if dy > 1e-6 { (b[0] - a[0]) / dy } else { 0.0 }
+        // Coordinates step in 16.16: a float conversion or two a row cost more than the row's few
+        // pixels. Corners behind or beside the eye can be too far out for that.
+        const FAR: f32 = 8192.0;
+        if t.iter().any(|p| p[0].abs() > FAR || p[1].abs() > FAR) {
+            return 0;
+        }
+        // The edges' x at each row's middle: the long one (0 to 2) and the two short ones. Each
+        // starts at its own first row, so two triangles agree on the edge they share.
+        let y_mid = ceil_px(t[1][1]);
+        let edge = |a: &[f32; 4], b: &[f32; 4]| {
+            let (dy, top) = (b[1] - a[1], ceil_px(a[1]));
+            let k = if dy > 1e-6 { (b[0] - a[0]) / dy } else { 0.0 };
+            let (x, k) = (to_fix(a[0] + k * (top as f32 + 0.5 - a[1])), to_fix(k));
+            move |y: i32| x.wrapping_add(k.wrapping_mul(y - top))
         };
-        let (k02, k01, k12) = (
-            slope(&t[0], &t[2]),
-            slope(&t[0], &t[1]),
-            slope(&t[1], &t[2]),
-        );
+        let (long, upper, lower) = (edge(&t[0], &t[2]), edge(&t[0], &t[1]), edge(&t[1], &t[2]));
+        // The first pixel whose middle is at or past a 16.16 position: ceil(x - 0.5).
+        let first = |x: i32| (x - 0x8000 + 0xffff) >> 16;
         let fix = |f: f32| (f * 65536.0) as i32;
         let (su, sv) = (fix(udx), fix(vdx));
+        let (su_row, sv_row) = (fix(udy), fix(vdy));
+        // u and v at the box's first column in view, on the first row.
+        let xa = ceil_px(t[0][0].min(t[1][0]).min(t[2][0])).clamp(0, fw);
+        let (dx, dy) = (xa as f32 + 0.5 - t[0][0], y0 as f32 + 0.5 - t[0][1]);
+        let mut u_row = fix(t[0][2] + udx * dx + udy * dy);
+        let mut v_row = fix(t[0][3] + vdx * dx + vdy * dy);
         let mut touched = 0;
         for py in y0..y1 {
-            let yc = py as f32 + 0.5;
-            let long = t[0][0] + k02 * (yc - t[0][1]);
-            let short = if yc < t[1][1] {
-                t[0][0] + k01 * (yc - t[0][1])
-            } else {
-                t[1][0] + k12 * (yc - t[1][1])
-            };
-            let (l, r) = if long <= short {
-                (long, short)
-            } else {
-                (short, long)
-            };
-            let x0 = ceil_px(l).max(0);
-            let x1 = ceil_px(r).min(fw);
+            let (a, b) = (long(py), if py < y_mid { upper(py) } else { lower(py) });
+            let (x0, x1) = (first(a.min(b)).max(xa), first(a.max(b)).min(fw));
+            let mut u = u_row.wrapping_add(su.wrapping_mul(x0 - xa));
+            let mut v = v_row.wrapping_add(sv.wrapping_mul(x0 - xa));
+            u_row = u_row.wrapping_add(su_row);
+            v_row = v_row.wrapping_add(sv_row);
             if x0 >= x1 {
                 continue;
             }
-            let (dx, dy) = (x0 as f32 + 0.5 - t[0][0], yc - t[0][1]);
-            let mut u = fix(t[0][2] + udx * dx + udy * dy);
-            let mut v = fix(t[0][3] + vdx * dx + vdy * dy);
             let at = (py * fw) as usize;
             let row = &mut self.levels[at + x0 as usize..at + x1 as usize];
             for d in row {
@@ -638,8 +667,8 @@ impl GlowMask {
                     *d = d.saturating_add(s);
                     touched += 1;
                 }
-                u += su;
-                v += sv;
+                u = u.wrapping_add(su);
+                v = v.wrapping_add(sv);
             }
             self.mark(py as usize, x0 as u32, x1 as u32);
         }
@@ -686,6 +715,7 @@ struct StampRows {
     marks: *mut u32,
     block_of: *const u8,
     src: *const u8,
+    /// The intensity's high byte (`FULL_INTENSITY`'s and up: the samples as they are).
     intensity: u32,
     walked: u32,
 }
@@ -806,9 +836,6 @@ core::arch::global_asm!(
     "    move.l %a5,%d1",
     "    muls.l %d3,%d1",
     "    add.l 92(%a2),%d1",
-    // Full intensity (shadows): the samples as they are.
-    "    cmp.l #0xff00,132(%a2)",
-    "    bcs.w 4f",
     "    subq.l #4,%d4",
     "    bmi.w 5f",
     "3:",
@@ -850,8 +877,22 @@ core::arch::global_asm!(
     "    lsl.l #8,%d2",
     "    move.b 0(%a1,%d4.w),%d2",
     "    lsl.l #8,%d2",
-    "    move.l (%a0),%d3",
     "    move.b 0(%a1,%d5.w),%d2",
+    // Below full intensity: levels 0 and 2, then 1 and 3, by one multiply each.
+    "    move.l 132(%a2),%d5",
+    "    cmp.l #0xfe,%d5",
+    "    bcc.s 8f",
+    "    move.l %d2,%d4",
+    "    and.l #0x00ff00ff,%d2",
+    "    lsr.l #8,%d4",
+    "    mulu.l %d5,%d2",
+    "    and.l #0x00ff00ff,%d4",
+    "    lsr.l #8,%d2",
+    "    mulu.l %d5,%d4",
+    "    and.l #0x00ff00ff,%d2",
+    "    and.l #0xff00ff00,%d4",
+    "    or.l %d4,%d2",
+    "8:  move.l (%a0),%d3",
     "    .short 0xfe02,0x3314",
     "    move.l %d3,(%a0)+",
     "    move.l %a4,%d2",
@@ -869,33 +910,19 @@ core::arch::global_asm!(
     "    add.l %a5,%d1",
     "    add.l %a3,%d0",
     "    add.w %d6,%d2",
-    "    move.b (%a0),%d3",
-    "    add.b 0(%a1,%d2.w),%d3",
+    "    moveq #0,%d3",
+    "    move.b 0(%a1,%d2.w),%d3",
+    "    move.l 132(%a2),%d5",
+    "    cmp.l #0xfe,%d5",
+    "    bcc.s 8f",
+    "    mulu.w %d5,%d3",
+    "    lsr.l #8,%d3",
+    "8:  add.b (%a0),%d3",
     "    scs %d2",
     "    or.b %d2,%d3",
     "    move.b %d3,(%a0)+",
     "    cmp.l %a4,%a0",
     "    bcs.s 2b",
-    "    bra.s 6f",
-    "4:",
-    "    move.l %d1,%d2",
-    "    move.l %d0,%d6",
-    "    swap %d2",
-    "    swap %d6",
-    "    and.l %d7,%d2",
-    "    add.l %a5,%d1",
-    "    add.l %a3,%d0",
-    "    add.w %d6,%d2",
-    "    moveq #0,%d3",
-    "    move.b 0(%a1,%d2.w),%d3",
-    "    mulu.w 134(%a2),%d3",
-    "    swap %d3",
-    "    add.b (%a0),%d3",
-    "    scs %d2",
-    "    or.b %d2,%d3",
-    "    move.b %d3,(%a0)+",
-    "    cmp.l %a4,%a0",
-    "    bcs.s 4b",
     "6:  move.l 104(%a2),%d0",
     "    add.l %d0,88(%a2)",
     "    move.l 108(%a2),%d0",
@@ -1335,9 +1362,20 @@ impl GlowLight {
     }
 }
 
+/// Per texel of the bordered image `pad`: it, its right, lower and lower-right neighbours or-ed.
+fn any_of_four(pad: &[u8], stride: usize) -> Vec<u8> {
+    let mut any = vec![0u8; pad.len()];
+    for (i, a) in any.iter_mut().enumerate().take(pad.len() - stride - 1) {
+        *a = pad[i] | pad[i + 1] | pad[i + stride] | pad[i + stride + 1];
+    }
+    any
+}
+
 struct Src<'a> {
     /// `w` x `h` shade levels with a border of zeros all round: `stride` = `w` + 2.
     pixels: &'a [u8],
+    /// `Padded::any`, or empty (a flat one's image, sampled only to be doubled).
+    any: &'a [u8],
     stride: usize,
     w: i32,
     h: i32,
@@ -1361,10 +1399,11 @@ impl Up<'_> {
         let (x, y) = ((u >> 15) as usize, (v >> 15) as usize);
         let level = self.pixels[y * UP_ROW + x];
         // Full strength (shadows) is the image as it is.
-        if self.intensity >= 0xff00 {
+        if self.intensity >= FULL_INTENSITY {
             return level;
         }
-        ((u32::from(level) * self.intensity) >> 16) as u8
+        // By the intensity's high byte: the kernel scales two levels in one multiply.
+        ((u32::from(level) * (self.intensity >> 8)) >> 8) as u8
     }
 }
 
@@ -1382,8 +1421,11 @@ impl Src<'_> {
         // Bordered coordinates of the top-left texel, kept inside the border.
         let x0 = ((u >> 16) + 1).clamp(0, self.w) as usize;
         let y0 = ((v >> 16) + 1).clamp(0, self.h) as usize;
-        let (fx, fy) = (((u >> 8) & 0xff) as u32, ((v >> 8) & 0xff) as u32);
         let at = y0 * self.stride + x0;
+        if self.any.get(at) == Some(&0) {
+            return 0;
+        }
+        let (fx, fy) = (((u >> 8) & 0xff) as u32, ((v >> 8) & 0xff) as u32);
         // SAFETY: x0 <= w and y0 <= h, so at + stride + 1 <= (h + 1) * stride + w + 1, the last
         // index of the bordered (w + 2) x (h + 2) image.
         let p = |i: usize| u32::from(unsafe { *self.pixels.get_unchecked(i) });
@@ -1535,6 +1577,7 @@ mod tests {
             }
         }
         let src = Src {
+            any: &[],
             pixels: &pad,
             stride: 15,
             w,
@@ -1558,6 +1601,56 @@ mod tests {
             }
         }
         assert!(worst <= 16, "{worst}");
+    }
+
+    #[test]
+    fn skipping_empty_texels_changes_no_sample() {
+        let (w, h) = (9i32, 7i32);
+        let stride = w as usize + 2;
+        let mut pad = vec![0u8; stride * (h as usize + 2)];
+        for (x, y, l) in [(2, 1, 200u8), (3, 1, 40), (8, 6, 255), (0, 5, 9)] {
+            pad[(y + 1) * stride + x + 1] = l;
+        }
+        let any = any_of_four(&pad, stride);
+        let src = |any| Src {
+            pixels: &pad,
+            any,
+            stride,
+            w,
+            h,
+            intensity: 0x1_0000,
+        };
+        let (all, skipping) = (src(&[]), src(&any));
+        for v in (-0x8000..(h << 16) + 0x8000).step_by(0x1555) {
+            for u in (-0x8000..(w << 16) + 0x8000).step_by(0x1555) {
+                assert_eq!(all.sample(u, v), skipping.sample(u, v), "{u:#x} {v:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn triangles_sharing_an_edge_cover_each_pixel_once() {
+        let mut m = GlowMask::new(200, 160);
+        let stride = 42;
+        let pad = vec![100u8; stride * 42];
+        let any = any_of_four(&pad, stride);
+        let src = Src {
+            pixels: &pad,
+            any: &any,
+            stride,
+            w: 40,
+            h: 40,
+            intensity: 0x1_0000,
+        };
+        let (a, b) = ([10.3, 5.7, 0.0, 0.0], [83.1, 14.2, 40.0, 0.0]);
+        let (c, d) = ([3.9, 61.8, 0.0, 40.0], [77.4, 70.6, 40.0, 40.0]);
+        let n = m.triangle(&src, [a, b, d]) + m.triangle(&src, [a, d, c]);
+        // Every level is one triangle's 100 (never 200), and the pixels add up to the area.
+        assert!(m.levels.iter().all(|&l| l == 0 || l == 100 || l == 99));
+        assert_eq!(m.levels.iter().filter(|&&l| l != 0).count() as u32, n);
+        let cross = |p: [f32; 4], q: [f32; 4]| p[0] * q[1] - q[0] * p[1];
+        let area = (cross(a, b) + cross(b, d) + cross(d, c) + cross(c, a)).abs() / 2.0;
+        assert!((n as f32 - area).abs() < area * 0.01, "{n} of {area}");
     }
 
     #[test]

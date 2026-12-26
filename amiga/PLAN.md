@@ -2334,3 +2334,28 @@ draw for draw; `m2replay` on the V4 reaches the PC's end states.
 Left alone: `update_engine_monsters` builds and drops a default `EngineWorld` each tick (about
 0.2 ms); a kept spare could carry state from tick to tick. Each unit is still found by hash three
 or four times a tick (lend, history, publish, vitality).
+
+### Unit shadows on the fast path; the fog row's alignment (2026-12-26)
+
+- A shadow under a standing unit has intensity 0xfeff; the stamp kernel's four-at-a-time path
+  started at 0xff00, so every one took the slow loop (20 cycles a pixel). From 0xfe00 up the image is
+  now laid as it is, and below that the kernel scales two levels in one multiply, still four pixels
+  a turn. `glowtest check` on the V4: 3,012 overlays, no differences from the plain code.
+- Large overlays (gate shadows): rows step in integers, not two float conversions each, and a
+  texel whose four neighbours are empty costs one look-up.
+- The colouring pass takes neighbouring blocks in one call.
+- **Fog pass 3.5 or 4.5 ms a frame by luck:** the add row was a `Vec<u16>` that the allocator placed 4
+  past a multiple of 8, or not, from build to build; 64-bit AMMX loads from there are slower. It now
+  starts at a multiple of 16. (Pinning the loop's own alignment made no difference.)
+- V4, two pairs each, old and new: 22da 11.0 -> 11.35 fps (models step with shadows 14.05 -> 12.3
+  ms), cr01 21.3 -> 21.8, 23b1 24.35 -> 24.2 (the game step again, same source,
+  probably code placement).
+- One start-up hang (23b1, nothing printed) in 17 runs of the new builds; the same map
+  then passed four times. Taken for the old intermittent hang, not proven.
+
+### 128-bit AMMX: which cores (2026-12-26)
+
+This V4 is a Standalone (board 5); the newest core for it is STANDALONE_12900. The 128-bit cores
+(12934 to 12981) are out only for the UniCorn (board 8). They drop 64-bit AMMX: `glow.rs`, `blend.rs`
+and `fog.rs` use LOAD, STORE, UNPACK1632, PACK3216 and 64-bit PMULA/PADD on D registers and must be
+rewritten for V registers first. `maggie.library`'s FPU code with BANK also gives wrong results there.
