@@ -957,7 +957,12 @@ impl UnitAnimator {
                 events.push((id, ev));
             }
         }
-        self.states.retain(|id, _| seen.binary_search(id).is_ok());
+        // Both lists are in id order.
+        let mut seen = seen.iter().peekable();
+        self.states.retain(|id, _| {
+            while seen.next_if(|&&s| s < *id).is_some() {}
+            seen.peek() == Some(&id)
+        });
         self.generation = self.generation.wrapping_add(1);
         events
     }

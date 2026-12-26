@@ -97,6 +97,18 @@ impl Simulation {
         self.end_of_tick_body();
         self.count_down_sync();
 
+        if self.keep_checksum {
+            self.update_checksum(active_commands_count);
+        }
+        TickStateHash {
+            tick: self.current_tick,
+            rng_state: self.rng.state,
+            active_commands_count,
+            state_checksum: self.state_checksum,
+        }
+    }
+
+    fn update_checksum(&mut self, active_commands_count: usize) {
         let mut entity_hash = 0u64;
         for unit in self.units.values() {
             entity_hash = entity_hash.wrapping_add(
@@ -117,13 +129,6 @@ impl Simulation {
             ^ entity_hash;
 
         self.state_checksum = self.state_checksum.rotate_left(5) ^ tick_hash;
-
-        TickStateHash {
-            tick: self.current_tick,
-            rng_state: self.rng.state,
-            active_commands_count,
-            state_checksum: self.state_checksum,
-        }
     }
 
     fn sync_unit_vitality(&mut self) {

@@ -161,7 +161,9 @@ pub struct ObjectHistoryMap {
     at: Vec<u32>,
     entries: Vec<(i32, ObjectHistory)>,
     order: Vec<(i32, u32)>,
-    first_monster: crate::entities::UnitIdMap<usize>,
+    /// By unit key (a monster's 16-bit identifier): one more than the index of the first monster
+    /// with it, or 0.
+    first_monster: Vec<u32>,
 }
 
 impl ObjectHistoryMap {
@@ -611,10 +613,15 @@ impl Simulation {
         let mut first = std::mem::take(&mut h.first_monster);
         {
             let w = &self.engine;
-            first.clear();
             for (i, m) in w.monsters.iter().enumerate() {
                 if let Some(key) = m.unit_key() {
-                    first.entry(key).or_insert(i);
+                    let key = key as usize;
+                    if key >= first.len() {
+                        first.resize((key + 1).next_power_of_two(), 0);
+                    }
+                    if first[key] == 0 {
+                        first[key] = i as u32 + 1;
+                    }
                 }
             }
             for m in &w.monsters {
@@ -634,7 +641,7 @@ impl Simulation {
                         (cx, cy, [0; 3], 0)
                     }
                 };
-                let fo = &w.monsters[first[&id]].object;
+                let fo = &w.monsters[first[id as usize] as usize - 1].object;
                 h.put(
                     fo.index,
                     false,
@@ -656,6 +663,11 @@ impl Simulation {
                         view: fo.view,
                     },
                 );
+            }
+        }
+        for m in &self.engine.monsters {
+            if let Some(key) = m.unit_key() {
+                first[key as usize] = 0;
             }
         }
         h.first_monster = first;

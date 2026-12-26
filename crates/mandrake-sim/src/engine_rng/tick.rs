@@ -649,11 +649,15 @@ impl EngineWorld {
                     collections,
                     ..
                 } = &mut *hooks.world;
-                let headers = collections
-                    .get(&collection)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                idle_handler(&mut monsters[i], idle, headers, hooks.rng)?;
+                let m = &mut monsters[i];
+                // The headers are read only when a step or the sequence has just ended.
+                if m.object.anim_flags & 5 != 0 {
+                    let headers = collections
+                        .get(&collection)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    idle_handler(m, idle, headers, hooks.rng)?;
+                }
             }
             MoveMode::Attacking => hooks.attack_handler(mv)?,
             MoveMode::Flinching => hooks.flinch_handler(mv)?,

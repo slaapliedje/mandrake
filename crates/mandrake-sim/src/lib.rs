@@ -105,6 +105,9 @@ pub struct Simulation {
     pub commands_by_tick: std::collections::BTreeMap<u32, Vec<CommandPacket>>,
     pub total_dispatched_commands: usize,
     pub state_checksum: u64,
+    /// Keep `state_checksum` up to date each tick. Only reports and tests read it; a live client
+    /// on a slow machine turns it off.
+    pub keep_checksum: bool,
     pub mesh_grid: Option<MeshGrid>,
     pub units: entities::UnitMap,
     pub next_unit_id: u32,

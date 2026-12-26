@@ -2312,3 +2312,25 @@ of the tiles changed in memory during play. Perhaps Maggie's texture cache; not 
 
 Next on this map: game step 9.6 ms a tick (39 ms a frame at this rate), landscape 22 ms, the rest of
 the shadows (the two animated ones still about 2.5 ms, colouring 2.6).
+
+### The game step's bookkeeping (2026-12-26)
+
+The Wall's 128 mostly idle units spend the game step in per-unit passes, not in any one rule (stack
+profile, seed 2971822132). Changed, with identical results:
+
+- `Fixed16` multiplies on the 68k by 16-bit halves in 32-bit steps; the 64-bit product was a call to
+  `__muldi3`. Checked against the 64-bit form by a test.
+- `Simulation::keep_checksum` (on by default): the per-tick state checksum, which walks every unit
+  with 64-bit multiplies, is only for reports and tests. m2view turns it off.
+- `record_object_history` finds an identifier's first monster in a table, not a hash map.
+- The idle handler looks up its sequence headers only when a step or the sequence has ended, and the
+  publish pass looks up morphed units only when there are any.
+- The animator drops gone units by walking the two id lists together, not by a search a unit.
+
+V4, two alternating pairs each: 22da 10.2 -> 11.0 fps (step 9.4 -> 8.45 ms a tick), 23b1 22.9 ->
+24.3 (8.74 -> 7.52), cr01 20.8 -> 21.4 (4.05 -> 3.50). Film check: cr01 and 23b1 identical on the PC,
+draw for draw; `m2replay` on the V4 reaches the PC's end states.
+
+Left alone: `update_engine_monsters` builds and drops a default `EngineWorld` each tick (about
+0.2 ms); a kept spare could carry state from tick to tick. Each unit is still found by hash three
+or four times a tick (lend, history, publish, vitality).

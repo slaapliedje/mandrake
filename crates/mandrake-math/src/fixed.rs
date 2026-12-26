@@ -204,8 +204,22 @@ impl Mul for Fixed16 {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
+        #[cfg(target_arch = "m68k")]
+        return Self(mul_16_16_by_halves(self.0, rhs.0));
+        #[cfg(not(target_arch = "m68k"))]
         Self(((self.0 as i64 * rhs.0 as i64) >> 16) as i32)
     }
+}
+
+/// `(a * b) >> 16` in 32-bit steps: a 64-bit multiply is a library call on the 68k.
+#[cfg(any(target_arch = "m68k", test))]
+#[inline]
+fn mul_16_16_by_halves(a: i32, b: i32) -> i32 {
+    let (a_high, a_low) = (a >> 16, a as u32 & 0xffff);
+    let (b_high, b_low) = (b >> 16, b as u32 & 0xffff);
+    a.wrapping_mul(b_high)
+        .wrapping_add(a_high.wrapping_mul(b_low as i32))
+        .wrapping_add((a_low.wrapping_mul(b_low) >> 16) as i32)
 }
 forward_ref_binop!(Mul, mul, Fixed16, Fixed16, Fixed16);
 
@@ -274,6 +288,50 @@ mod tests {
         assert_eq!(Fixed16::HALF.0, 32768);
         assert_eq!(Fixed16::ONE.to_f32(), 1.0);
         assert_eq!(Fixed16::HALF.to_f32(), 0.5);
+    }
+
+    #[test]
+    fn multiplying_by_halves_matches_the_64_bit_product() {
+        let check = |a: i32, b: i32| {
+            let want = ((i64::from(a) * i64::from(b)) >> 16) as i32;
+            assert_eq!(mul_16_16_by_halves(a, b), want, "{a:#x} * {b:#x}");
+        };
+        let edges = [
+            0,
+            1,
+            -1,
+            0x7fff,
+            0x8000,
+            0xffff,
+            0x1_0000,
+            0x1_0001,
+            -0x8000,
+            -0xffff,
+            -0x1_0000,
+            -0x1_0001,
+            i32::MAX,
+            i32::MIN,
+            i32::MIN + 1,
+            0x7fff_0000,
+            0x1234_5678,
+        ];
+        for a in edges {
+            for b in edges {
+                check(a, b);
+            }
+        }
+        let mut x = 0x9e37_79b9u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as i32
+        };
+        for _ in 0..100_000 {
+            let (a, b) = (next(), next());
+            check(a, b);
+            check(a >> 12, b >> 9);
+        }
     }
 
     #[test]

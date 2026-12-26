@@ -17,6 +17,7 @@ impl Simulation {
             commands_by_tick: std::collections::BTreeMap::new(),
             total_dispatched_commands: 0,
             state_checksum: 0,
+            keep_checksum: true,
             mesh_grid: None,
             units: Default::default(),
             next_unit_id: 1,
@@ -163,6 +164,7 @@ impl Simulation {
             commands_by_tick,
             total_dispatched_commands: 0,
             state_checksum: 0,
+            keep_checksum: true,
             mesh_grid: None,
             units: Default::default(),
             next_unit_id: 1,
@@ -843,9 +845,9 @@ impl Simulation {
                         u.position.y = Fixed16::from_raw(
                             z.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
                         );
-                        let unit_tag = world
-                            .morphed_units
-                            .get(&i)
+                        let unit_tag = Some(&world.morphed_units)
+                            .filter(|morphed| !morphed.is_empty())
+                            .and_then(|morphed| morphed.get(&i))
                             .map(|s| s.unit)
                             .unwrap_or_else(|| FourCC(world.combat(i).unit.0.to_be_bytes()));
                         if unit_tag.0 != [0; 4] {

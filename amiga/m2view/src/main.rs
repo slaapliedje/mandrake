@@ -2354,6 +2354,8 @@ fn run(
             } else {
                 Vec::new()
             };
+            // Only film reports read it.
+            game.sim.keep_checksum = false;
             m2replay::step(&mut game.sim);
             if let Some(b) = bars.as_mut() {
                 console_lines(&mut game.sim, &mut b.hud, &names, chats, left);
