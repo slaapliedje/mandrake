@@ -108,6 +108,9 @@ pub struct Simulation {
     /// Keep `state_checksum` up to date each tick. Only reports and tests read it; a live client
     /// on a slow machine turns it off.
     pub keep_checksum: bool,
+    /// Record `EngineWorld::object_history` before the tick. Only drawing reads it, for the tick
+    /// before the one shown; a client that runs several ticks a frame needs it for the last one.
+    pub keep_object_history: bool,
     pub mesh_grid: Option<MeshGrid>,
     pub units: entities::UnitMap,
     pub next_unit_id: u32,

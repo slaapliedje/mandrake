@@ -302,10 +302,27 @@ impl Visibility {
         game_options: u32,
     ) {
         let first = (time & 0x3f) as usize;
-        if first == 0 {
+        self.update_due(
+            time,
+            monsters.iter().skip(first).step_by(SEER_PERIOD),
+            local_team,
+            game_options,
+        );
+    }
+
+    /// `update` with only the monsters whose turn it is at `time`
+    /// (`visibility_monsters_due`).
+    pub fn update_due<'a>(
+        &mut self,
+        time: i32,
+        due: impl Iterator<Item = &'a VisibilityMonster>,
+        local_team: i16,
+        game_options: u32,
+    ) {
+        if time & 0x3f == 0 {
             self.swap(game_options);
         }
-        for m in monsters.iter().skip(first).step_by(64) {
+        for m in due {
             self.rasterize_monster(m, local_team);
         }
     }
@@ -577,29 +594,50 @@ pub fn blip_type(m: &BlipMonster, rules: &BlipRules, visible: &dyn Fn(i32, i32) 
     t
 }
 
+/// Each monster looks once in this many ticks.
+const SEER_PERIOD: usize = 64;
+
 /// The sim's monsters as visibility sees them.
 pub fn visibility_monsters(
     world: &mandrake_sim::engine_rng::EngineWorld,
 ) -> Vec<VisibilityMonster> {
-    world
-        .monsters
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let def = world.monster_definitions.get(m.definition);
-            VisibilityMonster {
-                used: m.identifier != 0,
-                flag_8_2: m.flags_8 & 2 != 0,
-                flag_7_40: m.flags & 0x4000_0000 != 0,
-                class: def.map_or(0, |d| d.field_1b6),
-                stencil: def.map_or(-1, |d| d.ai.word(0x1f0)),
-                marker_flag_8: world.combat(i).marker_flags & 8 != 0,
-                team: m.team,
-                object_flag_80: m.object.flags & 0x80 != 0,
-                position: m.position,
-            }
-        })
+    (0..world.monsters.len())
+        .map(|i| visibility_monster(world, i))
         .collect()
+}
+
+/// The monsters that look at tick `time`, into `out`: the ones `Visibility::update` would take
+/// from the whole list.
+pub fn visibility_monsters_due(
+    world: &mandrake_sim::engine_rng::EngineWorld,
+    time: i32,
+    out: &mut Vec<VisibilityMonster>,
+) {
+    out.clear();
+    out.extend(
+        ((time & 0x3f) as usize..world.monsters.len())
+            .step_by(SEER_PERIOD)
+            .map(|i| visibility_monster(world, i)),
+    );
+}
+
+fn visibility_monster(
+    world: &mandrake_sim::engine_rng::EngineWorld,
+    i: usize,
+) -> VisibilityMonster {
+    let m = &world.monsters[i];
+    let def = world.monster_definitions.get(m.definition);
+    VisibilityMonster {
+        used: m.identifier != 0,
+        flag_8_2: m.flags_8 & 2 != 0,
+        flag_7_40: m.flags & 0x4000_0000 != 0,
+        class: def.map_or(0, |d| d.field_1b6),
+        stencil: def.map_or(-1, |d| d.ai.word(0x1f0)),
+        marker_flag_8: world.combat(i).marker_flags & 8 != 0,
+        team: m.team,
+        object_flag_80: m.object.flags & 0x80 != 0,
+        position: m.position,
+    }
 }
 
 pub fn local_team(world: &mandrake_sim::engine_rng::EngineWorld) -> i16 {

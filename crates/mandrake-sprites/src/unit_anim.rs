@@ -199,7 +199,9 @@ impl Clone for EngineIdleModel {
 
 struct DrawVisibility {
     buffers: visibility::Visibility,
+    /// The monsters that look at tick `due`, as they were before it.
     before_tick: Vec<visibility::VisibilityMonster>,
+    due: i32,
 }
 
 impl std::fmt::Debug for EngineIdleModel {
@@ -223,6 +225,8 @@ impl EngineIdleModel {
             world.game_options,
         );
         let visible = std::sync::Arc::new(buffers.visible.clone());
+        let (mut before_tick, due) = (Vec::new(), sim.current_tick as i32);
+        visibility::visibility_monsters_due(world, due, &mut before_tick);
         let mut model = Self {
             collections: std::sync::Arc::new(world.collections.clone()),
             units: IdMap::new(),
@@ -232,7 +236,8 @@ impl EngineIdleModel {
             shapes: IdMap::new(),
             visibility: Some(Box::new(DrawVisibility {
                 buffers,
-                before_tick: seers,
+                before_tick,
+                due,
             })),
             visible,
             mesh_cells: world.mesh_cells,
@@ -269,16 +274,20 @@ impl EngineIdleModel {
         };
         let world = &sim.engine;
         let time = sim.current_tick as i32 - 1;
-        state.buffers.update(
+        if state.due != time {
+            visibility::visibility_monsters_due(world, time, &mut state.before_tick);
+        }
+        state.buffers.update_due(
             time,
-            &state.before_tick,
+            state.before_tick.iter(),
             crate::visibility::local_team(world),
             world.game_options,
         );
         if time & 0x3f == 0 {
             self.visible = std::sync::Arc::new(state.buffers.visible.clone());
         }
-        state.before_tick = crate::visibility::visibility_monsters(world);
+        state.due = time + 1;
+        visibility::visibility_monsters_due(world, state.due, &mut state.before_tick);
     }
 
     pub fn object_visibility(
@@ -564,6 +573,8 @@ pub struct UnitAnimator {
     fraction: i32,
     strides: IdMap<Stride>,
     glide: bool,
+    /// No strides are kept (`never_glide`).
+    no_strides: bool,
     generation: u64,
 }
 
@@ -635,7 +646,13 @@ impl UnitAnimator {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    pub fn observe(&mut self, sim: &Simulation) {
+    /// For a client that never turns glide on: the strides it needs are not kept.
+    pub fn never_glide(&mut self) {
+        self.no_strides = true;
+        self.strides.clear();
+    }
+
+    fn follow_renames(&mut self, sim: &Simulation) {
         self.renamed = match self.engine.as_mut() {
             Some(engine) => {
                 let known = engine.renames.len();
@@ -647,6 +664,22 @@ impl UnitAnimator {
         for (old, new) in self.renamed.clone() {
             self.rename_unit(old, new);
         }
+    }
+
+    /// In place of `observe` and `tick_units` for a tick that no frame shows and that is not the
+    /// one before a shown tick: a frame is drawn from the last two ticks (`history` and `live`).
+    /// Only what adds up from tick to tick is followed: new ids and what the team has seen.
+    pub fn pass_over(&mut self, sim: &Simulation) {
+        self.follow_renames(sim);
+        if let Some(engine) = self.engine.as_mut() {
+            engine.advance_visibility(sim);
+            engine.ticks += 1;
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn observe(&mut self, sim: &Simulation) {
+        self.follow_renames(sim);
         self.record_history();
         if let Some(engine) = self.engine.as_mut() {
             engine.observe_after_renames(sim);
@@ -681,6 +714,9 @@ impl UnitAnimator {
     }
 
     fn update_strides(&mut self) {
+        if self.no_strides {
+            return;
+        }
         let tick = self.live.tick.max(0) as u32;
         let (live, engine, strides) = (&self.live, self.engine.as_ref(), &mut self.strides);
         strides.retain(|id, _| live.units.contains_key(id));

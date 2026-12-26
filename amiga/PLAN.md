@@ -2370,3 +2370,22 @@ rewritten for V registers first. `maggie.library`'s FPU code with BANK also give
 - `amiga/tools/probes/taskpeek.c` (run on the V4 while a program is stuck): its task's state,
   signals, code segments and stack; `amiga/tools/taskpeek.py` names the addresses. Tried on a running
   m2view. Next real hang: end the `rsh`, run `taskpeek m2view 4096`, then reboot.
+
+### Ticks no frame shows (2026-12-26)
+
+At The Wall's 11 fps a frame runs 2.7 ticks, and a frame is drawn from the last two. The profile of
+the game step itself is now flat (hundreds of instructions, no stall to fix), so:
+
+- `UnitAnimator::pass_over` stands in for `observe` and `tick_units` on ticks with two or more still to
+  come in the frame: only renames and the team's sight are followed.
+- `Simulation::keep_object_history` (on by default): m2view records the history only before a
+  frame's last tick. Only drawing reads it.
+- Sight: each monster looks once in 64 ticks, so only those due next are copied
+  (`visibility_monsters_due`), not all of them every tick. Every client gains.
+- `UnitAnimator::never_glide`: m2view never glides, so it keeps no strides.
+- A network game prepares every tick (its pace is not known ahead).
+
+Checked on the PC against an animator that observes every tick, three ticks a frame: 23b1, cr01
+and 22da to tick 1800, 496,000 drawn units at three fractions and the sight buffers, no difference.
+Film check identical. V4, two pairs each: 22da 11.2 -> 12.0 fps (sim 31.7 -> 26.3 ms a frame), 23b1
+24.3 -> 24.5, cr01 21.75 -> 21.8.

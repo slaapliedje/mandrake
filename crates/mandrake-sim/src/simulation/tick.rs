@@ -17,7 +17,9 @@ impl Simulation {
     pub fn run_command_stage(&mut self) -> usize {
         let body_tick = self.current_tick;
         self.net_before_body(body_tick);
-        self.record_object_history();
+        if self.keep_object_history {
+            self.record_object_history();
+        }
 
         if self.replay.is_some() {
             self.engine.formation_globals.gameplay_version =

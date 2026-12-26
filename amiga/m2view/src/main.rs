@@ -1472,6 +1472,7 @@ fn run(
     let mag = MaggieSpans { land: &mag_land };
     let mut team_store: Option<SpriteSource> = None;
     let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
+    animator.never_glide();
     animator.seed_motions(unit_motions(&game.sim, None));
     trace("animator ready");
     let (w, h) = o.size;
@@ -2356,6 +2357,17 @@ fn run(
             };
             // Only film reports read it.
             game.sim.keep_checksum = false;
+            // How many ticks this frame runs from here on, this one included: a frame shows the
+            // last two, so what only drawing needs is left out of the ones before. (A network
+            // game's pace is not known ahead: all are prepared.)
+            let left_to_run = if net.is_some() {
+                1
+            } else {
+                (1..limit - stepped)
+                    .find(|&n| played + TICK * (n + 1) > sim_clock)
+                    .unwrap_or(limit - stepped)
+            };
+            game.sim.keep_object_history = left_to_run <= 1;
             m2replay::step(&mut game.sim);
             if let Some(b) = bars.as_mut() {
                 console_lines(&mut game.sim, &mut b.hud, &names, chats, left);
@@ -2378,7 +2390,12 @@ fn run(
                 );
             }
             lap(&mut t, &mut tick_parts[0]);
-            animator.observe(&game.sim);
+            let shown = left_to_run <= 2;
+            if shown {
+                animator.observe(&game.sim);
+            } else {
+                animator.pass_over(&game.sim);
+            }
             if let Some(p) = play.as_mut() {
                 p.follow_renamed(animator.renamed());
             }
@@ -2389,7 +2406,9 @@ fn run(
                 m.after_tick(&game.sim, seen);
             }
             lap(&mut t, &mut tick_parts[1]);
-            animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
+            if shown {
+                animator.tick_units(game.sim.units.values(), &sprites.unit_visuals);
+            }
             if o.scenery {
                 scenery_animator.tick(&sprites.scenery_visuals);
             }
