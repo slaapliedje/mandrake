@@ -4,6 +4,7 @@
 //! changes, and blended over every frame by the CPU (`blend`).
 
 use m2soft::fast::{Frame16, rgb565};
+use mandrake_conf::controls::Controls;
 use mandrake_hud::command_bar::{self, PromptTags};
 use mandrake_hud::console_menu::{self, MenuRow};
 use mandrake_hud::hud::{ConsoleRow, Hud};
@@ -697,6 +698,13 @@ impl Overlays {
             Some(Text::new(band.left, band.top, (size.0, size.1, rgba)))
         });
         self.fps_key = key;
+    }
+
+    /// Makes the key table while the level loads: at the first F8 it stopped the game.
+    pub fn prepare_keys(&mut self, hud: &mut Hud, controls: &Controls) {
+        key_bindings::set_myth2_rows(hud, Some(controls));
+        self.update_keys(hud);
+        hud.set_key_rows(None);
     }
 
     fn update_keys(&mut self, hud: &Hud) {

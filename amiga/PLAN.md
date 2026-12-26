@@ -2273,3 +2273,10 @@ for as long as it lasts, and a lost host shows the game's own line for 4 seconds
 closes. The speed keys do nothing for a joiner. Checked against a PC host patched to send the
 commands: 0 out of sync. The PC host lets only 30 ticks a second through at any speed, so a faster
 game does not run faster on either side.
+
+On the V4 (2026-12-26): the tutorial runs for a minute with scripted keys, and the key table shows.
+Making the table took 3.4 s at the first F8; its drawing is now whole-number and done while the
+level loads (1.1 s there, no stop in play; the same pixels). While it is held it costs 25 ms a frame.
+Hiding a bar left the shadow and glow mask at the old view's height, so shadows sat at the units'
+heads: the mask is made again when the view's size changes. Open: one run (22da, 14 s, F8, F6 and
+the frame rate on) wrote its report and picture and then never ended, with its memory still held.

@@ -123,6 +123,12 @@ impl GlowMask {
         }
     }
 
+    /// Whether this mask is for frames of `width` x `height` (the view grows when a bar is
+    /// hidden).
+    pub fn fits(&self, width: u32, height: u32) -> bool {
+        (self.width, self.height) == (width.div_ceil(2), height.div_ceil(2))
+    }
+
     /// For tests: the sum of the levels and of the rows' ranges.
     pub fn sums(&self) -> (u64, u64) {
         let l = self.levels.iter().map(|&v| u64::from(v)).sum();

@@ -3,7 +3,8 @@
 use mandrake_conf::controls::{Binding, ControlAction, Controls, MythKey};
 use mandrake_tag::Rect;
 use mandrake_tag::font::{
-    Bitmap32, FontFamily, RgbColor, TextClip, TextLocale, draw_string, string_width, text_flags,
+    Bitmap32, BitmapPair, FontFamily, RgbColor, TextClip, TextLocale, draw_string_pair,
+    string_width, text_flags,
 };
 
 pub const ROW_WIDTH: i32 = 0x136;
@@ -74,37 +75,37 @@ pub fn image(
             a.right.max(b.right),
         )
     });
-    let text = |background: u32| {
-        let mut bmp = Bitmap32::new(bounds.width(), bounds.height(), background);
-        for (row, r) in rows.iter().zip(&rects) {
-            let mut rect = Rect::new(
-                r.top - bounds.top,
-                r.left - bounds.left,
-                r.bottom - bounds.top,
-                r.right - bounds.left,
-            );
-            let mut draw = |rect: Rect, s: &[u8], flags: u32| {
-                draw_string(
-                    &mut bmp,
-                    rect,
-                    TextClip::None,
-                    style.family,
-                    -1,
-                    s,
-                    style.color,
-                    flags,
-                    0,
-                    style.locale,
-                );
-            };
-            draw(rect, &row.key, text_flags::MIDDLE | text_flags::RIGHT);
-            rect.right -= string_width(style.family, -1, &row.key, style.locale);
-            draw(rect, &row.action, text_flags::MIDDLE);
-        }
-        bmp
+    // Drawn over black and over white at once, which gives each pixel's coverage.
+    let mut pair = BitmapPair {
+        black: Bitmap32::new(bounds.width(), bounds.height(), 0xff00_0000),
+        white: Bitmap32::new(bounds.width(), bounds.height(), 0xffff_ffff),
     };
-    let (black, white) = (text(0xff00_0000), text(0xffff_ffff));
-    let coverage = crate::command_bar::coverage_rgba(&black, &white);
+    for (row, r) in rows.iter().zip(&rects) {
+        let mut rect = Rect::new(
+            r.top - bounds.top,
+            r.left - bounds.left,
+            r.bottom - bounds.top,
+            r.right - bounds.left,
+        );
+        let mut draw = |rect: Rect, s: &[u8], flags: u32| {
+            draw_string_pair(
+                &mut pair,
+                rect,
+                TextClip::None,
+                style.family,
+                -1,
+                s,
+                style.color,
+                flags,
+                0,
+                style.locale,
+            );
+        };
+        draw(rect, &row.key, text_flags::MIDDLE | text_flags::RIGHT);
+        rect.right -= string_width(style.family, -1, &row.key, style.locale);
+        draw(rect, &row.action, text_flags::MIDDLE);
+    }
+    let coverage = crate::command_bar::coverage_rgba(&pair.black, &pair.white);
     let band_alpha = 0xffff - BAND_TRANSPARENCY;
     let w = bounds.width();
     let h = bounds.height();
@@ -121,8 +122,17 @@ pub fn image(
     }
     let mut out = Bitmap32::new(w, h, 0);
     for (i, px) in coverage.as_chunks::<4>().0.iter().enumerate() {
-        let cov = u32::from(px[3]) * 0x101;
         let under = if banded[i] { band_alpha } else { 0 };
+        // Most pixels are bare band or solid text: neither needs the divisions.
+        if px[3] == 0 {
+            out.pixels[i] = (under >> 8) << 24;
+            continue;
+        }
+        if px[3] == 0xff {
+            out.pixels[i] = u32::from_be_bytes([0xff, px[0], px[1], px[2]]);
+            continue;
+        }
+        let cov = u32::from(px[3]) * 0x101;
         let a = cov + (0xffff - cov) * under / 0xffff;
         let ch = |t: u8| {
             (u32::from(t) * cov)
@@ -149,41 +159,47 @@ pub fn image(
     Some((bounds, out))
 }
 
+/// `src` averaged down to `w` x `h`. A key table on a slow machine: whole numbers, and each
+/// column's and row's source span worked out once.
 fn shrink(src: &Bitmap32, w: i32, h: i32) -> Bitmap32 {
     let mut out = Bitmap32::new(w, h, 0);
-    let (sx, sy) = (
-        f64::from(src.width) / f64::from(w),
-        f64::from(src.height) / f64::from(h),
-    );
-    for y in 0..h {
-        let (y0, y1) = (
-            (f64::from(y) * sy) as i32,
-            ((f64::from(y + 1) * sy).ceil() as i32),
-        );
-        for x in 0..w {
-            let (x0, x1) = (
-                (f64::from(x) * sx) as i32,
-                ((f64::from(x + 1) * sx).ceil() as i32),
-            );
-            let mut acc = [0u64; 4];
-            let mut n = 0u64;
-            for v in y0..y1.min(src.height) {
-                for u in x0..x1.min(src.width) {
-                    let p = src.get(u, v);
-                    let a = u64::from(p >> 24);
+    let spans = |from: i32, to: i32| -> Vec<(usize, usize)> {
+        let step = f64::from(from) / f64::from(to);
+        (0..to)
+            .map(|i| {
+                let a = (f64::from(i) * step) as usize;
+                let b = (f64::from(i + 1) * step).ceil() as i32;
+                (a, b.min(from) as usize)
+            })
+            .collect()
+    };
+    let (columns, lines) = (spans(src.width, w), spans(src.height, h));
+    let stride = src.width as usize;
+    // Each sum stays in 32 bits: a channel weighted by its alpha is under 65026 a pixel, so
+    // 66000 source pixels would fit.
+    for (row, &(y0, y1)) in out.pixels.chunks_exact_mut(w as usize).zip(&lines) {
+        for (o, &(x0, x1)) in row.iter_mut().zip(&columns) {
+            let mut acc = [0u32; 4];
+            for v in y0..y1 {
+                for &p in &src.pixels[v * stride + x0..v * stride + x1] {
+                    let a = p >> 24;
                     acc[0] += a;
-                    acc[1] += a * u64::from(p >> 16 & 0xff);
-                    acc[2] += a * u64::from(p >> 8 & 0xff);
-                    acc[3] += a * u64::from(p & 0xff);
-                    n += 1;
+                    if p & 0xff_ffff != 0 {
+                        acc[1] += a * (p >> 16 & 0xff);
+                        acc[2] += a * (p >> 8 & 0xff);
+                        acc[3] += a * (p & 0xff);
+                    }
                 }
             }
-            if n == 0 || acc[0] == 0 {
+            if acc[0] == 0 {
                 continue;
             }
-            let a = (acc[0] / n) as u32;
-            let c = |k: usize| (acc[k] / acc[0]) as u32;
-            out.set(x, y, a << 24 | c(1) << 16 | c(2) << 8 | c(3));
+            let a = acc[0] / ((y1 - y0) * (x1 - x0)) as u32;
+            *o = if acc[1] | acc[2] | acc[3] == 0 {
+                a << 24
+            } else {
+                a << 24 | (acc[1] / acc[0]) << 16 | (acc[2] / acc[0]) << 8 | (acc[3] / acc[0])
+            };
         }
     }
     out

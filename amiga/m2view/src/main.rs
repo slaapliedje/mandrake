@@ -1766,6 +1766,11 @@ fn run(
     });
     trace("sounds loaded");
     let mut sound_time = Duration::ZERO;
+    if let Some(b) = bars.as_mut() {
+        let t = Instant::now();
+        overlays.prepare_keys(&mut b.hud, &inp.controls);
+        println!("key table {} ms", t.elapsed().as_millis());
+    }
     let start = Instant::now();
     let (mut frames, mut late_ticks) = (0u32, 0u32);
     let (mut sim_time, mut draw_time, mut show_time) =
@@ -2930,6 +2935,12 @@ fn run(
             } else {
                 (&mut shadow_mask, &mut any_shadow)
             };
+            if mask
+                .as_ref()
+                .is_some_and(|m| !m.fits(frame.width, frame.height))
+            {
+                *mask = None;
+            }
             let mask =
                 mask.get_or_insert_with(|| m2soft::glow::GlowMask::new(frame.width, frame.height));
             if !*any {
