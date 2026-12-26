@@ -5,9 +5,11 @@ use mandrake_view::camera::myth_observer::ObserverAxes;
 #[cfg(test)]
 use mandrake_view::camera::myth_observer::WHEEL_NOTCH_TICKS;
 
+#[cfg(test)]
+pub(crate) use mandrake_conf::controls::Binding;
 pub use mandrake_conf::controls::{
-    Binding, CapsLock, ControlAction, ControlOptions, Diagnostic, HeldKeys, HorizMouseMovement,
-    Modifiers, MouseWheel, MythKey, RightClick, line_of,
+    CapsLock, ControlAction, ControlOptions, Diagnostic, HeldKeys, HorizMouseMovement, Modifiers,
+    MouseWheel, MythKey, RightClick, line_of,
 };
 #[cfg(test)]
 pub use mandrake_conf::controls::{PRESETS, TFL_PRESETS};

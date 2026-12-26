@@ -80,7 +80,7 @@ fn ui_key(code: u8) -> Option<UiKey> {
 }
 
 /// The character a key types (US layout).
-fn char_of(code: u8, shift: bool) -> Option<char> {
+pub(crate) fn char_of(code: u8, shift: bool) -> Option<char> {
     const ROWS: [(u8, &str, &str); 4] = [
         (0x00, "`1234567890-=\\", "~!@#$%^&*()_+|"),
         (0x10, "qwertyuiop[]", "QWERTYUIOP{}"),

@@ -2248,3 +2248,23 @@ spans fill at 14-15 ns a pixel (43 on 12846).
 - V4 against the PC on 82ps, 26 attack-ground orders, dwarves throwing at the ground among their own
   thrall until only the dwarves were left: 3,290 ticks, 0 out of sync, team colours on the pieces.
   Scripted with `--key-at T:63:0.6 --click-at T+0.25:X:Y` (Control is needed again for each throw).
+
+### Every control the client handles, checked on m2view (2026-12-25)
+
+Went through all of `ControlAction` in the client against m2view. Missing, now there:
+
+- **The tutorial (00tm) could not be played**: its map actions wait for the player to use each
+  control (`sniff_polled_action`), and nothing told them. It stopped for good at its first lesson
+  (tick 385, move forward or back). `Play::tick` now passes the held and pressed actions, input the
+  tutorial refuses is dropped (the camera too), and `overhead_map_state` is set each tick.
+- **Chat**: Y opened the chat line but typing went to the game's keys, and received chat was not
+  shown. `Play::chat_event` types it; `console_lines` prints chat, players who left and alliances.
+- The chat backlog (Up Arrow), the key table (F8, held), the frame rate (Forward Delete), the
+  status bar (F6), Quit (Ctrl+Q), and a tap on Center Selection shorter than a tick.
+
+Shared with the client in mandrake-hud: `net_lines`, `key_bindings::rows`, `Hud::chat_key` and
+`finish_chat`, `MapState::engine_state`.
+
+Guard, Rename and Rotate Units do nothing in the client's Myth II either. Not done: night lighting
+keys, the replay HUD, the volume keys, the host-lost line, and the pause and speed messages of a
+network game.

@@ -16,7 +16,7 @@ use mandrake_hud::console_menu::{
     MENU_INVENTORY_EAGER_FADE, MENU_TEAMMATES, MenuRow, SELECTION_MODE_DETACH,
 };
 use mandrake_hud::hud::Hud;
-use mandrake_hud::local_input::{PresetEffect, PresetPoll};
+use mandrake_hud::local_input::{PresetEffect, PresetPoll, sniff_polled_action};
 use mandrake_hud::picking::Myth2World;
 use mandrake_hud::selection_input::{
     self as si, ActionBuilder, AttackGroundStep, InputAction, Outcome, PressContext,
@@ -34,7 +34,8 @@ use mandrake_sprites::unit_anim::{self, UnitAnimator};
 use mandrake_tag::{MeshTag, MonsterSoundType};
 use mandrake_view::camera::Camera;
 
-use crate::input::Input;
+use crate::input::{BUTTON_DOWN, Event, Input, KEY_DOWN, amiga_key};
+use crate::menu::char_of;
 
 /// What the pointer picks from: the view as drawn, between the bars.
 pub struct Scene<'a> {
@@ -62,6 +63,8 @@ pub struct Play {
     /// The console's menu above the view (teammates, alliances, inventory) and its fade.
     menu: ConsoleMenu,
     clock: std::time::Instant,
+    /// The map's actions (a tutorial's) refused the last tick's input: the camera waits too.
+    pub refused: bool,
     /// The popups' clock (`popup_now`), set by the frame loop.
     pub polls: i32,
 }
@@ -92,6 +95,7 @@ impl Play {
             center: None,
             menu: ConsoleMenu::default(),
             clock: std::time::Instant::now(),
+            refused: false,
             polls: 0,
         }
     }
@@ -127,7 +131,12 @@ impl Play {
         if backquote_item {
             state.clear_selection = false;
         }
-        let action = self.actions.poll(state);
+        let polled = self.actions.poll(state);
+        // The map's own actions see the input first: a tutorial waits for a control to be used,
+        // and may refuse the rest.
+        let accepted = sniff_polled_action(sim, polled, &input.take_engine_ids());
+        self.refused = accepted.is_none();
+        let action = accepted.unwrap_or_default();
         // The client's three attack-ground steps: a right press (by its option) before the click
         // is judged, the key's release after it, then the key itself.
         self.machine.modern_mouse_controls = input.controls.options.modern_mouse_controls;
@@ -259,7 +268,11 @@ impl Play {
                 .attack_ground_key(&action, &self.selected, replay);
             self.attack_ground_step(step, sim, hud.as_deref_mut());
         }
-        for (a, shift) in input.take_presses() {
+        let presses = input.take_presses();
+        if self.refused {
+            return;
+        }
+        for (a, shift) in presses {
             match a {
                 ControlAction::SelectAll
                 | ControlAction::DetachUnits
@@ -278,12 +291,76 @@ impl Play {
                 ControlAction::ClearSelection => {
                     self.set_selection(sim, Vec::new(), hud.as_deref_mut())
                 }
-                ControlAction::CenterSelection => {}
+                // A tap shorter than a tick (held, it was done above).
+                ControlAction::CenterSelection => {
+                    if !input.controls.is_held(a, &input.keys) {
+                        self.center = Some(false);
+                    }
+                }
                 ControlAction::DetachUnits => self.detach_press(sim, hud.as_deref_mut()),
                 ControlAction::Inventory => self.inventory_press(input, sim, hud.as_deref_mut()),
                 _ => self.press(a, shift, input, sim, hud.as_deref_mut()),
             }
         }
+    }
+
+    /// An event while a chat line is typed (the client's `typing_key_myth` and `chat_click`): keys
+    /// go into the line, a click cancels it and goes on. True when the event stops here.
+    pub fn chat_event(
+        &mut self,
+        e: Event,
+        input: &Input,
+        sim: &mut Simulation,
+        hud: Option<&mut Hud>,
+    ) -> bool {
+        let Some(hud) = hud.filter(|h| h.chat_typing()) else {
+            return false;
+        };
+        let now = media::local_time(sim.current_tick);
+        let (done, taken) = match e.kind {
+            KEY_DOWN => {
+                let Some(key) = amiga_key(e.code) else {
+                    return true;
+                };
+                // Held keys the typing leaves alone: Shift, Caps Lock and the chat backlog's.
+                if key == MythKey::SHIFT
+                    || Some(key) == MythKey::from_name("Caps Lock")
+                    || input.controls.actions_for_press(key, &input.keys)
+                        == [ControlAction::DisplayChat]
+                {
+                    return false;
+                }
+                let shift = input.keys.is_down(MythKey::SHIFT);
+                let ch = char_of(e.code, shift).and_then(|c| u8::try_from(c).ok());
+                let ch = ch.map(|c| {
+                    if input.caps_lock() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                });
+                (hud.chat_key(key, ch, now), true)
+            }
+            BUTTON_DOWN if e.code < 2 => {
+                hud.console.input.click();
+                (true, false)
+            }
+            _ => return false,
+        };
+        if done {
+            if let Some((team, text)) = hud.finish_chat() {
+                println!(
+                    "chat {} \"{}\" at tick {}",
+                    if team { "to the team" } else { "to everyone" },
+                    String::from_utf8_lossy(&text),
+                    sim.current_tick
+                );
+                mandrake_hud::net_lines::queue_chat(sim, team, &text);
+            }
+            self.marks
+                .remove_local_sprites(RemoveMode::ClearUnlessTimed, now);
+        }
+        taken
     }
 
     /// The client's `attack_ground_step`: the mode in which a click attacks the ground.

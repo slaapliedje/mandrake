@@ -109,6 +109,8 @@ use m2soft::Landscape;
 use m2soft::fast::{FastLandscape, Frame16, Scratch, draw_landscape_split};
 use m2soft::maggie::{MaggieLandscape, MaggieSpans};
 use m2soft::sprites::{SpritePages, SpriteStore, Sprites, draw_sprites};
+use mandrake_hud::net_lines;
+use mandrake_sim::Simulation;
 use mandrake_sprites::corpse::EngineDeathGroups;
 use mandrake_sprites::decode::SpriteAtlasBuilder;
 use mandrake_sprites::drawn_world::drawn_world_kept_into;
@@ -1031,6 +1033,57 @@ pub(crate) fn trace(step: &str) {
             let _ = writeln!(f, "{step}");
         }
     }
+}
+
+/// The console's lines about the players after a tick: chat, who left, alliances (the client's
+/// `chat_line`, `net_console_line` and `alliance_lines`).
+fn console_lines(
+    sim: &mut Simulation,
+    hud: &mut mandrake_hud::hud::Hud,
+    names: &[(mandrake_session::Text, mandrake_session::Text)],
+    chats: Vec<(i16, u16, Vec<u8>)>,
+    left: Vec<usize>,
+) {
+    let now = mandrake_sprites::media::local_time(sim.current_tick);
+    for player in left {
+        let name = names.get(player).map(|n| n.0.0.clone()).unwrap_or_default();
+        let line = net_line(hud, net_lines::STRING_PLAYER_LEFT, &name);
+        println!("console: {}", String::from_utf8_lossy(&line));
+        hud.console_lines.cputs(-1, &line, now);
+    }
+    for (sender, flags, text) in chats {
+        let (shown, sound) = net_lines::chat_shown(sim, sender, flags);
+        println!(
+            "chat from player {sender}{}: {}",
+            if shown { "" } else { " (another team's)" },
+            String::from_utf8_lossy(&text)
+        );
+        if shown {
+            hud.append_chat(sender, &text, flags & 1 != 0, now);
+            sim.engine.game.game_sound_requests.extend(sound);
+        }
+    }
+    if !sim.engine.alliance_changes.is_empty() {
+        for (_, line) in net_lines::take_alliance_lines(sim, hud.alliance_strings(), names) {
+            if let Some(line) = line {
+                println!("console: {}", String::from_utf8_lossy(&line));
+                hud.console_lines.cputs(-1, &line, now);
+            }
+        }
+    }
+}
+
+/// A line of the game's networking strings, with `arg` for its `%s`.
+fn net_line(hud: &mandrake_hud::hud::Hud, index: usize, arg: &[u8]) -> Vec<u8> {
+    let strings = hud
+        .tags_lookup()
+        .get(
+            mandrake_common::FourCC(*b"stli"),
+            mandrake_common::FourCC(*b"inmn"),
+        )
+        .map(|d| mandrake_hud::unit_info::string_list(&d))
+        .unwrap_or_default();
+    net_lines::networking_string(&strings, index, arg)
 }
 
 /// The popups' clock (the game speed and preset popups): 30 a second of real time, as the
@@ -1963,7 +2016,10 @@ fn run(
                 &inp.keys,
                 inp.buttons,
                 orders,
-            ) {
+            ) && !play.as_mut().is_some_and(|p| {
+                let hud = bars.as_mut().map(|b| &mut b.hud);
+                p.chat_event(e, &inp, &mut game.sim, hud)
+            }) {
                 inp.handle(e);
             }
         }
@@ -1982,6 +2038,10 @@ fn run(
                     inp.buttons,
                     orders,
                 )
+                && !play.as_mut().is_some_and(|p| {
+                    let hud = bars.as_mut().map(|b| &mut b.hud);
+                    p.chat_event(e, &inp, &mut game.sim, hud)
+                })
             {
                 inp.handle(e);
             }
@@ -1997,6 +2057,9 @@ fn run(
                 A::PauseGame,
                 A::ToggleScores,
                 A::ToggleControlBar,
+                A::ToggleStatusBar,
+                A::ToggleFpsDisplay,
+                A::Quit,
                 A::GameSpeedUp,
                 A::GameSpeedDown,
                 A::Screenshot,
@@ -2011,9 +2074,14 @@ fn run(
                         println!("game {}", if paused { "paused" } else { "resumed" });
                     }
                     A::ToggleScores => scores_toggled = !scores_toggled,
-                    A::ToggleControlBar => {
+                    A::ToggleControlBar | A::ToggleStatusBar => {
+                        let status = a == A::ToggleStatusBar;
                         if let Some(b) = bars.as_mut()
-                            && let Some(shown) = b.hud.toggle_control_bar()
+                            && let Some(shown) = if status {
+                                Some(b.hud.toggle_status_bar())
+                            } else {
+                                b.hud.toggle_control_bar()
+                            }
                         {
                             // The world's window grows or shrinks with it, as the client's
                             // view bars.
@@ -2023,9 +2091,19 @@ fn run(
                                 f.set_view(view_top, view_h);
                                 b.forget(i);
                             }
-                            println!("control bar {}", if shown { "shown" } else { "hidden" });
+                            println!(
+                                "{} bar {}",
+                                if status { "status" } else { "control" },
+                                if shown { "shown" } else { "hidden" }
+                            );
                         }
                     }
+                    A::ToggleFpsDisplay => {
+                        if let Some(b) = bars.as_mut() {
+                            b.hud.fps.toggle();
+                        }
+                    }
+                    A::Quit => input |= 1,
                     A::GameSpeedUp | A::GameSpeedDown => {
                         if let Some(index) = speed.adjust(a == A::GameSpeedUp, shift) {
                             println!("game speed {}/256 (index {index})", speed.speed());
@@ -2241,7 +2319,20 @@ fn run(
                 }
                 p.voices.clear();
             }
+            if let Some(actions) = game.sim.engine.map_actions.as_mut() {
+                actions.overhead_map_state =
+                    map.as_ref().map_or(0, |m| m.mm.map.state.engine_state());
+            }
+            let chats = net_lines::chats(&game.sim);
+            let left = if net.is_some() {
+                net_lines::dropped_players(&game.sim)
+            } else {
+                Vec::new()
+            };
             m2replay::step(&mut game.sim);
+            if let Some(b) = bars.as_mut() {
+                console_lines(&mut game.sim, &mut b.hud, &names, chats, left);
+            }
             if let Some(p) = play.as_mut() {
                 p.drop_dead(&mut game.sim, bars.as_mut().map(|b| &mut b.hud));
             }
@@ -2365,6 +2456,8 @@ fn run(
             cam_played += TICK;
             let axes = if o.camera_demo {
                 input::demo_axes(cam_played.as_secs_f32())
+            } else if play.as_ref().is_some_and(|p| p.refused) {
+                Default::default()
             } else {
                 let wheel = inp.wheel_axes();
                 mandrake_hud::observer_input::sum_axes(&[
@@ -2941,6 +3034,16 @@ fn run(
                     &inp.keys,
                 );
             hud.update_scores(&game.sim, &names, keyed);
+            let (held, shift_up, caps) = inp.chat_backlog();
+            hud.display_chat_action(held, shift_up, caps);
+            let keys = inp.controls.is_held(
+                mandrake_conf::controls::ControlAction::ShowKeyBindings,
+                &inp.keys,
+            );
+            if keys != hud.key_rows().is_some() {
+                mandrake_hud::key_bindings::set_myth2_rows(hud, keys.then_some(&inp.controls));
+            }
+            hud.fps.frame_presented(start.elapsed().as_millis() as u32);
             hud.update_speed_popup(popup_now(start));
             step(0);
             overlays.update(hud);

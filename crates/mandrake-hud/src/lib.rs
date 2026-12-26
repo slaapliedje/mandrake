@@ -16,6 +16,7 @@ pub mod local_input;
 pub mod map_sound;
 pub mod menu_sound;
 pub mod minimap;
+pub mod net_lines;
 pub mod observer_input;
 pub mod pick_sim;
 pub mod picking;

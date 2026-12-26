@@ -2,7 +2,7 @@
 //! keys and the pointer, and the camera's axes from them (the client's controls, from
 //! mandrake-hud).
 
-use mandrake_conf::controls::{ControlAction, Controls, HeldKeys, MouseWheel, MythKey};
+use mandrake_conf::controls::{CapsLock, ControlAction, Controls, HeldKeys, MouseWheel, MythKey};
 use mandrake_hud::observer_input::{WheelEffect, WheelState};
 use mandrake_hud::selection_input::PollState;
 use mandrake_view::camera::myth_observer::ObserverAxes;
@@ -24,6 +24,9 @@ pub const BUTTON_DOWN: u8 = 4;
 pub const BUTTON_UP: u8 = 5;
 /// The mouse wheel turned: `code` is the signed number of notches, positive away from the user.
 pub const WHEEL: u8 = 6;
+
+const UP_ARROW: u8 = 0x4c;
+const CAPS_LOCK: u8 = 0x62;
 
 /// The game's key for an Amiga raw key code (US layout positions), by the names the client's
 /// key table uses.
@@ -127,6 +130,11 @@ pub struct Input {
     pressed: u8,
     /// The actions whose key was pressed this frame, with Shift held or not.
     actions: Vec<(ControlAction, bool)>,
+    /// The engine's numbers of the actions pressed since the last tick, whoever took them: a
+    /// tutorial's map actions wait for them.
+    pressed_ids: Vec<u16>,
+    /// Shift+Up Arrow was pressed (the chat backlog stays or goes).
+    shift_up: bool,
     /// The wheel's held camera move (zoom or move, by the option), as the client's.
     wheel: WheelState,
     /// The wheel's notches this frame for the zoom presets (Shift+wheel), the preset groups and
@@ -145,6 +153,8 @@ impl Input {
             buttons: 0,
             pressed: 0,
             actions: Vec::new(),
+            pressed_ids: Vec::new(),
+            shift_up: false,
             wheel: WheelState::default(),
             zoom_presets: Vec::new(),
             preset_notches: Vec::new(),
@@ -159,6 +169,9 @@ impl Input {
                     if e.kind == KEY_DOWN {
                         let mods = self.keys.modifiers();
                         let pressed = self.controls.actions_for_press(k, &self.keys);
+                        self.pressed_ids
+                            .extend(pressed.iter().filter_map(|a| a.engine_id()));
+                        self.shift_up |= e.code == UP_ARROW && mods.shift;
                         // As the client's: quicksave only on its key alone.
                         self.actions.extend(
                             pressed
@@ -209,6 +222,35 @@ impl Input {
     /// Forget the actions pressed this frame that nothing took.
     pub fn clear_actions(&mut self) {
         self.actions.clear();
+        self.pressed_ids.clear();
+    }
+
+    /// The engine's numbers of the actions held now or pressed since the last call.
+    pub fn take_engine_ids(&mut self) -> Vec<u16> {
+        let mut ids = std::mem::take(&mut self.pressed_ids);
+        ids.extend(
+            ControlAction::ALL
+                .iter()
+                .filter(|&&a| a.engine_id().is_some() && self.controls.is_held(a, &self.keys))
+                .filter_map(|a| a.engine_id()),
+        );
+        ids
+    }
+
+    /// The chat backlog's keys now, for `Hud::display_chat_action`: its key held, Shift+Up Arrow
+    /// pressed since the last call, and Caps Lock when the controls give it this job.
+    pub fn chat_backlog(&mut self) -> (bool, bool, bool) {
+        (
+            self.controls
+                .is_held(ControlAction::DisplayChat, &self.keys),
+            std::mem::take(&mut self.shift_up),
+            self.controls.options.caps_lock == CapsLock::ChatBacklog && self.caps_lock(),
+        )
+    }
+
+    /// Whether Caps Lock is on (its key is "down" while the lamp is lit).
+    pub fn caps_lock(&self) -> bool {
+        amiga_key(CAPS_LOCK).is_some_and(|k| self.keys.is_down(k))
     }
 
     /// The wheel's part of the camera's axes this step (it holds a move for a few ticks).
@@ -359,6 +401,29 @@ mod tests {
         key(&mut i, KEY_DOWN, 0x60);
         key(&mut i, KEY_DOWN, 0x54);
         assert!(!i.take_action(ControlAction::Quicksave));
+    }
+
+    #[test]
+    fn a_tutorial_sees_a_key_tapped_between_ticks_and_one_held() {
+        let mut i = Input::new();
+        let key = i.controls.bindings(ControlAction::MoveForward)[0].key;
+        let code = (0u8..0x78).find(|&c| amiga_key(c) == Some(key)).unwrap();
+        let id = ControlAction::MoveForward.engine_id().unwrap();
+        let send = |i: &mut Input, kind| {
+            i.handle(Event {
+                kind,
+                code,
+                x: 0,
+                y: 0,
+            })
+        };
+        send(&mut i, KEY_DOWN);
+        send(&mut i, KEY_UP);
+        assert_eq!(i.take_engine_ids(), [id], "tapped");
+        assert!(i.take_engine_ids().is_empty());
+        send(&mut i, KEY_DOWN);
+        i.take_engine_ids();
+        assert_eq!(i.take_engine_ids(), [id], "still held");
     }
 
     #[test]

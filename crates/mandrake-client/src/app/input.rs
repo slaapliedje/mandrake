@@ -1312,7 +1312,7 @@ impl ClientApp {
     }
 
     pub(crate) fn chat_typing(&self) -> bool {
-        self.hud.as_ref().is_some_and(|h| h.console.input.typing())
+        self.hud.as_ref().is_some_and(hud::Hud::chat_typing)
     }
 
     fn apply_volume_adjustment(&mut self, down: bool, up: bool, shift: bool) {
@@ -1422,13 +1422,7 @@ impl ClientApp {
         let Some(hud) = self.hud.as_mut() else {
             return;
         };
-        let mut input = hud.console.input.clone();
-        input.key(key.0, ch, |t| hud.chat_input_fits(t), now);
-        if input != hud.console.input {
-            hud.console.input = input;
-            hud.console.input_changed();
-        }
-        if !hud.console.input.typing() {
+        if hud.chat_key(key, ch, now) {
             self.chat_end();
         }
     }
@@ -1448,30 +1442,14 @@ impl ClientApp {
         let Some(hud) = self.hud.as_mut() else {
             return;
         };
-        let mode = hud.console.selection_mode;
-        let entered = hud.console.input.state == crate::console::InputState::Entered;
-        let text = std::mem::take(&mut hud.console.input.text);
-        hud.console.clear();
-        if entered
-            && matches!(
-                mode,
-                command_bar::CHAT_MODE_TEAM | command_bar::CHAT_MODE_ALL
-            )
-            && !text.is_empty()
-        {
-            let team = mode == command_bar::CHAT_MODE_TEAM;
-            let data = command_bar::chat_command_data(team, &text);
+        if let Some((team, text)) = hud.finish_chat() {
             info!(
                 "net: chat {} \"{}\" at tick {}",
                 if team { "to the team" } else { "to everyone" },
                 String::from_utf8_lossy(&text),
                 self.sim.current_tick
             );
-            self.sim
-                .local_commands
-                .push(mandrake_sim::QueuedCommand::Packet(
-                    mandrake_rec::CommandPacket::parse(0, 0xff, command_bar::CHAT_COMMAND, &data),
-                ));
+            mandrake_hud::net_lines::queue_chat(&mut self.sim, team, &text);
         }
         self.local_sprites
             .remove_local_sprites(move_marker::RemoveMode::ClearUnlessTimed, now);

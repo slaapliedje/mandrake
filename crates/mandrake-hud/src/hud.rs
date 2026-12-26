@@ -854,6 +854,41 @@ impl Hud {
             .is_none_or(|t| command_bar::input_fits(t, &self.console, self.prompt_band(), text))
     }
 
+    pub fn chat_typing(&self) -> bool {
+        self.console.input.typing()
+    }
+
+    /// A key while a chat line is typed; `ch` is the printable character it gives. True once the
+    /// line is finished (`finish_chat`).
+    pub fn chat_key(
+        &mut self,
+        key: mandrake_conf::controls::MythKey,
+        ch: Option<u8>,
+        now: i32,
+    ) -> bool {
+        let mut input = self.console.input.clone();
+        input.key(key.0, ch, |t| self.chat_input_fits(t), now);
+        if input != self.console.input {
+            self.console.input = input;
+            self.console.input_changed();
+        }
+        !self.console.input.typing()
+    }
+
+    /// Takes the finished chat line off the console: whether it goes to the team only, and its
+    /// text, unless it was cancelled or is empty.
+    pub fn finish_chat(&mut self) -> Option<(bool, Vec<u8>)> {
+        let mode = self.console.selection_mode;
+        let entered = self.console.input.state == console::InputState::Entered;
+        let text = std::mem::take(&mut self.console.input.text);
+        self.console.clear();
+        let chat = matches!(
+            mode,
+            command_bar::CHAT_MODE_TEAM | command_bar::CHAT_MODE_ALL
+        );
+        (entered && chat && !text.is_empty()).then_some((mode == command_bar::CHAT_MODE_TEAM, text))
+    }
+
     pub fn append_chat(&mut self, player: i16, text: &[u8], team: bool, now: i32) {
         let width = self.status.rect.width();
         if let Some(tags) = self.tags.prompts.as_ref() {

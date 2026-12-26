@@ -7,7 +7,7 @@ use m2soft::fast::{Frame16, rgb565};
 use mandrake_hud::command_bar::{self, PromptTags};
 use mandrake_hud::console_menu::{self, MenuRow};
 use mandrake_hud::hud::{ConsoleRow, Hud};
-use mandrake_hud::{console, scores};
+use mandrake_hud::{console, key_bindings, scores};
 use mandrake_tag::{Rect, font};
 
 /// 0..=32 from the engine's 16-bit transparency (0 opaque), as the client's
@@ -351,6 +351,11 @@ pub struct Overlays {
     /// its band and text (the client's `update_speed_popup` images).
     popup_key: Option<(u64, Rect)>,
     popup: Option<(Rect, Text)>,
+    /// The frame rate: the text and frame it was made for, and its image.
+    fps_key: Option<(Vec<u8>, Rect)>,
+    fps: Option<Text>,
+    /// The key table (F8), kept once made: its frame and picture. Making it takes a while.
+    keys: Option<(Rect, Option<Layer>)>,
 }
 
 /// Columns of a text image made per step: about 1-2 ms of a long line on the V4.
@@ -474,6 +479,8 @@ impl Overlays {
     pub fn update(&mut self, hud: &Hud) {
         self.update_prompt(hud);
         self.update_popup(hud);
+        self.update_fps(hud);
+        self.update_keys(hud);
         let frame = hud.view_frame();
         let Some(tags) = hud.prompt_tags() else {
             self.scores.clear();
@@ -678,6 +685,42 @@ impl Overlays {
         self.menu_key = Some(key);
     }
 
+    fn update_fps(&mut self, hud: &Hud) {
+        let key = hud.fps.text().map(|t| (t, hud.view_frame()));
+        if self.fps_key == key {
+            return;
+        }
+        self.fps = key.as_ref().and_then(|_| {
+            let (band, black, white) = hud.fps_image()?;
+            let rgba = command_bar::coverage_rgba(&black, &white);
+            let size = (black.width as u32, black.height as u32);
+            Some(Text::new(band.left, band.top, (size.0, size.1, rgba)))
+        });
+        self.fps_key = key;
+    }
+
+    fn update_keys(&mut self, hud: &Hud) {
+        let frame = hud.view_frame();
+        let Some(rows) = hud.key_rows() else {
+            return;
+        };
+        if self.keys.as_ref().is_some_and(|(f, _)| *f == frame) {
+            return;
+        }
+        let picture = hud
+            .key_bindings_style()
+            .and_then(|style| key_bindings::image(rows, frame, &style));
+        let layer = picture.map(|(band, bmp)| {
+            let image = (
+                bmp.width as u32,
+                bmp.height as u32,
+                key_bindings::rgba(&bmp),
+            );
+            Layer::new(band, None, (band.left, band.top, &image), 256)
+        });
+        self.keys = Some((frame, layer));
+    }
+
     fn update_popup(&mut self, hud: &Hud) {
         let key = (hud.speed_popup_revision, hud.screen_frame());
         if self.popup_key == Some(key) {
@@ -751,6 +794,14 @@ impl Overlays {
                 }
                 t.draw(dst, size, mult(u32::from(text)));
             }
+        }
+        if let Some(f) = &self.fps {
+            f.draw(dst, size, 256);
+        }
+        if hud.key_rows().is_some()
+            && let Some((_, Some(k))) = &self.keys
+        {
+            k.draw(dst, size);
         }
     }
 }

@@ -33,7 +33,11 @@ impl Bars {
     /// Converts the bars that changed since the last frame.
     pub fn update(&mut self) {
         for (slot, id) in [BarId::Status, BarId::Control].into_iter().enumerate() {
-            if id == BarId::Control && !self.hud.control_bar_shown {
+            let shown = match id {
+                BarId::Status => self.hud.status_bar_shown,
+                BarId::Control => self.hud.control_bar_shown,
+            };
+            if !shown {
                 self.images[slot] = None;
                 continue;
             }
@@ -68,12 +72,13 @@ impl Bars {
 
     /// The rows between the bars, as the client's world view: (first row, rows).
     pub fn view_rows(&self, height: u32) -> (u32, u32) {
-        let top = self
-            .hud
-            .bar(BarId::Status)
-            .rect
-            .bottom
-            .clamp(0, height as i32) as u32;
+        let status = self.hud.bar(BarId::Status).rect;
+        let top = if self.hud.status_bar_shown {
+            status.bottom
+        } else {
+            status.top
+        }
+        .clamp(0, height as i32) as u32;
         let bottom = if self.hud.control_bar_shown {
             self.hud
                 .bar(BarId::Control)

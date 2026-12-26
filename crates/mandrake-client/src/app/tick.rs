@@ -11,16 +11,6 @@ use tracing::{debug, info, warn};
 
 const TITLE_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn overhead_map_state(state: crate::minimap::MapState) -> i16 {
-    use crate::minimap::MapState;
-    match state {
-        MapState::Hidden => 0,
-        MapState::FadingIn => 1,
-        MapState::Shown => 2,
-        MapState::FadingOut => 3,
-    }
-}
-
 pub(crate) fn window_title(mesh_name: &str, film_tick: Option<u32>) -> String {
     match film_tick {
         Some(tick) => format!("Myth II: Soulblighter - {mesh_name} - tick {tick}"),
@@ -134,7 +124,7 @@ impl ClientApp {
         let state = self
             .minimap
             .as_ref()
-            .map_or(0, |mm| overhead_map_state(mm.map.state));
+            .map_or(0, |mm| mm.map.state.engine_state());
         if let Some(actions) = self.sim.engine.map_actions.as_mut() {
             actions.overhead_map_state = state;
         }
@@ -483,15 +473,11 @@ impl ClientApp {
     }
 
     fn alliance_lines(&mut self) {
-        let w = &mut self.sim.engine;
-        let changes = std::mem::take(&mut w.alliance_changes);
-        if changes.is_empty() {
-            return;
-        }
-        let (local, mode) = (w.local_team(), w.mode);
-        let teams = w.players.teams.clone();
+        let strings = self.hud.as_ref().map_or(&[][..], |h| h.alliance_strings());
+        let lines =
+            mandrake_hud::net_lines::take_alliance_lines(&mut self.sim, strings, &self.film_names);
         let now = media::local_time(self.sim.current_tick + 1);
-        for c in changes {
+        for (c, line) in lines {
             info!(
                 "alliance at tick {}: team {} {} team {}",
                 self.sim.current_tick,
@@ -503,13 +489,7 @@ impl ClientApp {
                 },
                 c.other
             );
-            let Some(hud) = self.hud.as_mut() else {
-                continue;
-            };
-            let name = |t| crate::console::team_display_name(&teams, &self.film_names, t);
-            if let Some(line) =
-                crate::console::alliance_line(hud.alliance_strings(), &c, local, mode, name)
-            {
+            if let (Some(line), Some(hud)) = (line, self.hud.as_mut()) {
                 info!("console: {}", String::from_utf8_lossy(&line));
                 hud.console_lines.cputs(-1, &line, now);
             }
@@ -806,14 +786,13 @@ impl ClientApp {
 
 #[cfg(test)]
 mod tests {
-    use super::overhead_map_state;
     use crate::minimap::MapState;
 
     #[test]
     fn overhead_map_states_are_the_engines() {
-        assert_eq!(overhead_map_state(MapState::Hidden), 0);
-        assert_eq!(overhead_map_state(MapState::FadingIn), 1);
-        assert_eq!(overhead_map_state(MapState::Shown), 2);
-        assert_eq!(overhead_map_state(MapState::FadingOut), 3);
+        assert_eq!(MapState::Hidden.engine_state(), 0);
+        assert_eq!(MapState::FadingIn.engine_state(), 1);
+        assert_eq!(MapState::Shown.engine_state(), 2);
+        assert_eq!(MapState::FadingOut.engine_state(), 3);
     }
 }

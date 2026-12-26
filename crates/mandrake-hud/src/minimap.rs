@@ -18,6 +18,18 @@ pub enum MapState {
     FadingOut,
 }
 
+impl MapState {
+    /// The engine's number for the state, which map actions read (`overhead_map_state`).
+    pub fn engine_state(self) -> i16 {
+        match self {
+            MapState::Hidden => 0,
+            MapState::FadingIn => 1,
+            MapState::Shown => 2,
+            MapState::FadingOut => 3,
+        }
+    }
+}
+
 pub fn fade_transparency(state: MapState, count: i32) -> (u16, u16) {
     let map = |c: i32| (c.wrapping_mul(0xbfff) / 15) as u16;
     let line = |c: i32| c.wrapping_mul(0x1111) as u16;
