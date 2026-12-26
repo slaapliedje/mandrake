@@ -96,6 +96,9 @@ JPEGs, and lighting.
 | `grsp` | `grsp` | `GrspTag`, `GrspSlot`: ground sprite scatter definitions (grass, flora, pebbles distributed across terrain cells) |
 | `jpeg` | `jpeg` | `M3JpegTag`, `DecodedJpeg`, `decode_jfif_rgb`, `decode_jfif_rgba`, `decode_jfif_luma` (capped at `MAX_JPEG_DIMENSION` = 4096): JPEG interface backdrops, briefing maps, and victory/defeat artwork |
 | `lighting` | `glli`, `loli`, `meef` | `GlliTag` (global sun/fill/ambient lighting colours and direction vectors), `LoliTag` (local point-light radius and RGB colour), `MeefTag` (mesh deformation effect parameters) |
+| `env` | `text`, `temp`, `medi`, `amso`, `wind` | `M3TextTag`, `M3TempTag`, `M3MediTag` / `M3MediTexLayer`, `M3AmsoTag`, `M3WindTag` (environment and media tag editors/parsers) |
+| `gameplay` | `unit`, `mons`, `proj`, `prgr`, `lpgr`, `scen` | `M3EditableUnitTag`, `M3EditableMonsterTag`, `M3EditableProjectileTag`, `M3EditableProjectileGroupTag`, `M3EditableLpgrTag`, `M3EditableSceneryTag` (lossless editable gameplay tags for Ballistic) |
+| `mesh` | `mesh` | `M3EditableMesh`, `M3MarkerExtra` (lossless round-trip editable Myth III mesh heightfield, markers, and orientations) |
 | `plugins` | `dng2` archives, `local/` | `m3_installed_plugins`, `m3_tag_files_with_plugins`, `open_m3_tags_with_plugins`, `m3_local_archive`, `read_loose_m3_tag`, `m3_entry_tags` |
 | `writer` | `dng2` plugins, loose tags | `write_loose_m3_tag`, `save_loose_m3_tag`, `build_m3_plugin`, `make_m3_entry_tag`, `build_m3_entry_tags_from_tags`, `collect_m3_dependencies` (used by `mandrake-ballistic`) |
 
@@ -121,10 +124,12 @@ records:
 - **`M3Recording`**: holds `header: M3RecordingHeader` and `ticks: Vec<TickCommands>`, with
   reading and writing (`to_bytes`).
 - **Commands** (`decode_m3_command` -> `M3Command`):
-  - `M3_WIRE_SYNC` (1), `M3_WIRE_GENERAL` (2), `M3_WIRE_MOVEMENT` (3), `M3_WIRE_TARGET` (4),
-    `M3_WIRE_ATTACK_LOCATION` (5), `M3_WIRE_PICK_UP` (6), `M3_WIRE_OBJECT_ACTIVATION` (7,
-    `M3ObjectActivationCommand`), `M3_WIRE_RENAME` (8), `M3_WIRE_ROTATION` (9,
-    `M3RotationCommand`), and `M3_WIRE_SYNC_FORMATION` (17).
+  - `M3_WIRE_NULL` (0), `M3_WIRE_SYNC` (1), `M3_WIRE_GENERAL` (2), `M3_WIRE_MOVEMENT` (3),
+    `M3_WIRE_TARGET` (4), `M3_WIRE_ATTACK_LOCATION` (5), `M3_WIRE_PICK_UP` (6),
+    `M3_WIRE_OBJECT_ACTIVATION` (7, `M3ObjectActivationCommand`), `M3_WIRE_RENAME` (8),
+    `M3_WIRE_ROTATION` (9, `M3RotationCommand`), `M3_WIRE_DROP_PLAYER` (10), `M3_WIRE_CHAT` (11),
+    `M3_WIRE_DETACH` (12), `M3_WIRE_UNIT_ADJUSTMENT` (13), `M3_WIRE_PRESET_SELECTION` (14),
+    `M3_WIRE_ALLY` (15), `M3_WIRE_SKETCH` (16), and `M3_WIRE_SYNC_FORMATION` (17).
 
 ## `mandrake-m3-sim`
 
@@ -133,17 +138,20 @@ records:
 - **From a film:** `M3Sim::new(game_dir, film_bytes)`, `M3Sim::new_recording(game_dir, film_bytes)`,
   `M3Sim::new_with_archive(archive, film_bytes)`, `M3Sim::new_recording_with_archive(archive, film_bytes)`,
   and `M3Sim::from_recording(archive, film)`.
-- **Solo game:** `M3Sim::new_solo(archive, mesh_id, difficulty, random_seed)` and
-  `M3Sim::new_solo_from_dir(game_dir, mesh_id, difficulty, random_seed)`.
+- **Solo game:** `M3Sim::new_solo(archive, mesh_id, difficulty, random_seed)`,
+  `M3Sim::new_solo_with_veterans(...)`, and `M3Sim::new_solo_from_dir(game_dir, mesh_id, difficulty,
+  random_seed)`.
 - **Stepping:** `M3Sim::step() -> Result<(), Stop>`, `M3Sim::run_to_tick(target_tick)`, and
   `M3Sim::run_to_end()`.
 - **Local player orders:** `M3Sim::push_player_command(M3PlayerCommand)` (`Move`, `Attack`,
-  `AttackLocation`, `Stop`, `Scatter`, `Guard`, `Formation`, `Retreat`, `Special`).
+  `AttackLocation`, `Stop`, `Scatter`, `Guard`, `Formation`, `Retreat`, `Special`, `PickUp`,
+  `ObjectActivation`, `Rotate`, `Taunt`).
 - **Presentation queues and snapshots:** After each tick, the client reads `M3SimSnapshot` (which
   packs `M3MonsterSnapshot`, `M3ProjectileSnapshot`, `M3ScenerySnapshot`, `M3LocalLightSnapshot`,
   `M3FireCellSnapshot`, `M3GameOutcome`, `M3FadeState`, `M3CameraHint`, and `M3CarnageReport`) and
-  drains `drain_sound_events`, `drain_narration_events`, `drain_blood_marks`, and
-  `drain_ground_stains`.
+  drains `drain_sound_events`, `drain_narration_events`, `drain_camera_actions`, `drain_blood_marks`,
+  `drain_ground_stains`, `drain_death_events`, `drain_explosion_events`, `take_chats`,
+  `take_sketches`, `take_alliance_events`, `take_drop_events`, and `take_owner_changes`.
 
 ### Set-up order (`M3Sim::from_data`)
 
@@ -175,7 +183,9 @@ Each 1/30 s tick runs these stages in fixed order:
 11. `fire::update_fire` and flush impassable-cell updates.
 12. Step animating scenery (`monsters::step_skan_animation`) and wind/model animations
     (`monsters::update_model_animations`).
-13. Increment `tick`.
+13. Record per-tick statistics (`self.statistics.record_tick(...)`) and update multiplayer scoring
+    (`self.update_mp_scoring()`).
+14. Increment `tick`.
 
 ### Random numbers (`mandrake_m3_sim::rng`)
 
@@ -271,8 +281,11 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
   "myth3"`), `--m3-data <dir>`, or `--archive .../tags/small.tag` routes startup directly into
   `m3::shell::run_m3` (`crates/mandrake-client/src/m3/shell.rs`).
 - **Client Myth III modules (`crates/mandrake-client/src/`):**
-  - `m3/shell.rs` (`run_m3`, `run_m3_menu_window`, `run_m3_window`),
-  - `m3/game_scene.rs` (`M3WindowApp`, implements `GameScene` inside the shared `Shell`),
+  - `m3/shell.rs` (`run_m3`, `run_m3_menu_window`, `run_m3_window`, `M3ShellApp` including
+    `game_tick()` reporting for the hang watchdog),
+  - `m3/game_scene.rs` (`M3WindowApp`, implements `GameScene` and `game_tick()` inside the shared
+    `Shell`),
+  - `m3/dev_console_host.rs` (bridges the `~` settings console into Myth III scenes),
   - `m3/input.rs` (keyboard/mouse routing), `m3/net.rs` (multiplayer endpoint & lockstep),
     `m3/metaserver.rs` (`stli inms` metaserver config discovery and Myth III `GamePlayerTeams` /
     `GameScorePacket` builders), `m3/replay_theater.rs` (`F10` Film Theater replay HUD), and
@@ -328,11 +341,22 @@ map, preset, and tag editor (`mandrake-ballistic [--game myth3|myth2] [--m3-data
     `SunShadowMap`, `WaterShading`, `GtaoPass`, `SceneUniforms`).
   - `m2_studio/preset/{mod,launch,toml_io,toml_patch,validate}.rs` and
     `app/m2_workspace/{mod,catalog_panel,central_panel,preset_panel}.rs`: WYSIWYG `*.preset.toml`
-    authoring with format-preserving sidecar patching, strict validator parity with
-    `mandrake --check-preset --strict`, and staged `mandrake --play` preview launching.
+    authoring (including swap-in `.256` landscape colormaps via `landscape_tag` / `landscape_file`
+    and `neutral_landscape_shading`, plus embedding `"mandrake.preset.toml"` `text` tags directly
+    inside `.tag`/`.gor` plugins) with format-preserving sidecar patching, strict validator parity
+    with `mandrake --check-preset --strict`, and staged `mandrake --play` preview launching.
 - **Packaging & playtesting:** writes loose tags and builds distributable `.tag` plugins via
   `mandrake_tag::m3::writer` (`project.rs`) or `M2PluginProject`, and launches `mandrake` directly
   for playtesting (`launch.rs` and `m2_studio/preset/launch.rs`, using `mandrake_common::desktop`).
+
+## Myth III maps in Myth II (`mandrake-m3-in-m2`, `mandrake-m3-in-m2-render`)
+
+Two experimental crates let Myth II's simulation and renderer host Myth III multiplayer maps
+(`--m3-map` / `--m3-balance` in the client, `experimental_m3_maps` in `mandrake-server`, and
+`mandrake_session::m3_in_m2` in lobbies): `mandrake-m3-in-m2` translates Myth III `mesh` terrain,
+heightfields, markers, and balance/unit mappings into Myth II simulation structures, while
+`mandrake-m3-in-m2-render` layers Myth III's `txst` detail splatting, `skmd` scenery, and lighting
+onto the Myth II renderer.
 
 ## Verifying changes
 

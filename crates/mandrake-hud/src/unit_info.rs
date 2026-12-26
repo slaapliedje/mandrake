@@ -438,6 +438,13 @@ impl UnitInfo {
             };
             if suffix {
                 out.push(b' ');
+                if let Some(raw) = usize::try_from(m.owner)
+                    .ok()
+                    .and_then(|i| world.players.names.get(i))
+                {
+                    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    out.extend_from_slice(&raw[..len]);
+                }
             }
             out.truncate(LIMIT - 1);
             return out;
@@ -1136,5 +1143,190 @@ mod tests {
                 extra: 2,
             }
         );
+    }
+
+    fn monster_with_owner(
+        owner: i16,
+        team: i16,
+        flags: u32,
+    ) -> mandrake_sim::engine_rng::EngineMonster {
+        use mandrake_sim::engine_rng::{EngineMonster, EngineObject};
+        EngineMonster {
+            index: 0,
+            identifier: 10000,
+            first_draw: 0,
+            definition: 0,
+            object: EngineObject::new(0, FourCC::new(*b"test")),
+            mode: 1,
+            anim_state: 0x1a,
+            speed: 0,
+            position: (0, 0),
+            flags,
+            flags_8: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team,
+            owner,
+            facing: 0,
+            impassable: 0,
+            neighbours: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        }
+    }
+
+    fn warrior_texts(spelling: &[u8], flags_224: u8) -> Option<Arc<MonsterTexts>> {
+        Some(Arc::new(MonsterTexts {
+            flags_224,
+            spelling: Some(vec![spelling.to_vec()]),
+            ..Default::default()
+        }))
+    }
+
+    fn world_with_players() -> EngineWorld {
+        use mandrake_sim::players::player_name;
+        let mut world = EngineWorld::default();
+        world.players.names = vec![
+            player_name(b"Alice"),
+            player_name(b"Bram"),
+            player_name(b"Charlie"),
+        ];
+        world
+    }
+
+    #[test]
+    fn type_string_shows_owner_in_network_team_game() {
+        let mut world = world_with_players();
+        world.mode = 1;
+        world.local_player = 0;
+        world.monsters.push(monster_with_owner(0, 0, 0));
+        world.monsters.push(monster_with_owner(1, 0, 0));
+        world.monsters.push(monster_with_owner(2, 1, 0));
+
+        let ctx = SelectionContext::of(&world, 0);
+        let texts = [warrior_texts(b"Warrior", 0)];
+
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &texts, ctx),
+            b"(Warrior)"
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[1], &texts, ctx),
+            b"(Warrior) Bram"
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[2], &texts, ctx),
+            b"(Warrior) Charlie"
+        );
+    }
+
+    #[test]
+    fn type_string_owner_in_cooperative_game() {
+        let mut world = world_with_players();
+        world.mode = 1;
+        world.local_player = 0;
+        world.monsters.push(monster_with_owner(1, 0, 0));
+        world.monsters.push(monster_with_owner(2, 1, 0));
+        world.monsters.push(monster_with_owner(2, 2, 0));
+
+        let ctx = SelectionContext::of(&world, mandrake_common::game_options::COOPERATIVE);
+        let texts = [warrior_texts(b"Warrior", 0)];
+
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &texts, ctx),
+            b"(Warrior) Bram"
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[1], &texts, ctx),
+            b"(Warrior)"
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[2], &texts, ctx),
+            b"(Warrior)"
+        );
+    }
+
+    #[test]
+    fn type_string_owner_in_replays() {
+        use mandrake_sim::engine_rng::ReplayGame;
+
+        let mut world = world_with_players();
+        world.mode = 0;
+        world.local_player = 0;
+        world.monsters.push(monster_with_owner(0, 0, 0));
+        let texts = [warrior_texts(b"Warrior", 0)];
+
+        world.replay = Some(ReplayGame {
+            mode: 1,
+            solo: false,
+        });
+        let net_replay_ctx = SelectionContext::of(&world, 0);
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &texts, net_replay_ctx),
+            b"(Warrior) Alice"
+        );
+
+        world.replay = Some(ReplayGame {
+            mode: 2,
+            solo: true,
+        });
+        let solo_replay_ctx = SelectionContext::of(&world, 0);
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &texts, solo_replay_ctx),
+            b"(Warrior)"
+        );
+    }
+
+    #[test]
+    fn type_string_owner_suppression_flags() {
+        let mut world = world_with_players();
+        world.mode = 1;
+        world.local_player = 0;
+        world.monsters.push(monster_with_owner(1, 0, 0x1000_0000));
+        world.monsters.push(monster_with_owner(1, 0, 0));
+
+        let ctx = SelectionContext::of(&world, 0);
+        let normal_texts = [warrior_texts(b"Warrior", 0)];
+        let suppressed_texts = [warrior_texts(b"Warrior", 1)];
+
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &normal_texts, ctx),
+            b"(Warrior)"
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[1], &suppressed_texts, ctx),
+            b"(Warrior)"
+        );
+    }
+
+    #[test]
+    fn type_string_owner_edge_cases() {
+        let mut world = world_with_players();
+        world.mode = 1;
+        world.local_player = 0;
+        world.monsters.push(monster_with_owner(-1, 0, 0));
+        world.monsters.push(monster_with_owner(99, 0, 0));
+        world.monsters.push(monster_with_owner(1, 0, 0));
+
+        let ctx = SelectionContext::of(&world, 0);
+        let texts = [warrior_texts(b"Warrior", 0)];
+
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &texts, ctx),
+            b"(Warrior) "
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[1], &texts, ctx),
+            b"(Warrior) "
+        );
+
+        let long_spelling = vec![b'A'; 250];
+        let long_texts = [warrior_texts(&long_spelling, 0)];
+        let result = UnitInfo::type_string(&world, &[2], &long_texts, ctx);
+        assert_eq!(result.len(), 0xff);
+        assert!(result.starts_with(b"(AAA"));
+        assert!(result.ends_with(b") Br"));
     }
 }

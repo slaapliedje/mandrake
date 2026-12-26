@@ -12,6 +12,7 @@ pub(crate) struct ViewSettings {
     pub(crate) extras: TflExtras,
     pub(crate) water: Option<args::Water>,
     pub(crate) water_maps: Vec<String>,
+    pub(crate) water_shore_waves: Option<f32>,
     pub(crate) fire: args::Fire,
     pub(crate) ao_config: mandrake_render::GtaoConfig,
     pub(crate) detail_textures: bool,
@@ -52,6 +53,7 @@ impl ViewSettings {
             extras: TflExtras::of(a),
             water: a.water,
             water_maps: a.water_maps.clone(),
+            water_shore_waves: a.water_shore_waves,
             fire: a.fire.unwrap_or_default(),
             ao_config: mandrake_render::GtaoConfig::with_quality(a.ao_quality()),
             detail_textures: crate::startup::detail_textures_wanted(a),
@@ -126,6 +128,8 @@ mod tests {
             "enhanced",
             "--water-maps",
             "01bd",
+            "--water-shore-waves",
+            "0.25",
             "--reflection-soft-edge",
             "off",
         ]);
@@ -133,6 +137,7 @@ mod tests {
         assert!(!v.reflection_soft_edge);
         assert!(v.water_on("01bd"));
         assert!(!v.water_on("le3e"));
+        assert_eq!(v.water_shore_waves, Some(0.25));
         let a = Args::parse_from(["mandrake", "--water", "enhanced"]);
         assert!(
             ViewSettings::of(&a).water_on("le3e"),

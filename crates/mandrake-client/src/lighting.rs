@@ -7,6 +7,7 @@ use crate::conf::presets::{
 };
 use crate::controls::Diagnostic;
 use crate::fog_config::Game;
+use crate::landscape_override::{LandscapeSource, PresetOrigin};
 use crate::scenery_billboards::ObjectShadow;
 use crate::sprite_manager::ClientSpriteManager;
 use mandrake_render::PointLight;
@@ -251,7 +252,7 @@ impl DirectionalSun {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LightingLayer {
     pub darkness: Option<f32>,
     pub ambient_color: Option<[f32; 3]>,
@@ -262,6 +263,23 @@ pub struct LightingLayer {
     pub sun_intensity: Option<f32>,
     pub sun_shadow_strength: Option<f32>,
     pub sun_softness: Option<f32>,
+    pub neutral_landscape_shading: Option<bool>,
+    pub landscape: Option<LandscapeSource>,
+}
+
+impl LightingLayer {
+    fn has_illumination_fields(&self) -> bool {
+        self.darkness.is_some()
+            || self.ambient_color.is_some()
+            || self.light_intensity.is_some()
+            || self.sun_intensity.is_some()
+            || self.sun_shadow_strength.is_some()
+    }
+
+    fn only_has_landscape_fields(&self) -> bool {
+        !self.has_illumination_fields()
+            && (self.landscape.is_some() || self.neutral_landscape_shading.is_some())
+    }
 }
 
 impl Layer for LightingLayer {
@@ -320,9 +338,24 @@ impl Layer for LightingLayer {
             allowed: |v| (0.0..=3.0).contains(&v),
             range: "from 0 to 3",
         },
+        Field::Bool {
+            key: "neutral_landscape_shading",
+            slot: |l| &mut l.neutral_landscape_shading,
+            maps_only: false,
+        },
+        Field::LandscapeTag {
+            key: "landscape_tag",
+            slot: |l| &mut l.landscape,
+        },
+        Field::LandscapeFile {
+            key: "landscape_file",
+            slot: |l| &mut l.landscape,
+        },
     ];
-    const EXPECTED: [&'static str; 2] = ["darkness, ambient_color, light_intensity, sun_elevation, sun_azimuth, sun_color, sun_intensity, sun_shadow_strength, or sun_softness";
-        2];
+    const EXPECTED: [&'static str; 2] = [
+        "darkness, ambient_color, light_intensity, sun_elevation, sun_azimuth, sun_color, sun_intensity, sun_shadow_strength, sun_softness, or neutral_landscape_shading",
+        "darkness, ambient_color, light_intensity, sun_elevation, sun_azimuth, sun_color, sun_intensity, sun_shadow_strength, sun_softness, neutral_landscape_shading, landscape_tag, or landscape_file",
+    ];
     const LOWERCASE_TAGS: bool = true;
 }
 
@@ -346,9 +379,18 @@ impl LightingConfig {
         }
     }
 
+    #[cfg(test)]
     pub fn with_override(text: &str, source: &str) -> (Self, Vec<Diagnostic>) {
-        let (layered, diags) =
-            Layered::of_shipped(&DEFAULT_LIGHTING_TOML, "lighting").with_user(text, source);
+        Self::with_override_from_dir(text, source, None)
+    }
+
+    pub(crate) fn with_override_from_dir(
+        text: &str,
+        source: &str,
+        base_dir: Option<&Path>,
+    ) -> (Self, Vec<Diagnostic>) {
+        let (layered, diags) = Layered::of_shipped(&DEFAULT_LIGHTING_TOML, "lighting")
+            .with_user_origin(text, source, PresetOrigin::Filesystem(base_dir));
         (
             Self {
                 layered,
@@ -372,6 +414,23 @@ impl LightingConfig {
             || self.sidecars.iter().any(|s| s.maps.contains_key(&key))
     }
 
+    fn map_only_has_landscape_fields_in(&self, game: Game, mesh_tag: &str) -> bool {
+        let key = Layered::<LightingLayer>::key(game, mesh_tag);
+        let mut found = false;
+        for file in std::iter::once(&self.layered.shipped)
+            .chain(self.sidecars.iter())
+            .chain(std::iter::once(&self.layered.user))
+        {
+            if let Some(m) = file.maps.get(&key) {
+                found = true;
+                if !m.only_has_landscape_fields() {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
     pub(crate) fn resolve_layer_in(
         &self,
         game: Game,
@@ -380,6 +439,20 @@ impl LightingConfig {
     ) -> LightingLayer {
         self.layered
             .resolve_layer_with_sidecars(&self.sidecars, game, mesh_tag, flags)
+    }
+
+    pub(crate) fn resolved_map_layer_in(
+        &self,
+        game: Game,
+        mesh_id: &str,
+        mesh_name: &str,
+        flags: &LightingLayer,
+    ) -> LightingLayer {
+        let table = match game {
+            Game::Myth2 => map_table(self, mesh_id, mesh_name),
+            Game::Tfl | Game::Myth3 => mesh_id,
+        };
+        self.resolve_layer_in(game, table, flags)
     }
 }
 
@@ -662,7 +735,11 @@ impl LightingReload {
             eprintln!("lighting: {d}");
         }
         let lighting_text = crate::conf::table_text(&text, &["lighting"]);
-        let (config, diagnostics) = LightingConfig::with_override(&lighting_text, &source);
+        let (config, diagnostics) = LightingConfig::with_override_from_dir(
+            &lighting_text,
+            &source,
+            self.watch.path().parent(),
+        );
         if !diagnostics.is_empty() {
             for d in &diagnostics {
                 eprintln!("lighting: {d}");
@@ -821,6 +898,20 @@ pub(crate) fn resolve_lighting_in(
         };
     }
 
+    if !has_cli_override
+        && flags.light_intensity.is_none()
+        && sun.is_none()
+        && layer.darkness.is_none()
+        && layer.ambient_color.is_none()
+        && config.map_only_has_landscape_fields_in(game, mesh_name)
+    {
+        return MapLighting {
+            light_intensity: layer.light_intensity.unwrap_or(DEFAULT_LIGHT_INTENSITY),
+            sun,
+            ..MapLighting::default()
+        };
+    }
+
     let daytime_sun_only = sun.is_some()
         && (layer.darkness == Some(0.0)
             || (layer.darkness.is_none() && layer.ambient_color.is_none()));
@@ -892,11 +983,16 @@ pub(crate) fn load_native_with_presets(
     headless: bool,
     presets: &PluginPresets,
 ) -> (LightingConfig, Option<PathBuf>, Vec<Diagnostic>) {
+    let conf_path = crate::conf::to_read(conf, headless);
+    let base_dir = conf_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
     let (config, used_path, diags) = crate::conf::load_table(
-        crate::conf::to_read(conf, headless),
+        conf_path,
         &["lighting"],
         LightingConfig::defaults,
-        LightingConfig::with_override,
+        |text, source| LightingConfig::with_override_from_dir(text, source, base_dir.as_deref()),
     );
     (
         config.with_sidecars(presets.lighting.clone()),
@@ -1650,6 +1746,7 @@ light_intensity = 2.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -1679,6 +1776,7 @@ light_intensity = 2.0
             player: -1,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
             monster: None,
         }];
@@ -1722,6 +1820,7 @@ light_intensity = 2.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -1789,6 +1888,7 @@ light_intensity = 2.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
         let frame = WorldFrame::new(128, 128);
@@ -2102,6 +2202,7 @@ flicker = 0.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -2264,6 +2365,7 @@ flicker = 0.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -2357,6 +2459,7 @@ intensity = -2.4
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
         let projs = [
@@ -2669,5 +2772,131 @@ sun_softness = 3.5
         assert_eq!(bad_diags.len(), 2, "{bad_diags:?}");
         assert!(bad_diags.iter().any(|d| d.message.contains("from 0 to 20")));
         assert!(bad_diags.iter().any(|d| d.message.contains("ASCII")));
+    }
+
+    #[test]
+    fn lighting_landscape_keys_enforce_map_scope_mutual_exclusion_layering_and_daytime_guard() {
+        let dir = std::path::Path::new("presets_dir");
+        let valid = r#"
+neutral_landscape_shading = false
+
+[default]
+neutral_landscape_shading = false
+
+[map.unlt]
+landscape_tag = "ul01"
+neutral_landscape_shading = true
+
+[map.file]
+landscape_file = "unlit/01tf.256"
+
+[map.nit1]
+landscape_tag = "nt01"
+neutral_landscape_shading = true
+darkness = 0.55
+ambient_color = [0.45, 0.55, 0.72]
+
+[tfl.map.03di]
+landscape_tag = "td03"
+neutral_landscape_shading = true
+"#;
+        let (base_cfg, diags) =
+            LightingConfig::with_override_from_dir(valid, "preset.toml", Some(dir));
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let unlt_resolved =
+            resolve_lighting(Lighting::On, &base_cfg, &LightingLayer::default(), "unlt");
+        assert!(
+            !unlt_resolved.enabled,
+            "map table with only landscape_tag + neutral_landscape_shading must NOT trigger 0.4 fallback night darkness"
+        );
+        assert_eq!(unlt_resolved.ambient_tint, [1.0, 1.0, 1.0]);
+
+        let unlt_layer = base_cfg.resolved_map_layer_in(
+            Game::Myth2,
+            "unlt",
+            "Unlit Map",
+            &LightingLayer::default(),
+        );
+        assert_eq!(
+            unlt_layer.landscape,
+            Some(crate::landscape_override::LandscapeSource::Tag(
+                mandrake_common::FourCC(*b"ul01")
+            ))
+        );
+        assert_eq!(unlt_layer.neutral_landscape_shading, Some(true));
+
+        let file_resolved =
+            resolve_lighting(Lighting::On, &base_cfg, &LightingLayer::default(), "file");
+        assert!(!file_resolved.enabled);
+        let file_layer = base_cfg.resolved_map_layer_in(
+            Game::Myth2,
+            "file",
+            "File Map",
+            &LightingLayer::default(),
+        );
+        assert_eq!(
+            file_layer.landscape,
+            Some(crate::landscape_override::LandscapeSource::File {
+                base_dir: Some(dir.to_path_buf()),
+                rel_path: "unlit/01tf.256".to_owned(),
+            })
+        );
+
+        let nit1_resolved =
+            resolve_lighting(Lighting::On, &base_cfg, &LightingLayer::default(), "nit1");
+        assert!(nit1_resolved.enabled);
+
+        let tfl_resolved = resolve_lighting_in(
+            Game::Tfl,
+            Lighting::On,
+            &base_cfg,
+            &LightingLayer::default(),
+            "03di",
+        );
+        assert!(
+            tfl_resolved.enabled,
+            "shipped TFL 03di darkness remains active when sidecar adds landscape_tag"
+        );
+
+        let (parsed_sidecar, s_diags) = crate::conf::presets::parse_preset_file(
+            "[lighting.map.unlt]\nlandscape_tag = \"ul01\"\n",
+            "sidecar.toml",
+        );
+        assert!(s_diags.is_empty(), "{s_diags:?}");
+        let sidecar_layer = parsed_sidecar.lighting;
+        let (user_cfg, u_diags) = LightingConfig::with_override_from_dir(
+            "[map.unlt]\nlandscape_file = \"override.256\"\n",
+            "mandrake.toml",
+            Some(dir),
+        );
+        assert!(u_diags.is_empty(), "{u_diags:?}");
+        let merged = user_cfg.with_sidecars(vec![sidecar_layer]);
+        let merged_layer =
+            merged.resolved_map_layer_in(Game::Myth2, "unlt", "Unlit", &LightingLayer::default());
+        assert_eq!(
+            merged_layer.landscape,
+            Some(crate::landscape_override::LandscapeSource::File {
+                base_dir: Some(dir.to_path_buf()),
+                rel_path: "override.256".to_owned(),
+            }),
+            "user mandrake.toml landscape_file must replace sidecar landscape_tag"
+        );
+
+        for (label, bad) in [
+            ("root_tag", "landscape_tag = \"ul01\"\n"),
+            ("default_file", "[default]\nlandscape_file = \"a.256\"\n"),
+            (
+                "both_same_table",
+                "[map.unlt]\nlandscape_tag = \"ul01\"\nlandscape_file = \"a.256\"\n",
+            ),
+            ("bad_neutral", "[map.unlt]\nneutral_landscape_shading = 1\n"),
+        ] {
+            let (_, bad_diags) = LightingConfig::with_override(bad, label);
+            assert!(
+                !bad_diags.is_empty(),
+                "expected `{label}` to produce a diagnostic"
+            );
+        }
     }
 }

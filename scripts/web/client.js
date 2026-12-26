@@ -4,6 +4,8 @@ const { installReporter } = await import(codeUrl('./js/mandrake-report.js'));
 const params = new URLSearchParams(location.search);
 const autoplay = ['autoplay', 'film', 'play', 'mesh', 'menu'].some((k) => params.has(k));
 const tfl = params.get('game') === 'tfl';
+const botsNote = document.getElementById('bots-note');
+if (tfl && botsNote) botsNote.hidden = true;
 let engineStarted = false;
 const reporter = installReporter({
   getCanvas: () => document.getElementById('myth2'),
@@ -917,6 +919,7 @@ function showNeeds(need) {
   $('needs-title').textContent = need.title;
   $('needs-text').textContent = need.text;
   $('needs').hidden = false;
+  $('bots-note').hidden = true;
   $('choices').hidden = true;
   $('links').hidden = true;
 }
@@ -939,6 +942,7 @@ try {
   }
   installNet();
   if (tfl) {
+    $('bots-note').hidden = true;
     document.title = 'Myth: The Fallen Lords';
     document.querySelector('#landing h1').textContent = 'Myth: The Fallen Lords';
     $('link-own-anchor').href = '?game=tfl&own';

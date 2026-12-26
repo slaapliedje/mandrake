@@ -1622,6 +1622,7 @@ impl WorldHooks<'_, '_> {
         } else {
             let record = self.world.new_fade_record_index();
             let mut object = self.world.monsters[i].object.clone();
+            object.colour_row = self.world.monster_colour_row(i);
             object.index = index;
             object.identifier = identifier;
             object.flags = self.world.duplicate_flags(i) | 0x20_0000;
@@ -2834,6 +2835,7 @@ impl WorldHooks<'_, '_> {
             } else {
                 let record = self.world.new_fade_record_index();
                 let mut object = self.world.monsters[v].object.clone();
+                object.colour_row = self.world.monster_colour_row(v);
                 object.index = obj_idx;
                 object.identifier = obj_identifier;
                 object.flags = self.world.duplicate_flags(v);
@@ -3963,5 +3965,22 @@ mod tests {
         with_hooks(&mut w, |h| h.held_handler(&mut mv)).0.unwrap();
         let launched = w.launched_groups.iter().find(|(d, _)| d.group == burst);
         assert_eq!(launched.unwrap().0.point, [10_000, 10_000, 1_100]);
+    }
+
+    #[test]
+    fn fade_copy_from_dying_monster_preserves_colour_row_in_fade_copy_views() {
+        use mandrake_common::FourCC;
+        let (mut w, _mv) = hit_world();
+        let unit_tag = FourCC::new(*b"warr");
+        w.combat_mut(0).unit = (u32::from_be_bytes(unit_tag.0), 2);
+        w.monsters[0].object.no_shape = false;
+
+        with_hooks(&mut w, |h| h.kill_monster_code_28()).0.unwrap();
+
+        let mut sim = crate::Simulation::new(1);
+        sim.engine = w;
+        let views = sim.fade_copy_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].colour_row, Some((unit_tag, 2)));
     }
 }

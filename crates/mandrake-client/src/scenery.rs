@@ -89,11 +89,10 @@ pub(crate) fn open_engine_tag_files(
         return Vec::new();
     };
     let files = mandrake_tag::engine_tag_files_with_metaserver(game_dir, plugins, metaserver);
-    if !files.complete() && !files.paths.is_empty() {
-        warn!(
-            "Map load: not the engine's tag set (missing patches {:?}, plugins {:?})",
-            files.missing_patches, files.missing_plugins
-        );
+    if let Some(missing) = files.missing_summary()
+        && !files.paths.is_empty()
+    {
+        warn!("Map load: incomplete Myth II tag set (missing {missing})");
     }
     let mut opened: Vec<TagArchive> = files
         .paths

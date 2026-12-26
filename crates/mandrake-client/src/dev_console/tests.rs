@@ -597,6 +597,7 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     assert!(snippet.contains("swell_height = 0.160"));
     assert!(snippet.contains("swell_wavelength = 11.500"));
     assert!(snippet.contains("swell_steepness = 0.450"));
+    assert!(snippet.contains("shore_waves = 1.000"));
     assert!(snippet.contains("foam = true"));
     assert!(snippet.contains("foam_strength = 1.000"));
     assert!(snippet.contains("flow = true"));
@@ -1200,6 +1201,44 @@ fn water_mode_auto_volume_150_tfl_controls_table_and_registry_revision() {
     assert!(enh_toml.contains("water = \"enhanced\"\n"), "{enh_toml}");
     assert!(enh_toml.contains("water_maps = []\n"), "{enh_toml}");
 
+    console.execute("render.water low-auto", &mut host);
+    let (low_auto_toml, _) = console.registry.patch_toml_text(&enh_toml).unwrap();
+    assert!(
+        low_auto_toml.contains("water = \"low\"\n"),
+        "{low_auto_toml}"
+    );
+    assert!(
+        low_auto_toml.contains("water_maps = [\"85tl\", \"85tn\", \"cust\"]\n"),
+        "{low_auto_toml}"
+    );
+
+    console.execute("render.water low", &mut host);
+    let (low_toml, _) = console.registry.patch_toml_text(&low_auto_toml).unwrap();
+    assert!(low_toml.contains("water = \"low\"\n"), "{low_toml}");
+    assert!(low_toml.contains("water_maps = []\n"), "{low_toml}");
+
+    assert_eq!(
+        crate::dev_console::host_common::water_mode_to_cvar(Some(crate::args::Water::Low), &[],),
+        "low"
+    );
+    assert_eq!(
+        crate::dev_console::host_common::water_mode_to_cvar(
+            Some(crate::args::Water::Low),
+            &["85tl".to_owned()],
+        ),
+        "low-auto"
+    );
+    let (parsed_low, parsed_low_maps) =
+        crate::dev_console::host_common::parse_water_mode_cvar("low", &["85tl".to_owned()])
+            .unwrap();
+    assert_eq!(parsed_low, Some(crate::args::Water::Low));
+    assert!(parsed_low_maps.is_empty());
+    let (parsed_low_auto, parsed_low_auto_maps) =
+        crate::dev_console::host_common::parse_water_mode_cvar("low-auto", &["85tl".to_owned()])
+            .unwrap();
+    assert_eq!(parsed_low_auto, Some(crate::args::Water::Low));
+    assert_eq!(parsed_low_auto_maps, vec!["85tl".to_owned()]);
+
     console
         .registry
         .set_controls_options_table(&["tfl", "controls", "options"]);
@@ -1592,10 +1631,15 @@ fn water_swell_cvars_validate_bounds_and_patch_toml() {
         console.registry.value("water.swell_steepness"),
         Some(&CvarValue::Float(0.45))
     );
+    assert_eq!(
+        console.registry.value("water.shore_waves"),
+        Some(&CvarValue::Float(1.0))
+    );
 
     console.execute("water.swell_height 0.35", &mut host);
     console.execute("water.swell_wavelength 16.5", &mut host);
     console.execute("water.swell_steepness 0.65", &mut host);
+    console.execute("water.shore_waves 0.25", &mut host);
     assert_eq!(
         console.registry.value("water.swell_height"),
         Some(&CvarValue::Float(0.35))
@@ -1608,6 +1652,10 @@ fn water_swell_cvars_validate_bounds_and_patch_toml() {
         console.registry.value("water.swell_steepness"),
         Some(&CvarValue::Float(0.65))
     );
+    assert_eq!(
+        console.registry.value("water.shore_waves"),
+        Some(&CvarValue::Float(0.25))
+    );
 
     console.execute("water.swell_wavelength 1.0", &mut host);
     assert_eq!(
@@ -1619,12 +1667,23 @@ fn water_swell_cvars_validate_bounds_and_patch_toml() {
         Some(&CvarValue::Float(16.5))
     );
 
+    console.execute("water.shore_waves 1.5", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+    assert_eq!(
+        console.registry.value("water.shore_waves"),
+        Some(&CvarValue::Float(0.25))
+    );
+
     let (patched, keys) = console
         .registry
         .patch_toml_text("[water]\nchoppiness = 1.15\n")
         .expect("patch water swell");
-    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.len(), 4);
     assert!(patched.contains("swell_height = 0.35"), "{patched}");
     assert!(patched.contains("swell_wavelength = 16.50"), "{patched}");
     assert!(patched.contains("swell_steepness = 0.65"), "{patched}");
+    assert!(patched.contains("shore_waves = 0.25"), "{patched}");
 }

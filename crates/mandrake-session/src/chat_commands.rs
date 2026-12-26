@@ -20,6 +20,7 @@ pub enum DotCommand {
     Ping,
     Seeds,
     Help,
+    Bot(Text),
 }
 
 pub const DEFAULT_VETERANS_FILE: &[u8] = b"vets";
@@ -45,6 +46,7 @@ const ERROR_WRITING: &[u8] = b"Error writing file";
 const ERROR_READING: &[u8] = b"Error reading file";
 const NOT_COOP_HOST: &[u8] = b"You must be the game host of a co-op game to use this command";
 const OK: &[u8] = b"OK";
+pub const BOTS_DEDICATED_ONLY: &[u8] = b"Bots are only available on dedicated servers.";
 
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
@@ -62,6 +64,11 @@ pub fn parse(text: &[u8]) -> Option<DotCommand> {
         b".ping" => DotCommand::Ping,
         b".seeds" => DotCommand::Seeds,
         b".help" => DotCommand::Help,
+        _ if text == b".bot"
+            || (text.starts_with(b".bot") && text.get(4).is_some_and(|&b| is_space(b))) =>
+        {
+            DotCommand::Bot(Text(text.to_vec()))
+        }
         _ if text.starts_with(b".loadvets") || text.starts_with(b".savevets") => {
             let mut name = &text[9..];
             while name.first().is_some_and(|&b| is_space(b)) {
@@ -231,9 +238,11 @@ pub fn lines(command: &DotCommand, lobby: &Lobby, local: &[LocalPlugin]) -> Vec<
         DotCommand::UserId => userid_lines(lobby),
         DotCommand::Seeds => vec![seeds_line(&lobby.description)],
         DotCommand::Help => vec![HELP_LINE.to_vec()],
-        DotCommand::Vets | DotCommand::LoadVets(_) | DotCommand::SaveVets(_) | DotCommand::Ping => {
-            Vec::new()
-        }
+        DotCommand::Vets
+        | DotCommand::LoadVets(_)
+        | DotCommand::SaveVets(_)
+        | DotCommand::Ping
+        | DotCommand::Bot(_) => Vec::new(),
     }
 }
 
@@ -300,6 +309,15 @@ mod tests {
         assert!(!goes_nowhere(b".5 apples"));
         assert!(!goes_nowhere(b". hi"));
         assert!(!goes_nowhere(b"hi."));
+        assert_eq!(
+            parse(b".bot"),
+            Some(DotCommand::Bot(Text(b".bot".to_vec())))
+        );
+        assert_eq!(
+            parse(b".bot 3"),
+            Some(DotCommand::Bot(Text(b".bot 3".to_vec())))
+        );
+        assert_eq!(parse(b".bots"), None);
     }
 
     #[test]

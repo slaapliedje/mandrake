@@ -3,14 +3,17 @@ use crate::conf::layered::{
 };
 use crate::controls::{Diagnostic, line_of};
 use crate::fog_config::FogLayer;
+use crate::landscape_override::{EMBEDDED_PRESET_TAG_NAME, PresetOrigin};
 use crate::lighting::LightingLayer;
 use crate::lighting::projectiles::{GameRules, RuleSet, parse_game_rules_table, parse_tag_table};
-use crate::water_config::{WaterPresetLayer, parse_water_section};
+use crate::water_config::{WaterPresetLayer, parse_water_section_with_origin};
+use mandrake_tag::TagArchive;
 use mandrake_tag::header::SBMonoHeader;
 use mandrake_tag::tfl::Game;
 use mandrake_tag::tfl::gor::GorHeader;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub(crate) const SCHEMA_VERSION: i64 = 1;
@@ -215,28 +218,30 @@ pub(crate) fn tfl_plugins_dir(args: &crate::args::Args) -> PathBuf {
         .join("plugins")
 }
 
-fn resolve_ci_subdir(base: &Path, name: &str) -> PathBuf {
-    let exact = base.join(name);
-    if exact.is_dir() {
-        return exact;
-    }
+pub(crate) fn resolve_ci_subdir(base: &Path, name: &str) -> PathBuf {
     if let Ok(entries) = std::fs::read_dir(base) {
         let mut matches: Vec<PathBuf> = entries
             .filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
             .filter(|e| {
                 e.file_name()
                     .to_str()
                     .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                    && e.path().is_dir()
             })
             .map(|e| e.path())
             .collect();
+        if let Some(exact) = matches
+            .iter()
+            .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(name))
+        {
+            return exact.clone();
+        }
         matches.sort();
         if let Some(found) = matches.into_iter().next() {
             return found;
         }
     }
-    exact
+    base.join(name)
 }
 
 pub(crate) fn plugin_sidecar_dirs(active_game: Game, plugins_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -345,20 +350,7 @@ pub(crate) fn parse_checksum(s: &str) -> Option<u32> {
     }
 }
 
-pub(crate) fn read_plugin_header_info(path: &Path) -> Option<(String, Option<u32>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let file_len = meta.len();
-    if file_len < GorHeader::SIZE as u64 {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let to_read = (file_len as usize).min(SBMonoHeader::SIZE);
-    let mut buf = vec![0u8; to_read];
-    file.read_exact(&mut buf).ok()?;
-
+fn read_plugin_header_bytes(buf: &[u8], file_len: u64) -> Option<(String, Option<u32>)> {
     if buf.len() >= SBMonoHeader::SIZE {
         let mut cursor = Cursor::new(&buf[..SBMonoHeader::SIZE]);
         if let Ok(header) = SBMonoHeader::read(&mut cursor)
@@ -383,32 +375,232 @@ pub(crate) fn read_plugin_header_info(path: &Path) -> Option<(String, Option<u32
     None
 }
 
-fn scan_plugin_headers(dir: &Path, out: &mut Vec<(String, String, Option<u32>)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<(String, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_file())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".toml")
-                || lower.ends_with(".txt")
-                || lower.ends_with(".json")
-                || lower.ends_with(".md")
-                || lower.ends_with(".part")
-            {
-                return None;
-            }
-            Some((name, e.path()))
-        })
-        .collect();
-    paths.sort_by_key(|a| a.0.to_ascii_lowercase());
-    for (file_name, path) in paths {
-        if let Some((header_name, checksum)) = read_plugin_header_info(&path) {
-            out.push((file_name, header_name, checksum));
+pub(crate) fn read_plugin_header_info(path: &Path) -> Option<(String, Option<u32>)> {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+    {
+        let file_len = meta.len();
+        if file_len < GorHeader::SIZE as u64 {
+            return None;
         }
+        let mut file = std::fs::File::open(path).ok()?;
+        let to_read = (file_len as usize).min(SBMonoHeader::SIZE);
+        let mut buf = vec![0u8; to_read];
+        file.read_exact(&mut buf).ok()?;
+        return read_plugin_header_bytes(&buf, file_len);
+    }
+
+    let path_str = path.to_string_lossy();
+    let vfs = mandrake_common::game_vfs();
+    if !vfs.is_file(&path_str) {
+        return None;
+    }
+    let mut reader = vfs.open_reader(&path_str).ok()?;
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    if file_len < GorHeader::SIZE as u64 {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let to_read = (file_len as usize).min(SBMonoHeader::SIZE);
+    let mut buf = vec![0u8; to_read];
+    reader.read_exact(&mut buf).ok()?;
+    read_plugin_header_bytes(&buf, file_len)
+}
+
+#[derive(Clone, Debug)]
+struct ScannedPluginArchive {
+    file_name: String,
+    header_name: String,
+    checksum: Option<u32>,
+    path: PathBuf,
+}
+
+fn is_non_archive_sidecar_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".toml")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".json")
+        || lower.ends_with(".md")
+        || lower.ends_with(".part")
+        || lower.ends_with(".etag")
+}
+
+fn scan_plugin_archives_in_dir(dir: &Path, out: &mut Vec<ScannedPluginArchive>) {
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.filter_map(Result::ok) {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !is_non_archive_sidecar_ext(&name) && seen_paths.insert(p.clone()) {
+                candidates.push((name, p));
+            }
+        }
+    }
+
+    let vfs = mandrake_common::game_vfs();
+    for entry_str in vfs.list_dir(&dir.to_string_lossy()) {
+        if !vfs.is_file(&entry_str) {
+            continue;
+        }
+        let p = PathBuf::from(&entry_str);
+        let Some(name_os) = p.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy().into_owned();
+        if !is_non_archive_sidecar_ext(&name) && seen_paths.insert(p.clone()) {
+            candidates.push((name, p));
+        }
+    }
+
+    candidates.sort_by_key(|a| a.0.to_ascii_lowercase());
+    for (file_name, path) in candidates {
+        if let Some((header_name, checksum)) = read_plugin_header_info(&path) {
+            out.push(ScannedPluginArchive {
+                file_name,
+                header_name,
+                checksum,
+                path,
+            });
+        }
+    }
+}
+
+fn scan_plugin_headers(dir: &Path, out: &mut Vec<(String, String, Option<u32>)>) {
+    let mut archives = Vec::new();
+    scan_plugin_archives_in_dir(dir, &mut archives);
+    for a in archives {
+        out.push((a.file_name, a.header_name, a.checksum));
+    }
+}
+
+fn plugin_archive_search_dirs(
+    active_game: Game,
+    sidecar_dirs: &[PathBuf],
+    config_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = sidecar_dirs.to_vec();
+    if active_game == Game::Myth2 {
+        let mut push_unique = |dir: PathBuf| {
+            let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !dirs.iter().any(|existing| {
+                std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == key
+            }) {
+                dirs.push(dir);
+            }
+        };
+        if let Some(dl) = mandrake_tag::tag_files::downloads_dir() {
+            push_unique(dl);
+        }
+        if let Some(cfg) = config_dir {
+            push_unique(resolve_ci_subdir(cfg, "downloads"));
+        }
+    }
+    dirs
+}
+
+fn open_archive_for_embedded_preset(path: &Path) -> Option<TagArchive> {
+    if path.is_file()
+        && let Ok(file) = std::fs::File::open(path)
+        && let Ok(archive) = TagArchive::from_reader(Box::new(file))
+    {
+        return Some(archive);
+    }
+    TagArchive::open(mandrake_common::game_vfs(), &path.to_string_lossy()).ok()
+}
+
+pub(crate) fn normalize_preset_line_endings(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub(crate) fn load_embedded_presets_from_archive(
+    active_game: Game,
+    archive: &TagArchive,
+    archive_label: &str,
+    effective_active: &[ActivePlugin],
+    presets: &mut PluginPresets,
+) {
+    let text_group = mandrake_common::FourCC(*b"text");
+    for entry in archive.list_tags() {
+        if entry.tag_type != text_group
+            || !entry
+                .name
+                .trim()
+                .eq_ignore_ascii_case(EMBEDDED_PRESET_TAG_NAME)
+        {
+            continue;
+        }
+        let source = format!("{archive_label}:text:{}", entry.tag_id);
+        if entry.header.tag_data_size < 0 || (entry.size as usize) > MAX_PRESET_FILE_BYTES {
+            presets.diagnostics.common.push(Diagnostic {
+                source,
+                line: None,
+                message: format!(
+                    "embedded preset text tag exceeds maximum size of {MAX_PRESET_FILE_BYTES} bytes ({} bytes); ignored",
+                    entry.size
+                ),
+            });
+            continue;
+        }
+        let raw = match archive.get_tag_data(entry) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                presets.diagnostics.common.push(Diagnostic {
+                    source,
+                    line: None,
+                    message: format!("cannot read embedded preset text tag: {e}"),
+                });
+                continue;
+            }
+        };
+        if raw.len() > MAX_PRESET_FILE_BYTES {
+            presets.diagnostics.common.push(Diagnostic {
+                source,
+                line: None,
+                message: format!(
+                    "embedded preset text tag exceeds maximum size of {MAX_PRESET_FILE_BYTES} bytes ({} bytes); ignored",
+                    raw.len()
+                ),
+            });
+            continue;
+        }
+        let sliced = mandrake_tag::mesh_links::text_bytes(&raw);
+        let decoded = match std::str::from_utf8(&sliced) {
+            Ok(utf8) => Cow::Borrowed(utf8),
+            Err(_) => Cow::Owned(mandrake_common::mac_roman::decode(&sliced)),
+        };
+        let normalized = normalize_preset_line_endings(&decoded);
+        let (mut parsed, file_diags) =
+            parse_preset_file_with_origin(&normalized, &source, PresetOrigin::EmbeddedTag);
+        if !parsed.matches_game(active_game) || !parsed.matches_active(effective_active) {
+            continue;
+        }
+        presets.diagnostics.extend(file_diags);
+        if parsed.default_game != active_game {
+            parsed.lighting.default = LightingLayer::default();
+            parsed.fog.default = FogLayer::default();
+            parsed.water.default = crate::water_config::WaterTablePatch::default();
+        }
+        presets.push_file(parsed);
     }
 }
 
@@ -508,12 +700,17 @@ pub(crate) fn discover_presets(
     let mut loaded_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let sidecar_dirs = plugin_sidecar_dirs(active_game, plugins_dir);
 
-    let mut scanned_headers = Vec::new();
+    let mut scanned_archives = Vec::new();
+    let archive_dirs = plugin_archive_search_dirs(active_game, &sidecar_dirs, config_dir);
     if !active_plugins.is_empty() {
-        for dir in &sidecar_dirs {
-            scan_plugin_headers(dir, &mut scanned_headers);
+        for dir in &archive_dirs {
+            scan_plugin_archives_in_dir(dir, &mut scanned_archives);
         }
     }
+    let scanned_headers: Vec<(String, String, Option<u32>)> = scanned_archives
+        .iter()
+        .map(|a| (a.file_name.clone(), a.header_name.clone(), a.checksum))
+        .collect();
     let effective_active = expand_active_plugins(active_plugins, &scanned_headers);
 
     if let Some(dir) = config_dir {
@@ -526,6 +723,35 @@ pub(crate) fn discover_presets(
             &mut loaded_paths,
             &mut presets,
         );
+    }
+
+    if !active_plugins.is_empty() {
+        let mut loaded_archives: BTreeSet<PathBuf> = BTreeSet::new();
+        for active in active_plugins {
+            let matched = scanned_archives
+                .iter()
+                .find(|a| active.checksum.is_some() && a.checksum == active.checksum)
+                .or_else(|| {
+                    scanned_archives.iter().find(|a| {
+                        header_matches_active(&a.file_name, &a.header_name, a.checksum, active)
+                    })
+                });
+            if let Some(found) = matched {
+                let key = std::fs::canonicalize(&found.path).unwrap_or_else(|_| found.path.clone());
+                if loaded_archives.insert(key)
+                    && let Some(archive) = open_archive_for_embedded_preset(&found.path)
+                {
+                    let label = found.path.display().to_string();
+                    load_embedded_presets_from_archive(
+                        active_game,
+                        &archive,
+                        &label,
+                        &effective_active,
+                        &mut presets,
+                    );
+                }
+            }
+        }
     }
 
     for dir in &sidecar_dirs {
@@ -895,7 +1121,8 @@ fn load_preset_path(
         });
         return;
     }
-    let (mut parsed, file_diags) = parse_preset_file(&text, &source);
+    let (mut parsed, file_diags) =
+        parse_preset_file_with_origin(&text, &source, PresetOrigin::Filesystem(path.parent()));
     if require_scope && !parsed.has_any_scope_entry() {
         presets.diagnostics.common.push(Diagnostic {
             source,
@@ -917,6 +1144,14 @@ fn load_preset_path(
 }
 
 pub(crate) fn parse_preset_file(text: &str, source: &str) -> (ParsedPresetFile, PresetDiagnostics) {
+    parse_preset_file_with_origin(text, source, PresetOrigin::Filesystem(None))
+}
+
+pub(crate) fn parse_preset_file_with_origin(
+    text: &str,
+    source: &str,
+    origin: PresetOrigin<'_>,
+) -> (ParsedPresetFile, PresetDiagnostics) {
     let mut diags = PresetDiagnostics::default();
     let mut out = ParsedPresetFile::default();
     let diag = |line: Option<usize>, message: String| Diagnostic {
@@ -1088,6 +1323,7 @@ pub(crate) fn parse_preset_file(text: &str, source: &str) -> (ParsedPresetFile, 
                     tbl,
                     "lighting",
                     default_game,
+                    origin,
                     &line,
                     &mut report_lighting,
                 );
@@ -1104,6 +1340,7 @@ pub(crate) fn parse_preset_file(text: &str, source: &str) -> (ParsedPresetFile, 
                     tbl,
                     "fog",
                     default_game,
+                    origin,
                     &line,
                     &mut report_fog,
                 );
@@ -1116,8 +1353,14 @@ pub(crate) fn parse_preset_file(text: &str, source: &str) -> (ParsedPresetFile, 
                 report_fog(at, "`fog` must be a table".to_owned());
             }
             ("water", Some(tbl)) => {
-                let parsed =
-                    parse_water_section(tbl, "water", default_game, &line, &mut report_water);
+                let parsed = parse_water_section_with_origin(
+                    tbl,
+                    "water",
+                    default_game,
+                    origin,
+                    &line,
+                    &mut report_water,
+                );
                 out.water.default.extend(&parsed.default);
                 for (k, v) in parsed.maps {
                     out.water.maps.entry(k).or_default().extend(&v);
@@ -1144,6 +1387,7 @@ pub(crate) fn parse_preset_file(text: &str, source: &str) -> (ParsedPresetFile, 
                     tbl,
                     "map",
                     default_game,
+                    origin,
                     &mut shorthand_lighting_maps,
                     &line,
                     &mut report_lighting,
@@ -1170,6 +1414,7 @@ pub(crate) fn parse_preset_file(text: &str, source: &str) -> (ParsedPresetFile, 
             ("tfl", Some(tbl)) => {
                 parse_shorthand_tfl_subtable(
                     tbl,
+                    origin,
                     &mut shorthand_proj.tfl,
                     &mut shorthand_lighting_maps,
                     &line,
@@ -1289,6 +1534,7 @@ fn parse_layered_section<L: Layer>(
     table: &dyn toml_edit::TableLike,
     section: &str,
     default_game: Game,
+    origin: PresetOrigin<'_>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) -> LayeredFile<L> {
@@ -1306,6 +1552,7 @@ fn parse_layered_section<L: Layer>(
                         tbl,
                         &format!("[{section}.default]"),
                         false,
+                        origin,
                         line,
                         report,
                     ));
@@ -1318,6 +1565,7 @@ fn parse_layered_section<L: Layer>(
                         maps,
                         &format!("{section}.map"),
                         default_game,
+                        origin,
                         &mut file.maps,
                         line,
                         report,
@@ -1335,6 +1583,7 @@ fn parse_layered_section<L: Layer>(
                                     maps,
                                     &format!("{section}.tfl.map"),
                                     Game::Tfl,
+                                    origin,
                                     &mut file.maps,
                                     line,
                                     report,
@@ -1361,6 +1610,7 @@ fn parse_layered_section<L: Layer>(
                     item,
                     &section_title,
                     false,
+                    origin,
                     at,
                     report,
                 );
@@ -1375,8 +1625,10 @@ fn parse_layered_section<L: Layer>(
     file
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_shorthand_tfl_subtable(
     table: &dyn toml_edit::TableLike,
+    origin: PresetOrigin<'_>,
     out_rules: &mut RuleSet,
     out_maps: &mut BTreeMap<String, LightingLayer>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
@@ -1392,6 +1644,7 @@ fn parse_shorthand_tfl_subtable(
                     tbl,
                     "tfl.map",
                     Game::Tfl,
+                    origin,
                     out_maps,
                     line,
                     report_lighting,
@@ -1537,6 +1790,7 @@ impl PresetCheckReport {
 fn is_warning_diagnostic(message: &str) -> bool {
     message.contains("unknown key `")
         || message.contains("is newer than supported version")
+        || message.contains("landscape_file is not supported in embedded plugin presets")
         || message.starts_with("duplicate lighting map table ")
         || message.starts_with("duplicate projectile lighting table ")
 }
@@ -2685,6 +2939,338 @@ darkness = 0.81
             reload.poll(&mut lighting);
         }
         assert_ne!(lighting.ambient_tint, initial_tint);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_preset_validates_landscape_overrides_and_neutral_landscape_shading() {
+        let valid = r#"
+schema_version = 1
+plugin = "Riverbed & Unlit Pack"
+
+[meta]
+author = "Cartographer"
+
+[lighting]
+neutral_landscape_shading = false
+
+[lighting.default]
+neutral_landscape_shading = false
+
+[lighting.map.01tf]
+landscape_tag = "ul01"
+neutral_landscape_shading = true
+
+[water.map.01tf]
+landscape_file = "colormaps/01tf_bed.256"
+
+[lighting.tfl.map.03di]
+landscape_file = "tfl/03di_unlit.256"
+neutral_landscape_shading = true
+
+[water.tfl.map.03di]
+landscape_tag = "tw03"
+"#;
+        for strict in [false, true] {
+            let res = validate_preset_text(valid, "landscape-ok.preset.toml", strict);
+            assert!(
+                res.is_ok(strict) && res.diagnostics.is_empty(),
+                "strict={strict}: {:?}",
+                res.diagnostics
+            );
+        }
+
+        for (label, bad_toml) in [
+            (
+                "lighting_root_tag",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting]\nlandscape_tag = \"ul01\"\n",
+            ),
+            (
+                "lighting_default_file",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.default]\nlandscape_file = \"a.256\"\n",
+            ),
+            (
+                "water_root_file",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nlandscape_file = \"a.256\"\n",
+            ),
+            (
+                "lighting_both_keys",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.map.01tf]\nlandscape_tag = \"ul01\"\nlandscape_file = \"a.256\"\n",
+            ),
+            (
+                "water_both_keys",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.map.01tf]\nlandscape_tag = \"ul01\"\nlandscape_file = \"a.256\"\n",
+            ),
+            (
+                "bad_fourcc_spaces",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.map.01tf]\nlandscape_tag = \"    \"\n",
+            ),
+            (
+                "bad_path_traversal",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.map.01tf]\nlandscape_file = \"../escape.256\"\n",
+            ),
+            (
+                "bad_path_windows_dev",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.map.01tf]\nlandscape_file = \"sub/COM1.256\"\n",
+            ),
+            (
+                "bad_neutral_type",
+                "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.map.01tf]\nneutral_landscape_shading = \"yes\"\n",
+            ),
+        ] {
+            for strict in [false, true] {
+                let res = validate_preset_text(bad_toml, label, strict);
+                assert!(
+                    !res.is_ok(strict) && res.error_count() >= 1,
+                    "case `{label}` strict={strict} should fail: {:?}",
+                    res.diagnostics
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_text_tag_presets_handle_nul_cr_mac_roman_size_guard_and_layering() {
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+
+        let root = unique_tmp("embedded-preset-tag");
+        let plugins_dir = root.join("plugins");
+        let config_dir = root.join("config");
+        let synced_dir = config_dir.join("presets").join("synced");
+        let local_presets_dir = config_dir.join("presets");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&synced_dir).unwrap();
+        std::fs::create_dir_all(&local_presets_dir).unwrap();
+
+        // Classic Mac `\r` line endings, non-UTF-8 Mac Roman byte (0x8e = 'é') in [meta],
+        // embedded `landscape_file` (warn + ignore), `landscape_tag`, and trailing garbage past NUL.
+        let mut embedded_payload = Vec::new();
+        embedded_payload.extend_from_slice(b"schema_version = 1\r[meta]\rauthor = \"Ren");
+        embedded_payload.push(0x8e);
+        embedded_payload.extend_from_slice(
+            b"\"\r[lighting.map.em01]\rdarkness = 0.45\rlandscape_tag = \"em25\"\r[lighting.map.em02]\rlandscape_file = \"ignored.256\"\r[water.map.em01]\rturbidity = 1.6\r",
+        );
+        embedded_payload.push(0);
+        embedded_payload.extend_from_slice(b"TRAILING GARBAGE THAT MUST NOT PARSE");
+
+        let mono_hdr = SBMonoHeader {
+            r#type: 1,
+            version: 1,
+            name: encode_c_string("Embedded Map Pack"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [0xde, 0xad, 0xbe, 0xef],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let text_tag = MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string("mandrake.preset.toml"),
+                tag_type: FourCC(*b"text"),
+                tag_id: FourCC(*b"mpre"),
+                tag_data_offset: 0,
+                tag_data_size: embedded_payload.len() as i32,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data: embedded_payload,
+        };
+        let plugin_bytes = write_monolith(&mono_hdr, &[], &[text_tag]).unwrap();
+        std::fs::write(plugins_dir.join("EmbeddedMod"), &plugin_bytes).unwrap();
+
+        std::fs::write(
+            synced_dir.join("synced.preset.toml"),
+            "plugin = \"EmbeddedMod\"\n[lighting.map.em01]\ndarkness = 0.30\nlight_intensity = 0.70\n",
+        )
+        .unwrap();
+
+        let active = resolve_active_plugins(&["EmbeddedMod".to_owned()], Some(&plugins_dir));
+        assert_eq!(active[0].checksum, Some(0xdead_beef));
+
+        let step1 = discover_presets(Game::Myth2, Some(&plugins_dir), Some(&config_dir), &active);
+        assert!(
+            step1.diagnostics.for_lighting().iter().any(|d| d
+                .message
+                .contains("not supported in embedded plugin presets")),
+            "embedded landscape_file must emit warning diagnostic: {:?}",
+            step1.diagnostics
+        );
+        let cfg1 = crate::lighting::LightingConfig::defaults().with_sidecars(step1.lighting);
+        let layer1 = cfg1.resolved_map_layer_in(
+            Game::Myth2,
+            "em01",
+            "em01",
+            &crate::lighting::LightingLayer::default(),
+        );
+        assert_eq!(
+            layer1.darkness,
+            Some(0.45),
+            "embedded preset overrides synced"
+        );
+        assert_eq!(
+            layer1.light_intensity,
+            Some(0.70),
+            "synced key not in embedded survives"
+        );
+        assert_eq!(
+            layer1.landscape,
+            Some(crate::landscape_override::LandscapeSource::Tag(FourCC(
+                *b"em25"
+            )))
+        );
+
+        std::fs::write(
+            plugins_dir.join("EmbeddedMod.preset.toml"),
+            "[lighting.map.em01]\ndarkness = 0.60\n",
+        )
+        .unwrap();
+        let step2 = discover_presets(Game::Myth2, Some(&plugins_dir), Some(&config_dir), &active);
+        let cfg2 = crate::lighting::LightingConfig::defaults().with_sidecars(step2.lighting);
+        assert_eq!(
+            cfg2.resolved_map_layer_in(
+                Game::Myth2,
+                "em01",
+                "em01",
+                &crate::lighting::LightingLayer::default(),
+            )
+            .darkness,
+            Some(0.60),
+            "filesystem plugin-bundled sidecar overrides embedded preset"
+        );
+
+        std::fs::write(
+            local_presets_dir.join("user_override.preset.toml"),
+            "plugin = \"EmbeddedMod\"\n[lighting.map.em01]\ndarkness = 0.75\n",
+        )
+        .unwrap();
+        let step3 = discover_presets(Game::Myth2, Some(&plugins_dir), Some(&config_dir), &active);
+        let cfg3 = crate::lighting::LightingConfig::defaults().with_sidecars(step3.lighting);
+        assert_eq!(
+            cfg3.resolved_map_layer_in(
+                Game::Myth2,
+                "em01",
+                "em01",
+                &crate::lighting::LightingLayer::default(),
+            )
+            .darkness,
+            Some(0.75),
+            "user <config_dir>/presets sidecar overrides filesystem plugin sidecar and embedded preset"
+        );
+
+        // Oversized embedded text tag (> 256 KiB declared in header) must be rejected before reading.
+        let mut lied_bytes = write_monolith(
+            &mono_hdr,
+            &[],
+            &[MonolithTag {
+                header: SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: encode_c_string("mandrake.preset.toml"),
+                    tag_type: FourCC(*b"text"),
+                    tag_id: FourCC(*b"huge"),
+                    tag_data_offset: 0,
+                    tag_data_size: 4,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: SBTagHeader::SIGNATURE,
+                },
+                data: b"test".to_vec(),
+            }],
+        )
+        .unwrap();
+        let lied_size = (MAX_PRESET_FILE_BYTES as i32) + 16;
+        let tag_size_off = SBMonoHeader::SIZE + 0x30;
+        lied_bytes[tag_size_off..tag_size_off + 4].copy_from_slice(&lied_size.to_be_bytes());
+        let lied_archive = TagArchive::from_bytes(lied_bytes).unwrap();
+        let mut oversized_presets = PluginPresets::default();
+        load_embedded_presets_from_archive(
+            Game::Myth2,
+            &lied_archive,
+            "OversizedMod",
+            &active,
+            &mut oversized_presets,
+        );
+        assert!(oversized_presets.lighting.is_empty());
+        assert!(
+            oversized_presets
+                .diagnostics
+                .common
+                .iter()
+                .any(|d| d.message.contains("exceeds maximum size")),
+            "{:?}",
+            oversized_presets.diagnostics.common
+        );
+
+        // TFL `.gor` embedded `mandrake.preset.toml` discovery.
+        let tfl_tags_plugins = root.join("tags").join("plugins");
+        std::fs::create_dir_all(&tfl_tags_plugins).unwrap();
+        let gor_bytes = mandrake_tag::tfl::gor::write_gor(
+            "TFL Embedded Campaign",
+            0,
+            Some(0x2468_ace0),
+            &[mandrake_tag::tfl::gor::GorTagEntry::new(
+                "mandrake.preset.toml",
+                FourCC(*b"text"),
+                FourCC(*b"tpre"),
+                1,
+                b"game = \"tfl\"\r\n[lighting.tfl.map.tf01]\r\ndarkness = 0.52\r\n\0".to_vec(),
+            )],
+        )
+        .unwrap();
+        let gor_path = tfl_tags_plugins.join("tfl_embedded.gor");
+        std::fs::write(&gor_path, &gor_bytes).unwrap();
+        let tfl_active = vec![active_plugin_from_path(&gor_path).unwrap()];
+        let tfl_discovered = discover_presets(Game::Tfl, Some(&plugins_dir), None, &tfl_active);
+        assert!(
+            tfl_discovered.diagnostics.is_empty(),
+            "{:?}",
+            tfl_discovered.diagnostics
+        );
+        assert_eq!(
+            tfl_discovered
+                .lighting
+                .first()
+                .and_then(|f| f.maps.get("tfl.tf01"))
+                .and_then(|l| l.darkness),
+            Some(0.52)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_ci_subdir_preserves_on_disk_casing_prefers_exact_and_falls_back() {
+        let root = unique_tmp("resolve-ci-subdir");
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(
+            resolve_ci_subdir(&root, "enhancements"),
+            root.join("enhancements")
+        );
+
+        let mixed = root.join("Enhancements");
+        std::fs::create_dir(&mixed).unwrap();
+        assert_eq!(resolve_ci_subdir(&root, "enhancements"), mixed);
+
+        let exact = root.join("enhancements");
+        if std::fs::create_dir(&exact).is_ok() {
+            assert_eq!(resolve_ci_subdir(&root, "enhancements"), exact);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -106,7 +106,7 @@ impl TflOfflineAudio {
 pub(super) fn run_tfl_headless(
     args: &Args,
     game_dir: &Path,
-    map: &TflMap,
+    map: &mut TflMap,
     out: &Path,
     plugin_path: Option<&Path>,
 ) -> anyhow::Result<()> {
@@ -156,7 +156,7 @@ pub(super) fn run_tfl_headless(
 }
 
 pub(crate) fn render_tfl_frame(
-    map: &TflMap,
+    map: &mut TflMap,
     replay: Option<&TflReplay>,
     camera: &Camera,
     args: &Args,
@@ -165,6 +165,7 @@ pub(crate) fn render_tfl_frame(
 ) -> anyhow::Result<()> {
     let camera = &crate::screenshot::frame_camera(camera);
     let (width, height) = (args.width, args.height);
+    let look = TflLook::new(args, map, &ViewSettings::of(args), true);
     pollster::block_on(async {
         let (device, queue) = headless_device("TFL Headless Device").await?;
         let config = RenderPipelineConfig {
@@ -175,7 +176,7 @@ pub(crate) fn render_tfl_frame(
         };
         let interface_format = BillboardRenderer::interface_view_format(config.target_format);
         let mut scene = TflScene::new(&device, &queue, &config, interface_format, map, replay);
-        scene.set_look(TflLook::new(args, map, &ViewSettings::of(args), true));
+        scene.set_look(look);
         let controls = args.caps_lock.then(|| headless_tfl_controls(args));
         let caps_lock = controls
             .as_ref()
@@ -267,7 +268,7 @@ pub(crate) fn render_tfl_frame(
 }
 
 pub(super) fn capture_tfl_video(
-    map: &TflMap,
+    map: &mut TflMap,
     game_dir: &Path,
     args: &Args,
     spec: &crate::video_capture::CaptureSpec,
@@ -275,6 +276,7 @@ pub(super) fn capture_tfl_video(
 ) -> anyhow::Result<()> {
     let view = ViewSettings::of(args);
     crate::sprite_interp::install(view.sprite_interpolation);
+    let look = TflLook::new(args, map, &view, true);
 
     let mut replay = TflReplay::new_as_with_plugin(game_dir, map, 0, plugin_path);
     let camera = crate::screenshot::frame_camera(&start_camera(map, args));
@@ -364,7 +366,7 @@ pub(super) fn capture_tfl_video(
             map,
             replay.as_ref(),
         );
-        scene.set_look(TflLook::new(args, map, &view, true));
+        scene.set_look(look);
         scene.set_glide(spec.fps > crate::video_capture::SIM_TICKS_PER_SECOND);
 
         let caps_lock = controls

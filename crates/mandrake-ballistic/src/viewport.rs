@@ -172,6 +172,7 @@ pub struct MeshViewport {
     texture_id: Option<egui::TextureId>,
     scene: Option<BallisticMeshScene>,
     m2_scene: Option<M2ViewportScene>,
+    m2_water_pipelines: Option<mandrake_render::water::SharedWaterPipelines>,
     cached_helper: Option<(PathBuf, Option<TagArchive>)>,
     active_key: Option<(TagKey, u64)>,
     m2_active_key: Option<(FourCC, u64)>,
@@ -208,6 +209,7 @@ impl MeshViewport {
             texture_id: None,
             scene: None,
             m2_scene: None,
+            m2_water_pipelines: None,
             cached_helper: None,
             active_key: None,
             m2_active_key: None,
@@ -669,13 +671,18 @@ impl MeshViewport {
             return;
         };
         let reset_cam = self.m2_active_key.map(|(k, _)| k) != Some(mesh_id);
-        match M2ViewportScene::build(
+        let shared_water = self
+            .m2_water_pipelines
+            .get_or_insert_with(|| mandrake_render::water::SharedWaterPipelines::new(&state.device))
+            .clone();
+        match M2ViewportScene::build_with_water_pipelines(
             &state.device,
             &state.queue,
             catalog,
             project,
             mesh_id,
             preset,
+            Some(shared_water),
         ) {
             Ok(scene) => {
                 if reset_cam {

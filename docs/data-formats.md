@@ -230,9 +230,9 @@ after the directory), then the payloads. Everything else (type, version, names, 
 flags, signature, each tag's name, id, version and user data) is written as given. It refuses
 more than 65535 tags or entries and files over `i32::MAX` bytes.
 
-Because the original checksum algorithm is not reproduced, a tool that builds a new plugin must
-choose its own `checksum` (it only has to differ from other plugins'; our plugin builders write an
-FNV-1a hash of the bytes after the header at `0x68`, and one of the first `0x74` bytes at `0x74`).
+`mandrake_tag::crc` provides `myth_crc32` and `myth_crc32_update` (reflected CRC-32 seeded with
+`0xFFFFFFFF` without final inversion), which matches Myth II's plugin checksum algorithm and is
+used by Myth II plugin builders such as `mandrake-ballistic`.
 
 ## 3. Tag groups
 
@@ -261,6 +261,7 @@ only the fields the port uses; several keep the raw bytes too.
 | `conn` | `connector::ConnectorTag` | connector strip (barbed wire, rope) between scenery |
 | `dmap` | `detail_map::DetailMap` | landscape detail map (plugin only) |
 | `dtex` | `detail_map::DetailTexture`, `pix0r1` | detail texture, `pix0r1`-compressed RGB (plugin only) |
+| `d256` | `detail_collection::DetailCollection`, `detail_collection::BoundDetailCollection` | high-resolution detail sprite collection bound over a `.256` collection (enhancement pack) |
 | `stli`, `text` | `stli::StringListTag`, `mesh_links::string_list_lines`, `mesh_links::text_bytes` | string lists and text |
 | `font` | `font::FontTag`, `font::FontFamily` | bitmap font; plus the styled-text layout and software rasteriser |
 | `inte` | `interface::InterfaceDefinition`, `interface::InterfaceColorTable` | interface definition: the interface collection and six fonts |
@@ -273,15 +274,16 @@ Groups read outside `mandrake-tag`, by the simulation or client, straight from t
 `inmg`, `inmn`. See [simulation.md](simulation.md) and [interface.md](interface.md).
 
 Modules in `mandrake-tag` that are not a tag group:
-`archive_writer` (writing monolithic `mth2`/`dng2` tag archives), `sequence_anim` (per-object
-sprite frame playback, the per-tick rule the simulation and client share), `model_hit` (integer
-model transforms and the segment-vs-model test used by both the line of fire and the renderer),
-`hud` (layout rules of the status bar, control bar and minimap), `tag_files` and `tagset` (section
-4), `mesh_links` (what the menus need from tag files), `pix0r1` (an image codec), `tfl` (TFL `.gor`
-archives and tags; see [tfl.md](tfl.md)), and `m3` (Myth III `dng2` archives, runtime `plugins`,
-loose `local/` tags, tag/plugin `writer`, and `skmd`/`skan`/`txst`/`spri`/`grsp`/`jpeg`/`glli`/
-`loli`/`meef` tags; see [myth3.md](myth3.md)). (The original sound manager lives in
-`mandrake_audio::sound_manager`; see [audio.md](audio.md).)
+`archive_writer` (writing monolithic `mth2`/`dng2` tag archives), `crc` (Myth II CRC-32 checksums),
+`plugin_catalog` (verified plugin download staging, ZIP extraction, checksum validation, and atomic
+installation), `sequence_anim` (per-object sprite frame playback, the per-tick rule the simulation
+and client share), `model_hit` (integer model transforms and the segment-vs-model test used by both
+the line of fire and the renderer), `hud` (layout rules of the status bar, control bar and minimap),
+`tag_files` and `tagset` (section 4), `mesh_links` (what the menus need from tag files), `pix0r1`
+(an image codec), `tfl` (TFL `.gor` archives and tags; see [tfl.md](tfl.md)), and `m3` (Myth III
+`dng2` archives, runtime `plugins`, loose `local/` tags, tag/plugin `writer`, and `skmd`/`skan`/
+`txst`/`spri`/`grsp`/`jpeg`/`glli`/`loli`/`meef` tags; see [myth3.md](myth3.md)). (The original
+sound manager lives in `mandrake_audio::sound_manager`; see [audio.md](audio.md).)
 
 Unless stated, offsets below are from the start of the payload.
 
@@ -413,7 +415,10 @@ are relative to the end of the header (payload offset 320).
   falls back to sequence 0 (`sequence_header::get_sequence`), as the original does.
 
 A map's landscape `.256` holds, per submesh, a 256 x 256 colour index section and a shading
-section (`collection::TerrainTexture`, 8 pixels per cell).
+section (`collection::TerrainTexture`, 8 pixels per cell). `TerrainTexture::section_pixel_offsets`
+handles both compact/stock 52-byte section headers (`TEXHDR`, `65588` bytes per section) and custom
+Oak/Loathing landscape `.256` sections that include a 256-entry row-pointer table
+(`TEXHDR_WITH_ROW_TABLE = 48 + 256 * 4 = 1072` bytes, `>= 66608` bytes per section).
 
 **`core`** (collection reference): FourCC `.256` at `0x00`, `i16` permutation count at `0x04`,
 then per permutation `p` one colour per hue change `j` at `0x08 + 0x40 * p + 8 * j` (`u16` R, G,
@@ -539,7 +544,11 @@ wraps).
 **`stli` / `text`** (`stli::StringListTag::from_bytes`): either an offset table (`u16` or `u32`
 count, offsets, NUL-terminated strings) or plain text split on CR, LF or NUL. For the engine's
 exact splitting (any run of NUL/LF/CR ends a string, so empty lines are not strings), use
-`mesh_links::string_list_lines`.
+`mesh_links::string_list_lines`. Active Myth II plugins and TFL `.gor` plugins may also include an
+optional `text` tag named `"mandrake.preset.toml"` (bounded to `256 KiB` before reading, sliced at
+the first NUL via `mesh_links::text_bytes`, decoded as UTF-8 with Mac Roman fallback, and
+CR/CRLF-normalized) to ship unified lighting/fog/water/projectile-lighting presets inside the
+read-only archive (`mandrake_client::conf::presets`).
 
 **`font`** (`font::FontTag`): a 64-byte definition: `u32` flags, `i16` ascent, descent, leading,
 `i32` glyph count `0x0c`, glyph data offset and size `0x10`/`0x14`, four style font FourCCs at
@@ -603,10 +612,12 @@ Other lists:
 - `tag_files::dialog_tag_files(game_dir, interface)`: the menus' list, `engine_tag_files` with no
   plugins, then the interface plugin (type 5, e.g. `tag_files::INTERFACE_800X600` or any installed
   type-5 plugin chosen via `[interface] menu_art` / `--menu-art`). The interface plugin must never
-  join the list the simulation reads. Type-6 enhancement packs (detail textures `dmap`/`dtex` and
-  high-resolution `d256` sprites) are also resolved client-side only (`map_load::enhancement_packs_for_plugins`
-  auto-ranks packs against active plugins to resolve conflicting detail packs, or honours explicit
-  `--enhancement-packs` / `[display] enhancement_packs`).
+  join the list the simulation reads. Type-6 enhancement packs (detail textures `dmap`/`dtex`,
+  high-resolution `d256` sprites, and optional swap-in `.256` landscape colormaps referenced by
+  `landscape_tag`) are also resolved client-side only from `<config_dir>/enhancements/` ahead of
+  `<game>/plugins/` so the game folder can remain completely read-only
+  (`map_load::enhancement_packs_with_config_dir` auto-ranks packs against active plugins to resolve
+  conflicting detail packs, or honours explicit `--enhancement-packs` / `[display] enhancement_packs`).
 - `mandrake_tag::engine_interface_tag_files`: `engine_tag_files` with the international files in front
   if missing.
 - `tag_files::order_engine_tag_files`: the same ordering over names and 128-byte headers instead
@@ -653,7 +664,12 @@ The map lists need entry points and a few mesh header fields without loading a m
 tags; each entry takes its campaign fields (`mesh_links::MeshLinks`) from the mesh **in the same
 file**; duplicates in a set of files are dropped; a plugin's entries need their meshes present.
 `CampaignTags::plugin_search(i)` and `TagSearch` give a lookup with that plugin over the base.
-Everything is opened read-only. Loose tags under the game folder's `local/` are not read.
+Everything is opened read-only. `CampaignTags` menu scanning does not read loose tags under
+`local/`, whereas gameplay tag lookup (`tag_files::m2_local_archive` / `find_local_loose_tag`)
+mounts loose tags under `<game>/local/` on top of the archive stack in Myth II single-player by
+default unless `--no-local` is passed, and disables general `local/` overrides in multiplayer and
+replays (only `local/formations/` and client-side `local/observer constants/` remain active unless
+`--no-local` or an explicit add-on override is set).
 
 ### 4.4 Tag-set identity (`mandrake_tag::tagset`)
 
@@ -750,9 +766,11 @@ Subcommands (most take the game directory and use `engine_tag_files`, so later f
 earlier ones as in a game): `dump-raw ARCHIVE GROUP ID OUT`, `inspect-mesh`, `inspect-coll`,
 `inspect-unit`, `inspect-strings`, `export-obj` (terrain to Wavefront OBJ), `media-report`,
 `media-lod`, `media-objects`, `lighting-report`, `colperm-report`, `combanim-report`,
-`projfx-report`, `movemark-report`, `hud-report`, `mesh-flags`, `map-actions`,
-`detail-map` and `unitanim-report`. `--help` on each lists its arguments. Writing an archive goes
-through `mandrake_tag::write_monolith`.
+`projfx-report`, `movemark-report`, `hud-report`, `hud-title`, `mesh-flags`, `map-actions`,
+`map-actions-inventory`, `detail-map`, `unitanim-report`, and the six TFL round-trip authoring
+subcommands (`export-tfl-landscape`, `import-tfl-landscape`, `export-tfl-overhead`,
+`import-tfl-overhead`, `patch-tfl-mesh`, `pack-gor`). `--help` on each lists its arguments. Writing
+an archive goes through `mandrake_tag::write_monolith`.
 
 ## Verifying changes
 

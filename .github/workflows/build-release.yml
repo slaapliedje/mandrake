@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       version_label:
-        description: "Version label for archive names and bundle metadata (e.g. v0.7.2, dev-1234abcd, nightly)"
+        description: "Version label for archive names and bundle metadata (e.g. v0.8.2, dev-1234abcd, nightly)"
         type: string
         required: true
       readme_version:
@@ -134,12 +134,13 @@ jobs:
           RUST_MIN_STACK: 16777216
         run: cargo test --workspace --locked -- --test-threads=1
 
-      - name: Build mandrake and mandrake-launcher (Windows / macOS)
+      - name: Build mandrake, mandrake-launcher, and mandrake-server (Windows / macOS)
         if: matrix.zigbuild != 'true'
         run: >
           cargo build --release --locked
           -p mandrake-client --bin mandrake
           -p mandrake-launcher --bin mandrake-launcher
+          -p mandrake-server --bin mandrake-server
           --target ${{ matrix.target }}
 
       - name: Build mandrake-ballistic (Windows / macOS)
@@ -149,12 +150,13 @@ jobs:
           -p mandrake-ballistic --bin mandrake-ballistic
           --target ${{ matrix.target }}
 
-      - name: Build mandrake, mandrake-launcher, and mandrake-ballistic (Linux glibc 2.31)
+      - name: Build mandrake, mandrake-launcher, mandrake-ballistic, and mandrake-server (Linux glibc 2.31)
         if: matrix.zigbuild == 'true'
         run: |
           cargo zigbuild --release --locked \
             -p mandrake-client --bin mandrake \
             -p mandrake-launcher --bin mandrake-launcher \
+            -p mandrake-server --bin mandrake-server \
             --target ${{ matrix.target }}.2.31
           cargo zigbuild --release --locked \
             -p mandrake-ballistic --bin mandrake-ballistic \
@@ -162,7 +164,8 @@ jobs:
           for BIN in \
             "target/${{ matrix.target }}/release/mandrake" \
             "target/${{ matrix.target }}/release/mandrake-launcher" \
-            "target/${{ matrix.target }}/release/mandrake-ballistic"; do
+            "target/${{ matrix.target }}/release/mandrake-ballistic" \
+            "target/${{ matrix.target }}/release/mandrake-server"; do
             MAX="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -t_ -k2,2V | tail -1)"
             echo "$(basename "$BIN") max glibc symbol: $MAX"
             [ "$(printf '%s\n' "$MAX" GLIBC_2.31 | sort -t_ -k2,2V | tail -1)" = GLIBC_2.31 ]
@@ -183,7 +186,9 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/mandrake.exe" "$stage/mandrake.exe"
           Copy-Item "target/${{ matrix.target }}/release/mandrake-launcher.exe" "$stage/mandrake-launcher.exe"
           Copy-Item "target/${{ matrix.target }}/release/mandrake-ballistic.exe" "$stage/mandrake-ballistic.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mandrake-server.exe" "$stage/mandrake-server.exe"
           Copy-Item "crates/mandrake-client/mandrake.original.toml" "$stage/"
+          Copy-Item "crates/mandrake-server/server.example.toml" "$stage/"
           Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" "$stage/"
           Get-Content "scripts/dist/README.txt" | ForEach-Object { $_.Replace("@VERSION@", $readmeVer) } | Set-Content "$stage/README.txt"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip" -Force
@@ -204,8 +209,9 @@ jobs:
           BIN="target/${{ matrix.target }}/release/mandrake"
           LAUNCHER_BIN="target/${{ matrix.target }}/release/mandrake-launcher"
           BALLISTIC_BIN="target/${{ matrix.target }}/release/mandrake-ballistic"
+          SERVER_BIN="target/${{ matrix.target }}/release/mandrake-server"
           EXPECTED_ARCH="$( [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && echo x86_64 || echo arm64 )"
-          for B in "${BIN}" "${LAUNCHER_BIN}" "${BALLISTIC_BIN}"; do
+          for B in "${BIN}" "${LAUNCHER_BIN}" "${BALLISTIC_BIN}" "${SERVER_BIN}"; do
             lipo -info "${B}"
             [ "$(lipo -archs "${B}")" = "${EXPECTED_ARCH}" ]
           done
@@ -275,7 +281,11 @@ jobs:
           codesign --force --sign - "${APP}"
           codesign --force --sign - "${BALLISTIC_APP}"
           codesign --verify --deep --strict --verbose=4 "${APP}" "${BALLISTIC_APP}"
-          cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
+          cp "${SERVER_BIN}" "${STAGE}/mandrake-server"
+          chmod +x "${STAGE}/mandrake-server"
+          codesign --force --sign - "${STAGE}/mandrake-server"
+          codesign --verify --strict --verbose=4 "${STAGE}/mandrake-server"
+          cp crates/mandrake-client/mandrake.original.toml crates/mandrake-server/server.example.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
           ESCAPED_README_VER="${README_VER//\\/\\\\}"
           ESCAPED_README_VER="${ESCAPED_README_VER//&/\\&}"
           ESCAPED_README_VER="${ESCAPED_README_VER//|/\\|}"
@@ -285,6 +295,7 @@ jobs:
           trap 'rm -rf "${SMOKE}"' EXIT
           ditto -x -k "dist/${NAME}.zip" "${SMOKE}"
           codesign --verify --deep --strict --verbose=4 "${SMOKE}/Mandrake.app" "${SMOKE}/Mandrake Ballistic.app"
+          codesign --verify --strict --verbose=4 "${SMOKE}/mandrake-server"
           if [ "${{ matrix.cross }}" != "true" ]; then
             OUT="$("${SMOKE}/Mandrake.app/Contents/MacOS/mandrake" --help)"
             grep -q 'Usage: mandrake' <<< "${OUT}"
@@ -292,6 +303,9 @@ jobs:
             grep -q 'Usage: mandrake-launcher' <<< "${OUT}"
             OUT="$("${SMOKE}/Mandrake Ballistic.app/Contents/MacOS/mandrake-ballistic" --help 2>&1 || true)"
             grep -q 'Usage: mandrake-ballistic' <<< "${OUT}"
+            OUT="$("${SMOKE}/mandrake-server" --help)"
+            grep -q '^usage:' <<< "${OUT}"
+            grep -q 'mandrake-server' <<< "${OUT}"
           fi
 
       - name: Package Linux archive
@@ -308,8 +322,9 @@ jobs:
           cp "target/${{ matrix.target }}/release/mandrake" "${STAGE}/mandrake"
           cp "target/${{ matrix.target }}/release/mandrake-launcher" "${STAGE}/mandrake-launcher"
           cp "target/${{ matrix.target }}/release/mandrake-ballistic" "${STAGE}/mandrake-ballistic"
-          strip "${STAGE}/mandrake" "${STAGE}/mandrake-launcher" "${STAGE}/mandrake-ballistic"
-          cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
+          cp "target/${{ matrix.target }}/release/mandrake-server" "${STAGE}/mandrake-server"
+          strip "${STAGE}/mandrake" "${STAGE}/mandrake-launcher" "${STAGE}/mandrake-ballistic" "${STAGE}/mandrake-server"
+          cp crates/mandrake-client/mandrake.original.toml crates/mandrake-server/server.example.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
           cp scripts/dist/mandrake.sh "${STAGE}/mandrake.sh"
           chmod 755 "${STAGE}/mandrake.sh"
           ESCAPED_README_VER="${README_VER//\\/\\\\}"

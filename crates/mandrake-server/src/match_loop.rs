@@ -125,6 +125,14 @@ pub(crate) trait DedicatedGameDriver {
     ) -> Result<Option<(NetNews, Vec<Event>)>, String>;
     fn poll(&mut self, net: &mut MatchNet) -> NetNews;
     fn on_tick_advanced(&mut self);
+    fn step_bots(
+        &mut self,
+        _net: &mut MatchNet,
+        _stop_at_tick: Option<u32>,
+        _room_stopped: bool,
+    ) -> bool {
+        false
+    }
     fn on_match_end(&mut self, server: &mut Server, game_over: bool) -> Option<PathBuf>;
     fn sync_summary(&self) -> SyncSummary;
     fn save_sync_counter(&self, server: &mut Server);
@@ -218,6 +226,13 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
         if news.started {
             info!("game: begins");
             polls_clock = PollClock::new(net.core.elapsed());
+            if !written
+                && stopped.is_none()
+                && !owner_left
+                && driver.step_bots(&mut net, server.stop_at_tick, server.room_should_stop())
+            {
+                let _ = driver.poll(&mut net);
+            }
         }
         for e in std::mem::take(&mut net.host_events) {
             match e {
@@ -246,6 +261,13 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
         }
         if driver.tick() != tick {
             driver.on_tick_advanced();
+            if !written
+                && stopped.is_none()
+                && !owner_left
+                && driver.step_bots(&mut net, server.stop_at_tick, server.room_should_stop())
+            {
+                let _ = driver.poll(&mut net);
+            }
         }
         if let Some(meta) = &mut server.metaserver {
             meta.poll(None, false);

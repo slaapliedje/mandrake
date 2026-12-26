@@ -63,6 +63,12 @@ fn water_shaders_translate_to_webgl2_glsl_es_300() {
         ("water_fft", crate::water::fft::SHADER_SRC),
         ("water_ssr", crate::water::ssr::SHADER_SRC),
         ("water_ripples", crate::water::ripples::SHADER_SRC),
+        ("water_low_vs_surface", pipelines::VS_LOW_SURFACE_SHADER_SRC),
+        ("water_low_surface", pipelines::FS_LOW_SURFACE_SHADER_SRC),
+        (
+            "water_low_bed_under",
+            pipelines::FS_LOW_BED_UNDER_SHADER_SRC,
+        ),
     ] {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -137,6 +143,7 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!((defaults.swell_height - 0.16).abs() < 1e-6);
     assert!((defaults.swell_wavelength - 11.5).abs() < 1e-6);
     assert!((defaults.swell_steepness - 0.45).abs() < 1e-6);
+    assert!((defaults.shore_waves - 1.0).abs() < 1e-6);
     assert!(defaults.foam);
     assert!((defaults.foam_strength - 1.0).abs() < 1e-6);
     assert!(defaults.flow);
@@ -158,6 +165,7 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!((u0.flow_foam[0] - 0.35 / defaults.meters_per_cell).abs() < 1e-6);
     assert!((u0.flow_foam[1] - 0.35).abs() < 1e-6);
     assert!((u0.flow_foam[2] - 1.0).abs() < 1e-6);
+    assert!((u0.flow_foam[3] - 1.0).abs() < 1e-6);
     assert!((u0.swell_wave[0] - 0.16).abs() < 1e-6);
     assert!((u0.swell_wave[1] - 11.5).abs() < 1e-6);
     assert!((u0.swell_wave[2] - 0.45).abs() < 1e-6);
@@ -180,6 +188,35 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert_eq!(u_off.swell_wave[0], 0.0);
     assert_eq!(u_off.swell_wave[1], 2.0);
     assert_eq!(u_off.swell_wave[2], 1.0);
+    assert_eq!(u_off.flow_foam[3], 0.0);
+
+    let mut low = defaults;
+    low.apply_low_quality();
+    assert!(low.low_quality);
+    assert!(!low.ssr);
+    assert!(!low.ripples);
+    assert!(!low.wind_ripples);
+    assert!(!low.caustics);
+    assert!(!low.refraction);
+    assert!(!low.foam);
+    assert!(!low.wet_sand);
+    assert!(!low.gusts);
+    assert!(!low.shelter);
+    assert_eq!(low.bed_blur, 0.0);
+    assert_eq!(low.glint_sparkle, 0.0);
+    assert_eq!(low.shore_swash, 0.0);
+    let u_low = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &low,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_low.fft[0], 0.0);
+    assert_eq!(u_low.reflection[0], 0.0);
+    assert_eq!(u_low.optics[0], 0.0);
+    assert_eq!(u_low.flow_foam[2], 0.0);
+    assert!((u_low.flow_foam[3] - 1.0).abs() < 1e-6);
 
     let sun_aligned = WaterSettings {
         light_direction: Some([0.3, 0.8, -0.5]),
@@ -245,6 +282,34 @@ fn water_detail_entry_points_match_group2_bindings() {
     assert!(!uses_group2("fs_bed_under"));
     assert!(uses_group2("fs_bed_media_detail"));
     assert!(uses_group2("fs_bed_under_detail"));
+
+    let low_bed_mod = naga::front::wgsl::parse_str(pipelines::FS_LOW_BED_UNDER_SHADER_SRC)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                e.emit_to_string(pipelines::FS_LOW_BED_UNDER_SHADER_SRC)
+            )
+        });
+    let low_bed_info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&low_bed_mod)
+    .expect("fs_low_bed_under validates");
+    let low_uses_group2 = |name: &str| -> bool {
+        let (ep_idx, _) = low_bed_mod
+            .entry_points
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.name == name)
+            .unwrap_or_else(|| panic!("missing entry point {name}"));
+        let ep_info = low_bed_info.get_entry_point(ep_idx);
+        low_bed_mod.global_variables.iter().any(|(handle, var)| {
+            !ep_info[handle].is_empty() && var.binding.as_ref().is_some_and(|b| b.group == 2)
+        })
+    };
+    assert!(!low_uses_group2("fs_low_bed_under"));
+    assert!(low_uses_group2("fs_low_bed_under_detail"));
 }
 
 #[test]
@@ -879,7 +944,7 @@ fn update_floor_updates_smooth_floor_texture() {
             water.smooth_floor_texture.width(),
             water.smooth_floor_texture.height(),
         );
-        let padded_bpr = (sw * 2).div_ceil(256) * 256;
+        let padded_bpr = (sw * 8).div_ceil(256) * 256;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Smooth Floor Readback"),
             size: u64::from(padded_bpr * sh),
@@ -1208,6 +1273,7 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
         swell_height: 0.34,
         swell_wavelength: 18.0,
         swell_steepness: 0.62,
+        shore_waves: 0.35,
         ..shelter_off
     };
     assert!(!water_off.requires_rebuild_for(&live_next, 1.0));
@@ -1217,6 +1283,8 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
     assert_eq!(water_off.uniforms.flow_foam[0], 0.0);
     assert_eq!(water_off.uniforms.flow_foam[1], 0.0);
     assert!((water_off.uniforms.flow_foam[2] - 1.35).abs() < 1e-6);
+    assert!((water_off.uniforms.flow_foam[3] - 0.35).abs() < 1e-6);
+    assert!((water_off.uniforms.falloff[3] - 1.0).abs() < 1e-6);
     assert!((water_off.uniforms.swell_wave[0] - 0.34).abs() < 1e-6);
     assert!((water_off.uniforms.swell_wave[1] - 18.0).abs() < 1e-6);
     assert!((water_off.uniforms.swell_wave[2] - 0.62).abs() < 1e-6);
@@ -2582,6 +2650,600 @@ fn ripple_direction_slew_limits_reversals_and_swell_omits_gust_pumping() {
     assert!((ang_diff(snapped_seek, 0.5)).abs() < 1.0e-12);
 }
 
+#[test]
+fn split_water_stage_shaders_validate_wgsl_webgl2_and_stay_minimal() {
+    use naga::back::glsl;
+
+    let stages: &[(&str, &str, usize, usize)] = &[
+        ("vs_bed", pipelines::VS_BED_SHADER_SRC, 10, 200),
+        ("vs_surface", pipelines::VS_SURFACE_SHADER_SRC, 20, 450),
+        ("fs_simple", pipelines::FS_SIMPLE_SHADER_SRC, 5, 70),
+        ("fs_bed_media", pipelines::FS_BED_MEDIA_SHADER_SRC, 42, 1200),
+        (
+            "fs_bed_under",
+            pipelines::FS_BED_UNDER_SHADER_SRC,
+            105,
+            2550,
+        ),
+        ("fs_surface", pipelines::FS_SURFACE_SHADER_SRC, 85, 2200),
+        ("fs_wet", pipelines::FS_WET_SHADER_SRC, 65, 1350),
+        ("fs_refl_half", pipelines::FS_REFL_HALF_SHADER_SRC, 45, 1100),
+        (
+            "fs_non_physical",
+            pipelines::FS_NON_PHYSICAL_SHADER_SRC,
+            108,
+            2750,
+        ),
+        (
+            "vs_low_surface",
+            pipelines::VS_LOW_SURFACE_SHADER_SRC,
+            10,
+            180,
+        ),
+        (
+            "fs_low_surface",
+            pipelines::FS_LOW_SURFACE_SHADER_SRC,
+            22,
+            420,
+        ),
+        (
+            "fs_low_bed_under",
+            pipelines::FS_LOW_BED_UNDER_SHADER_SRC,
+            65,
+            1650,
+        ),
+    ];
+
+    for &(name, src, max_fns, max_lines) in stages {
+        let lines = src.lines().count();
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        assert!(
+            lines <= max_lines,
+            "{name} grew to {lines} lines (limit {max_lines})"
+        );
+        assert!(
+            module.functions.len() <= max_fns,
+            "{name} has {} helper functions (limit {max_fns})",
+            module.functions.len()
+        );
+        assert!(
+            !module.entry_points.is_empty(),
+            "{name} must declare at least one entry point"
+        );
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name} validate: {e:?}"));
+        let (proc_mod, proc_info) = naga::back::pipeline_constants::process_overrides(
+            &module,
+            &info,
+            None,
+            &naga::back::PipelineConstants::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name} overrides: {e:?}"));
+        let options = glsl::Options {
+            version: glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            ..Default::default()
+        };
+        for ep in &proc_mod.entry_points {
+            let pipeline = glsl::PipelineOptions {
+                shader_stage: ep.stage,
+                entry_point: ep.name.clone(),
+                multiview: None,
+            };
+            let mut out = String::new();
+            glsl::Writer::new(
+                &mut out,
+                &proc_mod,
+                &proc_info,
+                &options,
+                &pipeline,
+                naga::proc::BoundsCheckPolicies::default(),
+            )
+            .and_then(|mut w| w.write().map(|_| ()))
+            .unwrap_or_else(|e| panic!("{name} {} glsl: {e:?}", ep.name));
+            assert!(out.starts_with("#version 300 es"), "{name} {}", ep.name);
+        }
+    }
+
+    let refl_mod = naga::front::wgsl::parse_str(pipelines::FS_REFL_HALF_SHADER_SRC).unwrap();
+    for forbidden in [
+        "sun_shadow_visibility",
+        "sun_shadow_visibility_biased",
+        "point_light_shadow_visibility",
+        "eval_terrain_lighting",
+        "catmull_rom",
+    ] {
+        assert!(
+            !refl_mod
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(forbidden)),
+            "fs_refl_half must not include {forbidden}"
+        );
+    }
+
+    let surf_mod = naga::front::wgsl::parse_str(pipelines::FS_SURFACE_SHADER_SRC).unwrap();
+    for forbidden in [
+        "eval_terrain_lighting",
+        "catmull_rom",
+        "prepare_water_column_surface",
+        "caustic_multiplier",
+    ] {
+        assert!(
+            !surf_mod
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(forbidden)),
+            "fs_surface must not include {forbidden}"
+        );
+    }
+
+    let surface_file = include_str!("../../shaders/water_surface.wgsl");
+    assert_eq!(
+        surface_file
+            .matches("point_light_shadow_visibility(")
+            .count(),
+        1,
+        "water_surface.wgsl must evaluate point_light_shadow_visibility in a single unified loop"
+    );
+    assert_eq!(
+        surface_file.matches("eval_gerstner_swell(").count(),
+        0,
+        "water_surface.wgsl must reuse unshoaled swell dy instead of re-evaluating full Gerstner swell"
+    );
+
+    let wet_file = include_str!("../../shaders/water_wet.wgsl");
+    assert_eq!(
+        wet_file.matches("water_sun_visibility(").count(),
+        1,
+        "fs_wet must evaluate directional sun shadow visibility once"
+    );
+
+    let low_surf_mod = naga::front::wgsl::parse_str(pipelines::FS_LOW_SURFACE_SHADER_SRC).unwrap();
+    for forbidden in [
+        "sun_shadow_visibility",
+        "sun_shadow_visibility_biased",
+        "point_light_shadow_visibility",
+        "eval_terrain_lighting",
+        "catmull_rom",
+        "eval_gerstner_swell",
+    ] {
+        assert!(
+            !low_surf_mod
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(forbidden)),
+            "fs_low_surface must not include {forbidden}"
+        );
+    }
+    let low_surface_file = include_str!("../../shaders/water_low_surface.wgsl");
+    assert_eq!(
+        low_surface_file.matches("textureSample").count()
+            + low_surface_file.matches("textureLoad").count(),
+        2,
+        "water_low_surface.wgsl must perform exactly 2 texture fetches (t_smooth_floor + t_fetch)"
+    );
+    assert!(
+        !low_surface_file.contains("grid_info("),
+        "water_low_surface.wgsl must not perform Rgba32Float grid_info loads"
+    );
+    let low_bed_file = include_str!("../../shaders/water_low_bed.wgsl");
+    assert_eq!(
+        low_bed_file.matches("eval_terrain_lighting(").count(),
+        1,
+        "water_low_bed.wgsl must evaluate terrain lighting once"
+    );
+    assert!(
+        !low_bed_file.contains("normalize(cross("),
+        "water_low_bed.wgsl must use guarded terrain_surface_normal"
+    );
+    for forbidden in [
+        "t_submerged",
+        "blurred_bed",
+        "refraction_shift",
+        "caustic_multiplier",
+    ] {
+        assert!(
+            !low_bed_file.contains(forbidden),
+            "water_low_bed.wgsl must omit {forbidden}"
+        );
+    }
+
+    let full_scene =
+        naga::front::wgsl::parse_str(include_str!("../../shaders/scene_uniforms.wgsl")).unwrap();
+    let slim_scene = naga::front::wgsl::parse_str(concat!(
+        include_str!("../../shaders/water_header_scene.wgsl"),
+        include_str!("../../shaders/water_header_sun.wgsl"),
+    ))
+    .unwrap();
+    for struct_name in ["SceneUniforms", "SunShadowUniforms"] {
+        let (_, full_ty) = full_scene
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some(struct_name))
+            .unwrap();
+        let (_, slim_ty) = slim_scene
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some(struct_name))
+            .unwrap();
+        let (
+            naga::TypeInner::Struct {
+                members: full_m,
+                span: full_span,
+            },
+            naga::TypeInner::Struct {
+                members: slim_m,
+                span: slim_span,
+            },
+        ) = (&full_ty.inner, &slim_ty.inner)
+        else {
+            panic!("{struct_name} must be a struct");
+        };
+        assert_eq!(full_span, slim_span, "{struct_name} span mismatch");
+        assert_eq!(full_m.len(), slim_m.len(), "{struct_name} member count");
+        for (a, b) in full_m.iter().zip(slim_m.iter()) {
+            assert_eq!(a.name, b.name, "{struct_name} member name");
+            assert_eq!(a.offset, b.offset, "{struct_name} member offset");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_water_pipelines_reuses_compiled_instances_and_skips_inactive_variants() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let shared = SharedWaterPipelines::new(&device);
+    assert!(!shared.is_fft_compiled());
+    assert!(!shared.is_ssr_compiled());
+    assert!(!shared.is_ripple_compiled());
+
+    let mut mesh = synthetic_mesh(8, 8, |_, _| -512);
+    mesh.cells[8 + 2].flags = 0x1900;
+    mesh.cells[8 + 2].media_height = 0;
+
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: 64,
+        height: 64,
+    };
+    let terrain_a = TerrainRenderer::new(&device, &queue, &config);
+    let billboards_a = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let settings_no_ssr = WaterSettings {
+        physical: true,
+        ssr: false,
+        ripples: false,
+        wind_ripples: true,
+        wet_sand: false,
+        ..Default::default()
+    };
+    let water_a = WaterShading::new_with_shared(
+        &device,
+        &queue,
+        &terrain_a,
+        &mesh,
+        1.0,
+        surface,
+        &settings_no_ssr,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards_a,
+        Some(&shared),
+    );
+    water_a.prewarm(false, false);
+
+    assert!(shared.is_fft_compiled());
+    assert!(!shared.is_ripple_compiled());
+    assert!(!shared.is_ssr_compiled());
+    assert!(!water_a.pipelines.is_refl_half_compiled());
+    assert!(!water_a.pipelines.is_non_physical_compiled());
+    assert!(!water_a.pipelines.is_detail_compiled());
+    assert!(water_a.pipelines.is_wet_compiled());
+    let c4_a = water_a.category4.as_ref().expect("physical category4");
+    assert!(c4_a.is_hard_reflection_compiled());
+    assert!(!c4_a.is_soft_reflection_compiled());
+
+    let terrain_b = TerrainRenderer::new(&device, &queue, &config);
+    let billboards_b = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let settings_with_ssr = WaterSettings {
+        ssr: true,
+        ..settings_no_ssr
+    };
+    let water_b = WaterShading::new_with_shared(
+        &device,
+        &queue,
+        &terrain_b,
+        &mesh,
+        1.0,
+        surface,
+        &settings_with_ssr,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards_b,
+        Some(&shared),
+    );
+    water_b.prewarm(false, false);
+
+    assert!(std::sync::Arc::ptr_eq(
+        &water_a.pipelines,
+        &water_b.pipelines
+    ));
+    assert!(std::ptr::eq(
+        water_a.pipelines.surface(),
+        water_b.pipelines.surface()
+    ));
+    assert!(std::ptr::eq(
+        water_a.pipelines.bed_under(),
+        water_b.pipelines.bed_under()
+    ));
+    let c4_b = water_b.category4.as_ref().expect("physical category4");
+    assert!(std::sync::Arc::ptr_eq(c4_a, c4_b));
+    assert!(std::ptr::eq(c4_a.submerged(), c4_b.submerged()));
+    assert!(water_b.pipelines.is_refl_half_compiled());
+    assert!(shared.is_ssr_compiled());
+    assert!(!water_b.pipelines.is_non_physical_compiled());
+    assert!(!water_b.pipelines.is_detail_compiled());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn low_quality_water_skips_heavy_shaders_pipelines_offscreen_targets_and_subdivision() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let shared = SharedWaterPipelines::new(&device);
+    let mut mesh = synthetic_mesh(8, 8, |_, _| -512);
+    mesh.cells[8 + 2].flags = 0x1900;
+    mesh.cells[8 + 2].media_height = 0;
+
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: 64,
+        height: 64,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let terrain_mesh = TerrainMesh::from_mesh_tag(&device, &mesh, 1.0, Some(surface), None);
+    let mut settings = WaterSettings::default();
+    settings.apply_low_quality();
+
+    let mut water = WaterShading::new_with_shared(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &settings,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+        Some(&shared),
+    );
+    water.update_terrain(&device, &queue, &mesh, &terrain_mesh);
+    water.ensure_reflection_layer(&device, (320, 240));
+    water.set_wind(&queue, 2.25, Some([9 * 65536, 0, 0]));
+    water.prewarm(false, true);
+
+    assert!(water.is_low_quality());
+    assert!(water.is_physical());
+    assert!(!water.uses_offscreen_layers());
+    assert!(water.reflection_layer().is_none());
+    assert!(water.submerged_layer().is_none());
+    assert!(water.category4.is_none());
+    assert!(water.ripples.is_none());
+    assert!(water.fft.is_none());
+    assert!(water.shelter.is_none());
+    assert!(water.surface_mesh.is_none());
+    assert!((water.uniforms.fft[3] - 1.0).abs() < 1e-6);
+    assert!(water.wind.is_some());
+    assert!((water.uniforms.glint[3] - 2.25).abs() < 1e-5);
+    assert!(water.uniforms.falloff[3] > 0.0);
+    assert_eq!(
+        (
+            water.floor_fast_texture.width(),
+            water.floor_fast_texture.height()
+        ),
+        (1, 1)
+    );
+
+    let color_srgb = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Low Water Test Color"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+    });
+    let srgb_view = color_srgb.create_view(&wgpu::TextureViewDescriptor::default());
+    let disp_view = color_srgb.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        ..Default::default()
+    });
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Low Water Test Depth"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Low Scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &srgb_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        water.render_bed(&mut pass, &terrain, &terrain_mesh, None);
+    }
+    water.capture_ssr_scene(
+        Some(&device),
+        Some(&queue),
+        &mut encoder,
+        Some(&color_srgb),
+        &depth_view,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Low Under"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &disp_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        water.render_under_with_category4(&mut pass, &terrain, &terrain_mesh, None, false);
+        water.render_under_with_category4(&mut pass, &terrain, &terrain_mesh, None, true);
+    }
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Low Opaque"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &srgb_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        water.render_dry(&mut pass, &terrain, &terrain_mesh, None);
+        water.render_wet(&mut pass, &terrain, &terrain_mesh, None);
+        water.render_surface_depth(&mut pass, &terrain, &terrain_mesh, None);
+    }
+    queue.submit(std::iter::once(encoder.finish()));
+
+    assert!(water.pipelines.is_low_compiled());
+    assert!(!shared.is_fft_compiled());
+    assert!(!shared.is_ssr_compiled());
+    assert!(!shared.is_ripple_compiled());
+    assert!(!shared.is_category4_compiled());
+    assert!(!water.pipelines.is_refl_half_compiled());
+    assert!(!water.pipelines.is_wet_compiled());
+    assert!(!water.pipelines.is_high_surface_compiled());
+    assert!(!water.pipelines.is_high_bed_under_compiled());
+    assert!(!water.pipelines.is_non_physical_compiled());
+    assert!(!water.pipelines.is_detail_compiled());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn set_wind_locks_swell_direction_and_slew_limits_ripple_reversals() {
@@ -2740,6 +3402,120 @@ fn set_wind_locks_swell_direction_and_slew_limits_ripple_reversals() {
     assert_eq!(
         water.uniforms.swell_wave[3].to_bits(),
         locked_theta.to_bits()
+    );
+}
+
+#[test]
+fn shore_concentric_smooth_floor_packing_onshore_propagation_and_island_continuity() {
+    let (cw, ch) = (32u16, 32u16);
+    let mut mesh = synthetic_mesh(cw, ch, |c, r| {
+        let dist = ((c as f32 - 16.0).hypot(r as f32 - 16.0)).round() as i16;
+        if dist <= 3 { 1024 } else { -1024 }
+    });
+    for r in 0..usize::from(ch) {
+        for c in 0..usize::from(cw) {
+            if (c as f32 - 16.0).hypot(r as f32 - 16.0) > 3.2 {
+                let cell = &mut mesh.cells[r * usize::from(cw) + c];
+                cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+                cell.media_height = 0;
+            }
+        }
+    }
+    let (w, h, info) = grid_info(&mesh, 0);
+    let catmull = upsample_smooth_floor(w, h, &info);
+    let packed = build_smooth_floor_texels(w, h, &info, 1.589);
+    let (sw, sh) = smooth_floor_dims(w, h);
+    assert_eq!(packed.len(), (sw * sh) as usize);
+    for (px, &cat) in packed.iter().zip(&catmull) {
+        assert_eq!(px[0], cat, "channel .r must match Catmull-Rom upsample");
+    }
+
+    let texel_at = |c: usize, r: usize| -> [f32; 4] {
+        let px = packed[(r * 4) * (sw as usize) + (c * 4)];
+        px.map(f16_to_f32_test)
+    };
+    let west = texel_at(10, 16);
+    let east = texel_at(22, 16);
+    assert!(west[1] > 2.5 && east[1] > 2.5, "{west:?} {east:?}");
+    assert!(
+        west[2] < -0.5 && east[2] > 0.5,
+        "west/east of island must point inward in render x: west={west:?}, east={east:?}"
+    );
+
+    let eval_shore_y = |pos_m: [f32; 2], d_m: f32, shore_vec: [f32; 2], t: f32| -> f32 {
+        let tau = std::f32::consts::TAU;
+        let g = 9.81_f32;
+        let l0 = 11.5_f32;
+        let mag = shore_vec[0].hypot(shore_vec[1]);
+        if mag <= 1.0e-4 {
+            return 0.0;
+        }
+        let onshore = [shore_vec[0] / mag, shore_vec[1] / mag];
+        let tang = [-onshore[1], onshore[0]];
+        let exp_s = (-d_m.max(0.0) / 7.0).exp();
+        let phi_d = d_m + 4.55 * (1.0 - exp_s);
+        let eta = 1.10 * (0.085 * pos_m[0] + 0.063 * pos_m[1]).sin()
+            + 0.70 * (-0.113 * pos_m[0] + 0.097 * pos_m[1]).sin();
+        let shore_pos = [
+            onshore[0] * (-phi_d + 0.35 * eta) + tang[0] * (0.55 * eta),
+            onshore[1] * (-phi_d + 0.35 * eta) + tang[1] * (0.55 * eta),
+        ];
+        let theta_s = onshore[1].atan2(onshore[0]);
+        let mut dy = 0.0_f32;
+        for (wl, ang, wt) in [
+            (l0, theta_s, 0.55_f32),
+            (l0 * 0.63, theta_s + 0.22, 0.30),
+            (l0 * 0.41, theta_s - 0.25, 0.22),
+        ] {
+            let d = [ang.cos(), ang.sin()];
+            let k = tau / wl;
+            let omega = (g * k).sqrt();
+            let pt = (t * (omega / tau)).fract() * tau;
+            let phi = k * (d[0] * shore_pos[0] + d[1] * shore_pos[1]) - pt;
+            dy += 0.16 * mag * wt * phi.sin();
+        }
+        dy
+    };
+
+    // Verify zero seam across the +/-PI atan2 branch cut on a circle around an island.
+    let eps = 1.0e-4_f32;
+    for base_ang in [std::f32::consts::PI, 0.0, std::f32::consts::FRAC_PI_2] {
+        let a_minus = base_ang - eps;
+        let a_plus = base_ang + eps;
+        let p_minus = [-8.0 * a_minus.cos(), -8.0 * a_minus.sin()];
+        let p_plus = [-8.0 * a_plus.cos(), -8.0 * a_plus.sin()];
+        let sv_minus = [a_minus.cos(), a_minus.sin()];
+        let sv_plus = [a_plus.cos(), a_plus.sin()];
+        let y_minus = eval_shore_y(p_minus, 6.0, sv_minus, 17.3);
+        let y_plus = eval_shore_y(p_plus, 6.0, sv_plus, 17.3);
+        assert!(
+            (y_minus - y_plus).abs() < 5.0e-4,
+            "360-deg island traversal must have zero branch-cut seam at {base_ang}: {y_minus} vs {y_plus}"
+        );
+    }
+
+    // Verify primary crest travels onshore (toward smaller d_m) as time advances.
+    let k0 = std::f32::consts::TAU / 11.5_f32;
+    let c0 = (9.81_f32 / k0).sqrt();
+    let find_peak_d = |t: f32| -> f32 {
+        let mut best = (f32::NEG_INFINITY, 0.0_f32);
+        for step in 0..=400 {
+            let d_m = 2.0 + (step as f32) * 0.02;
+            let phi_d = d_m + 4.55 * (1.0 - (-d_m / 7.0).exp());
+            let pt = (t * ((9.81_f32 * k0).sqrt() / std::f32::consts::TAU)).fract()
+                * std::f32::consts::TAU;
+            let h = (-k0 * phi_d - pt).sin();
+            if h > best.0 {
+                best = (h, d_m);
+            }
+        }
+        best.1
+    };
+    let d_t0 = find_peak_d(0.2);
+    let d_t1 = find_peak_d(0.4);
+    assert!(
+        d_t1 < d_t0 && (d_t0 - d_t1) > 0.2 * c0 * 0.2,
+        "wave crest must propagate onshore toward smaller d_m: d(0.2)={d_t0}, d(0.4)={d_t1}"
     );
 }
 

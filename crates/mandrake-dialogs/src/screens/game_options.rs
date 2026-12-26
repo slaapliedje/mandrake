@@ -181,16 +181,7 @@ fn valid_name(name: &[u8]) -> bool {
     super::net_join::valid_game_name(name)
 }
 
-pub fn game_type_mask(map_flags: u32) -> u32 {
-    let mut mask = map_flags;
-    if mask & 0x200 != 0 {
-        mask |= 0x4000;
-    }
-    if mask & 0x80 != 0 {
-        mask |= 0x8000;
-    }
-    mask
-}
+pub use mandrake_session::net::game_type_mask;
 
 fn is_m3_virtual_mapset(mapset: &NetMapset) -> bool {
     mapset

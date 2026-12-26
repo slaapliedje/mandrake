@@ -542,13 +542,24 @@ pub(super) fn player_display_name(player: &RoomPlayer) -> String {
     player.username.clone()
 }
 
+/// Builds a streamed film. The original game sends the recording header bare and each command in
+/// a message of its own, so the server writes the tag header, packs the commands into blocks of
+/// at most `MAX_BLOCK_BYTES` (the most the game reads at once) and ends the film with an empty
+/// last block. Older Mandrake hosts sent the whole file, tag header and blocks included, and that
+/// is kept as it came.
 pub(super) struct RecordingAssembler {
     pub(super) game_id: u32,
     header_bytes: Vec<u8>,
+    /// Finished blocks, or an older host's bytes as they came.
     command_bytes: Vec<u8>,
+    /// The block being filled, and how many commands it holds.
+    block: Vec<u8>,
+    block_count: u16,
     max_bytes: usize,
     overflowed: bool,
 }
+
+const BLOCK_HEADER_SIZE: usize = 8;
 
 impl RecordingAssembler {
     pub(super) fn new(game_id: u32, max_bytes: usize) -> Self {
@@ -556,39 +567,125 @@ impl RecordingAssembler {
             game_id,
             header_bytes: Vec::new(),
             command_bytes: Vec::new(),
+            block: Vec::new(),
+            block_count: 0,
             max_bytes,
             overflowed: false,
         }
     }
 
     fn total_len(&self) -> usize {
-        self.header_bytes.len() + self.command_bytes.len()
+        let open_block = if self.block.is_empty() {
+            0
+        } else {
+            BLOCK_HEADER_SIZE + self.block.len()
+        };
+        self.header_bytes.len() + self.command_bytes.len() + open_block
+    }
+
+    /// A host that sends the tag header sends whole blocks too.
+    fn sent_whole_file(&self) -> bool {
+        self.header_bytes.get(36..40) == Some(b"reco")
+            && self.header_bytes.get(60..64) == Some(b"mth2")
+    }
+
+    fn fits(&mut self, more: usize) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        if self.total_len().saturating_add(more) > self.max_bytes {
+            self.overflowed = true;
+            self.header_bytes.clear();
+            self.command_bytes.clear();
+            self.block.clear();
+            self.block_count = 0;
+            return false;
+        }
+        true
     }
 
     pub(super) fn push_header(&mut self, chunk: &[u8]) {
-        if self.overflowed {
-            return;
+        if self.fits(chunk.len()) {
+            self.header_bytes.extend_from_slice(chunk);
         }
-        if self.total_len().saturating_add(chunk.len()) > self.max_bytes {
-            self.overflowed = true;
-            self.header_bytes.clear();
-            self.command_bytes.clear();
-            return;
-        }
-        self.header_bytes.extend_from_slice(chunk);
     }
 
     pub(super) fn push_command(&mut self, chunk: &[u8]) {
-        if self.overflowed {
+        if self.sent_whole_file() {
+            if self.fits(chunk.len()) {
+                self.command_bytes.extend_from_slice(chunk);
+            }
             return;
         }
-        if self.total_len().saturating_add(chunk.len()) > self.max_bytes {
-            self.overflowed = true;
-            self.header_bytes.clear();
-            self.command_bytes.clear();
+        if chunk.is_empty() || chunk.len() > mandrake_rec::writer::MAX_BLOCK_BYTES {
             return;
         }
-        self.command_bytes.extend_from_slice(chunk);
+        if self.block.len() + chunk.len() > mandrake_rec::writer::MAX_BLOCK_BYTES {
+            self.end_block();
+        }
+        let more = chunk.len()
+            + if self.block.is_empty() {
+                BLOCK_HEADER_SIZE
+            } else {
+                0
+            };
+        if !self.fits(more) {
+            return;
+        }
+        self.block.extend_from_slice(chunk);
+        self.block_count += 1;
+    }
+
+    fn end_block(&mut self) {
+        if self.block.is_empty() {
+            return;
+        }
+        self.command_bytes.extend_from_slice(&0u32.to_be_bytes());
+        self.command_bytes
+            .extend_from_slice(&(self.block.len() as u16).to_be_bytes());
+        self.command_bytes
+            .extend_from_slice(&self.block_count.to_be_bytes());
+        self.command_bytes.append(&mut self.block);
+        self.block_count = 0;
+    }
+
+    fn into_film(mut self, final_tick: u32) -> Option<Vec<u8>> {
+        self.end_block();
+        if self.overflowed || (self.header_bytes.is_empty() && self.command_bytes.is_empty()) {
+            return None;
+        }
+        let whole = self.sent_whole_file();
+        let mut out = Vec::with_capacity(
+            mandrake_rec::writer::TAG_HEADER_SIZE
+                + self.header_bytes.len()
+                + self.command_bytes.len()
+                + BLOCK_HEADER_SIZE,
+        );
+        if !whole {
+            let name = format!("Game {}", self.game_id);
+            out.extend_from_slice(&mandrake_rec::writer::tag_header(
+                name.as_bytes(),
+                mandrake_rec::writer::RECORDING_GROUP,
+                mandrake_common::FourCC(*b"film"),
+                mandrake_rec::writer::RECORDING_VERSION,
+            ));
+        }
+        out.extend_from_slice(&self.header_bytes);
+        out.extend_from_slice(&self.command_bytes);
+        if !whole {
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(&[0; 4]);
+        }
+
+        let data_offset = mandrake_rec::header::data_offset(&out);
+        if final_tick > 0
+            && out.len() >= data_offset + mandrake_rec::writer::HEADER_SIZE
+            && out.get(36..40) == Some(b"reco")
+            && out[data_offset + 8..data_offset + 12] == [0, 0, 0, 0]
+        {
+            out[data_offset + 8..data_offset + 12].copy_from_slice(&final_tick.to_be_bytes());
+        }
+        Some(out)
     }
 
     pub(super) fn finish_and_write(
@@ -596,24 +693,13 @@ impl RecordingAssembler {
         dir: &Path,
         final_tick: u32,
     ) -> io::Result<Option<PathBuf>> {
-        if self.overflowed || (self.header_bytes.is_empty() && self.command_bytes.is_empty()) {
+        let game_id = self.game_id;
+        let Some(assembled) = self.into_film(final_tick) else {
             return Ok(None);
-        }
+        };
         std::fs::create_dir_all(dir)?;
-        let mut assembled = Vec::with_capacity(self.header_bytes.len() + self.command_bytes.len());
-        assembled.extend_from_slice(&self.header_bytes);
-        assembled.extend_from_slice(&self.command_bytes);
 
-        let data_offset = mandrake_rec::header::data_offset(&assembled);
-        if final_tick > 0
-            && assembled.len() >= data_offset + mandrake_rec::writer::HEADER_SIZE
-            && assembled.get(36..40) == Some(b"reco")
-            && assembled[data_offset + 8..data_offset + 12] == [0, 0, 0, 0]
-        {
-            assembled[data_offset + 8..data_offset + 12].copy_from_slice(&final_tick.to_be_bytes());
-        }
-
-        let filename = sanitize_recording_filename(self.game_id, final_tick);
+        let filename = sanitize_recording_filename(game_id, final_tick);
         let path = dir.join(filename);
         std::fs::write(&path, &assembled)?;
         Ok(Some(path))
@@ -626,7 +712,154 @@ pub fn sanitize_recording_filename(game_id: u32, final_tick: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use mandrake_rec::writer::{
+        BlockSizes, NewGameData, RECORDING_GROUP, RECORDING_VERSION, SoloNewGame, film_file,
+        recording_header, sync_command,
+    };
+    use mandrake_rec::{CommandPacket, CommandType, Recording};
+
     use super::*;
+
+    fn bare_header() -> Vec<u8> {
+        let game = NewGameData::solo(&SoloNewGame {
+            mesh: mandrake_common::FourCC(*b"02wi"),
+            difficulty: 2,
+            seed: 0x1234_5678,
+            options: 0,
+            plugins: Vec::new(),
+        });
+        recording_header(0, &game, 0, BlockSizes::default(), false).to_vec()
+    }
+
+    fn sync_at(tick: u32) -> Vec<u8> {
+        CommandPacket {
+            tick,
+            player_index: 0,
+            command_type: CommandType::Sync,
+            payload: sync_command(0x1111, tick),
+            raw_payload: Vec::new(),
+        }
+        .to_bytes()
+    }
+
+    #[test]
+    fn film_streamed_as_the_original_game_does_gets_a_tag_header_and_blocks() {
+        let header = bare_header();
+        let commands = [sync_at(30), sync_at(60)];
+        let mut rec = RecordingAssembler::new(7, 1 << 20);
+        let (a, b) = header.split_at(1024);
+        rec.push_header(a);
+        rec.push_header(b);
+        for c in &commands {
+            rec.push_command(c);
+        }
+        let film = rec.into_film(90).unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&header);
+        expected[8..12].copy_from_slice(&90u32.to_be_bytes());
+        expected.extend_from_slice(&[0, 0, 0, 0]);
+        expected.extend_from_slice(&((commands[0].len() + commands[1].len()) as u16).to_be_bytes());
+        expected.extend_from_slice(&[0, 2]);
+        for c in &commands {
+            expected.extend_from_slice(c);
+        }
+        expected.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(film[mandrake_rec::writer::TAG_HEADER_SIZE..], expected[..]);
+        assert_eq!(&film[4..10], b"Game 7");
+        assert_eq!(film.get(36..40), Some(&RECORDING_GROUP.0[..]));
+        assert_eq!(
+            u16::from_be_bytes([film[0x38], film[0x39]]),
+            RECORDING_VERSION
+        );
+
+        let parsed = Recording::from_bytes(&film).expect("the film parses");
+        assert_eq!(parsed.header.end_tick, 90);
+        assert_eq!(parsed.total_command_count(), 2);
+    }
+
+    #[test]
+    fn commands_fill_blocks_up_to_the_most_the_game_reads() {
+        let header = bare_header();
+        let commands: Vec<Vec<u8>> = (1..=300).map(|t| sync_at(t * 30)).collect();
+        let mut rec = RecordingAssembler::new(7, 1 << 20);
+        rec.push_header(&header);
+        for c in &commands {
+            rec.push_command(c);
+        }
+        let film = rec.into_film(9000).unwrap();
+
+        let mut at = mandrake_rec::writer::TAG_HEADER_SIZE + header.len();
+        let mut sizes = Vec::new();
+        let mut counted = 0;
+        loop {
+            let flags = u32::from_be_bytes(film[at..at + 4].try_into().unwrap());
+            let size = u16::from_be_bytes([film[at + 4], film[at + 5]]) as usize;
+            let count = u16::from_be_bytes([film[at + 6], film[at + 7]]) as usize;
+            at += BLOCK_HEADER_SIZE + size;
+            if flags & 1 != 0 {
+                assert_eq!((size, count), (0, 0));
+                break;
+            }
+            sizes.push(size);
+            counted += count;
+        }
+        assert_eq!(at, film.len());
+        assert_eq!(counted, commands.len());
+        assert!(sizes.len() > 1);
+        assert!(
+            sizes
+                .iter()
+                .all(|&s| s <= mandrake_rec::writer::MAX_BLOCK_BYTES)
+        );
+        // Every block but the last is full: the next command would not have fitted.
+        let each = commands[0].len();
+        assert!(
+            sizes[..sizes.len() - 1]
+                .iter()
+                .all(|&s| s + each > mandrake_rec::writer::MAX_BLOCK_BYTES)
+        );
+        let parsed = Recording::from_bytes(&film).expect("the film parses");
+        assert_eq!(parsed.total_command_count(), commands.len());
+        assert_eq!(parsed.header.end_tick, 9000);
+    }
+
+    #[test]
+    fn film_from_an_older_mandrake_host_is_kept_as_it_came() {
+        let mut body = bare_header();
+        let command = sync_at(30);
+        body.extend_from_slice(&[0, 0, 0, 1]);
+        body.extend_from_slice(&(command.len() as u16).to_be_bytes());
+        body.extend_from_slice(&[0, 1]);
+        body.extend_from_slice(&command);
+        let whole = film_file(b"Old Host", mandrake_common::FourCC(*b"film"), &body);
+
+        let mut rec = RecordingAssembler::new(7, 1 << 20);
+        let split = mandrake_rec::writer::TAG_HEADER_SIZE + mandrake_rec::writer::HEADER_SIZE;
+        rec.push_header(&whole[..split]);
+        let (a, b) = whole[split..].split_at(5);
+        rec.push_command(a);
+        rec.push_command(b);
+        let film = rec.into_film(90).unwrap();
+
+        let mut expected = whole.clone();
+        expected[split - mandrake_rec::writer::HEADER_SIZE + 8..][..4]
+            .copy_from_slice(&90u32.to_be_bytes());
+        assert_eq!(film, expected);
+        assert_eq!(
+            Recording::from_bytes(&film).unwrap().total_command_count(),
+            1
+        );
+    }
+
+    #[test]
+    fn oversized_stream_is_dropped() {
+        let mut rec = RecordingAssembler::new(7, 3000);
+        rec.push_header(&bare_header());
+        rec.push_command(&sync_at(30));
+        rec.push_command(&[0; 400]);
+        assert!(rec.into_film(90).is_none());
+    }
 
     #[test]
     fn sanitize_filename_has_no_path_separators() {

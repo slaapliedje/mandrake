@@ -186,7 +186,7 @@ impl M2ViewportScene {
             sun_color: self.preset.sun_color,
             sun_intensity: self.preset.sun_intensity,
             sun_shadow_strength: self.preset.sun_shadow_strength,
-            sun_softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
+            sun_softness: self.preset.effective_sun_softness(),
             focus: bounds.focus,
             half_x: bounds.half_x,
             half_y: bounds.half_y,

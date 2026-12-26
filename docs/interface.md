@@ -30,8 +30,7 @@ pub trait FrontEnd {
   `Key { key: UiKey, pressed, repeat, shift, alt }`, `Text(char)` or `Wheel(i32)`.
 - `Screen` (`mandrake_session::Screen`) is plain data borrowed from the session. Its variants are
   `MainMenu`, `NewGame`, `Loading`, `Briefing`, `Playing { overlay }`, `CampaignEnd`, `Postgame`,
-  `Films`, `FilmReport`, `SavedGames`, `Restoring`, `Cutscene`, `Net(NetScreen)`, `Tfl(..)` and
-  `Quit`.
+  `Films`, `FilmReport`, `SavedGames`, `Restoring`, `Cutscene`, `Net(NetScreen)` and `Quit`.
 - `Overlay` lists the dialogs that open over a running game: `Hints`, `Paused`, `SaveGame`,
   `SavedGames`, `NewGame` and `UnitTrading`.
 - `FrameOutput` carries `actions: Vec<Action>`, which are the player's choices (for example
@@ -96,9 +95,9 @@ A replacement does **not** cover these, which stay in the client:
 
 - the in-game bars, overhead map, console and chat line (below);
 - the key that opens the pause dialog (`app/input.rs` turns it into a `DialogAsk`);
-- **The Fallen Lords' menus.** They use their own session type and front end:
-  `mandrake_session::tfl::TflSession`, plus `mandrake_dialogs::tfl::TflDialogs`, whose
-  `frame(&TflSession, &MenuInput) -> MenuOutput` returns `TflAction`s rather than going through
+- **The Fallen Lords' menus.** They run inside `mandrake_session::Session` (via
+  `Session::new_tfl`), but drive a TFL-specific front end: `mandrake_dialogs::tfl::TflDialogs`,
+  whose `frame(&Session, &MenuInput) -> MenuOutput` returns `Action`s rather than going through
   `FrontEnd`. Replacing them means changing `crates/mandrake-dialogs/src/tfl.rs` and
   `crates/mandrake-client/src/tfl/shell.rs` too.
 
@@ -179,7 +178,7 @@ interface)`. Each dialog comes from these tags:
 | `end_barrier` | Wait-for-everyone at a network game's end |
 | `metaserver/` | Myth II metaserver screens (`server_select`, `progress` / `prdn`, `room` / `medi`, `password` / `gapd`, `find_player`, `player_info`, `url_prompt` / `meud`) |
 
-Some kinds have no dialog: `Playing` without an overlay, `Cutscene`, `Tfl` and `Quit`. For these
+Some kinds have no dialog: `Playing` without an overlay, `Cutscene` and `Quit`. For these
 `screens::open` returns `None`. `answer_to_unbuilt_screen` in the client answers
 `Screen::CampaignEnd` with `Action::NarrationDone` when no dialog takes it.
 
@@ -245,9 +244,11 @@ upload the bitmaps to the GPU (`HudImages`, `MinimapImages`):
 - **`command_bar.rs`**: the control bar's commands (`BarAction`: whisper, ally, the general orders,
   special, formation), the console prompts (`ConsolePrompts`) and chat packing.
 - **`console.rs`**: `Console`, the message lines and chat history, and `ConsoleInput`, the chat
-  line. It also handles narration subtitles. There is no command interpreter in a game. The dot
-  commands (`.version`, `.count`, `.plugins`, `.ping`, ...) exist only in the lobby and network
-  postgame chat (`mandrake_session::chat_commands::DotCommand`).
+  line. It also handles narration subtitles. In-game chat has no command interpreter; the dot
+  commands (`.version`, `.count`, `.plugins`, `.ping`, `.bot`, ...) exist in lobby and network
+  postgame chat (`mandrake_session::chat_commands::DotCommand`), while live client settings live in
+  the separate drop-down settings console (`dev_console/`, opened with `Shift+Backquote` / `~`; see
+  [client.md](client.md)).
 - **`minimap.rs`**: the overhead map, including Shift+drag resizing (`begin_resize`, `resize_drag`).
 - **`interface_setup.rs`**: loads the bars and the overhead map and lays them out (`load_hud`,
   `load_minimap`, `layout_interface`). `interface_state.rs` holds the selection-box and health-bar
@@ -263,6 +264,6 @@ The Fallen Lords' status bar (`tfl_hud.rs`) reuses `mandrake_dialogs::core::Dial
 (`net.rs` `nesp`/`Inet`, `metaserver.rs` `medi`/`prdn`/`gapd`/`meud`, `lobby.rs` `ne#1`,
 `options.rs` `nepd`, `endi.rs`, `notice.rs`). Myth III's menus use `mandrake_dialogs::m3::M3Dialogs`
 (which implements `FrontEnd` on a `1600x1200` canvas, bridged by `m3_menu.rs` and `m3_menu_net.rs`,
-covering solo, multiplayer `net`/`lobby`/`options`/`unit_trading`/`postgame`, films, and saves), and
-its in-game bars, overhead map, and unit sets live in `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`,
-`minimap.rs`, `strings.rs`; see [myth3.md](myth3.md)).
+covering solo, multiplayer `net`/`metaserver`/`lobby`/`options`/`unit_trading`/`postgame`, films,
+and saves), and its in-game bars, overhead map, and unit sets live in `m3_hud/` (`mod.rs`,
+`bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`; see [myth3.md](myth3.md)).

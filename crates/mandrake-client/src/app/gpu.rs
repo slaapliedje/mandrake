@@ -136,7 +136,7 @@ impl ClientApp {
         let interface_colors = self.interface_colors.take();
         let scenery_objects = std::mem::take(&mut self.scenery_objects);
 
-        let rig = Myth2RenderRig::new(
+        let Some(rig) = Myth2RenderRig::try_new(
             device.clone(),
             queue,
             RigBuildSpec {
@@ -150,6 +150,7 @@ impl ClientApp {
                 sun_shadow_strength: self.lighting.sun.map(|s| s.shadow_strength),
                 water: self.water.as_ref(),
                 terrain_texture: self.terrain_texture.as_ref(),
+                water_color_texture: self.water_color_texture.as_ref(),
                 landscape_detail: self.landscape_detail.as_deref(),
                 detail_textures: self.detail_textures,
                 detail_packs: &detail_packs,
@@ -171,9 +172,12 @@ impl ClientApp {
                 m3_map: self.m3_map.as_ref(),
             },
             Some(&shared.world),
-        );
+        ) else {
+            return;
+        };
         if self.replay_theater.is_none() {
             self.terrain_texture = None;
+            self.water_color_texture = None;
         }
         drop(interface_collection);
         drop(detail_packs);

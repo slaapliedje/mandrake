@@ -150,6 +150,7 @@ impl DeathGroupTags for RawTags<'_> {
 
 pub struct EngineDeathGroups<'a> {
     pub roots: Vec<FourCC>,
+    monster_unit_tags: Vec<FourCC>,
     catalog: &'a mandrake_sim::projectile_groups::ProjectileCatalog,
     scenery: &'a [mandrake_sim::engine_rng::EngineScenery],
 }
@@ -170,8 +171,17 @@ impl<'a> EngineDeathGroups<'a> {
         }
         roots.sort_unstable_by_key(|c| c.as_str().to_owned());
         roots.dedup();
+        let mut monster_unit_tags: Vec<FourCC> = (0..world.monsters.len())
+            .filter_map(|i| {
+                let tag = world.combat(i).unit.0;
+                (tag != 0 && tag != u32::MAX).then(|| FourCC::new(tag.to_be_bytes()))
+            })
+            .collect();
+        monster_unit_tags.sort_unstable();
+        monster_unit_tags.dedup();
         Self {
             roots,
+            monster_unit_tags,
             catalog: &world.catalog,
             scenery: &world.scenery,
         }
@@ -185,6 +195,10 @@ impl<'a> EngineDeathGroups<'a> {
 
     pub fn scenery(&self) -> &'a [mandrake_sim::engine_rng::EngineScenery] {
         self.scenery
+    }
+
+    pub fn monster_unit_tags(&self) -> &[FourCC] {
+        &self.monster_unit_tags
     }
 }
 

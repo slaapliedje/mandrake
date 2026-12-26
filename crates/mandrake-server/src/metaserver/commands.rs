@@ -16,7 +16,7 @@ pub(super) fn execute_dot_command(
     let arg = parts.next().unwrap_or("").trim();
 
     match cmd.as_str() {
-        "help" => "Commands: .help .time .userid [name] .caste [name] .whereami .gameinfo .who"
+        "help" => "Commands: .help .time .userid (name) .caste (name) .whereami .gameinfo .who"
             .to_string(),
         "time" => format_utc_now(),
         "userid" => {
@@ -114,7 +114,7 @@ pub(super) fn execute_dot_command(
                     }
                 })
                 .collect();
-            lines.join(" | ")
+            lines.join("; ")
         }
         "who" => {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());

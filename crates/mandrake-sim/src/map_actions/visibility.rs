@@ -193,6 +193,7 @@ impl EngineWorld {
     pub(crate) fn push_fade_copy(&mut self, m: usize, index: i32, identifier: i16, copy: FadeCopy) {
         let record = self.new_fade_record_index();
         let mut object = self.monsters[m].object.clone();
+        object.colour_row = self.monster_colour_row(m);
         object.index = index;
         object.identifier = identifier;
         object.flags = self.duplicate_flags(m);

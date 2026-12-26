@@ -341,7 +341,7 @@ fn validate_lighting_section(
         match k {
             "default" => {
                 if let Some(sub) = v.as_table_like() {
-                    validate_lighting_fields(sub, "[lighting.default]", text, out);
+                    validate_lighting_fields(sub, "[lighting.default]", false, text, out);
                 } else {
                     out.push(PresetDiagnostic {
                         severity: PresetSeverity::Error,
@@ -352,15 +352,15 @@ fn validate_lighting_section(
             }
             "map" => {
                 validate_map_collection(v, "lighting.map", kat, text, out, |sub, title, out| {
-                    validate_lighting_fields(sub, title, text, out);
+                    validate_lighting_fields(sub, title, true, text, out);
                 })
             }
             "tfl" => {
                 validate_tfl_map_subsection(v, "lighting", kat, text, out, |sub, title, out| {
-                    validate_lighting_fields(sub, title, text, out);
+                    validate_lighting_fields(sub, title, true, text, out);
                 });
             }
-            _ => validate_single_lighting_field(k, v, "[lighting]", kat, out),
+            _ => validate_single_lighting_field(k, v, "[lighting]", false, kat, out),
         }
     }
 }
@@ -368,11 +368,23 @@ fn validate_lighting_section(
 fn validate_lighting_fields(
     tbl: &dyn toml_edit::TableLike,
     title: &str,
+    is_map: bool,
     text: &str,
     out: &mut Vec<PresetDiagnostic>,
 ) {
     for (k, v) in tbl.iter() {
-        validate_single_lighting_field(k, v, title, table_line(tbl, k, text), out);
+        validate_single_lighting_field(k, v, title, is_map, table_line(tbl, k, text), out);
+    }
+    if is_map && tbl.contains_key("landscape_tag") && tbl.contains_key("landscape_file") {
+        let at = table_line(tbl, "landscape_file", text)
+            .or_else(|| table_line(tbl, "landscape_tag", text));
+        out.push(PresetDiagnostic {
+            severity: PresetSeverity::Error,
+            line: at,
+            message: format!(
+                "{title}: cannot set both `landscape_tag` and `landscape_file` in the same map table"
+            ),
+        });
     }
 }
 
@@ -380,6 +392,7 @@ fn validate_single_lighting_field(
     k: &str,
     v: &toml_edit::Item,
     title: &str,
+    is_map: bool,
     at: Option<usize>,
     out: &mut Vec<PresetDiagnostic>,
 ) {
@@ -390,6 +403,28 @@ fn validate_single_lighting_field(
         "sun_azimuth" => check_number_range(v, -360.0, 360.0, k, "from -360 to 360"),
         "sun_intensity" => check_number_range(v, 0.0, 3.0, k, "from 0 to 3"),
         "sun_shadow_strength" => check_number_range(v, 0.0, 1.0, k, "from 0 to 1"),
+        "sun_softness" => check_number_range(v, 0.0, 3.0, k, "from 0 to 3"),
+        "neutral_landscape_shading" => {
+            if v.as_bool().is_some() {
+                None
+            } else {
+                Some("`neutral_landscape_shading` must be a boolean".to_owned())
+            }
+        }
+        "landscape_tag" if !is_map => {
+            Some("`landscape_tag` is only allowed in a [map.<mesh tag>] table".to_owned())
+        }
+        "landscape_tag" => match v.as_str() {
+            Some(s) => validate_landscape_tag_str(s).err(),
+            None => Some("`landscape_tag` must be a 4-character tag ID string".to_owned()),
+        },
+        "landscape_file" if !is_map => {
+            Some("`landscape_file` is only allowed in a [map.<mesh tag>] table".to_owned())
+        }
+        "landscape_file" => match v.as_str() {
+            Some(s) => validate_landscape_rel_path(s).err(),
+            None => Some("`landscape_file` must be a relative path string".to_owned()),
+        },
         "ambient_color" | "sun_color" => {
             if toml_rgb(v).is_some() {
                 None
@@ -540,19 +575,37 @@ fn validate_water_section(
         let kat = table_line(tbl, k, text);
         match k {
             "map" => validate_map_collection(v, "water.map", kat, text, out, |sub, title, out| {
-                for (fk, fv) in sub.iter() {
-                    validate_water_key(fk, fv, title, table_line(sub, fk, text), out);
-                }
+                validate_water_fields(sub, title, text, out);
             }),
             "tfl" => {
                 validate_tfl_map_subsection(v, "water", kat, text, out, |sub, title, out| {
-                    for (fk, fv) in sub.iter() {
-                        validate_water_key(fk, fv, title, table_line(sub, fk, text), out);
-                    }
+                    validate_water_fields(sub, title, text, out);
                 });
             }
-            _ => validate_water_key(k, v, "[water]", kat, out),
+            _ => validate_water_key(k, v, "[water]", false, kat, out),
         }
+    }
+}
+
+fn validate_water_fields(
+    sub: &dyn toml_edit::TableLike,
+    title: &str,
+    text: &str,
+    out: &mut Vec<PresetDiagnostic>,
+) {
+    for (fk, fv) in sub.iter() {
+        validate_water_key(fk, fv, title, true, table_line(sub, fk, text), out);
+    }
+    if sub.contains_key("landscape_tag") && sub.contains_key("landscape_file") {
+        let at = table_line(sub, "landscape_file", text)
+            .or_else(|| table_line(sub, "landscape_tag", text));
+        out.push(PresetDiagnostic {
+            severity: PresetSeverity::Error,
+            line: at,
+            message: format!(
+                "{title}: cannot set both `landscape_tag` and `landscape_file` in the same map table"
+            ),
+        });
     }
 }
 
@@ -560,9 +613,35 @@ fn validate_water_key(
     k: &str,
     v: &toml_edit::Item,
     title: &str,
+    is_map: bool,
     at: Option<usize>,
     out: &mut Vec<PresetDiagnostic>,
 ) {
+    if matches!(k, "landscape_tag" | "landscape_file") {
+        let err = if !is_map {
+            Some(format!(
+                "`{k}` is only allowed in a [water.map.<mesh tag>] table"
+            ))
+        } else if k == "landscape_tag" {
+            match v.as_str() {
+                Some(s) => validate_landscape_tag_str(s).err(),
+                None => Some("`landscape_tag` must be a 4-character tag ID string".to_owned()),
+            }
+        } else {
+            match v.as_str() {
+                Some(s) => validate_landscape_rel_path(s).err(),
+                None => Some("`landscape_file` must be a relative path string".to_owned()),
+            }
+        };
+        if let Some(msg) = err {
+            out.push(PresetDiagnostic {
+                severity: PresetSeverity::Error,
+                line: at,
+                message: format!("{title}: {msg}"),
+            });
+        }
+        return;
+    }
     let ok = match k {
         "color_mode" => matches!(v.as_str(), Some("color") | Some("map")),
         "light_fallback" => {
@@ -587,7 +666,9 @@ fn validate_water_key(
         "light_direction" => toml_triple(v).is_some(),
         "swell_height" => finite_toml_number(v).is_some_and(|n| n >= 0.0),
         "swell_wavelength" => finite_toml_number(v).is_some_and(|n| n >= 2.0),
-        "swell_steepness" => finite_toml_number(v).is_some_and(|n| (0.0..=1.0).contains(&n)),
+        "swell_steepness" | "shore_waves" => {
+            finite_toml_number(v).is_some_and(|n| (0.0..=1.0).contains(&n))
+        }
         k if is_known_water_float_key(k) => finite_toml_number(v).is_some(),
         other => {
             out.push(PresetDiagnostic {
@@ -875,6 +956,7 @@ fn is_known_water_float_key(key: &str) -> bool {
             | "swell_height"
             | "swell_wavelength"
             | "swell_steepness"
+            | "shore_waves"
             | "gust_scale"
             | "gust_strength"
             | "gust_speed"
@@ -895,6 +977,70 @@ fn is_known_water_float_key(key: &str) -> bool {
             | "wet_specular"
             | "wet_distance"
     )
+}
+
+pub(super) fn validate_landscape_tag_str(s: &str) -> Result<mandrake_common::FourCC, String> {
+    let enc = mandrake_common::mac_roman::encode(s);
+    if s.chars().count() == 4
+        && enc.len() == 4
+        && mandrake_common::mac_roman::decode(&enc) == s
+        && !s.trim().is_empty()
+        && !enc.iter().any(u8::is_ascii_control)
+    {
+        Ok(mandrake_common::FourCC([enc[0], enc[1], enc[2], enc[3]]))
+    } else {
+        Err("`landscape_tag` must be a 4-character non-whitespace Mac Roman tag ID".to_owned())
+    }
+}
+
+fn is_windows_reserved_device(stem: &str) -> bool {
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4 && matches!(bytes[3], b'1'..=b'9') {
+        let prefix = &stem[..3];
+        if prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn validate_landscape_rel_path(s: &str) -> Result<(), String> {
+    if s.is_empty() {
+        return Err("`landscape_file` must be a non-empty relative path".to_owned());
+    }
+    if s.trim() != s || s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+        return Err("`landscape_file` must not have leading or trailing whitespace".to_owned());
+    }
+    if s.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err("`landscape_file` must not contain control characters".to_owned());
+    }
+    if s.contains('\\') || s.contains(':') || s.starts_with('/') {
+        return Err(
+            "`landscape_file` must be a relative `/` path without `\\`, `:`, or leading `/`"
+                .to_owned(),
+        );
+    }
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(
+                "`landscape_file` must not contain empty, `.`, or `..` path segments".to_owned(),
+            );
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).trim();
+        if is_windows_reserved_device(stem) {
+            return Err(format!(
+                "`landscape_file` segment `{seg}` uses a reserved Windows device name"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_number_range(

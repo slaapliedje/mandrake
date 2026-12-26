@@ -526,4 +526,59 @@ mod tests {
         new_mesh_effect(&catalog, &mut effects, FourCC::new(*b"none"), 0, 0, 0);
         assert!(effects.is_empty());
     }
+
+    #[test]
+    fn update_engine_mesh_effects_syncs_moved_monster_positions() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::collide::tests::world((0, 0), (10_000, 10_000));
+        w.mesh_cells = (16, 16);
+        w.cells.width = 16;
+        w.cells.height = 16;
+        w.cells.flags = vec![0; 16 * 16];
+        w.cells.models = vec![-1; 16 * 16];
+        w.heights = vec![(0, 0); 16 * 16].into();
+
+        let tag = FourCC::new(*b"shkw");
+        w.catalog.mesh_effects.insert(
+            tag,
+            MeshEffectDefinition {
+                tag,
+                flags: 0,
+                amplitude: 200,
+                radius: 0x400,
+                wavelength: 0x100,
+                speed: 0x100,
+                initial_distance: 0,
+                shaking: -1,
+                collection: None,
+                sequence: -1,
+            },
+        );
+        new_mesh_effect(&w.catalog, &mut w.mesh_effects, tag, 5 << 9, 5 << 9, 0);
+
+        w.monsters[0].identifier = 7;
+        w.monsters[0].position = (0, 0);
+        w.monsters[0].object.flags = 0x0040_0410;
+        w.monsters[0].object.z = 0;
+        sim.set_engine_world(w);
+
+        let mut unit = crate::entities::UnitEntity::spawn_archetype(
+            7,
+            FourCC::new(*b"warr"),
+            0,
+            mandrake_math::Vec3Fixed::ZERO,
+        );
+        let mut mover = crate::collide::tests::mover(((5 << 9) + 64, (5 << 9) + 64), (0, 0));
+        mover.monster_index = Some(0);
+        unit.engine = Some(Box::new(mover));
+        sim.units.insert(7, unit);
+
+        sim.update_engine_mesh_effects();
+
+        assert_eq!(
+            sim.engine.monsters[0].position,
+            ((5 << 9) + 64, (5 << 9) + 64)
+        );
+        assert_ne!(sim.engine.monsters[0].object.z, 0);
+    }
 }

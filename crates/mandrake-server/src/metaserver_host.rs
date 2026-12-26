@@ -35,8 +35,7 @@ use mandrake_session::metaserver_scoring::{
     build_myth2_game_player_teams, build_myth2_game_score_packet,
 };
 pub use mandrake_session::metaserver_scoring::{
-    MetaserverRecordingStream, RECORDING_COMMAND_CHUNK_SIZE, RECORDING_HEADER_CHUNK_SIZE,
-    player_records_from_new_game,
+    MetaserverRecordingStream, RECORDING_HEADER_CHUNK_SIZE, player_records_from_new_game,
 };
 use mandrake_sim::Simulation;
 use tracing::{debug, info, warn};
@@ -604,7 +603,6 @@ impl DedicatedMetaserver {
         sim: &Simulation,
         game: &NewGameData,
         initializers: &[MonsterInitializer],
-        recording_name: &[u8],
     ) {
         let Some(active) = self.active_game.as_mut() else {
             return;
@@ -613,7 +611,7 @@ impl DedicatedMetaserver {
         active.player_teams = Some(teams.clone());
         let header_chunks = if self.recording_stream.is_active() {
             self.recording_stream
-                .build_header_chunks(game, initializers, recording_name)
+                .build_header_chunks(game, initializers)
         } else {
             Vec::new()
         };
@@ -1948,18 +1946,20 @@ mod tests {
             plugins: Vec::new(),
         });
         let mut stream = MetaserverRecordingStream::new();
-        assert!(stream.build_header_chunks(&game, &[], b"Test").is_empty());
+        assert!(stream.build_header_chunks(&game, &[]).is_empty());
 
         stream.set_active(true);
-        let hdr = stream.build_header_chunks(&game, &[], b"Server Game 1");
+        let hdr = stream.build_header_chunks(&game, &[]);
         assert!(!hdr.is_empty());
         assert!(stream.header_sent());
         assert!(hdr.iter().all(|c| c.len() <= RECORDING_HEADER_CHUNK_SIZE));
 
-        let cmd = CommandPacket::parse(1, 0, 1, &[1, 2, 3, 4]);
-        let _mid = stream.drain_command_chunks(std::slice::from_ref(&cmd));
-        let (final_chunks, final_tick) = stream.finish(&[cmd], 123);
-        assert!(!final_chunks.is_empty());
+        let first = CommandPacket::parse(1, 0, 1, &[1, 2, 3, 4]);
+        let second = CommandPacket::parse(2, 0, 1, &[5, 6, 7, 8]);
+        let mid = stream.drain_command_chunks(std::slice::from_ref(&first));
+        assert_eq!(mid, vec![first.to_bytes()]);
+        let (final_chunks, final_tick) = stream.finish(&[first, second.clone()], 123);
+        assert_eq!(final_chunks, vec![second.to_bytes()]);
         assert_eq!(final_tick, Some(123));
         assert!(!stream.is_active());
     }

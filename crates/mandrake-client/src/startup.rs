@@ -98,6 +98,8 @@ pub(crate) struct Startup {
     pub(crate) mesh_name: String,
     pub(crate) mesh_data: Vec<u8>,
     pub(crate) terrain_texture: Option<TerrainTexture>,
+    pub(crate) water_color_texture: Option<TerrainTexture>,
+    pub(crate) water_landscape_swapped: bool,
     pub(crate) landscape_detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
     pub(crate) detail_packs: Vec<std::sync::Arc<TagArchive>>,
     pub(crate) hd_sprite_packs: Vec<std::sync::Arc<TagArchive>>,
@@ -289,6 +291,7 @@ fn explicit_enhancement_pack_names(
     names
 }
 
+#[cfg(test)]
 fn resolve_plugins_and_enhancement_packs(
     archive: &Path,
     film: Option<Vec<String>>,
@@ -296,18 +299,46 @@ fn resolve_plugins_and_enhancement_packs(
     selection: &crate::args::EnhancementPackSelection,
     want_packs: bool,
 ) -> (Vec<String>, Vec<(String, std::path::PathBuf)>) {
+    resolve_plugins_and_enhancement_packs_with_config_dir(
+        archive,
+        None,
+        film,
+        plugin_args,
+        selection,
+        want_packs,
+    )
+}
+
+fn resolve_plugins_and_enhancement_packs_with_config_dir(
+    archive: &Path,
+    config_dir: Option<&Path>,
+    film: Option<Vec<String>>,
+    plugin_args: &[String],
+    selection: &crate::args::EnhancementPackSelection,
+    want_packs: bool,
+) -> (Vec<String>, Vec<(String, std::path::PathBuf)>) {
     match selection {
         crate::args::EnhancementPackSelection::None => {
-            let type6_from_plugins =
-                crate::map_load::enhancement_packs(archive, plugin_args, false);
+            let type6_from_plugins = crate::map_load::enhancement_packs_with_config_dir(
+                archive,
+                config_dir,
+                plugin_args,
+                &[],
+                false,
+            );
             let film_plugin_names = game_plugin_names(film, plugin_args, &type6_from_plugins);
             (film_plugin_names, Vec::new())
         }
         crate::args::EnhancementPackSelection::Explicit(enhancement_pack_args) => {
             let explicit_names =
                 explicit_enhancement_pack_names(enhancement_pack_args, plugin_args);
-            let explicit_packs =
-                crate::map_load::enhancement_packs(archive, &explicit_names, false);
+            let explicit_packs = crate::map_load::enhancement_packs_with_config_dir(
+                archive,
+                config_dir,
+                &explicit_names,
+                &[],
+                false,
+            );
             if want_packs {
                 for wanted in enhancement_pack_args {
                     let trimmed = wanted.trim();
@@ -323,13 +354,25 @@ fn resolve_plugins_and_enhancement_packs(
             (film_plugin_names, explicit_packs)
         }
         crate::args::EnhancementPackSelection::Auto => {
-            let explicit_packs = crate::map_load::enhancement_packs(archive, plugin_args, false);
+            let explicit_packs = crate::map_load::enhancement_packs_with_config_dir(
+                archive,
+                config_dir,
+                plugin_args,
+                &[],
+                false,
+            );
             let film_plugin_names = game_plugin_names(film, plugin_args, &explicit_packs);
             let enhancement_packs = if !explicit_packs.is_empty() {
                 explicit_packs
             } else if want_packs {
                 let active: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
-                crate::map_load::enhancement_packs_for_plugins(archive, &[], &active, true)
+                crate::map_load::enhancement_packs_with_config_dir(
+                    archive,
+                    config_dir,
+                    &[],
+                    &active,
+                    true,
+                )
             } else {
                 Vec::new()
             };
@@ -470,23 +513,32 @@ fn start_level_of(
     let want_detail = detail_textures_wanted(args);
     let want_hd_sprites = hd_sprites_wanted(args);
     let enhancement_selection = args.enhancement_pack_selection();
+    let conf_path = crate::conf::to_read(args.conf.as_deref(), args.is_headless());
+    let config_dir = crate::conf::presets::sidecar_config_dir(
+        args.conf.as_deref(),
+        conf_path.as_deref(),
+        args.is_headless(),
+    );
     let film_has_m3_virtual = replay_recording
         .as_ref()
         .is_some_and(|r| crate::m3_in_m2_adapter::has_m3_virtual_plugin(&r.header.active_plugins));
-    let (film_plugin_names, enhancement_packs) = resolve_plugins_and_enhancement_packs(
-        &args.archive,
-        replay_recording.as_ref().map(|r| {
-            r.header
-                .active_plugins
-                .iter()
-                .filter(|p| !mandrake_m3_in_m2::is_m3_virtual_url(&p.url))
-                .map(|p| p.name.clone())
-                .collect()
-        }),
-        &args.plugin,
-        &enhancement_selection,
-        want_detail || want_hd_sprites,
-    );
+    let film_plugin_list = replay_recording.as_ref().map(|r| {
+        r.header
+            .active_plugins
+            .iter()
+            .filter(|p| !mandrake_m3_in_m2::is_m3_virtual_url(&p.url))
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>()
+    });
+    let (film_plugin_names, mut enhancement_packs) =
+        resolve_plugins_and_enhancement_packs_with_config_dir(
+            &args.archive,
+            config_dir.as_deref(),
+            film_plugin_list.clone(),
+            &args.plugin,
+            &enhancement_selection,
+            want_detail || want_hd_sprites,
+        );
     let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
     let film_plugin_hints: Vec<crate::conf::presets::ActivePlugin> = replay_recording
         .as_ref()
@@ -536,10 +588,10 @@ fn start_level_of(
     let include_local = args.include_local() && replay_recording.is_none() && network.is_none();
     let (
         LoadedMap {
-            mesh_tag,
+            mut mesh_tag,
             mesh_name,
             mesh_data,
-            terrain_texture,
+            mut terrain_texture,
             archive,
             large_archive,
             connectors,
@@ -638,26 +690,119 @@ fn start_level_of(
         interface.status_bar_visible,
         interface.control_bar,
     );
-    let opened_packs: Vec<std::sync::Arc<TagArchive>> = if want_detail || want_hd_sprites {
-        let vfs = mandrake_common::game_vfs();
-        enhancement_packs
+    let (water_candidate, lighting_candidate) = if m3_map.is_none() {
+        let presets = crate::conf::presets::discover_presets(
+            mandrake_tag::tfl::Game::Myth2,
+            plugins_dir.as_deref(),
+            config_dir.as_deref(),
+            &film_active_plugins,
+        );
+        let lighting_active = args.lighting.unwrap_or_default() != crate::args::Lighting::Off;
+        let (lighting_cfg, _, _) = crate::lighting::load_native_with_presets(
+            args.conf.as_deref(),
+            args.is_headless(),
+            &presets,
+        );
+        let resolved_lighting_layer = lighting_cfg.resolved_map_layer_in(
+            mandrake_tag::tfl::Game::Myth2,
+            mesh_tag.mesh_id.as_str(),
+            &mesh_name,
+            &crate::lighting::flag_layer(args),
+        );
+        if lighting_active && resolved_lighting_layer.neutral_landscape_shading == Some(true) {
+            crate::landscape_override::neutralize_landscape_shading(
+                &mut mesh_tag.landscape_shading,
+            );
+        }
+        let mesh_id_str = mesh_tag.mesh_id.as_str();
+        let preset_has_water_map = presets
+            .water
             .iter()
-            .filter_map(
-                |(name, p)| match TagArchive::open(vfs, &p.to_string_lossy()) {
-                    Ok(a) => {
-                        info!("Loaded enhancement pack '{name}'");
-                        Some(std::sync::Arc::new(a))
-                    }
-                    Err(e) => {
-                        warn!("Enhancement pack {}: {e}", p.display());
-                        None
-                    }
-                },
-            )
-            .collect()
+            .any(|layer| layer.has_map(mandrake_tag::tfl::Game::Myth2, mesh_id_str));
+        let water_active = crate::args::water_on_with_preset(
+            args.water,
+            &args.water_maps,
+            mesh_id_str,
+            preset_has_water_map,
+        );
+        let water_info = crate::water_config::resolve_map_landscape_info(
+            args.conf.as_deref(),
+            args.is_headless(),
+            mandrake_tag::tfl::Game::Myth2,
+            mesh_id_str,
+            &presets.water,
+        );
+        (
+            water_active.then_some(water_info.landscape).flatten(),
+            lighting_active
+                .then_some(resolved_lighting_layer.landscape)
+                .flatten(),
+        )
     } else {
-        Vec::new()
+        (None, None)
     };
+    let wants_tag_override = matches!(
+        water_candidate,
+        Some(crate::landscape_override::LandscapeSource::Tag(_))
+    ) || matches!(
+        lighting_candidate,
+        Some(crate::landscape_override::LandscapeSource::Tag(_))
+    );
+    if wants_tag_override && !want_detail && !want_hd_sprites {
+        enhancement_packs = resolve_plugins_and_enhancement_packs_with_config_dir(
+            &args.archive,
+            config_dir.as_deref(),
+            film_plugin_list,
+            &args.plugin,
+            &enhancement_selection,
+            true,
+        )
+        .1;
+    }
+    let opened_packs: Vec<std::sync::Arc<TagArchive>> =
+        if want_detail || want_hd_sprites || wants_tag_override {
+            let vfs = mandrake_common::game_vfs();
+            enhancement_packs
+                .iter()
+                .filter_map(
+                    |(name, p)| match TagArchive::open(vfs, &p.to_string_lossy()) {
+                        Ok(a) => {
+                            info!("Loaded enhancement pack '{name}'");
+                            Some(std::sync::Arc::new(a))
+                        }
+                        Err(e) => {
+                            warn!("Enhancement pack {}: {e}", p.display());
+                            None
+                        }
+                    },
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let (water_color_texture, water_landscape_swapped) =
+        if water_candidate.is_some() || lighting_candidate.is_some() {
+            let landscape_search: Vec<&TagArchive> = opened_packs
+                .iter()
+                .map(|a| a.as_ref())
+                .chain(std::iter::once(&archive))
+                .chain(MODEL_ARCHIVES.get().into_iter().flatten())
+                .chain(large_archive.as_ref())
+                .collect();
+            let resolved = crate::landscape_override::resolve_effective_landscape(
+                &mesh_name,
+                mesh_tag.submesh_w,
+                mesh_tag.submesh_h,
+                terrain_texture,
+                water_candidate.as_ref(),
+                lighting_candidate.as_ref(),
+                &landscape_search,
+            );
+            terrain_texture = resolved.texture;
+            (resolved.water_color_texture, resolved.water_swapped)
+        } else {
+            (None, false)
+        };
     let defer_detail = want_detail && !args.is_headless() && args.async_streaming_enabled();
     let landscape_detail = (want_detail && !defer_detail)
         .then(|| {
@@ -908,6 +1053,8 @@ fn start_level_of(
         mesh_name,
         mesh_data,
         terrain_texture,
+        water_color_texture,
+        water_landscape_swapped,
         landscape_detail,
         detail_packs,
         hd_sprite_packs,

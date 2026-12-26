@@ -30,7 +30,10 @@ so a diagnostic names the file's own line.
 
 **Which file.** `--conf FILE` picks it: a bare name (`--conf mandrake.modernretro.toml`) is looked
 up beside the executable first (when present) and then in the OS config folder, a path with a folder
-is used as it is, and a named file that doesn't exist is an error. Without `--conf` it is
+is used as it is, and a named file that doesn't exist is an error. When `--conf` is given,
+`user_dirs::init_from_conf` also aligns the portable config directory to that file's parent (so
+`net_profile.toml`, `downloads/`, `logs/`, `crash/`, and launcher `shipped/` presets stay together
+with the chosen config file). Without `--conf` it is
 `mandrake.toml` beside the `mandrake` executable (or beside `Mandrake.app` on macOS) when that
 directory is writable (`conf::default_path`), otherwise `<base>/mandrake/mandrake.toml`
 (`user_dirs::config_dir`, where `<base>` is `$XDG_CONFIG_HOME`, else `$HOME/.config`, else
@@ -41,7 +44,8 @@ read only a file given with `--conf`, so their pictures don't depend on the mach
 as templates: `mandrake.original.toml` and `mandrake.modernretro.toml`.
 
 **What the client writes** goes to the file in use (`conf::set_values`), each value replaced where
-it stands, so the player's comments and order survive: `[interface]` `control_bar` at quit,
+it stands, so the player's comments and order survive: `[interface]` `status_bar_visible` and
+`control_bar` at quit,
 `[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
 does not override the new zoom on the next launch, without inserting `ui_scale` if absent),
 `[display]` `night_brightness` (`[` / `]` hotkeys), and any modified config-backed cvars persisted
@@ -69,11 +73,16 @@ for authoring, strict-validating, preserving untouched sections on sidecar re-ex
 `*.preset.toml` files in `mandrake`. Sidecars are discovered from:
 
 1. `<config_dir>/presets/synced/*.toml` (community presets synced by `mandrake-launcher`),
-2. plugin-bundled sidecars (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+2. embedded `text` tags named `"mandrake.preset.toml"` inside active Myth II plugin monoliths
+   (`plugins/`, `<config_dir>/downloads/`, and browser `game_vfs()`) and active TFL `.gor` plugins
+   (checked `<= 256 KiB` before reading, sliced at the first NUL byte, decoded as UTF-8 with Mac
+   Roman fallback, and normalized from `\r\n` / Classic Mac `\r` to `\n`; `landscape_file` is
+   ignored with a warning inside embedded tags),
+3. plugin-bundled sidecars (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
    `plugins/presets/*.toml`, `plugins/lighting/*.toml`, plus `<tfl_dir>/tags/plugins/` and its
    `presets/` and `lighting/` subdirectories for TFL `.gor` plugins, watched live alongside
    `mandrake.toml`), and
-3. user local sidecars (`<config_dir>/presets/*.toml`, `<config_dir>/lighting/*.toml`),
+4. user local sidecars (`<config_dir>/presets/*.toml`, `<config_dir>/lighting/*.toml`),
 
 layered between shipped defaults and the user's `mandrake.toml` (with CLI flags winning over all
 layers). Presets scope to active plugins by plugin name and/or archive checksum (`ActivePlugin`),
@@ -178,7 +187,7 @@ These are the dialog's pop-ups and check boxes (`ControlOptions`).
 | `modern_mouse_controls` | `false` | modern RTS mouse controls: left click/drag selects and band-selects units (and confirms explicit Attack Ground / Special Ability targeting), right click moves or attacks, and right drag sets facing; overrides `right_click` and `left_click_doesnt_gesture` |
 | `tfl_mouse_actions` | `false` | The Fallen Lords' mouse behaviour |
 | `alternate_preset_recall` | `false` | the original game's alternate group-recall behaviour |
-| `reverse_axis`, `use_control_bar_inventory`, `right_click_through_ui`, `tilde_ignores_inventory`, `system_keyboard_layout` (`true`), `alternate_unit_selection` | `false` unless noted | read and kept, but **no client code acts on them yet** |
+| `reverse_axis`, `use_control_bar_inventory`, `right_click_through_ui`, `tilde_ignores_inventory`, `system_keyboard_layout` (`true`), `alternate_unit_selection` | `false` unless noted | Myth II input/control options, wired in `mandrake-client` |
 
 ### Importing Myth II `preferences/input`
 
@@ -268,6 +277,14 @@ preset sidecar, or `mandrake.toml`) stays unlit unless `--lighting-darkness` or
 | `sun_intensity` | Directional sunlight boost on lit surfaces (`0.0..=3.0`, default `0.0`) | — |
 | `sun_shadow_strength` | Cast orthographic sun shadow darkening (`0.0..=1.0`, default `0.0`; sun pass stays inactive unless `sun_intensity > 0` or `sun_shadow_strength > 0`) | — |
 | `sun_softness` | Contact-hardening PCSS penumbra softness (`0.0..=3.0`, default `1.0`; `0.0` uses fixed-radius contact PCF) | `--lighting-sun-softness` |
+| `neutral_landscape_shading` | `bool` (`false` by default; allowed in `[lighting]`, `[lighting.default]`, `[lighting.map.<mesh>]`, and `[lighting.tfl.map.<mesh>]`): when `true` and `--lighting` is not `off`, desaturates `mesh_tag.landscape_shading.dark_color` and `light_color` to grayscale luminance while preserving `dark_weight`, `light_weight`, `transition`, and `fog` | — |
+| `landscape_tag` | Map tables only (`[lighting.map.<mesh>]`, `[lighting.tfl.map.<mesh>]`): 4-character lossless Mac Roman `.256` tag ID replacing the map's landscape colormap when `--lighting` is not `off` (searched in active Type-6 enhancement packs, active plugin/base archives, and model/large archives; mutually exclusive with `landscape_file` in the same table, while higher layers replace lower layers) | — |
+| `landscape_file` | Map tables only (`[lighting.map.<mesh>]`, `[lighting.tfl.map.<mesh>]`): safe `/` relative path (resolved inside the declaring TOML file's directory, `<= 32 MiB`, loose `.256` tag file or raw `.256` payload) replacing the map's landscape colormap when `--lighting` is not `off` | — |
+
+A `[lighting.map.<mesh>]` or `[lighting.tfl.map.<mesh>]` table that only sets `landscape_tag` /
+`landscape_file` and/or `neutral_landscape_shading` (with `darkness`, `ambient_color`,
+`light_intensity`, `sun_*`, and CLI lighting flags unset) leaves `MapLighting.enabled` `false` so
+daytime maps can swap to an unlit `.256` colormap without triggering night-map ambient darkening.
 
 Shipped per-map tables: Myth II `cr01` (Salvation), `19it` (The Summoner), `20sc` (A Murder of
 Crows), `11an` (Through the Ermine), `85tl`/`85tn` (Tarn), and `sg10` (Culture Shock); TFL `03di`
@@ -314,11 +331,18 @@ sidecars, user local sidecars, shipped plugin overrides, user base, user plugin 
 
 ## Enhanced water (`[water]`)
 
-Module `water_config.rs` merges the table into `mandrake_render::water::WaterSettings`. It applies only
-with `--water enhanced` (or `[display]` `water = "enhanced"`), and `--water-maps 85tl,...` limits
-that to the listed meshes; `[water.map.<mesh>]` (Myth II) and `[water.tfl.map.<mesh>]` (TFL) tables
-set keys for one map (in `mandrake.toml` or unified plugin preset sidecars). See [rendering.md](rendering.md#enhanced-water) for
-what each stage draws. All lengths are in cells (512 world units) unless they say metres.
+Module `water_config.rs` merges the table into `mandrake_render::water::WaterSettings`. It applies
+with `--water enhanced` or `--water low` (or `[display]` `water = "enhanced"` / `water = "low"`),
+and `--water-maps 85tl,...` limits that to the listed meshes; `[water.map.<mesh>]` (Myth II) and
+`[water.tfl.map.<mesh>]` (TFL) tables set keys for one map (in `mandrake.toml` or unified plugin
+preset sidecars). In the Launcher's *Enhanced Water* dropdown, `Off`, `Low (Configured Maps)`,
+`Low (All Maps)`, `Enhanced (Configured Maps)`, and `Enhanced (All Maps)` round-trip `[display]`
+`water` and `water_maps`; in the in-game console, `render.water` accepts `off`, `low`, `low-auto`,
+`enhanced`, and `auto`. `--water low` calls `WaterSettings::apply_low_quality()` after loading the
+map's water preset, preserving map optical/color/absorption/flow/shore-alignment/sun-lighting keys
+while disabling offscreen FFT, SSR, PDE ripples, mesh subdivision, wet sand, refraction, bed blur,
+caustics, and foam for integrated GPUs and older PCs. See [rendering.md](rendering.md#enhanced-water)
+for what each stage draws. All lengths are in cells (512 world units) unless they say metres.
 
 **Colour**
 | Key | Default | Meaning |
@@ -365,9 +389,10 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `ripple_calm` | `2.8` | Ripple wind with no game wind, m/s |
 | `ripple_min_wavelength` / `ripple_max_wavelength` | `0.03` / `16.0` | Spectrum's soft cuts, metres |
 | `choppiness` | `1.15` | Horizontal Tessendorf wave pinching: sharpens crests into trochoidal ridges and broadens troughs (0 is symmetric linear waves) |
-| `swell_height` | `0.16` | Open-water 3D Gerstner swell amplitude in deep, high-fetch lakes, metres (`0` disables open-water 3D swell; streams and sheltered coves stay calm via fetch and depth shoaling). Live console cvar: `water.swell_height` |
-| `swell_wavelength` | `11.5` | Primary open-water 3D Gerstner swell wavelength, metres (`>= 2.0`). Live console cvar: `water.swell_wavelength` |
+| `swell_height` | `0.16` | 3D Gerstner swell amplitude in metres (`0` disables 3D swell; streams and sheltered coves stay calm via basin/river envelopes and depth shoaling). Live console cvar: `water.swell_height` |
+| `swell_wavelength` | `11.5` | Primary 3D Gerstner swell wavelength, metres (`>= 2.0`). Live console cvar: `water.swell_wavelength` |
 | `swell_steepness` | `0.45` | Trochoidal 3D swell crest pinching and horizontal orbital sway (`0` to `1`). Live console cvar: `water.swell_steepness` |
+| `shore_waves` | `1.0` | Hybrid shore-concentric wave alignment (`0` to `1`): near shorelines and 360° around islands, 3D swells and coastal wavelets align parallel to each shore and shoal inward while river corridors carry downstream current wavelets and calm lakes transition to isotropic chop offshore (`0` restores legacy global planar wave travel). CLI override: `--water-shore-waves <0..1>`; live console cvar: `water.shore_waves` |
 | `gusts` | `true` | Drifting gust patches that scale the ripples |
 | `gust_scale` | `12.0` | Patch size, metres |
 | `gust_strength` | `0.7` | 0 is none, 1 goes from glassy to double |
@@ -379,7 +404,9 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 **Bed and shore**
 | Key | Default | Meaning |
 |---|---|---|
-| `river_bed` | `true` | Repaint the painted water in the colour map as a bed of the map's own dry ground (cached on disk, see below) |
+| `river_bed` | `true` (`false` when `[water.map.<mesh>]` swaps the landscape) | Repaint the painted water in the colour map as a bed of the map's own dry ground (cached on disk, see below; automatically defaults to `false` when `[water.map.<mesh>]` / `[water.tfl.map.<mesh>]` supplies an active swapped `.256` unless `river_bed` is explicitly set in that map table) |
+| `landscape_tag` | unset | Map tables only (`[water.map.<mesh>]`, `[water.tfl.map.<mesh>]`): 4-character lossless Mac Roman `.256` tag ID supplying an alternate landscape colormap (such as an unpainted riverbed) when enhanced water is active on that map; takes precedence over `[lighting]`'s landscape override while keeping `mesh.landscape_tag` unchanged for `dmap` detail textures and retaining the stock `.256` for `color_mode = "map"` water tint |
+| `landscape_file` | unset | Map tables only (`[water.map.<mesh>]`, `[water.tfl.map.<mesh>]`): safe `/` relative path inside the declaring TOML file's directory (`<= 32 MiB`, loose `.256` tag file or raw `.256` payload) supplying an alternate landscape colormap when enhanced water is active (mutually exclusive with `landscape_tag` in the same table) |
 | `wet_sand` | `true` | Darken the terrain just above the waterline and give it some sheen |
 | `wet_height` | `0.1` | Height of the wet band, cells |
 | `wet_darken` | `0.35` | Darkening at the waterline (0 none, 1 black) |
@@ -457,7 +484,7 @@ write inside the game directory.
 | `hd_sprites` | `true` substitutes a plugin's high-resolution sprite collections (`d256` tags; default off) | `--hd-sprites` |
 | `async_streaming` | `true` (default) decodes terrain detail textures, HD sprites, and Myth III `txst` textures in background worker threads (chunked step fallback on `wasm32`) and schedules budgeted per-frame GPU uploads; `false` forces synchronous load-time/headless uploads. Configurable in launcher Display controls and live console cvar: `stream.enabled` | `--async-streaming` (`on`/`off`) |
 | `stream_budget_mb` | Per-frame GPU upload budget in MiB for async asset streaming (`0.5..=64.0`, default `4.0`). Configurable in launcher Display controls and live console cvar: `stream.budget_mb` | `--stream-budget-mb` |
-| `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs and auto-resolves conflicting detail texture packs against active plugins) | `--enhancement-packs` |
+| `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs from `<config_dir>/enhancements/` ahead of `<game_dir>/plugins/`, auto-resolves conflicting detail texture packs against active plugins, and opens packs whenever detail textures, HD sprites, or a `landscape_tag` override is active) | `--enhancement-packs`, `--enhancement-pack <NAME>` |
 | `vsync` | `true` waits for the display refresh (default off) | `--vsync` |
 | `ten_bit` | `true` requests a 10-bit surface (`Rgb10a2Unorm`) where offered (default on; browser always 8-bit) | `--ten-bit` |
 | `hdr` | `"auto"` (default), `"on"`, or `"off"`: scRGB HDR surface output (`Rgba16Float`) on Windows HDR displays | `--hdr` |
@@ -479,7 +506,9 @@ write inside the game directory.
 | Invite & room CLI options | Direct invite deep-link and browser room entry (`mandrake_conf::invite_url`): `--open-url <mandrake://...>` (explicit confirmation before resolving over HTTPS and joining), `--room <CODE>` (browser `?room=CODE` launch) | `--open-url`, `--room` |
 | In-game settings console startup | Start with the drop-down settings console (`dev_console/`) already open (`Shift+Backquote` (`~`) toggles interactively; also drawn in `--headless --screenshot` captures) | `--console-open` |
 | `mandrake_conf::PRESET_KEYS` | All 22 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `ao`, `detail_textures`, `hd_sprites`, `async_streaming`, `stream_budget_mb`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
-| `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps` |
+| `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps`, `--m3-map <NAME>`, `--m3-balance <NAME>`, `--import-m3-mp-assets <DIR>` |
+| Addons, local tags & TFL CLI options | Runtime plugin/addon/cache flags without separate TOML keys: `--formation-addon <AUTO\|STOCK\|NAME>`, `--camera-addon <AUTO\|STOCK\|NAME>`, `--disabled-plugins <NAME>`, `--no-local` (disable single-player `local/` overrides), `--tfl-15-wire` (strict TFL 1.5 wire compatibility), and TFL sprite-interpolation cache tools (`--tfl-sprite-cache-status`, `--build-tfl-sprite-cache`, `--rebuild-tfl-sprite-cache`, `--clear-tfl-sprite-cache`) | — |
+| Audio export & video capture CLI options | Headless/diagnostic media flags: `--export-menu-music <FILE>`, `--music-index <N>`, `--capture-audio <FILE>`, `--capture-fps <FPS>` | — |
 | `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL, `[net.m3]` for Myth III): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Stored in `net_profile.toml` (`settings::save_net_settings_to_profile`) | `--net-name` |
 | `[net.metaserver]` / `[net.tfl.metaserver]` / `[net.m3.metaserver]` | Myth II, TFL, and Myth III metaserver settings stored in `net_profile.toml` (`settings::load_metaserver_settings` / `load_tfl_metaserver_settings`, plus `mandrake_conf::read_metaserver_host_overrides_from_dir`): `plugin` (Myth II type-7 metaserver plugin name), `login`, `save_password`, `password` (hex-encoded saved password when `save_password = true`, redacted in `Debug` output), `update_appearance`, `last_room`, `host_override` (optional `host[:port]` override, also editable in `mandrake-launcher` under the Advanced tab; when unset, TFL and Myth III default to `meta.bagrada.net`, and Myth II uses the active metaserver plugin or falls back to `meta.bagrada.net`) | `--metaserver-plugin`, `--metaserver-host` |
 
@@ -505,7 +534,8 @@ In the config folder, `progress.txt` holds the Myth II campaign progress
 holds Myth III campaign progress (imported once from Myth III's `preferences/game`, read-only), and
 TFL progress lives in its own file. On a first Myth II run with no `progress.txt`, progress is
 imported once from the original game's `preferences/game 2`, read-only. Plugin downloads go to
-`<config>/mandrake/downloads/`.
+`<config_dir>/downloads/` (next to the active config file in portable/`--conf` mode, or
+`<config>/mandrake/downloads/` otherwise).
 
 ---
 
@@ -561,3 +591,37 @@ resolution) and `Replay Film...` quick-launching without altering `extra_args`.
 `ballistic.toml` stores `mandrake-ballistic` workspace preferences under `[ballistic]` (`theme`,
 `editor_game` = `"myth3"` | `"myth2"`, `m2_target_mode`, `myth2_dir`; overridden per invocation by
 `--game`, `--m2-data`, `--m2-target`, `--theme`).
+
+### Dedicated server settings & bot profiles (`server.toml` & `.bot.toml` / `.policy.toml` sidecars)
+
+`mandrake-server` supports optional top-level `lobby_message` (trimmed, non-empty string whispered
+to each human player upon joining the lobby alongside the bot welcome line), `bot_params`, and
+`bot_policy` TOML paths in `server.toml` (with `bot_params` and `bot_policy` overridden by
+`--bot-params <PATH>` and `--bot-policy <PATH>` on the command line). Under `[game]`, optional `unit_trading` (`true`/`false`) sets or clears the `UNIT_TRADING` option
+flag and optional `planning_time_seconds` (`0..=600`) sets the pre-game planning timer (converted
+to 30 Hz ticks). Optional `[[game.rotation]]` tables define an ordered map/mode rotation: each
+entry takes a required 4-character ASCII `map` tag and optional `game_type` (`0..=15`) and
+`time_limit_minutes` (`1..=240`) overrides (falling back to `[game]`'s defaults). When configured,
+ownerless autohost lobbies automatically advance to the next entry after each completed game, and
+players (owner-only when a game owner is present) can advance immediately in lobby chat with
+`.next` or `!next`:
+
+```toml
+[[game.rotation]]
+map = "85gi"
+game_type = 0
+time_limit_minutes = 10
+
+[[game.rotation]]
+map = "87lb"
+game_type = 2
+time_limit_minutes = 15
+```
+
+When `bot_params` or `bot_policy` is unset or unreadable, the server also checks plugin sidecars
+next to active plugins in reverse load order (`<plugin_path>.bot.toml`,
+`<plugin_dir>/<plugin_stem>.bot.toml`, and `.policy.toml`) followed by per-map sidecars under
+`<game_dir>/bots/<mesh>.bot.toml` and `<mesh>.policy.toml`, falling back to built-in game defaults
+on missing or invalid files. See
+[server.md](server.md#dedicated-server-bots-mandrake_serverbot) for the full `mandrake-bot-arena`
+mod-training workflow.

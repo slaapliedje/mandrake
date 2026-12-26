@@ -9,18 +9,24 @@ use crate::tfl_map::TflMap;
 pub(super) fn resolve_tfl_enhancement_packs(
     tfl_dir: &std::path::Path,
     myth2_archive: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
     plugin_args: &[String],
     selection: &crate::args::EnhancementPackSelection,
 ) -> Vec<(String, std::path::PathBuf)> {
     if matches!(selection, crate::args::EnhancementPackSelection::None) {
         return Vec::new();
     }
-    let mut plugin_dirs = vec![tfl_dir.join("plugins")];
+    let mut plugin_dirs = Vec::new();
+    if let Some(cfg) = config_dir {
+        plugin_dirs.push(crate::conf::presets::resolve_ci_subdir(cfg, "enhancements"));
+    }
+    let tfl_plugins = tfl_dir.join("plugins");
+    plugin_dirs.push(tfl_plugins.clone());
     if let Some(myth2_plugins) = myth2_archive
         .parent()
         .and_then(std::path::Path::parent)
         .map(|g| g.join("plugins"))
-        && myth2_plugins != plugin_dirs[0]
+        && myth2_plugins != tfl_plugins
     {
         plugin_dirs.push(myth2_plugins);
     }
@@ -67,32 +73,36 @@ pub(super) fn resolve_tfl_enhancement_packs(
     }
 }
 
-pub(super) fn tfl_hd_sprite_packs(args: &Args) -> Vec<std::sync::Arc<mandrake_tag::TagArchive>> {
-    open_tfl_detail_packs(args)
-}
-
-fn open_tfl_detail_packs(args: &Args) -> Vec<std::sync::Arc<mandrake_tag::TagArchive>> {
+fn open_tfl_detail_packs(
+    args: &Args,
+    config_dir: Option<&std::path::Path>,
+) -> Vec<std::sync::Arc<mandrake_tag::TagArchive>> {
     let vfs = mandrake_common::game_vfs();
     let tfl_dir = args
         .tfl_data
         .clone()
         .unwrap_or_else(crate::tfl_map::default_tfl_dir);
     let selection = args.enhancement_pack_selection();
-    resolve_tfl_enhancement_packs(&tfl_dir, &args.archive, &args.plugin, &selection)
-        .iter()
-        .filter_map(|(_, p)| {
-            mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy())
-                .ok()
-                .map(std::sync::Arc::new)
-        })
-        .collect()
+    resolve_tfl_enhancement_packs(
+        &tfl_dir,
+        &args.archive,
+        config_dir,
+        &args.plugin,
+        &selection,
+    )
+    .iter()
+    .filter_map(|(_, p)| {
+        mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy())
+            .ok()
+            .map(std::sync::Arc::new)
+    })
+    .collect()
 }
 
-pub(super) fn tfl_landscape_detail(
-    args: &Args,
+pub(super) fn tfl_landscape_detail_with_packs(
+    packs: &[std::sync::Arc<mandrake_tag::TagArchive>],
     map: &TflMap,
 ) -> Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>> {
-    let packs = open_tfl_detail_packs(args);
     let search: Vec<&mandrake_tag::TagArchive> = packs
         .iter()
         .map(|a| a.as_ref())
@@ -273,13 +283,19 @@ pub(super) fn tfl_point_shadows_enabled(
 }
 
 impl TflLook {
-    pub(crate) fn new(args: &Args, map: &TflMap, view: &ViewSettings, headless: bool) -> Self {
+    pub(crate) fn new(args: &Args, map: &mut TflMap, view: &ViewSettings, headless: bool) -> Self {
         if let Some(warning) = tfl_fire_enhanced_warning(view.fire) {
             tracing::warn!("{warning}");
             eprintln!("tfl: {warning}");
         }
         let extras = view.extras;
         let plugins_dir = crate::conf::presets::tfl_plugins_dir(args);
+        let conf_path = crate::conf::to_read(args.conf.as_deref(), headless);
+        let config_dir = crate::conf::presets::sidecar_config_dir(
+            args.conf.as_deref(),
+            conf_path.as_deref(),
+            headless,
+        );
         let mut active_plugins =
             crate::conf::presets::resolve_active_plugins(&args.plugin, Some(&plugins_dir));
         if let Some(loaded) = &map.active_plugin {
@@ -291,11 +307,10 @@ impl TflLook {
                 active_plugins.push(loaded.clone());
             }
         }
-        let presets = crate::conf::presets::discover_for_run(
+        let presets = crate::conf::presets::discover_presets(
             mandrake_tag::tfl::Game::Tfl,
-            args.conf.as_deref(),
-            headless,
             Some(&plugins_dir),
+            config_dir.as_deref(),
             &active_plugins,
         );
         presets.log_diagnostics();
@@ -319,17 +334,31 @@ impl TflLook {
                 }
             })
             .filter(crate::fog::MapFog::has_height_fog);
+        let mut lighting_landscape = None;
         let lighting = extras.lighting.then(|| {
             let (config, _, diagnostics) =
                 crate::lighting::load_native_with_presets(args.conf.as_deref(), headless, &presets);
             for d in &diagnostics {
                 eprintln!("lighting: {d}");
             }
+            let flags = crate::lighting::flag_layer(args);
+            let layer = config.resolved_map_layer_in(
+                mandrake_tag::tfl::Game::Tfl,
+                map.mesh.mesh_id.as_str(),
+                &map.mesh_name,
+                &flags,
+            );
+            if layer.neutral_landscape_shading == Some(true) {
+                crate::landscape_override::neutralize_landscape_shading(
+                    &mut map.mesh.landscape_shading,
+                );
+            }
+            lighting_landscape = layer.landscape;
             let mut resolved = crate::lighting::resolve_lighting_in(
                 mandrake_tag::tfl::Game::Tfl,
                 crate::args::Lighting::On,
                 &config,
-                &crate::lighting::flag_layer(args),
+                &flags,
                 map.mesh.mesh_id.as_str(),
             );
             resolved
@@ -361,42 +390,91 @@ impl TflLook {
                 active_plugins.clone(),
             )
         });
+        let mesh_id = map.mesh.mesh_id.as_str().to_owned();
+        let water_active =
+            view.water_on_with_presets(mandrake_tag::tfl::Game::Tfl, &mesh_id, &presets.water);
+        let water_info = crate::water_config::resolve_map_landscape_info(
+            args.conf.as_deref(),
+            headless,
+            mandrake_tag::tfl::Game::Tfl,
+            &mesh_id,
+            &presets.water,
+        );
+        let water_candidate = water_active.then_some(water_info.landscape).flatten();
+        let wants_tag_override = matches!(
+            water_candidate,
+            Some(crate::landscape_override::LandscapeSource::Tag(_))
+        ) || matches!(
+            lighting_landscape,
+            Some(crate::landscape_override::LandscapeSource::Tag(_))
+        );
+        let opened_packs = if view.detail_textures || view.hd_sprites || wants_tag_override {
+            open_tfl_detail_packs(args, config_dir.as_deref())
+        } else {
+            Vec::new()
+        };
+        let mut water_landscape_swapped = false;
+        if water_candidate.is_some() || lighting_landscape.is_some() {
+            let search: Vec<&mandrake_tag::TagArchive> = opened_packs
+                .iter()
+                .map(|a| a.as_ref())
+                .chain(std::iter::once(&map.archive))
+                .collect();
+            let resolved = crate::landscape_override::resolve_effective_landscape(
+                &map.mesh_name,
+                map.tfl_mesh.submesh_w,
+                map.tfl_mesh.submesh_h,
+                map.texture.take(),
+                water_candidate.as_ref(),
+                lighting_landscape.as_ref(),
+                &search,
+            );
+            map.texture = resolved.texture;
+            map.water_color_texture = resolved.water_color_texture;
+            if let Some(payload) = resolved.swapped_payload.as_deref() {
+                map.landscape_blend_table = crate::tfl::scene::tag_blend_table(payload);
+            }
+            water_landscape_swapped = resolved.water_swapped;
+        }
         let defer_detail = view.detail_textures && view.async_streaming && !headless;
         let (detail, deferred_detail_packs) = if view.detail_textures && !defer_detail {
-            (tfl_landscape_detail(args, map), Vec::new())
+            (
+                tfl_landscape_detail_with_packs(&opened_packs, map),
+                Vec::new(),
+            )
         } else if defer_detail {
-            (None, open_tfl_detail_packs(args))
+            (None, opened_packs.clone())
         } else {
             (None, Vec::new())
         };
         let hd_sprite_packs = if view.hd_sprites {
-            if defer_detail {
-                deferred_detail_packs.clone()
-            } else {
-                tfl_hd_sprite_packs(args)
-            }
+            opened_packs
         } else {
             Vec::new()
         };
-        let mesh_id = map.mesh.mesh_id.as_str();
         let mut water_explicit_light = false;
-        let water = view
-            .water_on_with_presets(mandrake_tag::tfl::Game::Tfl, mesh_id, &presets.water)
-            .then(|| {
-                let mut settings = crate::water_config::load_with_presets(
-                    args.conf.as_deref(),
-                    headless,
-                    mandrake_tag::tfl::Game::Tfl,
-                    mesh_id,
-                    &presets.water,
-                );
-                water_explicit_light = settings.light_direction.is_some();
-                crate::water_config::align_with_sun(
-                    &mut settings,
-                    lighting.as_ref().and_then(|l| l.sun),
-                );
-                settings
-            });
+        let water = water_active.then(|| {
+            let mut settings = crate::water_config::load_with_presets_and_swap(
+                args.conf.as_deref(),
+                headless,
+                mandrake_tag::tfl::Game::Tfl,
+                &mesh_id,
+                &presets.water,
+                water_landscape_swapped,
+            );
+            if let Some(shore_waves) = view.water_shore_waves {
+                settings.shore_waves = shore_waves;
+            }
+            water_explicit_light = settings.light_direction.is_some();
+            crate::water_config::align_with_sun(
+                &mut settings,
+                lighting.as_ref().and_then(|l| l.sun),
+            );
+            if view.water == Some(crate::args::Water::Low) {
+                settings.apply_low_quality();
+            }
+            settings
+        });
         let projectile_lighting = if extras.lighting
             || view.fire == crate::args::Fire::Enhanced
             || args.conf.is_some()

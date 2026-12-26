@@ -47,6 +47,7 @@
     border: 1px solid var(--line); border-radius: 4px; font-size: 13px; color: var(--text); }
   .demo-note b { display: block; color: var(--accent-hi); margin-bottom: 4px; }
   .demo-note p { margin: 0; color: var(--muted); line-height: 1.4; }
+  .demo-note code { font: 12.5px ui-monospace, monospace; color: var(--accent-hi); }
   fieldset { border: 0; margin: 0 0 18px; padding: 0; min-width: 0; }
   legend, label.field { display: block; font-size: 12px; color: var(--muted);
     text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 7px; padding: 0; }
@@ -248,6 +249,11 @@
       <b>Myth III Maps in Myth II — Feedback Demo</b>
       <p>Experimental preview with all 25 Myth III multiplayer maps playable in Myth II.
         Click Play, then choose Multiplayer to host or join a game (starts on Pepper Heights).</p>
+    </div>
+
+    <div id="bots-note" class="demo-note">
+      <b>Multiplayer AI Bots</b>
+      <p>In the Multiplayer lobby, type <code>.bot &lt;num&gt; (easy/normal/hard)</code> in chat (e.g. <code>.bot 3</code>, <code>.bot 3 hard</code>, or <code>.bot 0</code> to clear) to add AI bots in Body Count, King of the Hill, or Last Man on the Hill.</p>
     </div>
 
     <div id="needs" role="alert" hidden>

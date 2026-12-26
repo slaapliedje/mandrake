@@ -31,6 +31,8 @@ pub(crate) struct TflMap {
     pub(crate) mesh: MeshTag,
     pub(crate) mesh_name: String,
     pub(crate) texture: Option<TerrainTexture>,
+    pub(crate) water_color_texture: Option<TerrainTexture>,
+    pub(crate) landscape_blend_table: Option<Vec<u8>>,
     pub(crate) archive: TagArchive,
     pub(crate) film: Option<TflFilmHeader>,
     pub(crate) film_bytes: Option<Vec<u8>>,
@@ -133,8 +135,12 @@ pub(crate) fn load_tfl_map_with_plugin(
         mesh.markers.len(),
         mesh.palettes.len()
     );
-    let texture = tag_data(&archive, b".256", tfl_mesh.landscape_tag).and_then(|d| {
-        landscape_texture(&d, &tfl_mesh)
+    let raw_landscape = tag_data(&archive, b".256", tfl_mesh.landscape_tag);
+    let landscape_blend_table = raw_landscape
+        .as_deref()
+        .and_then(crate::tfl::tag_blend_table);
+    let texture = raw_landscape.as_deref().and_then(|d| {
+        landscape_texture(d, &tfl_mesh)
             .map_err(|e| warn!("TFL landscape {}: {e}", tfl_mesh.landscape_tag))
             .ok()
     });
@@ -144,6 +150,8 @@ pub(crate) fn load_tfl_map_with_plugin(
         mesh,
         mesh_name,
         texture,
+        water_color_texture: None,
+        landscape_blend_table,
         archive,
         film,
         film_bytes,

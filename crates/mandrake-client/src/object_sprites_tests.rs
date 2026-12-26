@@ -79,6 +79,7 @@ fn monster_object(
         player: -1,
         shading_slot: 0,
         core: None,
+        colour_row: None,
         transfer: (0, 0, 0),
         monster: Some(MonsterDraw {
             id: 1,
@@ -322,6 +323,7 @@ fn raw_table0_object_does_not_fallback_to_collection_cores() {
         player: -1,
         shading_slot: 0,
         core: None,
+        colour_row: None,
         transfer: (0, 0, 0),
         monster: None,
     };
@@ -332,4 +334,62 @@ fn raw_table0_object_does_not_fallback_to_collection_cores() {
     core_obj.core = Some(core);
     assert_eq!(mgr.atlas_index(&core_obj, 0), 1);
     assert_eq!(mgr.table_core(&core_obj).tint.fraction, 128);
+}
+
+#[test]
+fn placed_uses_team_sprite_for_non_monster_object_with_colour_row() {
+    let Some((device, queue)) = crate::tests::test_gpu() else {
+        return;
+    };
+    let config = RenderPipelineConfig {
+        width: 16,
+        height: 16,
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+    let renderer = BillboardRenderer::new(&device, &queue, &config);
+    let atlas = create_atlas_from_images_with_offsets(
+        &device,
+        &queue,
+        &renderer.texture_bind_group_layout,
+        &[
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 211, 0, 255])),
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 40, 40, 255])),
+        ],
+        &[(0, 0), (0, 0)],
+    );
+    let mut mgr = ClientSpriteManager::for_unit_test(atlas, BTreeMap::new());
+    let unit = FourCC::new(*b"warr");
+    mgr.insert_test_team_sprite(unit, 2, 0, 1);
+
+    let mut corpse = DrawnObject {
+        kind: ObjectKind::Dormant,
+        object: 7,
+        world: [0; 3],
+        position: [0.0; 3],
+        velocity: [0; 3],
+        facing: 0,
+        collection: FourCC::new(*b"wa01"),
+        sequence: 3,
+        frame: 0,
+        view: 0,
+        scale: i32::from(mandrake_view::selection::OBJECT_SCALE_ONE),
+        flags: 0,
+        hidden: false,
+        mirror_x: false,
+        mirror_y: false,
+        permutation: 0,
+        player: -1,
+        shading_slot: 0,
+        core: None,
+        colour_row: Some((unit, 2)),
+        transfer: (0, 0, 0),
+        monster: None,
+    };
+    let (_, idx, flag) = mgr.placed(&corpse, 0).expect("placed team corpse");
+    assert_eq!((idx, flag), (1, 0));
+
+    corpse.colour_row = None;
+    let (_, idx, flag) = mgr.placed(&corpse, 0).expect("placed plain corpse");
+    assert_eq!((idx, flag), (0, 0));
 }

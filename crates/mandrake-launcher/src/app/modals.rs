@@ -875,6 +875,7 @@ impl LauncherApp {
         }
 
         let game_running = self.running_rx.is_some();
+        let missing_binaries = self.missing_bundled_binaries();
         let mut close_modal = false;
         let mut hide_only = false;
         let mut trigger_recheck = false;
@@ -949,7 +950,10 @@ impl LauncherApp {
                             }
                         });
                     }
-                    UpdatePhase::UpToDate { release } => {
+                    UpdatePhase::UpToDate {
+                        release,
+                        install_check,
+                    } => {
                         ui.label(
                             RichText::new(format!(
                                 "You are up to date (v{CURRENT_VERSION})."
@@ -957,9 +961,89 @@ impl LauncherApp {
                             .strong()
                             .color(palette.status_ok_text),
                         );
+
+                        let can_reinstall_target = release.asset.is_some()
+                            && release.checksums_asset.is_some()
+                            && install_check.is_ok();
+                        let has_missing_binaries = !missing_binaries.is_empty();
+
+                        if has_missing_binaries && install_check.is_ok() {
+                            let missing_list = missing_binaries.join(" and ");
+                            let verb = if missing_binaries.len() == 1 {
+                                "is"
+                            } else {
+                                "are"
+                            };
+                            let pronoun = if missing_binaries.len() == 1 {
+                                "it"
+                            } else {
+                                "them"
+                            };
+                            let upgrade_note = if missing_binaries.contains(&"mandrake-server") {
+                                " (this can happen after upgrading from v0.7.3 or earlier)"
+                            } else {
+                                ""
+                            };
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(palette.warn_banner_bg)
+                                .stroke(Stroke::new(1.0, palette.warn_banner_border))
+                                .inner_margin(Margin::same(8))
+                                .corner_radius(CornerRadius::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{missing_list} {verb} missing from this installation{upgrade_note}. Reinstall {} to restore {pronoun}.",
+                                            release.tag_name
+                                        ))
+                                        .small()
+                                        .color(palette.warn_banner_text),
+                                    );
+                                });
+                        }
+
                         render_release_notes_box(ui, &release.body, &palette);
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
+                            if can_reinstall_target {
+                                let can_click = !game_running;
+                                if has_missing_binaries {
+                                    let (fill, text_color) = if can_click {
+                                        (palette.play_enabled_bg, palette.play_enabled_text)
+                                    } else {
+                                        (palette.play_disabled_bg, palette.play_disabled_text)
+                                    };
+                                    let btn = egui::Button::new(
+                                        RichText::new(format!(
+                                            "Reinstall / Repair {}",
+                                            release.tag_name
+                                        ))
+                                        .strong()
+                                        .color(text_color),
+                                    )
+                                    .fill(fill);
+                                    let resp = ui.add_enabled(can_click, btn);
+                                    if game_running {
+                                        resp.clone().on_disabled_hover_text(
+                                            "Close the running game before reinstalling.",
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        trigger_install = true;
+                                    }
+                                } else {
+                                    let resp = ui.add_enabled(can_click, egui::Button::new("Reinstall"));
+                                    if game_running {
+                                        resp.clone().on_disabled_hover_text(
+                                            "Close the running game before reinstalling.",
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        trigger_install = true;
+                                    }
+                                }
+                            }
                             if ui.button("Check Again").clicked() {
                                 trigger_recheck = true;
                             }

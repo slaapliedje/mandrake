@@ -42,7 +42,7 @@ pub(super) struct WaterUniforms {
     pub(super) selective_absorption: [f32; 4],
     /// `[caustics_strength_if_on, subsurface_scattering, explicit_light_override, configured_specular]`.
     pub(super) optics: [f32; 4],
-    /// `[flow_speed_render_if_on, flow_speed_m_s_if_on, foam_strength_if_on, 0.0]`.
+    /// `[flow_speed_render_if_on, flow_speed_m_s_if_on, foam_strength_if_on, shore_waves_if_on]`.
     pub(super) flow_foam: [f32; 4],
     pub(super) swell_wave: [f32; 4],
 }
@@ -296,7 +296,11 @@ pub(super) fn build_uniforms(
             } else {
                 0.0
             },
-            0.0,
+            if (settings.wind_ripples || settings.low_quality) && settings.shore_waves.is_finite() {
+                settings.shore_waves.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
         ],
         swell_wave: [
             if settings.wind_ripples && settings.swell_height.is_finite() {

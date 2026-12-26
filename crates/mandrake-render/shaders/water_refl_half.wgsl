@@ -4,12 +4,7 @@ var t_ssr_half: texture_2d<f32>;
 @group(3) @binding(15)
 var t_floor_fast: texture_2d<f32>;
 
-fn refl_half_normal(
-    world: vec3<f32>,
-    cr: vec2<f32>,
-    depth: f32,
-    footprint: f32,
-) -> vec4<f32> {
+fn refl_half_normal(world: vec3<f32>, cr: vec2<f32>, depth: f32, footprint: f32) -> vec4<f32> {
     let ripple = ripple_slope(cr);
     var dh_dcol = 0.0;
     var dh_drow = 0.0;
@@ -17,13 +12,17 @@ fn refl_half_normal(
     var swell_slope = vec2<f32>(0.0);
     if (water.fft.x > 0.5) {
         var fetch_r = 1.0;
-        if (water.fetch.x >= 0.5) {
-            fetch_r = fetch_sample(cr).x;
+        var flow_dir = vec2<f32>(0.0);
+        if (water.fetch.x >= 0.5 || water.flow_foam.y > 0.0) {
+            let fetch_tex = fetch_sample(cr);
+            fetch_r = select(1.0, fetch_tex.x, water.fetch.x >= 0.5);
+            flow_dir = select(vec2<f32>(0.0), decode_flow_dir(fetch_tex.zw), water.flow_foam.y > 0.0);
         }
         let k_p = fetch_peak_from_r(fetch_r);
-        let fft = fft_slope(world, depth, footprint, k_p, fetch_r, vec2<f32>(0.0));
+        let fft = fft_slope(world, depth, footprint, k_p, fetch_r, flow_dir);
         let local = gust_at(world);
-        wind = vec3<f32>(fft.normal_xy * local, fft.lost * local * local);
+        let wavelets = shore_and_flow_wavelet_slope(world, cr, flow_dir, depth, footprint, local);
+        wind = vec3<f32>(fft.normal_xy * local + wavelets.xy * 0.65, fft.lost * local * local);
         swell_slope = eval_gerstner_swell(world.xz, depth, fetch_r).slope_xz * 0.20;
     } else {
         let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;

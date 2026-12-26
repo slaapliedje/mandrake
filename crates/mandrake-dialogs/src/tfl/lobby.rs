@@ -1,4 +1,5 @@
 use mandrake_common::FourCC;
+use mandrake_session::chat_commands as dot;
 use mandrake_session::net::{ChatTo, Lobby, LobbyScreen, NetScreen, PlayerData};
 use mandrake_session::{Action, Screen, Text};
 
@@ -7,8 +8,8 @@ use crate::controls::lobby_rows::PlayerRow;
 use crate::core::{Dialog, DialogStack, dialog_flags};
 use crate::resources::Resources;
 use crate::screens::lobby::{
-    LobbyRowsCache, TEAM_ROW, chat_color, selected_player, selected_row, show_game_details,
-    until_nul,
+    LobbyRowsCache, TEAM_ROW, add_replies, chat_color, selected_player, selected_row,
+    show_game_details, until_nul,
 };
 use crate::screens::{OpenScreen, ScreenFrame};
 
@@ -38,26 +39,6 @@ const STRING_JOIN: usize = 0;
 const STRING_CLOSE: usize = 15;
 const STRING_OPEN: usize = 16;
 
-const CLIENTS: [(u16, u16, &[u8]); 7] = [
-    (1000, 1999, b"M1"),
-    (2000, 2999, b"M2"),
-    (3000, 3999, b"M3"),
-    (4000, 4999, b"M4"),
-    (5000, 5999, b"A1"),
-    (6000, 6999, b"MC"),
-    (10000, 10999, b"ML"),
-];
-
-pub fn client_label(version: u16) -> Vec<u8> {
-    if version == 0 {
-        return Vec::new();
-    }
-    CLIENTS
-        .iter()
-        .find(|(low, high, _)| (*low..=*high).contains(&version))
-        .map_or_else(Vec::new, |(_, _, name)| name.to_vec())
-}
-
 fn row_of(p: &PlayerData) -> PlayerRow {
     let c = p.appearance.colors;
     PlayerRow {
@@ -69,8 +50,8 @@ fn row_of(p: &PlayerData) -> PlayerRow {
         host: false,
         in_team: p.team != -1,
         heading: false,
-        right: client_label(p.version),
-        right_under_bar: true,
+        right: Vec::new(),
+        right_under_bar: false,
         rank_icon: (p.metaserver != 0 && p.appearance.rank >= 0)
             .then_some(p.appearance.rank as u16),
         is_buddy: false,
@@ -206,6 +187,7 @@ pub(super) struct Open {
     nepi: Option<std::sync::Arc<mandrake_view::interface_bitmap::InterfaceArt>>,
     rows: LobbyRowsCache,
     chat_lines: u64,
+    reply_lines: u64,
     details: Option<mandrake_session::FilmDetails>,
     shown_plugin: u32,
 }
@@ -222,6 +204,7 @@ impl Open {
             nepi: res.art(NEPI),
             rows: LobbyRowsCache::default(),
             chat_lines: 0,
+            reply_lines: 0,
             details: None,
             shown_plugin: lobby.description.field_230,
         }
@@ -253,6 +236,7 @@ impl Open {
             }
         }
         self.chat_lines = lobby.chat.added();
+        add_replies(lobby, dialog, &self.rows.rows, &mut self.reply_lines);
         if lobby.description.field_230 != self.shown_plugin {
             self.shown_plugin = lobby.description.field_230;
             self.nepi = res.art(NEPI);
@@ -339,22 +323,26 @@ fn send_chat(dialog: &mut Dialog, actions: &mut Vec<Action>) {
     if text.is_empty() {
         return;
     }
-    match selected_row(dialog) {
-        None => actions.push(Action::LobbyChat(Text(text))),
-        Some(row) if row & TEAM_ROW != 0 => {
-            let leader = u16::try_from(row & !TEAM_ROW).unwrap_or(u16::MAX);
-            actions.push(Action::LobbyChatTo(ChatTo::Team(leader), Text(text)));
-        }
-        Some(id) => {
-            let to = ChatTo::Player(u16::try_from(id).unwrap_or(u16::MAX));
-            actions.push(Action::LobbyChatTo(to, Text(text)));
-            if let Some(list) = dialog.list_mut(PLAYERS) {
-                list.clear_selection();
+    if let Some(cmd @ dot::DotCommand::Bot(_)) = dot::parse(&text) {
+        actions.push(Action::ChatCommand(cmd));
+    } else {
+        match selected_row(dialog) {
+            None => actions.push(Action::LobbyChat(Text(text))),
+            Some(row) if row & TEAM_ROW != 0 => {
+                let leader = u16::try_from(row & !TEAM_ROW).unwrap_or(u16::MAX);
+                actions.push(Action::LobbyChatTo(ChatTo::Team(leader), Text(text)));
             }
-            if let Some(c) = dialog.control_mut(PLAYERS) {
-                c.item.dirty = true;
+            Some(id) => {
+                let to = ChatTo::Player(u16::try_from(id).unwrap_or(u16::MAX));
+                actions.push(Action::LobbyChatTo(to, Text(text)));
+                if let Some(list) = dialog.list_mut(PLAYERS) {
+                    list.clear_selection();
+                }
+                if let Some(c) = dialog.control_mut(PLAYERS) {
+                    c.item.dirty = true;
+                }
+                dialog.set_enabled(BOOT, false);
             }
-            dialog.set_enabled(BOOT, false);
         }
     }
     dialog.set_edit_text(CHAT_EDIT, b"");
@@ -366,11 +354,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_right_column_names_the_records_client() {
-        assert_eq!(client_label(0), b"");
-        assert_eq!(client_label(1500), b"M1");
-        assert_eq!(client_label(0x889), b"M2");
-        assert_eq!(client_label(10500), b"ML");
-        assert_eq!(client_label(7000), b"");
+    fn row_omits_client_version_label() {
+        let mut p = PlayerData::new(b"Alice", b"", [0; 8]);
+        p.version = 1500;
+        let row = row_of(&p);
+        assert!(row.right.is_empty());
+        assert!(!row.right_under_bar);
     }
 }

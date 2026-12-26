@@ -412,14 +412,19 @@ impl LauncherApp {
             ui.horizontal_wrapped(|ui| {
                 for tab in LauncherTab::ALL {
                     let selected = self.active_tab == tab;
+                    let server_running =
+                        tab == LauncherTab::Server && self.server_process.is_running();
                     let mut label = tab.label().to_owned();
                     if tab == LauncherTab::PerMapOptions && self.per_map_is_dirty() {
                         label.push_str(" *");
+                    } else if server_running {
+                        label.push_str(" ●");
                     }
-                    if ui
-                        .selectable_label(selected, RichText::new(label).size(13.5))
-                        .clicked()
-                    {
+                    let mut rich = RichText::new(label).size(13.5);
+                    if server_running && !selected {
+                        rich = rich.color(palette.status_ok_text);
+                    }
+                    if ui.selectable_label(selected, rich).clicked() {
                         if self.active_tab != tab {
                             self.key_capture = None;
                             if tab == LauncherTab::Display

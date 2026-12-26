@@ -98,6 +98,8 @@ impl ClientApp {
             mesh_name,
             mesh_data,
             terrain_texture,
+            water_color_texture,
+            water_landscape_swapped,
             landscape_detail,
             detail_packs,
             hd_sprite_packs,
@@ -128,6 +130,7 @@ impl ClientApp {
             &args.archive,
             &explicit_addons,
             &args.camera_addon,
+            args.include_local(),
             &archive,
         );
         info!("Starting interactive desktop window with tactical camera & unit orders...");
@@ -158,6 +161,7 @@ impl ClientApp {
             app.seed_observer(state);
         }
         app.film_names = film_names;
+        app.water_color_texture = water_color_texture;
         app.m3_map = m3_map;
         app.landscape_detail = landscape_detail;
         app.detail_textures = ctx.view.detail_textures;
@@ -285,15 +289,22 @@ impl ClientApp {
                 &presets.water,
             ))
         .then(|| {
-            let mut settings = crate::water_config::load_with_presets(
+            let mut settings = crate::water_config::load_with_presets_and_swap(
                 args.conf.as_deref(),
                 false,
                 crate::fog_config::Game::Myth2,
                 app.mesh_tag.mesh_id.as_str(),
                 &presets.water,
+                water_landscape_swapped,
             );
+            if let Some(shore_waves) = view.water_shore_waves {
+                settings.shore_waves = shore_waves;
+            }
             app.water_explicit_light = settings.light_direction.is_some();
             crate::water_config::align_with_sun(&mut settings, app.lighting.sun);
+            if view.water == Some(crate::args::Water::Low) {
+                settings.apply_low_quality();
+            }
             settings
         });
         app.fire_enhanced = view.fire == crate::args::Fire::Enhanced;

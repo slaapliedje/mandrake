@@ -1,6 +1,10 @@
 use crate::controls::{Diagnostic, line_of};
+use crate::landscape_override::{
+    LandscapeSource, PresetOrigin, parse_landscape_tag_fourcc, validate_landscape_rel_path,
+};
 use mandrake_tag::tfl::Game;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub(crate) fn number(item: &toml_edit::Item) -> Option<f64> {
     item.as_float()
@@ -20,16 +24,46 @@ pub(crate) enum Field<L> {
         example: &'static str,
         maps_only: bool,
     },
+    Bool {
+        key: &'static str,
+        slot: fn(&mut L) -> &mut Option<bool>,
+        maps_only: bool,
+    },
+    LandscapeTag {
+        key: &'static str,
+        slot: fn(&mut L) -> &mut Option<LandscapeSource>,
+    },
+    LandscapeFile {
+        key: &'static str,
+        slot: fn(&mut L) -> &mut Option<LandscapeSource>,
+    },
 }
 
 impl<L> Field<L> {
     fn key(&self) -> &'static str {
         match self {
-            Field::Number { key, .. } | Field::Color { key, .. } => key,
+            Field::Number { key, .. }
+            | Field::Color { key, .. }
+            | Field::Bool { key, .. }
+            | Field::LandscapeTag { key, .. }
+            | Field::LandscapeFile { key, .. } => key,
         }
     }
 
-    fn set(&self, layer: &mut L, item: &toml_edit::Item) -> Result<(), String> {
+    fn maps_only(&self) -> bool {
+        match self {
+            Field::Number { .. } => false,
+            Field::Color { maps_only, .. } | Field::Bool { maps_only, .. } => *maps_only,
+            Field::LandscapeTag { .. } | Field::LandscapeFile { .. } => true,
+        }
+    }
+
+    fn set(
+        &self,
+        layer: &mut L,
+        item: &toml_edit::Item,
+        origin: PresetOrigin<'_>,
+    ) -> Result<(), String> {
         match self {
             Field::Number {
                 key,
@@ -46,6 +80,35 @@ impl<L> Field<L> {
             Field::Color {
                 key, slot, example, ..
             } => *slot(layer) = Some(color(item, key, example)?),
+            Field::Bool { key, slot, .. } => match item.as_bool() {
+                Some(v) => *slot(layer) = Some(v),
+                None => return Err(format!("`{key}` must be a boolean")),
+            },
+            Field::LandscapeTag { key, slot } => match item.as_str() {
+                Some(s) => {
+                    let tag = parse_landscape_tag_fourcc(s)?;
+                    *slot(layer) = Some(LandscapeSource::Tag(tag));
+                }
+                None => return Err(format!("`{key}` must be a 4-character tag ID string")),
+            },
+            Field::LandscapeFile { key, slot } => match origin {
+                PresetOrigin::EmbeddedTag => {
+                    return Err(
+                        "landscape_file is not supported in embedded plugin presets; use landscape_tag instead"
+                            .to_owned(),
+                    );
+                }
+                PresetOrigin::Filesystem(base_dir) => match item.as_str() {
+                    Some(s) => {
+                        validate_landscape_rel_path(s)?;
+                        *slot(layer) = Some(LandscapeSource::File {
+                            base_dir: base_dir.map(Path::to_path_buf),
+                            rel_path: s.to_owned(),
+                        });
+                    }
+                    None => return Err(format!("`{key}` must be a relative path string")),
+                },
+            },
         }
         Ok(())
     }
@@ -62,6 +125,17 @@ impl<L> Field<L> {
                     *slot(layer) = Some(v);
                 }
             }
+            Field::Bool { slot, .. } => {
+                if let Some(v) = *slot(over) {
+                    *slot(layer) = Some(v);
+                }
+            }
+            Field::LandscapeTag { slot, .. } => {
+                if let Some(v) = slot(over).clone() {
+                    *slot(layer) = Some(v);
+                }
+            }
+            Field::LandscapeFile { .. } => {}
         }
     }
 
@@ -69,6 +143,16 @@ impl<L> Field<L> {
         match self {
             Field::Number { slot, .. } => slot(layer).is_some(),
             Field::Color { slot, .. } => slot(layer).is_some(),
+            Field::Bool { slot, .. } => slot(layer).is_some(),
+            Field::LandscapeTag { slot, .. } | Field::LandscapeFile { slot, .. } => {
+                slot(layer).is_some()
+            }
+        }
+    }
+
+    fn clear_landscape(&self, layer: &mut L) {
+        if let Field::LandscapeTag { slot, .. } | Field::LandscapeFile { slot, .. } = self {
+            *slot(layer) = None;
         }
     }
 }
@@ -89,20 +173,20 @@ fn color(item: &toml_edit::Item, key: &str, example: &str) -> Result<[f32; 3], S
     }
 }
 
-pub(crate) trait Layer: Default + Copy + 'static {
+pub(crate) trait Layer: Default + Clone + 'static {
     const FIELDS: &'static [Field<Self>];
     const EXPECTED: [&'static str; 2];
     const LOWERCASE_TAGS: bool;
 
     fn apply(&mut self, over: &Self) {
-        let mut over = *over;
+        let mut over = over.clone();
         for field in Self::FIELDS {
             field.apply(self, &mut over);
         }
     }
 
     fn is_set(&self) -> bool {
-        let mut layer = *self;
+        let mut layer = self.clone();
         Self::FIELDS.iter().any(|f| f.is_set(&mut layer))
     }
 }
@@ -149,7 +233,16 @@ impl<L: Layer> Layered<L> {
     }
 
     pub(crate) fn with_user(self, text: &str, source: &str) -> (Self, Vec<Diagnostic>) {
-        let (user, diags) = parse(text, source);
+        self.with_user_origin(text, source, PresetOrigin::Filesystem(None))
+    }
+
+    pub(crate) fn with_user_origin(
+        self,
+        text: &str,
+        source: &str,
+        origin: PresetOrigin<'_>,
+    ) -> (Self, Vec<Diagnostic>) {
+        let (user, diags) = parse_with_origin(text, source, origin);
         (Self { user, ..self }, diags)
     }
 
@@ -189,24 +282,24 @@ impl<L: Layer> Layered<L> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_layer_field<L: Layer>(
     layer: &mut L,
     key: &str,
     item: &toml_edit::Item,
     title: &str,
     is_map: bool,
+    origin: PresetOrigin<'_>,
     at: Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) {
     match L::FIELDS.iter().find(|f| f.key() == key) {
-        Some(Field::Color {
-            maps_only: true, ..
-        }) if !is_map => report(
+        Some(field) if field.maps_only() && !is_map => report(
             at,
             format!("{title}: `{key}` is only allowed in a [map.<mesh tag>] table"),
         ),
         Some(field) => {
-            if let Err(message) = field.set(layer, item) {
+            if let Err(message) = field.set(layer, item, origin) {
                 report(at, format!("{title}: {message}"));
             }
         }
@@ -224,13 +317,28 @@ pub(crate) fn parse_layer_in<L: Layer>(
     table: &dyn toml_edit::TableLike,
     title: &str,
     is_map: bool,
+    origin: PresetOrigin<'_>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) -> L {
     let mut layer = L::default();
+    let both_landscape =
+        is_map && table.contains_key("landscape_tag") && table.contains_key("landscape_file");
     for (key, item) in table.iter() {
         let at = line(table, key);
-        parse_layer_field(&mut layer, key, item, title, is_map, at, report);
+        parse_layer_field(&mut layer, key, item, title, is_map, origin, at, report);
+    }
+    if both_landscape {
+        let at = line(table, "landscape_file").or_else(|| line(table, "landscape_tag"));
+        report(
+            at,
+            format!(
+                "{title}: cannot set both `landscape_tag` and `landscape_file` in the same map table"
+            ),
+        );
+        for field in L::FIELDS {
+            field.clear_landscape(&mut layer);
+        }
     }
     layer
 }
@@ -238,14 +346,23 @@ pub(crate) fn parse_layer_in<L: Layer>(
 fn parse_layer<L: Layer>(
     table: &dyn toml_edit::TableLike,
     title: &str,
+    origin: PresetOrigin<'_>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) -> L {
     let is_map = title != "[default]";
-    parse_layer_in(table, title, is_map, line, report)
+    parse_layer_in(table, title, is_map, origin, line, report)
 }
 
 pub(crate) fn parse<L: Layer>(text: &str, source: &str) -> (LayeredFile<L>, Vec<Diagnostic>) {
+    parse_with_origin(text, source, PresetOrigin::Filesystem(None))
+}
+
+pub(crate) fn parse_with_origin<L: Layer>(
+    text: &str,
+    source: &str,
+    origin: PresetOrigin<'_>,
+) -> (LayeredFile<L>, Vec<Diagnostic>) {
     let mut diags = Vec::new();
     let mut file = LayeredFile::default();
     let mut report = |line: Option<usize>, message: String| {
@@ -276,16 +393,17 @@ pub(crate) fn parse<L: Layer>(text: &str, source: &str) -> (LayeredFile<L>, Vec<
         let at = line(root, name);
         match (name, item.as_table_like()) {
             ("default", Some(table)) => {
-                file.default = parse_layer(table, "[default]", &line, &mut report);
+                let def = parse_layer(table, "[default]", origin, &line, &mut report);
+                file.default.apply(&def);
             }
             ("map", Some(maps)) => {
-                parse_maps(maps, Game::Myth2, &mut file, &line, &mut report);
+                parse_maps(maps, Game::Myth2, origin, &mut file, &line, &mut report);
             }
             ("tfl", Some(tfl)) => {
                 for (key, item) in tfl.iter() {
                     match (key, item.as_table_like()) {
                         ("map", Some(maps)) => {
-                            parse_maps(maps, Game::Tfl, &mut file, &line, &mut report)
+                            parse_maps(maps, Game::Tfl, origin, &mut file, &line, &mut report)
                         }
                         _ => report(
                             line(tfl, key),
@@ -295,6 +413,18 @@ pub(crate) fn parse<L: Layer>(text: &str, source: &str) -> (LayeredFile<L>, Vec<
                 }
             }
             ("default" | "map" | "tfl", None) => report(at, format!("`{name}` must be a table")),
+            _ if L::FIELDS.iter().any(|f| f.key() == name) => {
+                parse_layer_field(
+                    &mut file.default,
+                    name,
+                    item,
+                    "[default]",
+                    false,
+                    origin,
+                    at,
+                    &mut report,
+                );
+            }
             _ => report(
                 at,
                 format!(
@@ -311,6 +441,7 @@ pub(crate) fn parse_map_tables<L: Layer>(
     maps: &dyn toml_edit::TableLike,
     section: &str,
     game: Game,
+    origin: PresetOrigin<'_>,
     out: &mut BTreeMap<String, L>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
@@ -328,7 +459,7 @@ pub(crate) fn parse_map_tables<L: Layer>(
             );
             continue;
         }
-        let layer = parse_layer(table, &format!("[{section}.{tag}]"), line, report);
+        let layer = parse_layer(table, &format!("[{section}.{tag}]"), origin, line, report);
         out.entry(Layered::<L>::key(game, tag))
             .or_default()
             .apply(&layer);
@@ -338,9 +469,18 @@ pub(crate) fn parse_map_tables<L: Layer>(
 fn parse_maps<L: Layer>(
     maps: &dyn toml_edit::TableLike,
     game: Game,
+    origin: PresetOrigin<'_>,
     file: &mut LayeredFile<L>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) {
-    parse_map_tables(maps, section(game), game, &mut file.maps, line, report);
+    parse_map_tables(
+        maps,
+        section(game),
+        game,
+        origin,
+        &mut file.maps,
+        line,
+        report,
+    );
 }

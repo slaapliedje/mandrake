@@ -37,9 +37,44 @@ pub(crate) fn load_observer_physics_constants_with_addons(
     archive_path: &Path,
     explicit_addons: &[String],
     choice: &mandrake_conf::AddonChoice,
+    allow_local: bool,
     archive: &TagArchive,
 ) -> ObserverPhysicsConstants {
+    if matches!(choice, mandrake_conf::AddonChoice::Stock) {
+        if let Ok(base_archive) =
+            TagArchive::open(mandrake_common::game_vfs(), &archive_path.to_string_lossy())
+        {
+            return load_observer_physics_constants(&base_archive);
+        }
+        return load_observer_physics_constants(archive);
+    }
     let obpc = FourCC::new(*b"obpc");
+    if allow_local
+        && matches!(choice, mandrake_conf::AddonChoice::Auto)
+        && let Some(game_dir) = archive_path.parent().and_then(Path::parent)
+        && let Some((name, data)) = mandrake_tag::tag_files::find_local_loose_tag(
+            game_dir,
+            "observer constants",
+            obpc,
+            obpc,
+        )
+    {
+        match ObserverPhysicsConstants::from_tag_bytes(&data) {
+            Some(constants) => {
+                info!(
+                    "Observer physics constants from local/observer constants '{name}': {constants:?}"
+                );
+                return constants;
+            }
+            None => {
+                warn!(
+                    "Ignoring obpc tag in local/observer constants '{name}': expected at least {} bytes, got {}",
+                    ObserverPhysicsConstants::RECORDS_SIZE,
+                    data.len()
+                );
+            }
+        }
+    }
     if let Some((addon_name, data)) =
         crate::map_load::find_addon_tag(archive_path, explicit_addons, choice, obpc, obpc)
     {
@@ -370,6 +405,29 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    fn write_loose_tag(path: &Path, name: &str, group: [u8; 4], id: [u8; 4], payload: &[u8]) {
+        use mandrake_tag::header::{SBTagHeader, encode_c_string};
+        let tag = SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string::<32>(name),
+            tag_type: FourCC::new(group),
+            tag_id: FourCC::new(id),
+            tag_data_offset: SBTagHeader::SIZE as i32,
+            tag_data_size: 0,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: SBTagHeader::SIGNATURE,
+        };
+        let mut bytes = Vec::with_capacity(SBTagHeader::SIZE + payload.len());
+        tag.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(payload);
+        std::fs::write(path, bytes).unwrap();
+    }
+
     fn modern_camera_constants() -> ObserverPhysicsConstants {
         use mandrake_view::camera::myth_observer::AxisConstants;
         let sym = |max, acc, dec| AxisConstants {
@@ -422,6 +480,7 @@ mod tests {
                 &base_archive_path,
                 &[],
                 &mandrake_conf::AddonChoice::Auto,
+                true,
                 &base_archive,
             ),
             base_constants,
@@ -453,6 +512,7 @@ mod tests {
                 &base_archive_path,
                 &[],
                 &mandrake_conf::AddonChoice::Auto,
+                true,
                 &base_archive,
             ),
             modern,
@@ -463,6 +523,7 @@ mod tests {
                 &base_archive_path,
                 &[],
                 &mandrake_conf::AddonChoice::Stock,
+                true,
                 &base_archive,
             ),
             base_constants,
@@ -476,6 +537,7 @@ mod tests {
                 &base_archive_path,
                 &explicit_unrelated,
                 &mandrake_conf::AddonChoice::Auto,
+                true,
                 &base_archive,
             ),
             modern,
@@ -500,6 +562,7 @@ mod tests {
                 &base_archive_path,
                 &[],
                 &mandrake_conf::AddonChoice::Auto,
+                true,
                 &base_archive,
             ),
             turbo,
@@ -510,6 +573,7 @@ mod tests {
                 &base_archive_path,
                 &[],
                 &mandrake_conf::AddonChoice::Named("Modern Camera Addon".to_owned()),
+                true,
                 &base_archive,
             ),
             modern,
@@ -523,6 +587,7 @@ mod tests {
                 &base_archive_path,
                 &explicit_modern,
                 &mandrake_conf::AddonChoice::Auto,
+                true,
                 &base_archive,
             ),
             modern,
@@ -543,10 +608,142 @@ mod tests {
                 &base_archive_path,
                 &[],
                 &mandrake_conf::AddonChoice::Auto,
+                true,
                 &base_archive,
             ),
             base_constants,
             "truncated obpc tag in highest-precedence add-on falls back to base archive"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_observer_constants_override_addons_and_respect_flags() {
+        let root = std::env::temp_dir().join(format!("m2-camera-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        let local_obpc_dir = root.join("local/observer constants");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&local_obpc_dir).unwrap();
+
+        let base_constants = ObserverPhysicsConstants::BUILT_IN;
+        let base_archive_path = tags_dir.join("small install");
+        write_monolith_with_single_tag(
+            &base_archive_path,
+            0,
+            1,
+            "small install",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&base_constants),
+        );
+        let base_archive = TagArchive::open(
+            mandrake_common::game_vfs(),
+            &base_archive_path.to_string_lossy(),
+        )
+        .unwrap();
+
+        let addon_constants = modern_camera_constants();
+        write_monolith_with_single_tag(
+            &plugins_dir.join("Modern Camera Addon"),
+            mandrake_tag::tag_files::TYPE_ADDON,
+            100,
+            "Modern Camera Addon",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&addon_constants),
+        );
+
+        let mut local_constants = addon_constants;
+        local_constants.forward.positive_max = 512;
+        local_constants.forward.negative_max = 512;
+        let loose_path = local_obpc_dir.join("observer constants");
+        write_loose_tag(
+            &loose_path,
+            "observer constants",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&local_constants),
+        );
+
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                true,
+                &base_archive,
+            ),
+            local_constants,
+            "local/observer constants overrides both add-ons and base archive in auto mode"
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                false,
+                &base_archive,
+            ),
+            addon_constants,
+            "--no-local skips local/observer constants and falls back to add-on"
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                true,
+                &base_archive,
+            ),
+            base_constants,
+            "stock camera choice skips local/observer constants"
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Named("Modern Camera Addon".to_owned()),
+                true,
+                &base_archive,
+            ),
+            addon_constants,
+            "named camera add-on skips local/observer constants"
+        );
+
+        write_loose_tag(
+            &loose_path,
+            "observer constants",
+            *b"obpc",
+            *b"obpc",
+            &[0u8; 16],
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                true,
+                &base_archive,
+            ),
+            addon_constants,
+            "truncated loose obpc tag falls back to camera add-on"
+        );
+
+        std::fs::remove_file(plugins_dir.join("Modern Camera Addon")).unwrap();
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                true,
+                &base_archive,
+            ),
+            base_constants,
+            "truncated loose obpc tag falls back to base archive when no add-on is installed"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -577,9 +774,80 @@ mod tests {
                 &archive_path,
                 &[],
                 &mandrake_conf::AddonChoice::Auto,
+                true,
                 &archive,
             ),
             ObserverPhysicsConstants::SHIPPED_TAG
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stock_camera_choice_bypasses_local_merged_archive_obpc() {
+        let root = std::env::temp_dir().join(format!(
+            "m2-camera-stock-bypass-local-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let local_obpc_dir = root.join("local/observer constants");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&local_obpc_dir).unwrap();
+
+        let stock_constants = ObserverPhysicsConstants::BUILT_IN;
+        let base_archive_path = tags_dir.join("small install");
+        write_monolith_with_single_tag(
+            &base_archive_path,
+            0,
+            1,
+            "small install",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&stock_constants),
+        );
+
+        let mut local_constants = modern_camera_constants();
+        local_constants.forward.positive_max = 512;
+        local_constants.forward.negative_max = 512;
+        write_loose_tag(
+            &local_obpc_dir.join("observer constants"),
+            "observer constants",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&local_constants),
+        );
+
+        let merged_archive_path = tags_dir.join("local merged");
+        write_monolith_with_single_tag(
+            &merged_archive_path,
+            0,
+            1,
+            "local merged",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&local_constants),
+        );
+        let merged_archive = TagArchive::open(
+            mandrake_common::game_vfs(),
+            &merged_archive_path.to_string_lossy(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_observer_physics_constants(&merged_archive),
+            local_constants
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                true,
+                &merged_archive,
+            ),
+            stock_constants,
+            "stock camera choice reads stock obpc from archive_path instead of local/-merged archive"
         );
 
         let _ = std::fs::remove_dir_all(&root);

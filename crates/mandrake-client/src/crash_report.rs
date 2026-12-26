@@ -758,6 +758,7 @@ pub fn init_session_from_args(args: &crate::args::Args) {
     let render_flags = RenderFlags {
         water: Some(match args.water {
             Some(crate::args::Water::Enhanced) => "enhanced".to_owned(),
+            Some(crate::args::Water::Low) => "low".to_owned(),
             Some(crate::args::Water::Off) | None => "off".to_owned(),
         }),
         fire: Some(match args.fire.unwrap_or_default() {
@@ -1177,9 +1178,30 @@ pub fn install_panic_hook() {
 #[cfg(target_arch = "wasm32")]
 pub fn install_panic_hook() {}
 
+pub fn is_user_setup_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<crate::IncompleteGameDataError>())
+}
+
+pub fn should_record_fatal_error(err: &anyhow::Error) -> bool {
+    !is_user_setup_error(err)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn record_fatal_error(err: &anyhow::Error) {
     if cfg!(test) {
+        return;
+    }
+    if !should_record_fatal_error(err) {
+        let headless = IS_HEADLESS.load(Ordering::Relaxed);
+        let launched_by_launcher = env_flag_truthy(ENV_LAUNCHED_BY_LAUNCHER);
+        if !headless && !launched_by_launcher {
+            mandrake_common::desktop::show_message_dialog(
+                "Mandrake — Incomplete Game Data",
+                &format!("{err:#}"),
+                mandrake_common::desktop::DialogKind::Error,
+            );
+        }
         return;
     }
     let message = format!("{err:#}");
@@ -3016,5 +3038,41 @@ mod tests {
             &[],
         );
         assert!(snapshot_web_live_recording_bytes().is_none());
+    }
+
+    #[test]
+    fn incomplete_game_data_error_formats_cleanly_and_suppresses_crash_report() {
+        let files = mandrake_tag::EngineTagFiles {
+            paths: vec![PathBuf::from("/game/tags/small install")],
+            missing_patches: vec![
+                "Patch 1.4".to_owned(),
+                "Patch 1.5".to_owned(),
+                "Patch 1.8 Interface".to_owned(),
+            ],
+            missing_plugins: Vec::new(),
+        };
+        let err =
+            crate::IncompleteGameDataError::from_tag_files(Path::new("/game/Myth II"), &files);
+        let msg = err.to_string();
+        assert!(msg.contains("Myth II 1.8.5"), "{msg}");
+        assert!(msg.contains("Project Magma"), "{msg}");
+        assert!(
+            msg.contains("Patch 1.4, Patch 1.5, Patch 1.8 Interface"),
+            "{msg}"
+        );
+        assert!(!msg.contains("EngineTagFiles"), "{msg}");
+        assert!(!msg.contains("missing_patches"), "{msg}");
+
+        let direct: anyhow::Error = err.clone().into();
+        assert!(is_user_setup_error(&direct));
+        assert!(!should_record_fatal_error(&direct));
+
+        let wrapped = anyhow::Error::from(err).context("failed to open menu");
+        assert!(is_user_setup_error(&wrapped));
+        assert!(!should_record_fatal_error(&wrapped));
+
+        let normal = anyhow::anyhow!("unexpected GPU device loss");
+        assert!(!is_user_setup_error(&normal));
+        assert!(should_record_fatal_error(&normal));
     }
 }

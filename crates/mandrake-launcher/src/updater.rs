@@ -607,27 +607,54 @@ pub fn check_can_self_update_current() -> Result<InstallLocation, String> {
     check_can_self_update(&exe, std::env::consts::OS)
 }
 
+fn is_allowed_mandrake_tool_stem(stem: &str) -> bool {
+    let Some(first) = stem.bytes().next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn is_safe_template_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 pub fn is_allowed_release_file(rel_name: &str) -> bool {
-    if rel_name.is_empty() || rel_name.contains('/') || rel_name.contains('\\') {
+    if rel_name.is_empty()
+        || rel_name.starts_with('.')
+        || rel_name.contains('/')
+        || rel_name.contains('\\')
+    {
         return false;
     }
     if matches!(
         rel_name,
-        "mandrake"
-            | "mandrake.exe"
-            | "mandrake-launcher"
-            | "mandrake-launcher.exe"
-            | "mandrake-ballistic"
-            | "mandrake-ballistic.exe"
-            | "mandrake.sh"
-            | "mandrake.original.toml"
-            | "README.txt"
-            | "THIRD_PARTY_NOTICES.md"
+        "mandrake" | "mandrake.exe" | "mandrake.sh" | "README.txt" | "THIRD_PARTY_NOTICES.md"
     ) {
         return true;
     }
+    if let Some(rest) = rel_name.strip_prefix("mandrake-") {
+        let stem = rest.strip_suffix(".exe").unwrap_or(rest);
+        if is_allowed_mandrake_tool_stem(stem) {
+            return true;
+        }
+    }
+    if let Some(stem) = rel_name
+        .strip_suffix(".example.toml")
+        .or_else(|| rel_name.strip_suffix(".original.toml"))
+    {
+        return is_safe_template_stem(stem);
+    }
     if let Some(suffix) = rel_name.strip_prefix("LICENSE-") {
         return !suffix.is_empty()
+            && !suffix.contains("..")
             && suffix
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
@@ -636,15 +663,31 @@ pub fn is_allowed_release_file(rel_name: &str) -> bool {
 }
 
 pub fn is_allowed_macos_bundle(name: &str) -> bool {
-    matches!(name, "Mandrake.app" | "Mandrake Ballistic.app")
+    if name == "Mandrake.app" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("Mandrake ") else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(".app") else {
+        return false;
+    };
+    !inner.is_empty()
+        && !inner.starts_with(' ')
+        && !inner.ends_with(' ')
+        && !inner.contains("..")
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
 }
 
 #[cfg(unix)]
 fn is_executable_release_file(name: &str) -> bool {
-    matches!(
-        name,
-        "mandrake" | "mandrake-launcher" | "mandrake-ballistic" | "mandrake.sh"
-    )
+    if matches!(name, "mandrake" | "mandrake.sh") {
+        return true;
+    }
+    name.strip_prefix("mandrake-")
+        .is_some_and(is_allowed_mandrake_tool_stem)
 }
 
 pub fn cleanup_stale_backups_in(install_root: &Path) -> usize {
@@ -1792,6 +1835,7 @@ pub fn install_macos_staged(stage_dir: &Path, install_root: &Path) -> Result<Vec
     }
 
     let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut staged_bundles: Vec<(String, PathBuf)> = Vec::new();
     let read_dir = fs::read_dir(stage_dir)
         .map_err(|e| format!("Failed reading macOS staging directory: {e}"))?;
     for entry in read_dir {
@@ -1806,39 +1850,33 @@ pub fn install_macos_staged(stage_dir: &Path, install_root: &Path) -> Result<Vec
                 "Refused top-level symlink `{name}` in macOS update archive."
             ));
         }
-        if ft.is_file() && is_allowed_release_file(&name) {
+        if is_allowed_macos_bundle(&name) {
+            if !ft.is_dir() {
+                return Err(format!(
+                    "Refused non-directory or symlink `{name}` in macOS update archive."
+                ));
+            }
+            staged_bundles.push((name, path));
+        } else if ft.is_file() && is_allowed_release_file(&name) {
             staged_files.push((name, path));
         }
     }
     staged_files.sort_by(|a, b| a.0.cmp(&b.0));
+    staged_bundles.sort_by(|a, b| {
+        (a.0 != "Mandrake.app")
+            .cmp(&(b.0 != "Mandrake.app"))
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
-    let mut staged_bundles: Vec<(&'static str, PathBuf)> = Vec::new();
-    for bundle_name in ["Mandrake.app", "Mandrake Ballistic.app"] {
-        let staged_bundle = stage_dir.join(bundle_name);
-        match fs::symlink_metadata(&staged_bundle) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "Refused non-directory or symlink `{bundle_name}` in macOS update archive."
-                    ));
-                }
-                validate_staged_bundle_tree(&staged_bundle)?;
-                staged_bundles.push((bundle_name, staged_bundle));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(format!(
-                    "Failed inspecting staged bundle `{bundle_name}`: {e}"
-                ));
-            }
-        }
+    for (_, staged_bundle) in &staged_bundles {
+        validate_staged_bundle_tree(staged_bundle)?;
     }
 
     let mut installed = Vec::new();
     let mut swapped: Vec<SwappedMacosItem> = Vec::new();
 
     for (bundle_name, staged_bundle) in staged_bundles {
-        let dest_bundle = install_root.join(bundle_name);
+        let dest_bundle = install_root.join(&bundle_name);
         let old_bundle = install_root.join(format!("{bundle_name}.old"));
 
         if fs::symlink_metadata(&old_bundle).is_ok()
@@ -1871,7 +1909,7 @@ pub fn install_macos_staged(stage_dir: &Path, install_root: &Path) -> Result<Vec
             had_existing,
             keep_old_backup: true,
         });
-        installed.push(bundle_name.to_owned());
+        installed.push(bundle_name);
     }
 
     for (name, path) in staged_files {
@@ -2520,6 +2558,21 @@ not-a-valid-hash  ignored.bin
                 b"new-ballistic",
                 None,
             ),
+            build_tar_entry("mandrake/mandrake-server", 0o644, b'0', b"new-server", None),
+            build_tar_entry(
+                "mandrake/server.example.toml",
+                0o644,
+                b'0',
+                b"port = 3453\n",
+                None,
+            ),
+            build_tar_entry(
+                "mandrake/server.toml",
+                0o644,
+                b'0',
+                b"SHOULD_NOT_OVERWRITE_SERVER_TOML",
+                None,
+            ),
             build_tar_entry("mandrake/mandrake.sh", 0o755, b'0', b"#!/bin/sh\n", None),
             build_tar_entry(
                 "mandrake/mandrake.original.toml",
@@ -2540,11 +2593,37 @@ not-a-valid-hash  ignored.bin
         ]);
         fs::write(&archive, &gz).expect("write archive");
 
+        fs::write(install_root.join("server.toml"), b"custom_port = 3453\n")
+            .expect("user server config");
         let updated = install_linux_tar_gz(&archive, &install_root).expect("install linux");
         assert!(updated.contains(&"mandrake-launcher".to_owned()));
         assert!(updated.contains(&"mandrake".to_owned()));
         assert!(updated.contains(&"mandrake-ballistic".to_owned()));
+        assert!(updated.contains(&"mandrake-server".to_owned()));
+        assert!(updated.contains(&"server.example.toml".to_owned()));
         assert!(!updated.contains(&"mandrake.toml".to_owned()));
+        assert!(!updated.contains(&"server.toml".to_owned()));
+
+        assert!(is_allowed_release_file("mandrake-server"));
+        assert!(is_allowed_release_file("mandrake-server.exe"));
+        assert!(is_allowed_release_file("server.example.toml"));
+        assert!(!is_allowed_release_file("server.toml"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let server_mode = fs::metadata(install_root.join("mandrake-server"))
+                .expect("server meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(server_mode, 0o755);
+        }
+
+        assert_eq!(
+            fs::read_to_string(install_root.join("server.toml")).expect("user server toml"),
+            "custom_port = 3453\n"
+        );
 
         assert_eq!(
             fs::read(install_root.join("mandrake-launcher")).expect("new launcher"),
@@ -2594,15 +2673,26 @@ not-a-valid-hash  ignored.bin
             ("mandrake-launcher.exe", b"new-win-launcher"),
             ("mandrake.exe", b"new-win-game"),
             ("mandrake-ballistic.exe", b"new-win-ballistic"),
+            ("mandrake-server.exe", b"new-win-server"),
+            ("server.example.toml", b"port = 3453\n"),
+            ("server.toml", b"CLOBBER_SERVER_TOML"),
             ("README.txt", b"windows readme"),
             ("mandrake.toml", b"CLOBBER_ATTEMPT"),
         ]);
         let zip_path = dir.join("mandrake-v0.2.0-windows-x86_64.zip");
         fs::write(&zip_path, &zip_bytes).unwrap();
+        fs::write(install_root.join("server.toml"), b"keep_server = 1\n").unwrap();
 
         let updated = install_windows_zip(&zip_path, &install_root).expect("install win zip");
         assert!(updated.contains(&"mandrake-launcher.exe".to_owned()));
+        assert!(updated.contains(&"mandrake-server.exe".to_owned()));
+        assert!(updated.contains(&"server.example.toml".to_owned()));
         assert!(!updated.contains(&"mandrake.toml".to_owned()));
+        assert!(!updated.contains(&"server.toml".to_owned()));
+        assert_eq!(
+            fs::read_to_string(install_root.join("server.toml")).unwrap(),
+            "keep_server = 1\n"
+        );
 
         assert_eq!(
             fs::read(install_root.join("mandrake-launcher.exe")).unwrap(),
@@ -3342,5 +3432,175 @@ not-a-valid-hash  ignored.bin
             forwarded_relaunch_args_with_overrides(raw_eq, false, false),
             vec!["--config-dir=/tmp/cfg"]
         );
+    }
+
+    #[test]
+    fn future_proof_release_file_and_executable_and_macos_bundle_allowlists() {
+        for allowed in [
+            "mandrake",
+            "mandrake.exe",
+            "mandrake.sh",
+            "mandrake-launcher",
+            "mandrake-launcher.exe",
+            "mandrake-ballistic",
+            "mandrake-ballistic.exe",
+            "mandrake-server",
+            "mandrake-server.exe",
+            "mandrake-replay_tool",
+            "mandrake-replay_tool.exe",
+            "mandrake-0tool-2",
+            "mandrake.original.toml",
+            "server.example.toml",
+            "future.tool.example.toml",
+            "custom_cfg.original.toml",
+            "README.txt",
+            "THIRD_PARTY_NOTICES.md",
+            "LICENSE-MIT",
+            "LICENSE-APACHE-2.0",
+        ] {
+            assert!(
+                is_allowed_release_file(allowed),
+                "expected allowed release file: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "",
+            ".hidden",
+            ".example.toml",
+            ".mandrake-server",
+            "mandrake-",
+            "mandrake-.exe",
+            "mandrake--bad",
+            "mandrake-_bad",
+            "mandrake-Server",
+            "mandrake-server.toml",
+            "mandrake-server.exe.exe",
+            "mandrake-server.old",
+            "mandrake-server.dll",
+            "mandrake.toml",
+            "server.toml",
+            "launcher.toml",
+            "controls.toml",
+            "presets.toml",
+            "evil.exe",
+            "foo..bar.example.toml",
+            ".foo.example.toml",
+            "sub/mandrake-server",
+            "sub\\mandrake-server.exe",
+            "LICENSE-",
+            "LICENSE-../evil",
+        ] {
+            assert!(
+                !is_allowed_release_file(rejected),
+                "expected rejected release file: {rejected}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            for exec in [
+                "mandrake",
+                "mandrake.sh",
+                "mandrake-launcher",
+                "mandrake-ballistic",
+                "mandrake-server",
+                "mandrake-future_tool2",
+            ] {
+                assert!(
+                    is_executable_release_file(exec),
+                    "expected executable: {exec}"
+                );
+            }
+            for non_exec in [
+                "mandrake.exe",
+                "mandrake-server.exe",
+                "mandrake-server.toml",
+                "server.example.toml",
+                "README.txt",
+                "mandrake-",
+                "mandrake--bad",
+            ] {
+                assert!(
+                    !is_executable_release_file(non_exec),
+                    "expected non-executable: {non_exec}"
+                );
+            }
+        }
+
+        for bundle in [
+            "Mandrake.app",
+            "Mandrake Ballistic.app",
+            "Mandrake Server.app",
+            "Mandrake Dedicated_Server-2.app",
+        ] {
+            assert!(
+                is_allowed_macos_bundle(bundle),
+                "expected allowed macOS bundle: {bundle}"
+            );
+        }
+
+        for bad_bundle in [
+            "Mandrake .app",
+            "Mandrake  .app",
+            "Mandrake  Server.app",
+            "Mandrake Server .app",
+            "Mandrake ../Evil.app",
+            "Mandrake Foo/Bar.app",
+            "Other.app",
+            "Mandrake.app.old",
+            "",
+        ] {
+            assert!(
+                !is_allowed_macos_bundle(bad_bundle),
+                "expected rejected macOS bundle: {bad_bundle}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_staged_install_discovers_future_bundles_and_companion_binaries() {
+        let dir = fresh_temp_dir("macos-future-bundles");
+        let install_root = dir.join("Applications");
+        let stage_dir = dir.join("stage");
+        fs::create_dir_all(&install_root).unwrap();
+
+        let new_launcher = stage_dir.join("Mandrake.app/Contents/MacOS/mandrake-launcher");
+        fs::create_dir_all(new_launcher.parent().unwrap()).unwrap();
+        fs::write(&new_launcher, b"mac-launcher").unwrap();
+
+        let new_server_app = stage_dir.join("Mandrake Server.app/Contents/MacOS/mandrake-server");
+        fs::create_dir_all(new_server_app.parent().unwrap()).unwrap();
+        fs::write(&new_server_app, b"mac-server-app").unwrap();
+
+        let ignored_app = stage_dir.join("Other.app/Contents/MacOS/other");
+        fs::create_dir_all(ignored_app.parent().unwrap()).unwrap();
+        fs::write(&ignored_app, b"ignored").unwrap();
+
+        fs::write(stage_dir.join("mandrake-server"), b"cli-server").unwrap();
+        fs::write(stage_dir.join("server.example.toml"), b"port = 3453\n").unwrap();
+        fs::write(stage_dir.join("server.toml"), b"DO_NOT_INSTALL").unwrap();
+
+        let installed = install_macos_staged(&stage_dir, &install_root).expect("macos install");
+        assert_eq!(installed.first().map(String::as_str), Some("Mandrake.app"));
+        assert!(installed.contains(&"Mandrake Server.app".to_owned()));
+        assert!(installed.contains(&"mandrake-server".to_owned()));
+        assert!(installed.contains(&"server.example.toml".to_owned()));
+        assert!(!installed.contains(&"Other.app".to_owned()));
+        assert!(!installed.contains(&"server.toml".to_owned()));
+
+        assert_eq!(
+            fs::read(install_root.join("Mandrake Server.app/Contents/MacOS/mandrake-server"))
+                .unwrap(),
+            b"mac-server-app"
+        );
+        assert_eq!(
+            fs::read(install_root.join("mandrake-server")).unwrap(),
+            b"cli-server"
+        );
+        assert!(!install_root.join("Other.app").exists());
+        assert!(!install_root.join("server.toml").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

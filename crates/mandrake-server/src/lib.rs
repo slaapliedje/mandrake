@@ -1,5 +1,8 @@
 pub mod autohost;
+pub mod bot;
+pub mod bot_client;
 pub mod config;
+pub mod control;
 pub mod game;
 pub mod http;
 pub mod m3_game;
@@ -10,5 +13,6 @@ pub mod owner;
 pub mod proxy;
 pub mod rooms;
 pub mod site;
+pub mod stats;
 pub mod tfl_game;
 pub mod ws;

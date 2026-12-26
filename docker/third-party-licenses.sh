@@ -5,7 +5,7 @@ LIST="${TMPDIR:-/tmp}/crates.$$.txt"
 trap 'rm -f "$LIST"' EXIT
 if [ "${1:-}" = client ]; then
   cat <<'HEAD'
-THIRD-PARTY LICENSES: mandrake, the portable Linux build (mandrake, mandrake-launcher, mandrake-ballistic)
+THIRD-PARTY LICENSES: mandrake, the portable Linux build (mandrake, mandrake-launcher, mandrake-ballistic, mandrake-server)
 
 Its own code (the mandrake-* crates) is MIT OR Apache-2.0: LICENSE-MIT and LICENSE-APACHE beside this
 file. The binaries also contain the Rust standard library (MIT OR Apache-2.0, The Rust Project
@@ -17,6 +17,7 @@ HEAD
     cargo tree --locked -p mandrake-client -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}'
     cargo tree --locked -p mandrake-launcher -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}'
     cargo tree --locked -p mandrake-ballistic -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}'
+    cargo tree --locked -p mandrake-server -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}'
   } | grep -v '(/' | sed -e 's/ (\*)$//' -e 's/ (proc-macro)//' | sort -u >"$LIST"
 else
 cat <<'HEAD'

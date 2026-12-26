@@ -82,7 +82,7 @@ pub struct Joiner {
     lost: bool,
     pub(super) server: bool,
     latencies: Vec<(u16, u16)>,
-    hello_sent: bool,
+    pub(super) hello_sent: bool,
     pub(super) deferred_drops: Vec<u8>,
     owner: bool,
     kind: GameKind,
@@ -419,6 +419,10 @@ impl Joiner {
 
     pub fn is_owner(&self) -> bool {
         self.owner
+    }
+
+    pub fn disable_owner_hello(&mut self) {
+        self.hello_sent = true;
     }
 
     fn hello(&mut self, out: &mut Vec<Message>) {

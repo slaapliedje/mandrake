@@ -8,6 +8,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Water {
     Enhanced,
+    Low,
     Off,
 }
 
@@ -250,6 +251,14 @@ fn parse_open_url(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn parse_join_lobby(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("expected a HOST:PORT address".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
     let value: f32 = text.trim().parse().map_err(|_| {
         format!(
@@ -260,6 +269,17 @@ fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
         return Err(format!(
             "stream budget must be between {MIN_STREAM_BUDGET_MB} and {MAX_STREAM_BUDGET_MB} MiB"
         ));
+    }
+    Ok(value)
+}
+
+fn parse_water_shore_waves(text: &str) -> Result<f32, String> {
+    let value: f32 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text}: expected a number from 0 to 1"))?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err("shore waves factor must be between 0 and 1".to_owned());
     }
     Ok(value)
 }
@@ -608,6 +628,42 @@ pub struct Args {
     pub(crate) net_join: Option<String>,
 
     #[arg(
+        long = "join-lobby",
+        value_name = "HOST:PORT",
+        value_parser = parse_join_lobby,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "metaserver_room",
+            "metaserver_join_host",
+            "metaserver_join_game",
+            "metaserver_host_game",
+            "metaserver_guest",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Open the interactive multiplayer lobby and join the TCP/IP game at HOST:PORT \
+                on startup (uses --net-password if set)"
+    )]
+    pub(crate) join_lobby: Option<String>,
+
+    #[arg(
         long,
         value_name = "PORT",
         conflicts_with_all = ["replay", "play", "net_join"],
@@ -679,7 +735,7 @@ pub struct Args {
     #[arg(
         long,
         value_name = "TEXT",
-        help = "The game's password for --net-host, the one sent for --net-join"
+        help = "The game's password for --net-host, or the one sent for --net-join / --join-lobby"
     )]
     pub(crate) net_password: Option<String>,
 
@@ -1112,8 +1168,11 @@ pub struct Args {
         long,
         value_enum,
         help = "Not parity: how the water is drawn. enhanced: the terrain under the water seen \
-                through it, a surface with wind waves, reflections through the waves and the \
-                sun's glint; off (the default): the engine's look"
+                through it, a surface with 3D wind waves, screen-space & sprite reflections, \
+                caustics, wakes, foam and sun glint; low: lightweight see-through water with \
+                analytical shore/river/open-water wavelets, sky & sprite Fresnel reflections and \
+                sun glint without offscreen FFT/SSR/ripple passes; off (the default): the \
+                engine's look"
     )]
     pub(crate) water: Option<Water>,
 
@@ -1139,11 +1198,21 @@ pub struct Args {
         long,
         value_delimiter = ',',
         value_name = "MESH,...",
-        help = "With --water enhanced: only the maps of these mesh ids (e.g. 85tl) draw it, the \
-                others the engine's water. Without it every map with water does. The web page's \
-                presets use it for the Tarn water demo"
+        help = "With --water enhanced or --water low: only the maps of these mesh ids (e.g. 85tl) \
+                draw it, the others the engine's water. Without it every map with water does. The \
+                web page's presets use it for the Tarn water demo"
     )]
     pub(crate) water_maps: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "FACTOR",
+        value_parser = parse_water_shore_waves,
+        help = "With --water enhanced or --water low: hybrid shore-concentric wave factor from 0 \
+                (legacy uniform planar waves) to 1 (concentric shore-parallel waves, the \
+                default); wins over [water] shore_waves"
+    )]
+    pub(crate) water_shore_waves: Option<f32>,
 
     #[arg(
         long,
@@ -2129,7 +2198,7 @@ pub(crate) fn water_on_with_preset(
     mesh: &str,
     preset_has_map: bool,
 ) -> bool {
-    water == Some(Water::Enhanced)
+    matches!(water, Some(Water::Enhanced | Water::Low))
         && (maps.is_empty() || preset_has_map || maps.iter().any(|m| m == mesh))
 }
 
@@ -2297,6 +2366,12 @@ impl Args {
 
     pub fn metaserver_guest(&self) -> bool {
         self.metaserver_guest
+    }
+
+    pub(crate) fn interactive_join_address(&self) -> Option<&str> {
+        self.join_lobby
+            .as_deref()
+            .or(self.resolved_invite_address.as_deref())
     }
 
     pub(crate) fn fire_enhanced_enabled(&self) -> bool {
@@ -2857,6 +2932,17 @@ mod water_maps_tests {
             "the list alone draws nothing"
         );
         assert!(!on(&["--water", "off", "--water-maps", "85tl"], "85tl"));
+        assert!(on(&["--water", "low"], "85tl"));
+        assert!(on(&["--water", "low"], "01bt"));
+        let low_listed = ["--water", "low", "--water-maps", "85tl,85gs"];
+        assert!(on(&low_listed, "85tl") && on(&low_listed, "85gs"));
+        assert!(!on(&low_listed, "01bt"));
+        assert_eq!(
+            Args::try_parse_from(["mandrake", "--water", "low"])
+                .unwrap()
+                .water,
+            Some(Water::Low)
+        );
     }
 
     #[test]
@@ -2870,6 +2956,28 @@ mod water_maps_tests {
 
         let off = Args::try_parse_from(["mandrake", "--fire", "off"]).unwrap();
         assert_eq!(off.fire, Some(Fire::Off));
+    }
+
+    #[test]
+    fn water_shore_waves_flag_validates_unit_range() {
+        let def = Args::try_parse_from(["mandrake"]).unwrap();
+        assert_eq!(def.water_shore_waves, None);
+
+        let zero = Args::try_parse_from(["mandrake", "--water-shore-waves", "0"]).unwrap();
+        assert_eq!(zero.water_shore_waves, Some(0.0));
+
+        let mid = Args::try_parse_from(["mandrake", "--water-shore-waves", "0.65"]).unwrap();
+        assert_eq!(mid.water_shore_waves, Some(0.65));
+
+        let one = Args::try_parse_from(["mandrake", "--water-shore-waves", "1.0"]).unwrap();
+        assert_eq!(one.water_shore_waves, Some(1.0));
+
+        for bad in ["-0.1", "1.2", "NaN", "inf", "abc"] {
+            assert!(
+                Args::try_parse_from(["mandrake", "--water-shore-waves", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
 
@@ -3479,6 +3587,47 @@ mod sound_flag_tests {
                 let argv = [startup_flag, conflicting].concat();
                 assert!(parse(&argv).is_err(), "expected conflict for {argv:?}");
             }
+        }
+    }
+
+    #[test]
+    fn join_lobby_parses_wants_menu_and_enforces_conflicts() {
+        let join = parse(&["--join-lobby", " 127.0.0.1:3453 "]).unwrap();
+        assert_eq!(join.join_lobby.as_deref(), Some("127.0.0.1:3453"));
+        assert_eq!(join.interactive_join_address(), Some("127.0.0.1:3453"));
+        assert!(wants_menu(&join));
+
+        let with_pw = parse(&[
+            "--join-lobby",
+            "127.0.0.1:3453",
+            "--net-password",
+            "secret pw",
+        ])
+        .unwrap();
+        assert_eq!(with_pw.interactive_join_address(), Some("127.0.0.1:3453"));
+        assert_eq!(with_pw.net_password.as_deref(), Some("secret pw"));
+        assert!(wants_menu(&with_pw));
+
+        assert!(parse(&["--join-lobby", ""]).is_err());
+        assert!(parse(&["--join-lobby", "   "]).is_err());
+
+        for conflicting in [
+            &["--replay", "a.m2rec"][..],
+            &["--play", "cr01"],
+            &["--mesh", "00tm"],
+            &["--m3-map", "dorf"],
+            &["--net-host", "3453"],
+            &["--net-join", "127.0.0.1:3453"],
+            &["--room", "Dwarves42"],
+            &["--open-url", "mandrake://join/play.example.com/abc"],
+            &["--metaserver-room", "0"],
+            &["--metaserver-join-host", "7"],
+            &["--metaserver-join-game", "Match"],
+            &["--metaserver-host-game"],
+            &["--metaserver-guest"],
+        ] {
+            let argv = [&["--join-lobby", "127.0.0.1:3453"][..], conflicting].concat();
+            assert!(parse(&argv).is_err(), "expected conflict for {argv:?}");
         }
     }
 }

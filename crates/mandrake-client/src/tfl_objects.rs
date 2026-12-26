@@ -577,6 +577,7 @@ pub(crate) fn drawn_object(
         player: look.map_or(-1, |l| l.player),
         shading_slot: 0,
         core: look.map(|l| l.core),
+        colour_row: None,
         transfer: (0, 0, 0),
         monster: None,
     }

@@ -123,13 +123,30 @@ impl M2PresetState {
     pub(crate) fn write_map_sections(&self, out: &mut String) {
         let lighting_key = key_repr(&self.normalized_mesh_key());
         let exact_key = key_repr(&self.exact_mesh_key());
+        let map_sec = if self.normalized_game() == "tfl" {
+            "tfl.map"
+        } else {
+            "map"
+        };
 
+        let has_lighting_landscape =
+            self.lighting_landscape_tag.is_some() || self.lighting_landscape_file.is_some();
         let wants_lighting = self.lighting_enabled
             || self.sun_enabled
             || self.has_light_intensity_override
-            || self.preserve_zero_darkness;
+            || self.preserve_zero_darkness
+            || has_lighting_landscape
+            || self.neutral_landscape_shading.is_some();
         if wants_lighting {
-            out.push_str(&format!("\n[lighting.map.{lighting_key}]\n"));
+            out.push_str(&format!("\n[lighting.{map_sec}.{lighting_key}]\n"));
+            if let Some(tag) = self.lighting_landscape_tag.as_deref() {
+                out.push_str(&format!("landscape_tag = {}\n", toml_string(tag)));
+            } else if let Some(file) = self.lighting_landscape_file.as_deref() {
+                out.push_str(&format!("landscape_file = {}\n", toml_string(file)));
+            }
+            if let Some(neutral) = self.neutral_landscape_shading {
+                out.push_str(&format!("neutral_landscape_shading = {neutral}\n"));
+            }
             if self.lighting_enabled {
                 out.push_str(&format!(
                     "darkness = {}\n",
@@ -172,11 +189,17 @@ impl M2PresetState {
                     "sun_shadow_strength = {}\n",
                     fmt3(self.sun_shadow_strength.clamp(0.0, 1.0))
                 ));
+                if let Some(softness) = self.sun_softness {
+                    out.push_str(&format!(
+                        "sun_softness = {}\n",
+                        fmt3(softness.clamp(0.0, 3.0))
+                    ));
+                }
             }
         }
 
         if self.has_fog_override && self.fog_mode == M2PresetFogMode::HeightFog {
-            out.push_str(&format!("\n[fog.map.{exact_key}]\n"));
+            out.push_str(&format!("\n[fog.{map_sec}.{exact_key}]\n"));
             out.push_str(&format!(
                 "opacity = {}\n",
                 fmt4(self.fog_opacity.clamp(0.0, 0.999))
@@ -205,10 +228,19 @@ impl M2PresetState {
             ));
         }
 
-        if self.water_enabled {
-            out.push_str(&format!("\n[water.map.{exact_key}]\n"));
-            for (k, repr) in water_fields_for_new_table(&self.water) {
-                out.push_str(&format!("{k} = {repr}\n"));
+        let has_water_landscape =
+            self.water_landscape_tag.is_some() || self.water_landscape_file.is_some();
+        if self.water_enabled || has_water_landscape {
+            out.push_str(&format!("\n[water.{map_sec}.{exact_key}]\n"));
+            if let Some(tag) = self.water_landscape_tag.as_deref() {
+                out.push_str(&format!("landscape_tag = {}\n", toml_string(tag)));
+            } else if let Some(file) = self.water_landscape_file.as_deref() {
+                out.push_str(&format!("landscape_file = {}\n", toml_string(file)));
+            }
+            if self.water_enabled {
+                for (k, repr) in water_fields_for_new_table(&self.water) {
+                    out.push_str(&format!("{k} = {repr}\n"));
+                }
             }
         }
     }
@@ -275,17 +307,48 @@ impl M2PresetState {
     pub(crate) fn patch_map_sections_into_text(&self, input: &str) -> Option<String> {
         let lighting_key = self.normalized_mesh_key();
         let exact_key = self.exact_mesh_key();
+        let is_tfl = self.normalized_game() == "tfl";
 
-        let mut text = super::toml_patch::remove_table(input, &["map", &lighting_key], true)?;
+        let mut text = if is_tfl {
+            super::toml_patch::remove_table(input, &["tfl", "map", &lighting_key], true)?
+        } else {
+            super::toml_patch::remove_table(input, &["map", &lighting_key], true)?
+        };
 
+        let lighting_prefix: &[&str] = if is_tfl {
+            &["lighting", "tfl", "map"]
+        } else {
+            &["lighting", "map"]
+        };
+        let mut lighting_path: Vec<&str> = lighting_prefix.to_vec();
+        lighting_path.push(&lighting_key);
+
+        let has_lighting_landscape =
+            self.lighting_landscape_tag.is_some() || self.lighting_landscape_file.is_some();
         let wants_lighting = self.lighting_enabled
             || self.sun_enabled
             || self.has_light_intensity_override
-            || self.preserve_zero_darkness;
+            || self.preserve_zero_darkness
+            || has_lighting_landscape
+            || self.neutral_landscape_shading.is_some();
         if wants_lighting {
-            text = super::toml_patch::rename_header_ci(&text, &["lighting", "map"], &lighting_key)?;
+            text = super::toml_patch::rename_header_ci(&text, lighting_prefix, &lighting_key)?;
             let mut l_sets: Vec<(&str, String)> = Vec::new();
             let mut l_removes: Vec<&str> = Vec::new();
+            if let Some(tag) = self.lighting_landscape_tag.as_deref() {
+                l_sets.push(("landscape_tag", toml_string(tag)));
+                l_removes.push("landscape_file");
+            } else if let Some(file) = self.lighting_landscape_file.as_deref() {
+                l_sets.push(("landscape_file", toml_string(file)));
+                l_removes.push("landscape_tag");
+            } else {
+                l_removes.extend(["landscape_tag", "landscape_file"]);
+            }
+            if let Some(neutral) = self.neutral_landscape_shading {
+                l_sets.push(("neutral_landscape_shading", neutral.to_string()));
+            } else {
+                l_removes.push("neutral_landscape_shading");
+            }
             if self.lighting_enabled {
                 l_sets.push(("darkness", fmt4(self.darkness.clamp(0.0, 1.0))));
                 l_sets.push(("ambient_color", fmt_rgb(self.ambient_color)));
@@ -318,6 +381,11 @@ impl M2PresetState {
                     "sun_shadow_strength",
                     fmt3(self.sun_shadow_strength.clamp(0.0, 1.0)),
                 ));
+                if let Some(softness) = self.sun_softness {
+                    l_sets.push(("sun_softness", fmt3(softness.clamp(0.0, 3.0))));
+                } else {
+                    l_removes.push("sun_softness");
+                }
             } else {
                 l_removes.extend([
                     "sun_elevation",
@@ -325,19 +393,19 @@ impl M2PresetState {
                     "sun_color",
                     "sun_intensity",
                     "sun_shadow_strength",
+                    "sun_softness",
                 ]);
             }
-            text = super::toml_patch::patch_table(
-                &text,
-                &["lighting", "map", &lighting_key],
-                &l_sets,
-                &l_removes,
-            )?;
+            text = super::toml_patch::patch_table(&text, &lighting_path, &l_sets, &l_removes)?;
         } else {
-            text =
-                super::toml_patch::remove_table(&text, &["lighting", "map", &lighting_key], true)?;
+            text = super::toml_patch::remove_table(&text, &lighting_path, true)?;
         }
 
+        let fog_path: Vec<&str> = if is_tfl {
+            vec!["fog", "tfl", "map", &exact_key]
+        } else {
+            vec!["fog", "map", &exact_key]
+        };
         if self.has_fog_override && self.fog_mode == M2PresetFogMode::HeightFog {
             let mut f_sets: Vec<(&str, String)> = vec![
                 ("opacity", fmt4(self.fog_opacity.clamp(0.0, 0.999))),
@@ -357,29 +425,38 @@ impl M2PresetState {
                 ("coverage", fmt4(self.fog_coverage.clamp(0.0, 1.0))),
                 ("softness", fmt4(self.fog_softness.clamp(0.01, 1.0))),
             ]);
-            text = super::toml_patch::patch_table(
-                &text,
-                &["fog", "map", &exact_key],
-                &f_sets,
-                &f_removes,
-            )?;
+            text = super::toml_patch::patch_table(&text, &fog_path, &f_sets, &f_removes)?;
         } else {
-            text = super::toml_patch::remove_table(&text, &["fog", "map", &exact_key], false)?;
+            text = super::toml_patch::remove_table(&text, &fog_path, false)?;
         }
 
-        if self.water_enabled {
-            let cur_doc = super::toml_patch::parse_doc(&text)?;
-            let existing_keys =
-                super::toml_patch::table_keys(&cur_doc, &["water", "map", &exact_key]);
-            let (w_sets, w_removes) = water_patch_entries(&self.water, existing_keys.as_deref());
-            text = super::toml_patch::patch_table(
-                &text,
-                &["water", "map", &exact_key],
-                &w_sets,
-                &w_removes,
-            )?;
+        let water_path: Vec<&str> = if is_tfl {
+            vec!["water", "tfl", "map", &exact_key]
         } else {
-            text = super::toml_patch::remove_table(&text, &["water", "map", &exact_key], false)?;
+            vec!["water", "map", &exact_key]
+        };
+        let has_water_landscape =
+            self.water_landscape_tag.is_some() || self.water_landscape_file.is_some();
+        if self.water_enabled || has_water_landscape {
+            let cur_doc = super::toml_patch::parse_doc(&text)?;
+            let existing_keys = super::toml_patch::table_keys(&cur_doc, &water_path);
+            let (mut w_sets, mut w_removes) = if self.water_enabled {
+                water_patch_entries(&self.water, existing_keys.as_deref())
+            } else {
+                (Vec::new(), ALL_WATER_KEYS.to_vec())
+            };
+            if let Some(tag) = self.water_landscape_tag.as_deref() {
+                w_sets.push(("landscape_tag", toml_string(tag)));
+                w_removes.push("landscape_file");
+            } else if let Some(file) = self.water_landscape_file.as_deref() {
+                w_sets.push(("landscape_file", toml_string(file)));
+                w_removes.push("landscape_tag");
+            } else {
+                w_removes.extend(["landscape_tag", "landscape_file"]);
+            }
+            text = super::toml_patch::patch_table(&text, &water_path, &w_sets, &w_removes)?;
+        } else {
+            text = super::toml_patch::remove_table(&text, &water_path, false)?;
         }
 
         Some(text)
@@ -529,9 +606,45 @@ impl M2PresetState {
                     state.sun_enabled = true;
                 }
             }
+            if let Some(v) = tbl.get("sun_softness").and_then(finite_toml_number) {
+                let clamped = (v as f32).clamp(0.0, 3.0);
+                if is_map {
+                    state.sun_softness = Some(clamped);
+                } else {
+                    state.default_sun_softness = Some(clamped);
+                }
+            }
+            if let Some(b) = tbl
+                .get("neutral_landscape_shading")
+                .and_then(|i| i.as_bool())
+            {
+                if is_map {
+                    state.neutral_landscape_shading = Some(b);
+                } else {
+                    state.default_neutral_landscape_shading = Some(b);
+                }
+            }
+            if is_map {
+                if let Some(s) = tbl.get("landscape_tag").and_then(|i| i.as_str()) {
+                    state.lighting_landscape_tag = Some(s.to_owned());
+                    state.lighting_landscape_file = None;
+                }
+                if let Some(s) = tbl.get("landscape_file").and_then(|i| i.as_str()) {
+                    state.lighting_landscape_file = Some(s.to_owned());
+                    state.lighting_landscape_tag = None;
+                }
+            }
         };
 
-        if let Some(tbl) = lookup_map_case_insensitive(root.get("map"), &lighting_key) {
+        let is_tfl = state.normalized_game() == "tfl";
+        let shorthand_maps = if is_tfl {
+            root.get("tfl")
+                .and_then(|i| i.as_table_like())
+                .and_then(|t| t.get("map"))
+        } else {
+            root.get("map")
+        };
+        if let Some(tbl) = lookup_map_case_insensitive(shorthand_maps, &lighting_key) {
             apply_lighting_tbl(
                 &mut state,
                 tbl,
@@ -563,7 +676,15 @@ impl M2PresetState {
                     &mut map_has_light_intensity,
                 );
             }
-            if let Some(tbl) = lookup_map_case_insensitive(lighting.get("map"), &lighting_key) {
+            let lighting_maps = if is_tfl {
+                lighting
+                    .get("tfl")
+                    .and_then(|i| i.as_table_like())
+                    .and_then(|t| t.get("map"))
+            } else {
+                lighting.get("map")
+            };
+            if let Some(tbl) = lookup_map_case_insensitive(lighting_maps, &lighting_key) {
                 apply_lighting_tbl(
                     &mut state,
                     tbl,
@@ -633,7 +754,14 @@ impl M2PresetState {
             if let Some(def) = fog.get("default").and_then(|i| i.as_table_like()) {
                 apply_fog_tbl(def);
             }
-            if let Some(tbl) = lookup_map_exact(fog.get("map"), &exact_key) {
+            let fog_maps = if is_tfl {
+                fog.get("tfl")
+                    .and_then(|i| i.as_table_like())
+                    .and_then(|t| t.get("map"))
+            } else {
+                fog.get("map")
+            };
+            if let Some(tbl) = lookup_map_exact(fog_maps, &exact_key) {
                 apply_fog_tbl(tbl);
                 state.fog_mode = M2PresetFogMode::HeightFog;
                 state.has_fog_override = true;
@@ -642,8 +770,24 @@ impl M2PresetState {
 
         if let Some(water) = root.get("water").and_then(|i| i.as_table_like()) {
             apply_water_table_into(&mut state.water, water);
-            if let Some(map_tbl) = lookup_map_exact(water.get("map"), &exact_key) {
+            let water_maps = if is_tfl {
+                water
+                    .get("tfl")
+                    .and_then(|i| i.as_table_like())
+                    .and_then(|t| t.get("map"))
+            } else {
+                water.get("map")
+            };
+            if let Some(map_tbl) = lookup_map_exact(water_maps, &exact_key) {
                 apply_water_table_into(&mut state.water, map_tbl);
+                if let Some(s) = map_tbl.get("landscape_tag").and_then(|i| i.as_str()) {
+                    state.water_landscape_tag = Some(s.to_owned());
+                    state.water_landscape_file = None;
+                }
+                if let Some(s) = map_tbl.get("landscape_file").and_then(|i| i.as_str()) {
+                    state.water_landscape_file = Some(s.to_owned());
+                    state.water_landscape_tag = None;
+                }
                 state.water_enabled = true;
             }
         }
@@ -700,6 +844,7 @@ const ALL_WATER_KEYS: &[&str] = &[
     "swell_height",
     "swell_wavelength",
     "swell_steepness",
+    "shore_waves",
     "gusts",
     "gust_scale",
     "gust_strength",
@@ -783,6 +928,7 @@ fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
         "swell_height" => Some(fmt3(w.swell_height.max(0.0))),
         "swell_wavelength" => Some(fmt3(w.swell_wavelength.max(2.0))),
         "swell_steepness" => Some(fmt3(w.swell_steepness.clamp(0.0, 1.0))),
+        "shore_waves" => Some(fmt3(w.shore_waves.clamp(0.0, 1.0))),
         "gusts" => Some(w.gusts.to_string()),
         "gust_scale" => Some(fmt3(w.gust_scale)),
         "gust_strength" => Some(fmt3(w.gust_strength.clamp(0.0, 1.5))),
@@ -873,6 +1019,7 @@ fn water_field_differs_from_default(w: &WaterSettings, d: &WaterSettings, key: &
         "swell_height" => fdiff(w.swell_height, d.swell_height),
         "swell_wavelength" => fdiff(w.swell_wavelength, d.swell_wavelength),
         "swell_steepness" => fdiff(w.swell_steepness, d.swell_steepness),
+        "shore_waves" => fdiff(w.shore_waves, d.shore_waves),
         "gusts" => w.gusts != d.gusts,
         "gust_scale" => fdiff(w.gust_scale, d.gust_scale),
         "gust_strength" => fdiff(w.gust_strength, d.gust_strength),
@@ -933,7 +1080,9 @@ fn is_core_water_field(w: &WaterSettings, key: &str) -> bool {
         | "ssr" => w.physical,
         "caustics_strength" => w.physical && w.caustics,
         "ssr_strength" => w.physical && w.ssr,
-        "choppiness" | "swell_height" | "swell_wavelength" | "swell_steepness" => w.wind_ripples,
+        "choppiness" | "swell_height" | "swell_wavelength" | "swell_steepness" | "shore_waves" => {
+            w.wind_ripples
+        }
         "absorption" | "shallow_tint" | "deep_max" | "surface_opacity" | "reflection_min"
         | "fresnel_power" => !w.physical,
         "gust_strength" => w.gusts,
@@ -1148,6 +1297,11 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     {
         w.swell_steepness = v as f32;
     }
+    if let Some(v) = tbl.get("shore_waves").and_then(finite_toml_number)
+        && (0.0..=1.0).contains(&v)
+    {
+        w.shore_waves = v as f32;
+    }
     f32_field!("gust_scale", gust_scale);
     f32_field!("gust_strength", gust_strength);
     f32_field!("gust_speed", gust_speed);
@@ -1188,26 +1342,42 @@ fn lookup_map_case_insensitive<'a>(
 }
 
 fn first_map_tag_in_doc(root: &dyn toml_edit::TableLike) -> Option<FourCC> {
-    for section in ["fog", "water", "lighting"] {
-        if let Some(sec) = root.get(section).and_then(|i| i.as_table_like())
-            && let Some(maps) = sec.get("map").and_then(|i| i.as_table_like())
-            && let Some((tag, _)) = maps.iter().next()
-            && tag.len() == 4
-            && tag.is_ascii()
-        {
+    let parse_tag = |tag: &str| {
+        (tag.len() == 4 && tag.is_ascii()).then(|| {
             let mut b = [0u8; 4];
             b.copy_from_slice(tag.as_bytes());
-            return Some(FourCC(b));
+            FourCC(b)
+        })
+    };
+    for section in ["fog", "water", "lighting"] {
+        if let Some(sec) = root.get(section).and_then(|i| i.as_table_like()) {
+            if let Some(maps) = sec.get("map").and_then(|i| i.as_table_like())
+                && let Some((tag, _)) = maps.iter().next()
+                && let Some(id) = parse_tag(tag)
+            {
+                return Some(id);
+            }
+            if let Some(tfl) = sec.get("tfl").and_then(|i| i.as_table_like())
+                && let Some(maps) = tfl.get("map").and_then(|i| i.as_table_like())
+                && let Some((tag, _)) = maps.iter().next()
+                && let Some(id) = parse_tag(tag)
+            {
+                return Some(id);
+            }
         }
     }
     if let Some(maps) = root.get("map").and_then(|i| i.as_table_like())
         && let Some((tag, _)) = maps.iter().next()
-        && tag.len() == 4
-        && tag.is_ascii()
+        && let Some(id) = parse_tag(tag)
     {
-        let mut b = [0u8; 4];
-        b.copy_from_slice(tag.as_bytes());
-        return Some(FourCC(b));
+        return Some(id);
+    }
+    if let Some(tfl) = root.get("tfl").and_then(|i| i.as_table_like())
+        && let Some(maps) = tfl.get("map").and_then(|i| i.as_table_like())
+        && let Some((tag, _)) = maps.iter().next()
+        && let Some(id) = parse_tag(tag)
+    {
+        return Some(id);
     }
     None
 }

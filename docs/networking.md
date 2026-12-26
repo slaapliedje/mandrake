@@ -32,7 +32,7 @@ game is in [tfl.md](tfl.md).
 | `mandrake_net::endpoint` | `endpoint::{joiner::Joiner, host::Host}` (the above combined) and `Endpoint` (them on sockets) | `Endpoint` only |
 | `mandrake_net::transport` | `Connection`, `Listener`, `ByteStream`, `Notify` | yes |
 | `mandrake_net::ours` | our extension messages between our client and our server (`0x40..=0x48`) | no |
-| `mandrake_net::plugin_transfer` | opt-in direct host-to-joiner peer plugin transfer (`M2PT`: `{wire, demux, host, client}`) | yes (native TCP + `m2pt-worker` threads) |
+| `mandrake_net::plugin_transfer` | opt-in direct host-to-joiner peer plugin transfer (`M2PT`, re-exported directly under `mandrake_net::plugin_transfer::*`) | yes (native TCP + `m2pt-worker` threads) |
 | `mandrake_net::lan` | LAN browse queries and answers, `LanList`, `Browser` | `Browser` only |
 | `mandrake_net::game_kind` | `GameKind` (Myth II, TFL, or Myth III) and each kind's command codes | no |
 | `mandrake_net::tfl` | what a TFL game changes on the same wire (`TflWireMode::Mandrake` / `Stock15`) | no |
@@ -206,7 +206,7 @@ same bytes, in the same order, are a player entry of the new-game data and so of
 | 0x1d | u8 | `field_1d` | |
 | 0x1e | u16 | `version` | gameplay version, `GAMEPLAY_VERSION` (0x889 for 1.8.5) |
 | 0x20 | u16 | `build` | `BUILD_NUMBER` (0x1d7) |
-| 0x22 | 6 bytes | `field_22` | never swapped or read by the original engine; our server's mark (`ours::SERVER_MARK`) |
+| 0x22 | 6 bytes | `field_22` | never swapped or read by the original engine; carries our markers (`ours::SERVER_MARK`, `ours::CLIENT_MARK`, `ours::BOT_MARK`; `ours::is_bot_record`) |
 | 0x28 | 0x54 | `appearance` | `Appearance` |
 
 `Appearance` (0x54 bytes): `+0x00` u16 icon (0), `+0x02` s16 `rank` (-1; the first sort key),
@@ -310,7 +310,8 @@ the same order as the host.
 **Host** (`HostTopology`): ids are given round 1..=`MAX_NET_ID` (0x7f), the host itself
 `HOST_NET_ID` (0). `HostTopology::accept` refuses a connection when the game is closed (Lock, or a
 game started) or full. `HostTopology::join_request` checks the request (`Denial`: `Malformed`,
-`PasswordMissing`, `PasswordWrong`, `RecordSize`, `NotOnMetaserver`) and on success returns every
+`PasswordMissing`, `PasswordWrong`, `RecordSize`, `Version`, `Full`, `NotOnMetaserver`,
+`MetaserverOnly`, `Midgame(Vec<u8>)`) and on success returns every
 0x8003 pair: each listed player's record to the newcomer and the newcomer's to each, flag bit 0 on
 the receiver's own. `HostTopology::player_changed` takes a 0x8001 and relists it to everyone;
 `HostTopology::remove` sends 0x8005 to the rest. The host's net-layer messages go out with sender
@@ -480,8 +481,9 @@ commands at the same ticks; the original game can replay any of them.
 `Joiner::new(request, udp_port, now_ms)` (or `Joiner::new_as` with a `GameKind`) queues the
 greeting and the join request. `Joiner::poll(now_ms)` returns `Event`s in order: `Greeting`,
 `Joined`, `Denied`, `JoinTimedOut`, `Player`, `PlayerLeft`, `Description`, `Configuration`,
-`Chat`, `Vets`, `Latencies`, `BeginSync`, `AllSynced`, `Commands { commands, horizon }`,
-`Ignored`, `Malformed`, `Undecoded`, `StreamError`, `HostLost`, and ours `Owner`, `Downloads`.
+`Chat`, `Vets`, `Latencies`, `BeginSync`, `AllSynced`, `BeginMidgame { start }`,
+`SavedGame { ticks }`, `Commands { commands, horizon }`, `Ignored`, `Malformed`, `Undecoded`,
+`StreamError`, `HostLost`, and ours `Owner`, `Downloads`.
 Actions: `Joiner::set_ready`, `Joiner::team_button`, `Joiner::team_kick`, `Joiner::team_lock`,
 `Joiner::chat`, `Joiner::request_configuration`, `Joiner::loaded`, `Joiner::send_command`,
 `Joiner::new_game_data`, `Joiner::new_map` (horizon back to 0). Each returns false when it can't
@@ -492,9 +494,9 @@ a `Joiner` (net id 0) on an in-process loopback. `Host::new(options, udp_port, n
 `HostOptions` (the host's own `JoinRequest`, the password, the description). `Host::poll(now_ms)`
 reads every peer, routes, runs the heartbeat and the ping, feeds the host's own player and returns
 its `Event`s; `Host::take_events` returns the host-only `HostEvent`s (`Accepted`, `Refused`,
-`Joined`, `Denied`, `PlayerChanged`, `PlayerLeft`, `ConfigurationRequest`, `Arrived`, `Ours`,
-`BarrierDone`, `ServerStarted`, `ServerStopped`, `Chat`, `RecordRefused`, `NotRelayed`,
-`Undecoded`, `StreamError`).
+`Joined`, `Denied`, `PlayerChanged`, `PlayerLeft`, `ConfigurationRequest`, `Arrived`, `CaughtUp { id, tick }`,
+`Ours`, `BarrierDone`, `ServerStarted`, `ServerStopped`, `Chat`, `RecordRefused`, `CommandRefused { from, kind }`,
+`NotRelayed`, `Undecoded`, `StreamError`).
 
 Routing is on header byte 4: 0xfe to the host's net layer or server; 0xff to every joined player,
 sender included; 0 to the host's own player; any other id to that player. The host rewrites the
@@ -511,9 +513,12 @@ data a start would give, with nothing sent; our server loads its map from it fir
 `Endpoint::join_over_metaserver` / `Endpoint::join_over_metaserver_as` (any `ByteStream`, with or
 without the 2-byte UDP greeting and optional metaserver foundation-checksum check),
 `Endpoint::host` / `Endpoint::host_at` / `Endpoint::host_with_mode` / `Endpoint::host_at_with_mode`
-(listens; port 0 picks one). `Endpoint::accept_outbound_peer` attaches an already-connected
-outbound TCP-only `Connection` (opened by a host in answer to a metaserver reverse-connect
-`HostProxyConnect` request) directly into the host's peer table without a UDP greeting.
+(listens; port 0 picks one). `Endpoint::accept_outbound_stream` attaches an already-connected
+outbound TCP `TcpStream` (opened by a host in answer to a metaserver reverse-connect
+`HostProxyConnect` request) through the same `M2PT` peek demuxer into the host's peer table without
+a UDP greeting. Dedicated hosts also expose virtual bot management (`add_bot`, `remove_bot`,
+`bot_ids`, `send_bot_command`, `set_bot_evict_cap`) and peer plugin sharing controls
+(`peer_plugins_state`, `set_peer_plugin_config`, `set_peer_shared_plugins`).
 `Endpoint::poll(now_ms)` reads every socket, accepts connections, answers LAN queries while
 advertising, and polls the state machine; `Endpoint::flush` sends; `Endpoint::wait(timeout)` sleeps
 until something arrives; `Endpoint::leave` closes. `Endpoint::joiner` / `joiner_mut` give our own
@@ -588,8 +593,11 @@ receives one. Types `0x40..=0x48` (`ours::kind`, `ours::is_ours`):
 | 0x48 | `Ours::Game` | our joiner to 0xfe | u16 `GameKind` (`0` Myth II, `1` TFL, `2` Myth III) |
 
 The handshake: the server marks its own record's `field_22` with `ours::SERVER_MARK`
-(`"m2sv\0\x01"`); to the original game that record is an ordinary observer's. A joiner that sees
-the mark on player 0 (`Joiner::server_is_ours`) sends `Ours::Game { kind }` followed by `Ours::Hello`
+(`"m2sv\0\x01"`); Mandrake clients mark theirs with `ours::CLIENT_MARK` (`"m2cl\0\x01"`), and
+server-hosted virtual bots use `ours::BOT_MARK` (`"m2bt\0\x01"`, tested with
+`ours::is_bot_record`). To the original game each of those records is an ordinary player or
+observer record. A joiner that sees the mark on player 0 (`Joiner::server_is_ours`) sends
+`Ours::Game { kind }` followed by `Ours::Hello`
 once it has an id. The server checks that `kind` matches its hosted `GameKind` and makes the
 first matching client in the lobby the owner (`Event::Owner`, `Joiner::is_owner`); only the owner may send the
 rest (`Joiner::send_ours`) and configuration code 100 to 0xfe (`Joiner::owner_configure`: Start in
@@ -608,30 +616,31 @@ everything.
 
 Mandrake hosts and servers can optionally share custom plugins directly with connecting joiners on
 the **same listening TCP port** without altering a single byte of Myth II 1.8.5's TCP handshake or
-lobby packets. The implementation lives under `plugin_transfer::{wire, demux, host, client}`:
+lobby packets. The public API is re-exported directly under `mandrake_net::plugin_transfer::*`
+(internally split into private `wire`, `demux`, `host`, and `client` modules):
 
-- **Demultiplexing on accept (`demux::partition_accepted_streams`):** Incoming TCP connections are
+- **Demultiplexing on accept (`partition_accepted_streams`):** Incoming TCP connections are
   briefly peeked (`MSG_PEEK`) before entering Myth II's `Joiner` / `Host` lobby splitter. Connections
   whose leading bytes do not match the 4-byte ASCII magic `M2PT` (or that do not complete it
-  within `M2PT_PEEK_GRACE = 80 ms`) pass immediately into the untouched Myth II greeting/lobby
+  within `M2PT_PEEK_GRACE = 500 ms`) pass immediately into the untouched Myth II greeting/lobby
   stream. Original 1.8.5 clients never start with `M2PT` and see zero protocol difference; when a
   joiner queries an original 1.8.5 host with `M2PT`, the non-`M2PT` reply or close is handled
   gracefully (`PeerTransferError::UnsupportedHost`) without disturbing the lobby.
-- **Protocol v1 framing (`wire`):** `M2PT` connections carry a 1-byte version (`M2PT_VERSION = 1`)
+- **Protocol v1 framing:** `M2PT` connections carry a 1-byte version (`M2PT_VERSION = 1`)
   and 1-byte opcode/status (`Query { checksums }` -> `Offer { plugins }`, `Fetch { checksum }` ->
   `FileData` followed by raw bytes, or structured `Error`).
-- **Timeouts & cancellation (`client::fetch_peer_plugin_to_writer`):** Fetch connections enforce
+- **Timeouts & cancellation (`fetch_peer_plugin_to_writer`):** Fetch connections enforce
   the caller's header timeout (`M2PT_HEADER_TIMEOUT = 5 s` by default) while reading the response
   header, then switch to `500 ms` socket read polling (`M2PT_BODY_POLL_TIMEOUT`) bounded by a
   `30 s` zero-progress deadline (`M2PT_TRANSFER_IDLE_TIMEOUT`) so user cancellation exits within
   `<= 500 ms`.
-- **Opt-in & security guards (`host`):** Peer uploads default to **off** (`PeerPluginServerConfig`:
+- **Opt-in & security guards:** Peer uploads default to **off** (`PeerPluginServerConfig`:
   `allow_peer_uploads = false`) and disabled hosts reject `M2PT` connections immediately before
   blocking on request header reads. Enabled hosts advertise only active third-party `TYPE_PLUGIN`
   files in the current lobby (never stock foundations, patch archives, interfaces, or unlisted
-  and `client::query_peer_plugins` / `fetch_peer_plugin_to_writer` open short-lived native
-  `TcpStream` connections while `host::spawn_m2pt_worker` services accepted `M2PT` streams on
-  bounded `m2pt-worker` threads (`M2PT_MAX_CONCURRENT_HANDLERS = 8`, default 2 concurrent uploads),
+  files). `query_peer_plugins` and `fetch_peer_plugin_to_writer` open short-lived native
+  `TcpStream` connections while `spawn_m2pt_worker` services accepted `M2PT` streams on bounded
+  `m2pt-worker` threads (`M2PT_MAX_CONCURRENT_HANDLERS = 8`, default 2 concurrent uploads),
   enforcing rate/size caps, caching SHA-256 entries (`HostPluginHashCache`, capped at
   `M2PT_MAX_HASH_CACHE_ENTRIES = 512`), and verifying SHA-256 + monolith header checksums end-to-end.
 
@@ -735,13 +744,14 @@ All of these are self-contained (no game data, a fake clock, in-memory pipes or 
 
 ```sh
 cargo test -p mandrake-net                     # everything below
-cargo test -p mandrake-net --lib               # unit tests in wire, transport, server, lobby, lan, ...
+cargo test -p mandrake-net --lib               # unit tests in wire, transport, server, lobby, host, lan, ...
 cargo test -p mandrake-net --test wire         # greeting, chat +13, ping/pong byte order, splitter limits
-cargo test -p mandrake-net --test host         # Host state machines (stamping, heartbeat, ping, barriers,
-                                         # drops, teams, chat, owner and hardening, LAN on loopback)
+cargo test -p mandrake-net --test data         # player records, game descriptions, new-game data
 cargo test -p mandrake-net --test joiner       # Joiner rules (5 s timeout, denial, pong, horizon, barriers)
 cargo test -p mandrake-net --test plugin_transfer # M2PT same-port demux, opt-in guards, timeouts, hash cache cap
+cargo test -p mandrake-net --test metaserver   # metaserver wire framing, crypto, and client state machine
 cargo test -p mandrake-net --test tfl          # TFL marker, codes, heartbeat, player-byte mapping
+cargo test -p mandrake-net --test m3           # Myth III game descriptions, checksums, and new-game headers
 cargo clippy -p mandrake-net --all-targets -- -D warnings
 ```
 

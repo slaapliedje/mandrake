@@ -28,6 +28,7 @@ pub struct DrawnObject {
     pub player: i16,
     pub shading_slot: u8,
     pub core: Option<FourCC>,
+    pub colour_row: Option<(FourCC, i16)>,
     pub transfer: (u8, u8, u8),
     pub monster: Option<MonsterDraw>,
 }
@@ -70,6 +71,7 @@ impl From<&ProjectileView> for DrawnObject {
             player: -1,
             shading_slot: v.shading_slot,
             core: v.core,
+            colour_row: v.colour_row,
             transfer: v.transfer,
             monster: None,
         }

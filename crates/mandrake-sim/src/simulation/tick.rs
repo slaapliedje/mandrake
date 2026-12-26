@@ -235,15 +235,12 @@ impl Simulation {
         self.engine.group_events = kept;
     }
 
-    fn update_engine_mesh_effects(&mut self) {
-        if self.engine_stop.is_some() {
+    pub(crate) fn update_engine_mesh_effects(&mut self) {
+        if self.engine_stop.is_some() || self.engine.mesh_effects.is_empty() {
             return;
         }
+        self.sync_engine_positions();
         let mut world = std::mem::take(&mut self.engine);
-        if world.mesh_effects.is_empty() {
-            self.engine = world;
-            return;
-        }
         let mut terrain = self.combat.flight.terrain.take();
         let mut ground = self.combat.flight.ground.take();
         let mut grid = self.mesh_grid.take();

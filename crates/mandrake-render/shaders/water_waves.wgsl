@@ -15,6 +15,8 @@ struct WaterSample {
     flow_dir: vec2<f32>,
     fold_foam: f32,
     ripple: vec4<f32>,
+    swell_unshoaled_y: f32,
+    has_swell_unshoaled: bool,
 };
 
 struct WaterWaves {
@@ -23,22 +25,79 @@ struct WaterWaves {
     turns: f32,
     fold_foam: f32,
     ripple: vec4<f32>,
+    swell_unshoaled_y: f32,
+    has_swell_unshoaled: bool,
 };
 
-fn decode_flow_dir(ba: vec2<f32>) -> vec2<f32> {
-    let raw = (ba * 255.0 - vec2<f32>(128.0)) / 127.0;
-    let d = clamp(raw, vec2<f32>(-1.0), vec2<f32>(1.0));
-    return select(d, vec2<f32>(0.0), dot(d, d) < 1.0e-4);
+fn shore_and_flow_wavelet_slope(world: vec3<f32>, cr: vec2<f32>, flow_dir: vec2<f32>, depth: f32, footprint: f32, local_gust: f32) -> vec3<f32> {
+    let shore_cfg = clamp(water.flow_foam.w, 0.0, 1.0);
+    if (shore_cfg <= 1.0e-4 || depth <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let per_cell = max(water.fetch.z, 0.2);
+    let depth_m = depth * per_cell;
+    let fp_m = footprint * per_cell;
+    let pos_m = world.xz * per_cell;
+    let t = water.glint.w;
+    let gust_mod = 0.58 + 0.42 * clamp(local_gust, 0.0, 1.8);
+    var slope = vec2<f32>(0.0);
+    var height_m = 0.0;
+    let sf = smooth_floor_sample(cr);
+    let shore_mag = length(sf.zw);
+    if (shore_mag > 1.0e-4) {
+        let onshore_dir = sf.zw / shore_mag;
+        let tang_dir = vec2<f32>(-onshore_dir.y, onshore_dir.x);
+        let wind_dot = dot(vec2<f32>(cos(water.swell_wave.w), sin(water.swell_wave.w)), onshore_dir);
+        let wind_exp = mix(1.0, 0.55 + 0.45 * clamp(0.5 + 0.5 * wind_dot, 0.0, 1.0), clamp(water.falloff.w, 0.0, 1.0));
+        let shore_gate = shore_cfg * shore_mag * wind_exp * gust_mod;
+        let exp_s = exp(-max(sf.y, 0.0) / 7.0);
+        let phi_d = sf.y + 4.55 * (1.0 - exp_s);
+        let dphi_dd = 1.0 + 0.65 * exp_s;
+        let taper = smoothstep(0.01, 0.12, depth_m);
+        let k1 = WATER_TAU / 3.1;
+        let ke1 = fp_m * k1 * dphi_dd;
+        let a1 = 0.024 * shore_gate * sqrt(tanh(k1 * max(depth_m, 1.0e-3))) * taper / (1.0 + 2.6 * ke1 * ke1);
+        let eta1 = 0.65 * sin(0.21 * pos_m.x + 0.16 * pos_m.y) + 0.42 * sin(-0.27 * pos_m.x + 0.23 * pos_m.y);
+        let phi1 = -k1 * (phi_d - 0.35 * eta1) - fract(t * (sqrt(WATER_G * k1) / WATER_TAU)) * WATER_TAU;
+        let s1 = sin(phi1);
+        let c1 = cos(phi1);
+        let dh1 = c1 + 0.72 * s1 * c1 + 0.16 * (c1 * c1 - s1 * s1);
+        slope += (onshore_dir + tang_dir * (0.09 * cos(0.24 * pos_m.x - 0.19 * pos_m.y))) * (k1 * a1 * dphi_dd * dh1);
+        height_m += a1 * (s1 - 0.18 * (c1 * c1 - s1 * s1) + 0.16 * s1 * c1);
+        let k2 = WATER_TAU / 1.75;
+        let ke2 = fp_m * k2 * dphi_dd;
+        let a2 = 0.0095 * shore_gate * sqrt(tanh(k2 * max(depth_m, 1.0e-3))) * taper / (1.0 + 2.6 * ke2 * ke2);
+        let eta2 = 0.48 * sin(0.39 * pos_m.x - 0.31 * pos_m.y) + 0.32 * sin(-0.44 * pos_m.x - 0.29 * pos_m.y);
+        let phi2 = -k2 * (phi_d - 0.26 * eta2) - fract(t * (sqrt(WATER_G * k2) / WATER_TAU)) * WATER_TAU;
+        let s2 = sin(phi2);
+        let c2 = cos(phi2);
+        let dh2 = c2 + 0.56 * s2 * c2 + 0.12 * (c2 * c2 - s2 * s2);
+        slope += (onshore_dir - tang_dir * (0.11 * sin(0.33 * pos_m.x + 0.27 * pos_m.y))) * (k2 * a2 * dphi_dd * dh2);
+        height_m += a2 * s2;
+    }
+    let flow_sq = dot(flow_dir, flow_dir);
+    if (water.flow_foam.y > 0.0 && flow_sq > 0.0025) {
+        let flow_len = sqrt(flow_sq);
+        let f_dir = flow_dir / flow_len;
+        let f_perp = vec2<f32>(-f_dir.y, f_dir.x);
+        let fg = shore_cfg * clamp(flow_len, 0.0, 1.0) * smoothstep(0.02, 0.25, depth_m) * gust_mod;
+        let ua = dot(f_dir, pos_m);
+        let uc = dot(f_perp, pos_m);
+        let kf1 = WATER_TAU / 2.3;
+        let om1 = sqrt(WATER_G * kf1) + kf1 * water.flow_foam.y;
+        let fe1 = 0.75 * sin(0.42 * uc + 0.17 * ua) + 0.45 * sin(-0.67 * uc + 0.23 * ua);
+        let pf1 = kf1 * (ua + 0.28 * fe1) - fract(t * (om1 / WATER_TAU)) * WATER_TAU;
+        slope += (f_dir + f_perp * (0.14 * cos(0.42 * uc))) * (0.036 * fg * cos(pf1) / (1.0 + 2.6 * (fp_m * kf1) * (fp_m * kf1)));
+        let kf2 = WATER_TAU / 1.35;
+        let om2 = sqrt(WATER_G * kf2) + kf2 * water.flow_foam.y;
+        let fe2 = 0.55 * sin(0.78 * uc - 0.29 * ua) + 0.35 * sin(-1.05 * uc + 0.37 * ua);
+        let pf2 = kf2 * (ua + 0.22 * fe2) - fract(t * (om2 / WATER_TAU)) * WATER_TAU;
+        slope += (f_dir - f_perp * (0.14 * sin(0.78 * uc))) * (0.025 * fg * cos(pf2) / (1.0 + 2.6 * (fp_m * kf2) * (fp_m * kf2)));
+    }
+    return vec3<f32>(slope, height_m);
 }
 
-fn water_waves_at(
-    world: vec3<f32>,
-    cr: vec2<f32>,
-    depth: f32,
-    footprint: f32,
-    fetch_r: f32,
-    flow_dir: vec2<f32>,
-) -> WaterWaves {
+fn water_waves_at(world: vec3<f32>, cr: vec2<f32>, depth: f32, footprint: f32, fetch_r: f32, flow_dir: vec2<f32>) -> WaterWaves {
     let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
     let ripple = sample_ripple(cr);
     var dh_dcol = 0.0;
@@ -47,53 +106,37 @@ fn water_waves_at(
     var swell_slope = vec2<f32>(0.0);
     var wave_height = 0.0;
     var fold_foam = 0.0;
+    var swell_unshoaled_y = 0.0;
+    var has_swell_unshoaled = true;
     if (water.fft.x > 0.5) {
         let k_p = fetch_peak_from_r(fetch_r);
         let fft = fft_slope(world, depth, footprint, k_p, fetch_r, flow_dir);
         let local = gust_at(world);
         let swell = eval_gerstner_swell(world.xz, depth, fetch_r);
-        wind = vec3<f32>(fft.normal_xy * local, fft.lost * local * local);
+        let wavelets = shore_and_flow_wavelet_slope(world, cr, flow_dir, depth, footprint, local);
+        wind = vec3<f32>(fft.normal_xy * local + wavelets.xy, fft.lost * local * local);
         swell_slope = swell.slope_xz;
-        wave_height = fft.waves + swell.disp_m.y;
+        wave_height = fft.waves + swell.disp_m.y + wavelets.z;
         fold_foam = fft.fold;
+        swell_unshoaled_y = swell.unshoaled_dy_m;
+        has_swell_unshoaled = swell.has_unshoaled;
     } else {
         let wave = cos(WATER_TAU * fract(turns));
         let mip_fade = 1.0 / (1.0 + 2.5 * footprint * water.grid.z);
-        let k = water.wobble.x * wave * WATER_TAU / 65536.0 * water.wobble.y
-            * wave_scale(depth) * water.falloff.z * mip_fade;
+        let k = water.wobble.x * wave * WATER_TAU / 65536.0 * water.wobble.y * wave_scale(depth) * water.falloff.z * mip_fade;
         dh_dcol = k * water.phase.y;
         dh_drow = k * water.phase.z;
     }
     let dh_dx = -(dh_dcol + ripple.slope.x) * water.grid.z + wind.x + swell_slope.x;
     let dh_dz = (dh_drow + ripple.slope.y) * water.grid.z + wind.y + swell_slope.y;
-    return WaterWaves(
-        vec4<f32>(normalize(vec3<f32>(-dh_dx, 1.0, -dh_dz)), wind.z),
-        wave_height,
-        turns,
-        fold_foam,
-        ripple.state,
-    );
+    return WaterWaves(vec4<f32>(normalize(vec3<f32>(-dh_dx, 1.0, -dh_dz)), wind.z), wave_height, turns, fold_foam, ripple.state, swell_unshoaled_y, has_swell_unshoaled);
 }
 
-fn water_sample_with_depth(
-    world: vec3<f32>,
-    cr: vec2<f32>,
-    depth: f32,
-    footprint: f32,
-) -> WaterSample {
+fn water_sample_with_depth(world: vec3<f32>, cr: vec2<f32>, depth: f32, footprint: f32) -> WaterSample {
     let fetch_tex = fetch_sample(cr);
     let flow_dir = decode_flow_dir(fetch_tex.zw);
     let waves = water_waves_at(world, cr, depth, footprint, fetch_tex.x, flow_dir);
-    return WaterSample(
-        waves.normal,
-        coverage_from_g(fetch_tex.y),
-        waves.wave_height,
-        waves.turns,
-        fetch_tex.x,
-        flow_dir,
-        waves.fold_foam,
-        waves.ripple,
-    );
+    return WaterSample(waves.normal, coverage_from_g(fetch_tex.y), waves.wave_height, waves.turns, fetch_tex.x, flow_dir, waves.fold_foam, waves.ripple, waves.swell_unshoaled_y, waves.has_swell_unshoaled);
 }
 
 struct FftSlopeOut {
@@ -162,63 +205,12 @@ fn fft_slope(
     return FftSlopeOut(slope, lost, waves, fold);
 }
 
-fn gust_at(world: vec3<f32>) -> f32 {
-    if (water.gust.x <= 0.0) {
-        return 1.0;
-    }
-    let p = world.xz * water.gust.y + water.gust.zw;
-    let n = 0.65 * fog_value_noise(p) + 0.35 * fog_value_noise(p * 2.13 + vec2<f32>(17.0, 5.0));
-    return max(1.0 + water.gust.x * (2.0 * n - 1.0), 0.0);
-}
-
-fn fetch_sample(cr: vec2<f32>) -> vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(t_fetch));
-    return textureSampleLevel(t_fetch, s_clamp_linear, (cr + vec2<f32>(0.5)) / dims, 0.0);
-}
-
-fn fetch_peak_from_r(r: f32) -> f32 {
-    let developed = water.spectrum.x;
-    if (water.fetch.x < 0.5 || water.fft.x < 0.5) {
-        return developed;
-    }
-    let fetch = max(exp2(r * FETCH_LOG2_MAX) - 1.0, 0.05);
-    let w_p = 22.0 * pow(WATER_G * WATER_G / (max(water.fetch.y, 0.1) * fetch), 1.0 / 3.0);
-    return max(w_p * w_p / WATER_G, developed);
-}
-
-fn fetch_peak(cr: vec2<f32>) -> f32 {
-    if (water.fetch.x < 0.5 || water.fft.x < 0.5) {
-        return water.spectrum.x;
-    }
-    return fetch_peak_from_r(fetch_sample(cr).x);
-}
-
-fn peak_weight(k: f32, k_p: f32) -> f32 {
-    let g = water.spectrum.x;
-    if (k_p <= g) {
-        return 1.0;
-    }
-    return exp(-0.5 * (k_p * k_p - g * g) / max(k * k, 1.0e-6));
-}
-
 fn sub_band_variance_at(fetch_r: f32) -> f32 {
     if (water.fetch.x < 0.5) {
         return water.fft.y;
     }
     let u = (clamp(fetch_r, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
     return textureSampleLevel(t_sub_band, s_clamp_linear, vec2<f32>(u, 0.5), 0.0).r;
-}
-
-fn coverage_from_g(g: f32) -> f32 {
-    return smoothstep(1.0, 2.5, g * 16.0 - 8.0);
-}
-
-fn coverage_at(cr: vec2<f32>) -> f32 {
-    return coverage_from_g(fetch_sample(cr).y);
-}
-
-fn water_footprint(world: vec3<f32>) -> f32 {
-    return max(length(dpdx(world)), length(dpdy(world)));
 }
 
 fn sample_ripple(cr: vec2<f32>) -> RippleSample {
@@ -237,21 +229,4 @@ fn sample_ripple(cr: vec2<f32>) -> RippleSample {
     let hy = textureSampleLevel(t_ripple, s_clamp_linear, uv + vec2<f32>(0.0, e.y), 0.0).r
         - textureSampleLevel(t_ripple, s_clamp_linear, uv - vec2<f32>(0.0, e.y), 0.0).r;
     return RippleSample(vec2<f32>(hx, hy) * (0.5 * water.ripple.w), center);
-}
-
-fn ripple_slope(cr: vec2<f32>) -> vec2<f32> {
-    if (water.ripple.x < 0.5) {
-        return vec2<f32>(0.0);
-    }
-    let dims = vec2<f32>(textureDimensions(t_ripple));
-    let uv = (cr - water.ripple.yz) * water.ripple.w / dims;
-    if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
-        return vec2<f32>(0.0);
-    }
-    let e = vec2<f32>(1.0) / dims;
-    let hx = textureSampleLevel(t_ripple, s_clamp_linear, uv + vec2<f32>(e.x, 0.0), 0.0).r
-        - textureSampleLevel(t_ripple, s_clamp_linear, uv - vec2<f32>(e.x, 0.0), 0.0).r;
-    let hy = textureSampleLevel(t_ripple, s_clamp_linear, uv + vec2<f32>(0.0, e.y), 0.0).r
-        - textureSampleLevel(t_ripple, s_clamp_linear, uv - vec2<f32>(0.0, e.y), 0.0).r;
-    return vec2<f32>(hx, hy) * (0.5 * water.ripple.w);
 }

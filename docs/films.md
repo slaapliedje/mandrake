@@ -32,7 +32,7 @@ replay options).
 | `mandrake_rec::tfl` | TFL films (`TflFilmHeader`, `TflNewGame`, `tfl_recording_header`), see [tfl.md](tfl.md) |
 | `mandrake_rec::m3` | Myth III films and saves (`M3Recording`, `M3RecordingHeader`, `M3Thumbnail`, `M3MonsterInitializer`, `decode_m3_command`), see [myth3.md](myth3.md) |
 
-`mandrake-rec` depends only on `mandrake-common`, `mandrake-math`, `byteorder`, `thiserror`, `tracing` and `serde`.
+`mandrake-rec` depends only on `mandrake-common`, `byteorder`, and `serde`.
 It never reads game data; every function works on bytes. Parse errors are
 `mandrake_common::M2Error::ReplayParse` (or `InvalidMagic` / `Io`).
 
@@ -116,7 +116,7 @@ below are relative to the new-game data (add `0x24` for the header offset). `New
 | `0x1c` | u32 | planning time in ticks |
 | `0x20` | u16 | flags: bit 1 set means "no saved-game commands recorded", bit 0 cleared by the writer |
 | `0x22` | u16 | the build number of the program that recorded it |
-| `0x24` | u32 | version id: `0x889` for 1.8.5, `0x887` for 1.8.3. Decides the gameplay version |
+| `0x24` | u32 | version id: `0x889` for 1.8.5, `0x888` for 1.8.4 (`GAMEPLAY_1_8_4` / `0x731`), `0x887` for 1.8.3. Decides the gameplay version |
 | `0x2a` | u16 | plugin count |
 | `0x2c` | 0x200 | plugin list: u16 count again, then per plugin u32 checksum, name (at most 31 bytes, NUL), URL (at most 63 bytes, NUL). A plugin that does not fit is left out |
 | `0x22c` | i16 | player count (0..16) |
@@ -510,16 +510,27 @@ Among them: `the_block_before_the_commands_is_monster_initializers`,
 build their headers in code (`a_two_player_network_header_reads_back`,
 `a_player_record_round_trips` and the others in `tests/tfl_header.rs` that read no film file).
 
-To check that a change to replay keeps films in sync, with your own game data installed and a
-1.8.5 film:
+To check that a change to replay keeps films in sync, with your own game data installed and an
+original film:
 
+- **Primary headless draw-log check (Myth II):**
+  ```bash
+  cargo run --release -p mandrake-client -- --archive "$MYTH2_DATA_DIR/tags/small install" \
+    --replay FILM.m2rec --headless --ticks 100000 --film-report out.draws
+  ```
+  Run before and after your change and `diff` both the `.draws` files (one `tick site seed` line
+  per random draw) and the `.end` files written when replay finishes. TFL and Myth III support
+  headless replay with the same flags plus `--game tfl --tfl-data "$TFL_DATA_DIR"` or
+  `--game myth3 --m3-data "$MYTH3_DATA_DIR"`.
 - `cargo run --release -p mandrake-web --example film_bench -- FILM.m2rec [GAME_DIR]` (GAME_DIR defaults
   to `MYTH2_DATA_DIR`) replays the film headless and prints one summary line; `first_sync_miss=none`
   means every comparable SYNC matched, otherwise it names the first snapshot tick that missed.
   `end=` says whether the game reached its end (`end_game in tick T`) or the model stopped. Run it
   before and after your change: the draw count and `draws_sha256` should not change either unless
   you meant them to.
-- In the client, `--replay FILM` plays the film in a window; an `OUT OF SYNC` error line in the log
-  means a SYNC missed (see [client.md](client.md) for the options).
+- In the client, `--replay FILM` plays the film in a window (press `F10` to toggle the Film Theater
+  replay HUD for `0.25x`–`16x` playback speed, timeline scrubbing, and live Army/Kill-Feed
+  overlay); an `OUT OF SYNC` error line in the log means a SYNC missed (see [client.md](client.md)
+  for the options).
 - A film you record and save can be dumped with `m2-rec-dump` and replayed the same way; a live
   game's own SYNCs then check our live path against our replay path.

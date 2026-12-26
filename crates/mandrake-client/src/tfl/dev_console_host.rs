@@ -579,7 +579,10 @@ impl DevConsoleHost for TflApp {
                 }
                 return Ok(None);
             }
-            "water.swell_height" | "water.swell_wavelength" | "water.swell_steepness" => {
+            "water.swell_height"
+            | "water.swell_wavelength"
+            | "water.swell_steepness"
+            | "water.shore_waves" => {
                 let v = value
                     .as_float()
                     .ok_or_else(|| "expected number".to_owned())?;
@@ -590,6 +593,7 @@ impl DevConsoleHost for TflApp {
                         "water.swell_height" => settings.swell_height = v.max(0.0),
                         "water.swell_wavelength" => settings.swell_wavelength = v.max(2.0),
                         "water.swell_steepness" => settings.swell_steepness = v.clamp(0.0, 1.0),
+                        "water.shore_waves" => settings.shore_waves = v.clamp(0.0, 1.0),
                         _ => {}
                     }
                     look.water_settings_dirty = true;

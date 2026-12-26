@@ -29,6 +29,15 @@ impl<'a> PickWorld<'a> {
     }
 }
 
+impl<'a> PickWorld<'a> {
+    pub(crate) fn with_overhead_map_click(
+        self,
+        point: Option<(i32, i32)>,
+    ) -> selection_input::OverheadMapClick<Self> {
+        selection_input::OverheadMapClick { world: self, point }
+    }
+}
+
 impl SelectionWorld for PickWorld<'_> {
     fn press_target(&mut self, cursor: (i16, i16)) -> selection_input::PressTarget {
         match self {
@@ -105,5 +114,49 @@ impl SelectionWorld for PickWorld<'_> {
             PickWorld::Myth2(w) => w.all_controlled(selection),
             PickWorld::Tfl(..) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandrake_tag::MeshTag;
+    use mandrake_view::camera::Camera;
+
+    #[test]
+    fn overhead_map_click_overrides_world_picks() {
+        use selection_input::SelectionWorld;
+
+        let mut raw = vec![0u8; MeshTag::HEADER_SIZE + 32 * 32 * MeshTag::CELL_SIZE];
+        raw[8..10].copy_from_slice(&1u16.to_be_bytes());
+        raw[10..12].copy_from_slice(&1u16.to_be_bytes());
+        raw[16..20].copy_from_slice(&((32 * 32 * MeshTag::CELL_SIZE) as u32).to_be_bytes());
+        let mesh = MeshTag::from_bytes(&raw).expect("synthetic mesh");
+        let sim = mandrake_sim::Simulation::new(0);
+        let camera = Camera::default();
+        let point = (12345, 67890);
+
+        let mut world = PickWorld::myth2(
+            &sim,
+            &mesh,
+            &camera,
+            (1280, 720),
+            None,
+            vec![1],
+            None,
+            ((0, 0), 0),
+        )
+        .with_overhead_map_click(Some(point));
+
+        assert_eq!(
+            world.press_target((10, 10)),
+            selection_input::PressTarget::Ground { point }
+        );
+        assert_eq!(
+            world.polygon_target((10, 10)),
+            selection_input::PressTarget::Ground { point }
+        );
+        assert_eq!(world.gesture_point((10, 10)), Some(point));
+        assert_eq!(world.pick_up_target((10, 10), &[1]), None);
     }
 }

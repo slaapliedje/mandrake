@@ -789,7 +789,7 @@ impl TflSim {
         });
     }
 
-    pub(crate) fn attack_height(&self, x: i32, y: i32) -> Result<i16, Stop> {
+    pub fn attack_height(&self, x: i32, y: i32) -> Result<i16, Stop> {
         let mut z = self.mesh_height(x, y)? as i16;
         let cell = self.cell_at(x >> 10, y >> 10);
         if self.cells[cell].flags & 0x18 != 0 && z < 0 {

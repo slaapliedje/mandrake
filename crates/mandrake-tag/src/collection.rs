@@ -1320,6 +1320,7 @@ impl TerrainTexture {
     pub const HDR: usize = 320;
     pub const SECSZ: usize = 128;
     pub const TEXHDR: usize = 52;
+    pub const TEXHDR_WITH_ROW_TABLE: usize = 48 + 256 * 4;
 
     pub fn from_dot256(data: &[u8], submesh_w: u32, submesh_h: u32) -> Result<Self, M2Error> {
         if data.len() < Self::HDR + 1024 {
@@ -1436,9 +1437,15 @@ impl TerrainTexture {
             let Some(rel_off) = crate::parse::be_u32(data, e_pos + 64).map(|v| v as usize) else {
                 break;
             };
+            let sec_size = crate::parse::be_u32(data, e_pos + 68).unwrap_or(0) as usize;
+            let tex_hdr = if sec_size >= Self::TEXHDR_WITH_ROW_TABLE + 256 * 256 {
+                Self::TEXHDR_WITH_ROW_TABLE
+            } else {
+                Self::TEXHDR
+            };
             let Some(px_base) = Self::HDR
                 .checked_add(rel_off)
-                .and_then(|p| p.checked_add(Self::TEXHDR))
+                .and_then(|p| p.checked_add(tex_hdr))
             else {
                 return Err(M2Error::TagParse(format!(
                     ".256 section {i} pixel offset overflow"
@@ -2731,6 +2738,62 @@ mod sequence_tests {
         assert_eq!(after.palette16, tex.palette16);
         assert!(TerrainTexture::write_color_index(&mut data, 3, 2, &painted[1..]).is_err());
         assert!(TerrainTexture::write_color_index(&mut data, 4, 2, &[0; 4 * 2 * 65536]).is_err());
+    }
+
+    #[test]
+    fn row_table_landscape_sections_skip_row_pointers_on_read_and_write() {
+        let (w, h) = (2u32, 1u32);
+        let n = (2 * w * h) as usize;
+        let sec_off = 0x400usize;
+        let pixels_rel = sec_off + n * TerrainTexture::SECSZ;
+        let sec_len = TerrainTexture::TEXHDR_WITH_ROW_TABLE + 256 * 256;
+        let mut data = vec![0u8; TerrainTexture::HDR + pixels_rel + n * sec_len];
+        data[96..100].copy_from_slice(&(n as i32).to_be_bytes());
+        data[100..104].copy_from_slice(&(sec_off as i32).to_be_bytes());
+        for i in 0..n {
+            let rel = pixels_rel + i * sec_len;
+            let e = TerrainTexture::HDR + sec_off + i * TerrainTexture::SECSZ + 64;
+            data[e..e + 4].copy_from_slice(&(rel as u32).to_be_bytes());
+            data[e + 4..e + 8].copy_from_slice(&(sec_len as u32).to_be_bytes());
+            let p = TerrainTexture::HDR + rel + TerrainTexture::TEXHDR_WITH_ROW_TABLE;
+            let v = if i % 2 == 0 { 10 + i / 2 } else { 200 + i / 2 };
+            data[p..p + 256 * 256].fill(v as u8);
+        }
+
+        let tex = TerrainTexture::from_dot256(&data, w, h).unwrap();
+        assert_eq!(tex.color_index[0], 10);
+        assert_eq!(tex.color_index[256], 11);
+        assert_eq!(tex.shadow_map[0], 200);
+        assert_eq!(tex.shadow_map[256], 201);
+
+        let painted: Vec<u8> = (0..tex.color_index.len())
+            .map(|i| ((i % 512) ^ (i / 512) ^ 0x5a) as u8)
+            .collect();
+        TerrainTexture::write_color_index(&mut data, w, h, &painted).unwrap();
+
+        for i in 0..n {
+            let rel = pixels_rel + i * sec_len;
+            let row_table_start = TerrainTexture::HDR + rel + 48;
+            let row_table_end = TerrainTexture::HDR + rel + TerrainTexture::TEXHDR_WITH_ROW_TABLE;
+            assert!(
+                data[row_table_start..row_table_end].iter().all(|&b| b == 0),
+                "section {i} row-pointer table must remain untouched"
+            );
+        }
+
+        let after = TerrainTexture::from_dot256(&data, w, h).unwrap();
+        assert_eq!(after.color_index, painted);
+        assert_eq!(after.shadow_map, tex.shadow_map);
+
+        let mut compact = synthetic_dot256(1, 1);
+        let compact_sec_len = (TerrainTexture::TEXHDR + 256 * 256) as u32;
+        for i in 0..2 {
+            let e = TerrainTexture::HDR + 0x400 + i * TerrainTexture::SECSZ + 68;
+            compact[e..e + 4].copy_from_slice(&compact_sec_len.to_be_bytes());
+        }
+        let compact_tex = TerrainTexture::from_dot256(&compact, 1, 1).unwrap();
+        assert_eq!(compact_tex.color_index[0], 0);
+        assert_eq!(compact_tex.shadow_map[0], 100);
     }
 
     #[test]

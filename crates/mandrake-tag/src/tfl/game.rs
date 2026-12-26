@@ -136,14 +136,22 @@ impl Game {
         match self {
             Self::Myth2 => {
                 let small_install = tags_dir.join("small install");
-                if small_install.is_file() {
-                    FolderValidation::Valid {
-                        label: "Valid Myth II data",
-                    }
-                } else {
-                    FolderValidation::Invalid {
+                if !small_install.is_file() {
+                    return FolderValidation::Invalid {
                         hint: "Missing tags/small install".to_owned(),
-                    }
+                    };
+                }
+                let files = crate::tag_files::dialog_tag_files(dir, None);
+                if !files.missing_patches.is_empty() {
+                    return FolderValidation::Invalid {
+                        hint: format!(
+                            "Myth II 1.8.5 patches required (missing: {})",
+                            files.missing_patches.join(", ")
+                        ),
+                    };
+                }
+                FolderValidation::Valid {
+                    label: "Valid Myth II data",
                 }
             }
             Self::Tfl => {
@@ -217,5 +225,79 @@ mod tests {
         assert_eq!(Game::detect(&dir), Some(Game::Tfl));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(Game::detect(&dir), None);
+    }
+
+    fn write_patch_header(path: &Path, version: u16) {
+        let header = SBMonoHeader {
+            r#type: crate::tag_files::TYPE_PATCH,
+            version,
+            name: [0; 32],
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [0; 4],
+            flags: 0,
+            size: SBMonoHeader::SIZE as u32,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let mut bytes = Vec::new();
+        header.write(&mut bytes).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn myth2_validate_game_dir_requires_185_patches() {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-tag-myth2-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::write(dir.join("tags").join("small install"), b"stub").unwrap();
+
+        match Game::Myth2.validate_game_dir(Some(&dir)) {
+            FolderValidation::Invalid { hint } => {
+                assert!(hint.contains("1.8.5"), "unexpected hint: {hint}");
+                for patch in crate::tag_files::REQUIRED_PATCHES {
+                    assert!(hint.contains(patch), "missing {patch} in hint: {hint}");
+                }
+            }
+            other => panic!("expected Invalid for unpatched Myth II dir, got {other:?}"),
+        }
+
+        let plugins = dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        write_patch_header(&plugins.join("Patch 1.2"), 2);
+        write_patch_header(&plugins.join("Patch 1.3"), 3);
+
+        match Game::Myth2.validate_game_dir(Some(&dir)) {
+            FolderValidation::Invalid { hint } => {
+                assert!(hint.contains("1.8.5"), "unexpected hint: {hint}");
+                assert!(!hint.contains("Patch 1.2"), "unexpected Patch 1.2: {hint}");
+                assert!(!hint.contains("Patch 1.3"), "unexpected Patch 1.3: {hint}");
+                assert!(hint.contains("Patch 1.4"), "missing Patch 1.4: {hint}");
+                assert!(hint.contains("Patch 1.5"), "missing Patch 1.5: {hint}");
+                assert!(
+                    hint.contains("Patch 1.8 Interface"),
+                    "missing Patch 1.8 Interface: {hint}"
+                );
+            }
+            other => panic!("expected Invalid for Myth II 1.3 dir, got {other:?}"),
+        }
+
+        write_patch_header(&plugins.join("Patch 1.4"), 4);
+        write_patch_header(&plugins.join("Patch 1.5"), 5);
+        write_patch_header(&plugins.join("Patch 1.8 Interface"), 8);
+
+        assert_eq!(
+            Game::Myth2.validate_game_dir(Some(&dir)),
+            FolderValidation::Valid {
+                label: "Valid Myth II data"
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

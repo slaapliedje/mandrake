@@ -8,139 +8,6 @@ fn surface_depth(in: WaterVertexOutput) -> f32 {
     return max(in.level.x - min_depth() - smooth_floor(water_grid(in.world_pos)), 0.0);
 }
 
-fn swash_from_ripple(turns: f32, waves: f32, ripple_h: f32) -> f32 {
-    let amount = water.reflection_extra.z;
-    if (amount <= 0.0) {
-        return 0.0;
-    }
-    let wobble_scale = select(1.0, 0.2, water.fft.x > 0.5);
-    var h = water.wobble.x * sin(WATER_TAU * fract(turns)) * water.falloff.z * wobble_scale;
-    if (water.ripple.x > 0.5) {
-        h += ripple_h;
-    }
-    if (water.fft.x > 0.5) {
-        h += waves / max(water.fetch.z, 1.0e-6);
-    }
-    return h * amount;
-}
-
-fn swash_with_waves(cr: vec2<f32>, turns: f32, waves: f32) -> f32 {
-    let amount = water.reflection_extra.z;
-    if (amount <= 0.0) {
-        return 0.0;
-    }
-    var ripple_h = 0.0;
-    if (water.ripple.x > 0.5) {
-        let dims = vec2<f32>(textureDimensions(t_ripple));
-        let uv = (cr - water.ripple.yz) * water.ripple.w / dims;
-        if (all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
-            ripple_h = textureSampleLevel(t_ripple, s_clamp_linear, uv, 0.0).r;
-        }
-    }
-    return swash_from_ripple(turns, waves, ripple_h);
-}
-
-fn swash_with_fetch(world: vec3<f32>, cr: vec2<f32>, footprint: f32, fetch_r: f32) -> f32 {
-    let amount = water.reflection_extra.z;
-    if (amount <= 0.0) {
-        return 0.0;
-    }
-    let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
-    var waves = 0.0;
-    if (water.fft.x > 0.5) {
-        let k_p = fetch_peak_from_r(fetch_r);
-        for (var c = 0; c < 3; c++) {
-            let cascade = water.cascades[c];
-            let keep = peak_weight(cascade.z, k_p);
-            if (keep > 0.02) {
-                let g = footprint * cascade.x;
-                let t = textureSampleGrad(
-                    t_waves,
-                    s_waves,
-                    world.xz * cascade.x,
-                    c,
-                    vec2<f32>(g, 0.0),
-                    vec2<f32>(0.0, g),
-                );
-                waves += t.w * keep;
-            }
-        }
-        waves += eval_gerstner_swell(world.xz, 0.35, fetch_r).disp_m.y;
-    }
-    return swash_with_waves(cr, turns, waves);
-}
-
-fn swash(world: vec3<f32>, footprint: f32) -> f32 {
-    let amount = water.reflection_extra.z;
-    if (amount <= 0.0) {
-        return 0.0;
-    }
-    let cr = water_grid(world);
-    var fetch_r = 1.0;
-    if (water.fft.x > 0.5 && water.fetch.x >= 0.5) {
-        fetch_r = fetch_sample(cr).x;
-    }
-    return swash_with_fetch(world, cr, footprint, fetch_r);
-}
-
-fn shore_band_fade(still: f32) -> f32 {
-    return 1.0 - smoothstep(0.55 * SHORE_BAND, SHORE_BAND, abs(still));
-}
-
-fn shore_depth_with_waves(still: f32, turns: f32, waves: f32, ripple_h: f32) -> f32 {
-    if (abs(still) > SHORE_BAND) {
-        return still;
-    }
-    return still + swash_from_ripple(turns, waves, ripple_h) * shore_band_fade(still);
-}
-
-fn shore_depth_from_still(world: vec3<f32>, still: f32, footprint: f32) -> f32 {
-    if (abs(still) > SHORE_BAND) {
-        return still;
-    }
-    return still + swash(world, footprint) * shore_band_fade(still);
-}
-
-fn shore_depth(world: vec3<f32>, level: f32, footprint: f32) -> f32 {
-    let still = level - min_depth() - smooth_floor(water_grid(world));
-    return shore_depth_from_still(world, still, footprint);
-}
-
-fn reflection_keep_depth(depth: f32, n: vec3<f32>, v: vec3<f32>) -> f32 {
-    let grazing = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), water.surface.z);
-    return mix(water.surface.y, 1.0, grazing) * smoothstep(0.0, max(water.wobble.z, 1.0e-4), depth);
-}
-
-@fragment
-fn fs_reflection_keep(in: WaterVertexOutput) -> @location(0) vec4<f32> {
-    let footprint = water_footprint(in.world_pos);
-    if (surface_missing(in)) {
-        discard;
-    }
-    let cr = water_grid(in.world_pos);
-    let depth = max(in.level.x - min_depth() - smooth_floor(cr), 0.0);
-    let sample = water_sample_with_depth(in.world_pos, cr, depth, footprint);
-    let v = normalize(scene.camera_pos.xyz - in.world_pos);
-    return vec4<f32>(reflection_keep_depth(depth, sample.normal.xyz, v) * sample.cover);
-}
-
-@fragment
-fn fs_surface_under(in: WaterVertexOutput) -> @location(0) vec4<f32> {
-    let body = lit_and_fogged(water_color_at(in.world_pos), in.clip_position, in.world_pos).rgb;
-    let footprint = water_footprint(in.world_pos);
-    if (surface_missing(in)) {
-        discard;
-    }
-    let cr = water_grid(in.world_pos);
-    let depth = max(in.level.x - min_depth() - smooth_floor(cr), 0.0);
-    let sample = water_sample_with_depth(in.world_pos, cr, depth, footprint);
-    let v = normalize(scene.camera_pos.xyz - in.world_pos);
-    let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), depth);
-    let alpha = select(water.surface.x, 0.0, water.extinction.w > 0.5) * shore * sample.cover;
-    let sheen = surface_sheen(in, sample.normal, v, shore, footprint) * sample.cover;
-    return vec4<f32>(water_out(body) * alpha + water_out(sheen), alpha);
-}
-
 fn ggx_water_roughness(normal_variance: f32) -> f32 {
     let shininess = max(water.light_color.w, 1.0);
     return clamp(
@@ -184,19 +51,27 @@ fn ggx_water_brdf_cos(
     return vec2<f32>(d_ggx * v_smith * f_spec * n_dot_l, lobe_cox_munk);
 }
 
-fn surface_point_lights_ggx(
+struct SurfacePointLighting {
+    spec_lin: vec3<f32>,
+    foam_irradiance: vec3<f32>,
+};
+
+fn eval_surface_point_lights(
     world_pos: vec3<f32>,
     n: vec3<f32>,
     v: vec3<f32>,
     alpha: f32,
-) -> vec3<f32> {
+    need_foam: bool,
+) -> SurfacePointLighting {
     let spec_gain = clamp(water.optics.w * 4.0, 0.0, 3.0);
+    let need_spec = spec_gain > 0.0;
     let count = min(scene.light_params.x, 16u);
-    if (count == 0u || spec_gain <= 0.0) {
-        return vec3<f32>(0.0);
+    if (count == 0u || (!need_spec && !need_foam)) {
+        return SurfacePointLighting(vec3<f32>(0.0), vec3<f32>(0.0));
     }
     let alpha_p = clamp(sqrt(alpha * alpha + 0.004), 0.04, 0.88);
-    var sum = vec3<f32>(0.0);
+    var spec_sum = vec3<f32>(0.0);
+    var foam_sum = vec3<f32>(0.0);
     for (var i = 0u; i < count; i = i + 1u) {
         let pl = scene.lights[i];
         let radius = pl.pos.w;
@@ -207,25 +82,43 @@ fn surface_point_lights_ggx(
                 let d = sqrt(d2);
                 let norm_d = 1.0 - d / radius;
                 let atten = pl.color.w * (norm_d * norm_d) / (1.0 + 0.08 * (d2 + 0.25));
-                if (atten > 0.002) {
+                var brdf = 0.0;
+                if (need_spec && atten > 0.002) {
                     let l_eff = normalize(vec3<f32>(delta.x, max(delta.y, 0.18 * d + 0.08), delta.z));
-                    let brdf = ggx_water_brdf_cos(n, v, l_eff, alpha_p, 0.0).x;
-                    if (brdf > 0.0) {
-                        let sh = point_light_shadow_visibility(
-                            world_pos,
-                            i,
-                            vec3<f32>(0.0, 0.04, 0.0),
-                        );
-                        if (sh > 0.001) {
-                            let pl_lin = srgb_to_linear(max(pl.color.rgb, vec3<f32>(0.0)));
-                            sum += pl_lin * (atten * sh * brdf * 1.65 * spec_gain);
+                    brdf = ggx_water_brdf_cos(n, v, l_eff, alpha_p, 0.0).x;
+                }
+                let do_spec = brdf > 0.0;
+                let do_foam = need_foam && atten > 0.003;
+                if (do_spec || do_foam) {
+                    let sh = point_light_shadow_visibility(
+                        world_pos,
+                        i,
+                        vec3<f32>(0.0, 0.04, 0.0),
+                    );
+                    if (sh > 0.001) {
+                        let pl_lin = srgb_to_linear(max(pl.color.rgb, vec3<f32>(0.0)));
+                        if (do_spec) {
+                            spec_sum += pl_lin * (atten * sh * brdf * 1.65 * spec_gain);
+                        }
+                        if (do_foam) {
+                            let wrap = 0.45 + 0.55 * max(dot(n, delta / d), 0.0);
+                            foam_sum += pl_lin * (atten * sh * wrap * 0.85);
                         }
                     }
                 }
             }
         }
     }
-    return sum;
+    return SurfacePointLighting(spec_sum, foam_sum);
+}
+
+fn surface_point_lights_ggx(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    alpha: f32,
+) -> vec3<f32> {
+    return eval_surface_point_lights(world_pos, n, v, alpha, false).spec_lin;
 }
 
 fn wave_crest_sss(
@@ -277,19 +170,20 @@ fn wave_crest_sss(
     return sss_hue * sun_lin * (0.095 * sss_strength * crest * phase * sun_vis * shore * fog);
 }
 
-fn surface_sheen_with_fog(
+fn surface_sheen_with_point_lights(
     in: WaterVertexOutput,
     normal: vec4<f32>,
     v: vec3<f32>,
+    alpha: f32,
     shore: f32,
     footprint: f32,
     fog: f32,
     wlight: WaterLight,
     sun_vis: f32,
+    pl_spec_lin: vec3<f32>,
 ) -> vec3<f32> {
     let n = normal.xyz;
-    let alpha = ggx_water_roughness(normal.w);
-    var spec_lin = vec3<f32>(0.0);
+    var spec_lin = pl_spec_lin;
     if (wlight.specular > 0.0 && sun_vis > 0.001) {
         let ggx = ggx_water_brdf_cos(n, v, wlight.dir, alpha, normal.w);
         if (ggx.x > 0.0) {
@@ -309,8 +203,33 @@ fn surface_sheen_with_fog(
             spec_lin += sun_lin * (wlight.specular * 5.2 * ggx.x + wlight.specular * 4.2 * sparkles) * sun_vis;
         }
     }
-    spec_lin += surface_point_lights_ggx(in.world_pos, n, v, alpha);
     return water_filmic(spec_lin * (shore * fog));
+}
+
+fn surface_sheen_with_fog(
+    in: WaterVertexOutput,
+    normal: vec4<f32>,
+    v: vec3<f32>,
+    shore: f32,
+    footprint: f32,
+    fog: f32,
+    wlight: WaterLight,
+    sun_vis: f32,
+) -> vec3<f32> {
+    let alpha = ggx_water_roughness(normal.w);
+    let pl_spec = surface_point_lights_ggx(in.world_pos, normal.xyz, v, alpha);
+    return surface_sheen_with_point_lights(
+        in,
+        normal,
+        v,
+        alpha,
+        shore,
+        footprint,
+        fog,
+        wlight,
+        sun_vis,
+        pl_spec,
+    );
 }
 
 fn surface_sheen(
@@ -666,13 +585,14 @@ fn water_foam_alpha(
     return min(max(web_a, meniscus_a), 0.76) * smoothstep(0.0, 0.007, depth_m);
 }
 
-fn shade_water_foam(
+fn shade_water_foam_with_point_lights(
     world_pos: vec3<f32>,
     n: vec3<f32>,
     foam_alpha: f32,
     wlight: WaterLight,
     sun_vis: f32,
     fog: f32,
+    pl_irradiance: vec3<f32>,
 ) -> vec3<f32> {
     let wc_srgb = clamp(water_color_at(world_pos) * 2.3 + vec3<f32>(0.54), vec3<f32>(0.56), vec3<f32>(0.96));
     let thin_tint = mix(vec3<f32>(0.88, 0.92, 0.94), wc_srgb, 0.34);
@@ -698,33 +618,7 @@ fn shade_water_foam(
         let relief = 0.88 + 0.16 * clamp(dot(n, wlight.dir), 0.0, 1.0);
         irradiance = cell_lin * amb_lin * (0.88 * relief);
     }
-
-    let pl_count = min(scene.light_params.x, 16u);
-    for (var i = 0u; i < pl_count; i = i + 1u) {
-        let pl = scene.lights[i];
-        let radius = pl.pos.w;
-        if (pl.color.w > 0.0 && radius > 0.0) {
-            let delta = pl.pos.xyz - world_pos;
-            let d2 = dot(delta, delta);
-            if (d2 < radius * radius && d2 > 1.0e-6) {
-                let d = sqrt(d2);
-                let norm_d = 1.0 - d / radius;
-                let atten = pl.color.w * (norm_d * norm_d) / (1.0 + 0.08 * (d2 + 0.25));
-                if (atten > 0.003) {
-                    let sh = point_light_shadow_visibility(
-                        world_pos,
-                        i,
-                        vec3<f32>(0.0, 0.04, 0.0),
-                    );
-                    if (sh > 0.001) {
-                        let wrap = 0.45 + 0.55 * max(dot(n, delta / d), 0.0);
-                        let pl_lin = srgb_to_linear(max(pl.color.rgb, vec3<f32>(0.0)));
-                        irradiance += pl_lin * (atten * sh * wrap * 0.85);
-                    }
-                }
-            }
-        }
-    }
+    irradiance += pl_irradiance;
 
     var foam_lin = water_filmic(albedo_lin * irradiance);
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
@@ -732,6 +626,26 @@ fn shade_water_foam(
         foam_lin = mix(fog_lin, foam_lin, fog);
     }
     return water_out(foam_lin);
+}
+
+fn shade_water_foam(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    foam_alpha: f32,
+    wlight: WaterLight,
+    sun_vis: f32,
+    fog: f32,
+) -> vec3<f32> {
+    let pl = eval_surface_point_lights(world_pos, n, vec3<f32>(0.0, 1.0, 0.0), 0.1, true);
+    return shade_water_foam_with_point_lights(
+        world_pos,
+        n,
+        foam_alpha,
+        wlight,
+        sun_vis,
+        fog,
+        pl.foam_irradiance,
+    );
 }
 
 const GLINT_CELL: f32 = 0.4;
@@ -823,10 +737,27 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), still_pos);
     var swash_waves = sample.wave_height;
     if (abs(still) <= SHORE_BAND && water.fft.x > 0.5 && water.reflection_extra.z > 0.0) {
-        swash_waves += eval_gerstner_swell(in.world_pos.xz, 0.35, sample.fetch_r).disp_m.y
-            - eval_gerstner_swell(in.world_pos.xz, still_pos, sample.fetch_r).disp_m.y;
+        let env_035 = gerstner_depth_envelope(0.35);
+        let env_still = gerstner_depth_envelope(still_pos);
+        var unit_y = sample.swell_unshoaled_y;
+        if (!sample.has_swell_unshoaled) {
+            unit_y = eval_gerstner_swell_unshoaled_y(in.world_pos.xz, sample.fetch_r);
+        }
+        swash_waves += unit_y * (env_035 - env_still);
     }
     let depth = shore_depth_with_waves(still, sample.turns, swash_waves, sample.ripple.r);
+    let foam_a = water_foam_alpha(
+        in.world_pos,
+        cr,
+        in.level.x,
+        floor_h,
+        depth,
+        footprint,
+        sample,
+    );
+    let has_foam = foam_a > 0.001;
+    let alpha_rough = ggx_water_roughness(normal.w);
+    let pl_lighting = eval_surface_point_lights(in.world_pos, normal.xyz, v, alpha_rough, has_foam);
     let crest_sss = wave_crest_sss(
         in.world_pos,
         normal.xyz,
@@ -843,7 +774,18 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         water.flow_foam.z > 0.0,
     );
     let sheen = water_out(
-        surface_sheen_with_fog(in, normal, v, shore, footprint, fog, wlight, sun_vis)
+        surface_sheen_with_point_lights(
+            in,
+            normal,
+            v,
+            alpha_rough,
+            shore,
+            footprint,
+            fog,
+            wlight,
+            sun_vis,
+            pl_lighting.spec_lin,
+        )
             + crest_sss
             + legacy_lip,
     );
@@ -897,19 +839,18 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let sky_share = (1.0 - env_a) * shore;
     let refl_rgb = env_rgb * env_keep + sky_out * (sky_share * sky_keep);
     let refl_a = clamp(env_a * env_keep + sky_share * sky_keep, 0.0, 1.0);
-    let foam_a = water_foam_alpha(
-        in.world_pos,
-        cr,
-        in.level.x,
-        floor_h,
-        depth,
-        footprint,
-        sample,
-    );
     var surf_rgb = refl_rgb + sheen;
     var surf_a = refl_a;
-    if (foam_a > 0.001) {
-        let foam_out = shade_water_foam(in.world_pos, normal.xyz, foam_a, wlight, sun_vis, fog);
+    if (has_foam) {
+        let foam_out = shade_water_foam_with_point_lights(
+            in.world_pos,
+            normal.xyz,
+            foam_a,
+            wlight,
+            sun_vis,
+            fog,
+            pl_lighting.foam_irradiance,
+        );
         let refl_suppress = 1.0 - 0.82 * foam_a;
         let sheen_suppress = 1.0 - 0.78 * foam_a;
         let under_rgb = refl_rgb * refl_suppress + sheen * sheen_suppress;
@@ -920,59 +861,4 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let wetted = smoothstep(0.0, 0.01, depth);
     let cover = sample.cover * wetted;
     return vec4<f32>(surf_rgb, surf_a) * cover;
-}
-
-@fragment
-fn fs_wet(in: WaterVertexOutput) -> @location(0) vec4<f32> {
-    let n = terrain_surface_normal(dpdx(in.world_pos), dpdy(in.world_pos));
-    let footprint = water_footprint(in.world_pos);
-    if (under_water(in) || in.level.y <= 0.0) {
-        discard;
-    }
-    let cr = water_grid(in.world_pos);
-    let still = in.level.x - min_depth() - smooth_floor(cr);
-    var fetch_tex = vec2<f32>(1.0, 0.0);
-    var has_fetch = false;
-    var depth = still;
-    if (abs(still) <= SHORE_BAND) {
-        if (water.reflection_extra.z > 0.0 && water.fft.x > 0.5 && water.fetch.x >= 0.5) {
-            fetch_tex = fetch_sample(cr).xy;
-            has_fetch = true;
-        }
-        depth = still
-            + swash_with_fetch(in.world_pos, cr, footprint, fetch_tex.x) * shore_band_fade(still);
-    }
-    let terms = wet_sand_terms(in, n, shore_wetness(in, depth));
-    var add = terms.rgb;
-    var keep = terms.a;
-    var fog = 1.0;
-    if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
-        fog = height_fog_factor(in.clip_position, in.world_pos);
-    }
-    if (water.extinction.w > 0.5 && depth > 0.0) {
-        if (!has_fetch) {
-            fetch_tex = fetch_sample(cr).xy;
-        }
-        let cover = coverage_from_g(fetch_tex.y);
-        let ray = normalize(in.world_pos - scene.camera_pos.xyz);
-        let mu = max(-ray.y, 0.05);
-        let path = depth * cover / mu;
-        let column = water_column(in.world_pos - ray * path, path, mu);
-        let t = dot(column[0], vec3<f32>(1.0 / 3.0));
-        let water_share = smoothstep(0.0, 0.01, depth);
-        add = mix(terms.rgb, column[1] * fog, water_share);
-        keep = keep * mix(1.0, t, fog * water_share);
-    }
-    if (SCENE_ENCODE_SRGB) {
-        return vec4<f32>(scene_encode_srgb(add), pow(clamp(keep, 0.0, 1.0), 1.0 / 2.2));
-    }
-    return vec4<f32>(add, keep);
-}
-
-@fragment
-fn fs_depth_only(in: WaterVertexOutput) -> @location(0) vec4<f32> {
-    if (surface_missing(in)) {
-        discard;
-    }
-    return vec4<f32>(0.0);
 }

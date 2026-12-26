@@ -610,6 +610,285 @@ pub fn flow_field(
         .collect()
 }
 
+fn smooth_separable_121(src: &[f32], (w, h): (usize, usize), passes: usize) -> Vec<f32> {
+    let n = w * h;
+    let mut cur = src.to_vec();
+    let mut tmp = vec![0.0f32; n];
+    for _ in 0..passes {
+        for r in 0..h {
+            let row = r * w;
+            for c in 0..w {
+                let cm = c.saturating_sub(1);
+                let cp = (c + 1).min(w - 1);
+                tmp[row + c] = 0.25 * cur[row + cm] + 0.5 * cur[row + c] + 0.25 * cur[row + cp];
+            }
+        }
+        for r in 0..h {
+            let rm = r.saturating_sub(1) * w;
+            let r0 = r * w;
+            let rp = (r + 1).min(h - 1) * w;
+            for c in 0..w {
+                cur[r0 + c] = 0.25 * tmp[rm + c] + 0.5 * tmp[r0 + c] + 0.25 * tmp[rp + c];
+            }
+        }
+    }
+    cur
+}
+
+fn smooth_separable_box_r3(src: &[f32], (w, h): (usize, usize), passes: usize) -> Vec<f32> {
+    const INV7: f32 = 1.0 / 7.0;
+    let n = w * h;
+    let mut cur = src.to_vec();
+    let mut tmp = vec![0.0f32; n];
+    let last_c = (w - 1) as isize;
+    let last_r = (h - 1) as isize;
+    for _ in 0..passes {
+        for r in 0..h {
+            let row = r * w;
+            for c in 0..w {
+                let ci = c as isize;
+                let mut sum = 0.0f32;
+                for dc in -3..=3 {
+                    sum += cur[row + (ci + dc).clamp(0, last_c) as usize];
+                }
+                tmp[row + c] = sum * INV7;
+            }
+        }
+        for r in 0..h {
+            let ri = r as isize;
+            let r_rows: [usize; 7] =
+                std::array::from_fn(|k| ((ri + k as isize - 3).clamp(0, last_r) as usize) * w);
+            let row = r * w;
+            for c in 0..w {
+                let sum = tmp[r_rows[0] + c]
+                    + tmp[r_rows[1] + c]
+                    + tmp[r_rows[2] + c]
+                    + tmp[r_rows[3] + c]
+                    + tmp[r_rows[4] + c]
+                    + tmp[r_rows[5] + c]
+                    + tmp[r_rows[6] + c];
+                cur[row + c] = sum * INV7;
+            }
+        }
+    }
+    cur
+}
+
+pub fn shore_wave_field(
+    info: &[[f32; 4]],
+    (w, h): (usize, usize),
+    meters_per_cell: f32,
+) -> Vec<[f32; 3]> {
+    let n = w.saturating_mul(h);
+    if w < 2 || h < 2 || info.len() < n {
+        return vec![[0.0; 3]; n];
+    }
+    let mpc = if meters_per_cell.is_finite() {
+        meters_per_cell.max(0.1)
+    } else {
+        1.589
+    };
+    let wet: Vec<bool> = (0..n)
+        .map(|i| info[i][2] > 0.5 && info[i][1] > info[i][0])
+        .collect();
+    let dry: Vec<bool> = wet.iter().map(|&x| !x).collect();
+    if !wet.iter().any(|&x| x) || !dry.iter().any(|&x| x) {
+        return vec![[0.0; 3]; n];
+    }
+
+    let d_wet: Vec<f32> = squared_distance(&dry, (w, h))
+        .into_iter()
+        .zip(&wet)
+        .map(|(d2, &is_wet)| if is_wet { d2.max(0.0).sqrt() } else { 0.0 })
+        .collect();
+    let d_dry: Vec<f32> = squared_distance(&wet, (w, h))
+        .into_iter()
+        .zip(&dry)
+        .map(|(d2, &is_dry)| if is_dry { d2.max(0.0).sqrt() } else { 0.0 })
+        .collect();
+    let s_raw: Vec<f32> = (0..n)
+        .map(|i| {
+            if wet[i] {
+                d_wet[i].min(44.0)
+            } else {
+                -d_dry[i].min(8.0)
+            }
+        })
+        .collect();
+
+    let s_near = smooth_separable_121(&s_raw, (w, h), 3);
+    let s_far = smooth_separable_box_r3(&s_raw, (w, h), 3);
+    let d_smooth_m: Vec<f32> = (0..n)
+        .map(|i| {
+            let t_far = smoothstep(1.2, 9.0, d_wet[i]);
+            let s_cells = s_near[i] * (1.0 - t_far) + s_far[i] * t_far;
+            (s_cells * mpc).clamp(-6.0, 64.0)
+        })
+        .collect();
+
+    let mut ridge = d_wet.clone();
+    let mut ridge_next = vec![0.0f32; n];
+    for _ in 0..16 {
+        for r in 0..h {
+            let r0 = r.saturating_sub(1);
+            let r1 = (r + 1).min(h - 1);
+            for c in 0..w {
+                let i = r * w + c;
+                if dry[i] {
+                    ridge_next[i] = 0.0;
+                    continue;
+                }
+                let mut best = ridge[i];
+                let c0 = c.saturating_sub(1);
+                let c1 = (c + 1).min(w - 1);
+                for nr in r0..=r1 {
+                    let row = nr * w;
+                    for nc in c0..=c1 {
+                        let j = row + nc;
+                        if wet[j] && ridge[j] > best {
+                            best = ridge[j];
+                        }
+                    }
+                }
+                ridge_next[i] = best;
+            }
+        }
+        std::mem::swap(&mut ridge, &mut ridge_next);
+    }
+
+    let mut comp_puddle = vec![0.0f32; n];
+    let mut comp_channel = vec![0.0f32; n];
+    let mut placed = wet.clone();
+    let mut seen = vec![false; n];
+    let mut stack = Vec::new();
+    let mut comp = Vec::new();
+    for start in 0..n {
+        if !wet[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        stack.clear();
+        comp.clear();
+        stack.push(start);
+        let mut max_d = 0.0f32;
+        let mut touches_border = false;
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            max_d = max_d.max(d_wet[i]);
+            let (c, r) = (i % w, i / w);
+            if c == 0 || c + 1 == w || r == 0 || r + 1 == h {
+                touches_border = true;
+            }
+            if c > 0 && wet[i - 1] && !seen[i - 1] {
+                seen[i - 1] = true;
+                stack.push(i - 1);
+            }
+            if c + 1 < w && wet[i + 1] && !seen[i + 1] {
+                seen[i + 1] = true;
+                stack.push(i + 1);
+            }
+            if r > 0 && wet[i - w] && !seen[i - w] {
+                seen[i - w] = true;
+                stack.push(i - w);
+            }
+            if r + 1 < h && wet[i + w] && !seen[i + w] {
+                seen[i + w] = true;
+                stack.push(i + w);
+            }
+        }
+        let max_d_m = max_d * mpc;
+        let puddle_scale = if touches_border {
+            1.0
+        } else {
+            smoothstep(1.2, 6.0, max_d_m)
+        };
+        let span_ratio = (comp.len() as f32) / (max_d * max_d).max(1.0);
+        let is_channel = if touches_border && max_d < 13.0 {
+            smoothstep(4.5, 9.0, span_ratio)
+        } else {
+            smoothstep(7.5, 14.0, span_ratio)
+        };
+        for &i in &comp {
+            comp_puddle[i] = puddle_scale;
+            comp_channel[i] = is_channel;
+        }
+    }
+
+    let mut next_placed = placed.clone();
+    let mut next_puddle = comp_puddle.clone();
+    let mut next_channel = comp_channel.clone();
+    for _ in 0..2 {
+        next_placed.copy_from_slice(&placed);
+        next_puddle.copy_from_slice(&comp_puddle);
+        next_channel.copy_from_slice(&comp_channel);
+        for r in 0..h {
+            let r0 = r.saturating_sub(1);
+            let r1 = (r + 1).min(h - 1);
+            for c in 0..w {
+                let i = r * w + c;
+                if placed[i] {
+                    continue;
+                }
+                let c0 = c.saturating_sub(1);
+                let c1 = (c + 1).min(w - 1);
+                let (mut sum_p, mut sum_ch, mut cnt) = (0.0f32, 0.0f32, 0.0f32);
+                for nr in r0..=r1 {
+                    let row = nr * w;
+                    for nc in c0..=c1 {
+                        let j = row + nc;
+                        if placed[j] {
+                            sum_p += comp_puddle[j];
+                            sum_ch += comp_channel[j];
+                            cnt += 1.0;
+                        }
+                    }
+                }
+                if cnt > 0.0 {
+                    next_placed[i] = true;
+                    next_puddle[i] = sum_p / cnt;
+                    next_channel[i] = sum_ch / cnt;
+                }
+            }
+        }
+        std::mem::swap(&mut placed, &mut next_placed);
+        std::mem::swap(&mut comp_puddle, &mut next_puddle);
+        std::mem::swap(&mut comp_channel, &mut next_channel);
+    }
+
+    let mut out = vec![[0.0f32; 3]; n];
+    for r in 0..h {
+        let rm = r.saturating_sub(1);
+        let rp = (r + 1).min(h - 1);
+        let dz_span = (rp - rm).max(1) as f32 * mpc;
+        for c in 0..w {
+            let i = r * w + c;
+            let cm = c.saturating_sub(1);
+            let cp = (c + 1).min(w - 1);
+            let dc_span = (cp - cm).max(1) as f32 * mpc;
+            let dd_dc = (d_smooth_m[r * w + cp] - d_smooth_m[r * w + cm]) / dc_span;
+            let dd_dr = (d_smooth_m[rp * w + c] - d_smooth_m[rm * w + c]) / dz_span;
+            let gx = -dd_dc;
+            let gz = dd_dr;
+            let grad_len = (gx * gx + gz * gz).sqrt();
+            let scale = if grad_len > 1.0 { 1.0 / grad_len } else { 1.0 };
+            let onshore = [-gx * scale, -gz * scale];
+
+            let d_pos = d_smooth_m[i].max(0.0);
+            let coastal_fade = 1.0 - smoothstep(28.0, 50.0, d_pos);
+            let medial_fade = smoothstep(0.05, 0.36, grad_len);
+            let river_core = comp_channel[i]
+                * (1.0 - smoothstep(9.0, 20.0, ridge[i]))
+                * smoothstep(0.75, 3.2, d_wet[i]);
+            let river_keep = 1.0 - 0.78 * river_core;
+            let dry_fade = smoothstep(-2.5, -0.15, d_smooth_m[i]);
+            let env = (comp_puddle[i] * coastal_fade * medial_fade * river_keep * dry_fade)
+                .clamp(0.0, 1.0);
+            out[i] = [d_smooth_m[i], onshore[0] * env, onshore[1] * env];
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +1031,125 @@ mod tests {
         assert!(
             under_bridge[0].abs() > 0.5,
             "overhead bridge span must not dam the river: {under_bridge:?}"
+        );
+    }
+
+    #[test]
+    fn shore_wave_field_wraps_360_deg_around_island_and_fades_offshore() {
+        assert!(shore_wave_field(&[], (0, 0), 1.589).is_empty());
+        let all_wet = vec![[-2.0, 0.0, 1.0, 1.0]; 16];
+        assert_eq!(
+            shore_wave_field(&all_wet, (4, 4), 1.589),
+            vec![[0.0; 3]; 16]
+        );
+        let all_dry = vec![[2.0, 2.0, 0.0, 0.0]; 16];
+        assert_eq!(
+            shore_wave_field(&all_dry, (4, 4), 1.589),
+            vec![[0.0; 3]; 16]
+        );
+
+        let (w, h) = (96usize, 96usize);
+        let (cx, cy) = (48.0f32, 48.0f32);
+        let island_r = 6.0f32;
+        let info: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| {
+                let (c, r) = ((i % w) as f32, (i / w) as f32);
+                if (c - cx).hypot(r - cy) <= island_r {
+                    [1.5, 1.5, 0.0, 0.0]
+                } else {
+                    [-2.0, 0.0, 1.0, 1.0]
+                }
+            })
+            .collect();
+        let field = shore_wave_field(&info, (w, h), 1.589);
+
+        let ring_r = 11.0f32;
+        for step in 0..16 {
+            let ang = (step as f32) * std::f32::consts::TAU / 16.0;
+            let c = (cx + ring_r * ang.cos()).round() as usize;
+            let r = (cy + ring_r * ang.sin()).round() as usize;
+            let v = field[r * w + c];
+            assert!(v[0] > 4.0 && v[0] < 14.0, "step {step}: d_smooth={}", v[0]);
+            let expected_render_to_island = [ang.cos(), -ang.sin()];
+            let mag = v[1].hypot(v[2]);
+            assert!(
+                mag > 0.65,
+                "step {step} at ({c},{r}) must have strong onshore vector, got {v:?} (mag={mag})"
+            );
+            let dot =
+                (v[1] * expected_render_to_island[0] + v[2] * expected_render_to_island[1]) / mag;
+            assert!(
+                dot > 0.94,
+                "step {step} at ({c},{r}) onshore vector {:?} must point radially at island {:?} (dot={dot})",
+                &v[1..3],
+                expected_render_to_island
+            );
+        }
+
+        let far_corner = field[2 * w + 2];
+        assert!(
+            far_corner[0] > 50.0,
+            "far offshore d_smooth={}",
+            far_corner[0]
+        );
+        assert!(
+            far_corner[1].hypot(far_corner[2]) < 1.0e-4,
+            "beyond 50 m offshore shore_vec must fade to zero: {far_corner:?}"
+        );
+
+        let dry_interior = field[48 * w + 48];
+        assert!(dry_interior[0] < -2.5);
+        assert_eq!([dry_interior[1], dry_interior[2]], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn shore_wave_field_tapers_lake_medial_center_and_suppresses_river_core_vs_pond() {
+        let (w, h) = (49usize, 49usize);
+        let pond_info: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| {
+                let (c, r) = ((i % w) as f32 - 24.0, (i / w) as f32 - 24.0);
+                if (c / 13.0).powi(2) + (r / 10.0).powi(2) <= 1.0 {
+                    [-1.5, 0.0, 1.0, 1.0]
+                } else {
+                    [1.0, 1.0, 0.0, 0.0]
+                }
+            })
+            .collect();
+        let pond = shore_wave_field(&pond_info, (w, h), 1.589);
+        let pond_shore = pond[17 * w + 24];
+        let pond_center = pond[24 * w + 24];
+        assert!(
+            pond_shore[2] < -0.65,
+            "north shore of enclosed pond must propagate toward north (-z): {pond_shore:?}"
+        );
+        assert!(
+            pond_center[1].hypot(pond_center[2]) < 0.08,
+            "enclosed pond medial center must taper smoothly near zero: {pond_center:?}"
+        );
+
+        let (rw, rh) = (56usize, 25usize);
+        let river_info: Vec<[f32; 4]> = (0..rw * rh)
+            .map(|i| {
+                let r = i / rw;
+                if (8..=16).contains(&r) {
+                    [-1.2, 0.0, 1.0, 1.0]
+                } else {
+                    [1.0, 1.0, 0.0, 0.0]
+                }
+            })
+            .collect();
+        let river = shore_wave_field(&river_info, (rw, rh), 1.589);
+        let river_mid_side = river[10 * rw + 28];
+        let pond_same_d = pond[16 * w + 24];
+        assert!(
+            river_mid_side[1].hypot(river_mid_side[2])
+                < pond_same_d[1].hypot(pond_same_d[2]) * 0.55,
+            "elongated river core must suppress cross-channel swells vs enclosed pond: river={river_mid_side:?}, pond={pond_same_d:?}"
+        );
+        let river_center = river[12 * rw + 28];
+        assert!(
+            river_center[1].hypot(river_center[2]) < 0.05,
+            "river centerline must have near-zero cross-channel vector: {river_center:?}"
         );
     }
 }

@@ -109,6 +109,7 @@ pub struct M2ViewportScene {
     pub(super) gtao: GtaoPass,
     pub(super) terrain_mesh: TerrainMesh,
     pub(super) media_surface: Option<MediaSurface>,
+    pub(super) water_pipelines: mandrake_render::water::SharedWaterPipelines,
     pub(super) water: Option<mandrake_render::water::WaterShading>,
     pub(super) landscape_texels: Option<LandscapeTexels>,
     pub(super) landscape_rgba: Option<Vec<u8>>,
@@ -148,6 +149,18 @@ impl M2ViewportScene {
         project: &M2PluginProject,
         mesh_id: FourCC,
         preset: &M2PresetState,
+    ) -> Result<Self> {
+        Self::build_with_water_pipelines(device, queue, catalog, project, mesh_id, preset, None)
+    }
+
+    pub fn build_with_water_pipelines(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        catalog: Option<&M2Catalog>,
+        project: &M2PluginProject,
+        mesh_id: FourCC,
+        preset: &M2PresetState,
+        water_pipelines: Option<mandrake_render::water::SharedWaterPipelines>,
     ) -> Result<Self> {
         let mesh_key = TagKey::new(FourCC(*b"mesh"), mesh_id);
         let raw_mesh = resolve_bytes(catalog, project, mesh_key)
@@ -194,6 +207,8 @@ impl M2ViewportScene {
         let untextured_tex =
             terrain_renderer.create_landscape_texture(device, queue, 1, 1, &[214, 214, 218, 255]);
 
+        let water_pipelines = water_pipelines
+            .unwrap_or_else(|| mandrake_render::water::SharedWaterPipelines::new(device));
         let water = if preset.water_enabled
             && terrain_mesh.num_media_indices > 0
             && let Some(surface) = media_surface
@@ -209,6 +224,7 @@ impl M2ViewportScene {
                 landscape_texels.as_ref(),
                 landscape_rgba.as_deref(),
                 preset,
+                &water_pipelines,
             ))
         } else {
             None
@@ -274,6 +290,7 @@ impl M2ViewportScene {
             gtao,
             terrain_mesh,
             media_surface,
+            water_pipelines,
             water,
             landscape_texels,
             landscape_rgba,
@@ -357,6 +374,7 @@ impl M2ViewportScene {
                     self.landscape_texels.as_ref(),
                     self.landscape_rgba.as_deref(),
                     next,
+                    &self.water_pipelines,
                 ));
                 self.last_water_tick = -1;
             } else if let Some(water) = self.water.as_mut() {

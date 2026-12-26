@@ -863,6 +863,11 @@ impl OverheadMap {
         let y = h.wrapping_mul(sy + py - self.rect[0]) / self.scaled.1.max(1);
         (x, y)
     }
+
+    pub fn order_point(&self, px: i32, py: i32) -> Option<(i32, i32)> {
+        self.hit_pixel(px, py)?;
+        Some(self.world_point(px, py))
+    }
 }
 
 pub fn gl_line(a: (i32, i32), b: (i32, i32)) -> Vec<[i32; 4]> {
@@ -1597,5 +1602,54 @@ mod tests {
         assert_eq!(v(LIMITED, 6, 0), (true, true));
         let t3 = |version| local_object_visibility(LIMITED, 6, 0, 3, version).drawn;
         assert!(t3(0x5e6) && !t3(0x5e7));
+    }
+
+    #[test]
+    fn order_point_respects_state_bounds_and_explored_overlay() {
+        let tables = [
+            BlipTable {
+                shading: vec![0; 256],
+                index: [0xff; 20],
+            },
+            BlipTable {
+                shading: vec![0; 256],
+                index: [0xff; 20],
+            },
+        ];
+        let mut m = OverheadMap::from_map(
+            vec![1; 100 * 100],
+            100,
+            100,
+            tables,
+            (64, 64),
+            MESH_FLAG_EXPLORED_MAP,
+            (1024, 768),
+            false,
+        );
+        m.set_zoom(1.0);
+        m.rect = [10, 800, 110, 900];
+        m.overlay.fill(0);
+        m.overlay[50 * 100 + 50] = 1;
+
+        assert_eq!(m.state, MapState::Hidden);
+        assert_eq!(m.order_point(850, 60), None);
+
+        m.state = MapState::FadingIn;
+        assert_eq!(m.order_point(850, 60), Some(m.world_point(850, 60)));
+
+        m.state = MapState::Shown;
+        assert_eq!(m.order_point(850, 60), Some(m.world_point(850, 60)));
+        assert_eq!(m.order_point(820, 30), None);
+        assert_eq!(m.order_point(799, 60), None);
+        assert_eq!(m.order_point(900, 60), None);
+        assert_eq!(m.order_point(850, 9), None);
+        assert_eq!(m.order_point(850, 110), None);
+
+        m.state = MapState::FadingOut;
+        assert_eq!(m.order_point(850, 60), None);
+
+        m.explored_only = false;
+        m.state = MapState::Shown;
+        assert_eq!(m.order_point(820, 30), Some(m.world_point(820, 30)));
     }
 }

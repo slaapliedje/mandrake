@@ -489,6 +489,37 @@ impl Endpoint {
         }
     }
 
+    pub fn add_bot(&mut self, name: &[u8], colors: [u16; 8], now_ms: u64) -> Option<u8> {
+        let id = self.as_host_mut()?.add_bot(name, colors, now_ms);
+        if id.is_some() {
+            self.flush();
+        }
+        id
+    }
+
+    pub fn remove_bot(&mut self, id: u8) -> bool {
+        let removed = self.as_host_mut().is_some_and(|h| h.remove_bot(id));
+        if removed {
+            self.flush();
+        }
+        removed
+    }
+
+    pub fn bot_ids(&self) -> Vec<u8> {
+        self.as_host().map_or_else(Vec::new, Host::bot_ids)
+    }
+
+    pub fn send_bot_command(&mut self, bot_id: u8, kind: u8, payload: Vec<u8>) -> bool {
+        self.as_host_mut()
+            .is_some_and(|h| h.send_bot_command(bot_id, kind, payload))
+    }
+
+    pub fn set_bot_evict_cap(&mut self, cap: Option<usize>) {
+        if let Some(host) = self.as_host_mut() {
+            host.set_bot_evict_cap(cap);
+        }
+    }
+
     pub fn listen_addr(&self) -> Option<SocketAddr> {
         match &self.role {
             Role::Host { listener, .. } => listener.local_addr().ok(),

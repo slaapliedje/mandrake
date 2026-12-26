@@ -4,14 +4,45 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER};
-use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, PluginList};
+use mandrake_common::game_options::{
+    CARRY_VETERANS, COOPERATIVE, HOST_OBSERVER, UNIT_TRADING, VETERANS,
+};
+use mandrake_net::game_description::{
+    FLAG_PASSWORD, GameDescription, MAX_PLUGINS, Plugin, PluginList,
+};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::m3::M3_HOST_OBSERVER;
 use mandrake_net::metaserver::wire::DEFAULT_LOGIN_PORT;
 use mandrake_net::tfl::{DataChecksums, TflWireMode};
 
 pub const DEFAULT_PORT: u16 = 3453;
+pub const DEFAULT_SERVER_NAME: &str = "Myth II Server";
+pub const DEFAULT_MYTH2_MAP: [u8; 4] = *b"85gi";
+pub const DEFAULT_MYTH2_GAME_TYPE: i16 = 0;
+pub const DEFAULT_MYTH2_TIME_LIMIT_MINUTES: i32 = 10;
+pub const DEFAULT_MYTH2_MAX_PLAYERS: i16 = 16;
+pub const SERVER_TOML_NAME: &str = "server.toml";
+
+const MISSING_MYTH2_DATA_HELP: &str = "\
+could not find a complete Myth II 1.8.5 installation (tags/ and required 1.8.5 patches in plugins/).
+
+To start mandrake-server:
+  1. Place mandrake-server inside your Myth II folder (the folder containing tags/), or configure your Myth II folder in mandrake-launcher; OR
+  2. Copy server.example.toml to server.toml, set data_dir to your Myth II folder, and run mandrake-server (or pass mandrake-server path/to/server.toml).";
+
+#[derive(Debug, Clone)]
+pub enum ResolvedConfig {
+    LoadedFile { config: Config, path: PathBuf },
+    AutoDiscovered(Config),
+}
+
+pub(crate) struct DiscoveryInputs<'a> {
+    pub cwd: Option<&'a Path>,
+    pub exe_dir: Option<&'a Path>,
+    pub os_config_base: Option<&'a Path>,
+    pub home_dir: Option<&'a Path>,
+    pub env_myth2_data_dir: Option<&'a Path>,
+}
 pub const DEFAULT_ROOMS_CONTROL_BIND: &str = "127.0.0.1:3452";
 pub const DEFAULT_MAX_ROOMS: usize = 8;
 pub const MAX_ALLOWED_ROOMS: usize = 64;
@@ -22,7 +53,9 @@ pub const DEFAULT_ROOM_EMPTY_REAP_SECS: u64 = 30;
 pub const DEFAULT_ROOM_CREATE_RATE_LIMIT: u32 = 5;
 pub const DEFAULT_SERVER_MAX_DOWNLOAD_MB: u64 = 512;
 pub const MAX_SERVER_DOWNLOAD_MB: u64 = 4096;
+const TICKS_A_SECOND: i32 = 30;
 const TICKS_A_MINUTE: i32 = 1800;
+const MAX_PLANNING_TIME_SECONDS: i64 = 600;
 pub const DEFAULT_TFL_DATA_WORDS: DataChecksums = [0x1841_8fcf, 0x22cb_50e1];
 
 pub(crate) struct TableKeys<'a> {
@@ -77,10 +110,15 @@ pub struct Config {
     pub myth3_data: Option<PathBuf>,
     pub m3_maps_dir: PathBuf,
     pub m3_assets_dir: PathBuf,
+    pub bot_params: Option<PathBuf>,
+    pub bot_policy: Option<PathBuf>,
+    pub lobby_message: Option<String>,
     pub game: GameConfig,
     pub metaserver: Option<MetaserverHostConfig>,
     pub rooms: RoomsConfig,
     pub plugins: ServerPluginsConfig,
+    /// Where a controlling program connects (`[control] bind`), on this machine only.
+    pub control: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,24 +431,218 @@ impl fmt::Debug for MetaserverHostConfig {
 
 pub const DEFAULT_DOWNLOAD_URL: &str = "http://{host}:8080/plugins/";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationEntry {
+    pub map: [u8; 4],
+    pub game_type: Option<i16>,
+    pub time_limit_minutes: Option<i32>,
+    pub plugins: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GameConfig {
     pub description_file: Option<PathBuf>,
     pub map: Option<[u8; 4]>,
+    pub plugins: Vec<String>,
     pub game_type: Option<i16>,
     pub time_limit_minutes: Option<i32>,
+    pub planning_time_seconds: Option<i32>,
     pub difficulty: Option<i16>,
     pub max_players: Option<i16>,
     pub cooperative: Option<bool>,
+    pub unit_trading: Option<bool>,
+    pub veterans: Option<bool>,
     pub password: String,
+    pub rotation: Vec<RotationEntry>,
 }
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("config {}", path.display()))?;
-        let base = path.parent().unwrap_or(Path::new("."));
+        let base = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         Config::parse(&text, base).with_context(|| format!("config {}", path.display()))
+    }
+
+    pub fn is_complete_myth2_data_dir(dir: &Path) -> bool {
+        let tags = dir.join("tags");
+        let has_foundation = mandrake_tag::tag_files::FOUNDATION_FILES
+            .iter()
+            .chain(mandrake_tag::tag_files::INTERNATIONAL_FILES.iter())
+            .any(|name| tags.join(name).is_file());
+        has_foundation && mandrake_tag::tag_files::engine_tag_files(dir, &[]).complete()
+    }
+
+    pub fn default_myth2(data_dir: PathBuf, base_dir: &Path) -> Config {
+        let os_cfg = mandrake_common::user_dirs::os_config_base();
+        Self::default_myth2_with_os_config(data_dir, base_dir, os_cfg.as_deref())
+    }
+
+    pub(crate) fn default_myth2_with_os_config(
+        data_dir: PathBuf,
+        base_dir: &Path,
+        os_config_base: Option<&Path>,
+    ) -> Config {
+        let (films_dir, work_dir) = if mandrake_common::user_dirs::dir_is_writable(base_dir) {
+            (base_dir.join("films"), base_dir.join("work"))
+        } else {
+            let temp_root = std::env::temp_dir().join("mandrake-server");
+            let films = os_config_base
+                .filter(|cfg_base| {
+                    cfg_base
+                        .ancestors()
+                        .find(|p| p.is_dir())
+                        .is_some_and(mandrake_common::user_dirs::dir_is_writable)
+                })
+                .map(|cfg_base| {
+                    cfg_base
+                        .join(mandrake_common::user_dirs::APP_DIR)
+                        .join("server")
+                        .join("films")
+                })
+                .unwrap_or_else(|| temp_root.join("films"));
+            (films, temp_root.join("work"))
+        };
+
+        Config {
+            kind: GameKind::Myth2,
+            tfl_wire: TflWireMode::Mandrake,
+            tfl_plugin: None,
+            tfl_data_words: DEFAULT_TFL_DATA_WORDS,
+            tfl_data_words_explicit: false,
+            data_dir,
+            plugins_dir: None,
+            port: DEFAULT_PORT,
+            name: DEFAULT_SERVER_NAME.to_owned(),
+            films_dir,
+            work_dir,
+            download_url: None,
+            download_url_explicit: false,
+            experimental_m3_maps: false,
+            myth3_data: None,
+            m3_maps_dir: base_dir.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR),
+            m3_assets_dir: base_dir.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR),
+            bot_params: None,
+            bot_policy: None,
+            lobby_message: None,
+            game: GameConfig {
+                description_file: None,
+                map: Some(DEFAULT_MYTH2_MAP),
+                plugins: Vec::new(),
+                game_type: Some(DEFAULT_MYTH2_GAME_TYPE),
+                time_limit_minutes: Some(DEFAULT_MYTH2_TIME_LIMIT_MINUTES),
+                planning_time_seconds: None,
+                difficulty: None,
+                max_players: Some(DEFAULT_MYTH2_MAX_PLAYERS),
+                cooperative: None,
+                unit_trading: None,
+                veterans: None,
+                password: String::new(),
+                rotation: Vec::new(),
+            },
+            metaserver: None,
+            control: None,
+            rooms: RoomsConfig::default(),
+            plugins: ServerPluginsConfig::default(),
+        }
+    }
+
+    pub fn resolve_default() -> anyhow::Result<ResolvedConfig> {
+        let cwd = std::env::current_dir().ok();
+        let exe_dir = mandrake_common::data_dirs::portable_exe_dir();
+        let os_config_base = mandrake_common::user_dirs::os_config_base();
+        let home_dir = mandrake_common::user_dirs::home_dir();
+        let env_myth2 = std::env::var_os("MYTH2_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let inputs = DiscoveryInputs {
+            cwd: cwd.as_deref(),
+            exe_dir: exe_dir.as_deref(),
+            os_config_base: os_config_base.as_deref(),
+            home_dir: home_dir.as_deref(),
+            env_myth2_data_dir: env_myth2.as_deref(),
+        };
+        Self::resolve_default_with(&inputs, Self::is_complete_myth2_data_dir)
+    }
+
+    pub(crate) fn resolve_default_with(
+        inputs: &DiscoveryInputs<'_>,
+        is_valid_myth2_dir: impl Fn(&Path) -> bool,
+    ) -> anyhow::Result<ResolvedConfig> {
+        for dir in [inputs.cwd, inputs.exe_dir].into_iter().flatten() {
+            let server_toml = dir.join(SERVER_TOML_NAME);
+            if server_toml.is_file() {
+                let config = Self::load(&server_toml)?;
+                return Ok(ResolvedConfig::LoadedFile {
+                    config,
+                    path: server_toml,
+                });
+            }
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(env_dir) = inputs
+            .env_myth2_data_dir
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            candidates.push(env_dir.to_path_buf());
+        }
+
+        let conf_name = mandrake_common::user_dirs::DEFAULT_CONF_NAME;
+        let mut conf_paths: Vec<PathBuf> = Vec::new();
+        if let Some(cwd) = inputs.cwd {
+            conf_paths.push(cwd.join(conf_name));
+        }
+        if let Some(exe_dir) = inputs.exe_dir {
+            conf_paths.push(exe_dir.join(conf_name));
+        }
+        if let Some(os_base) = inputs.os_config_base {
+            conf_paths.push(
+                os_base
+                    .join(mandrake_common::user_dirs::APP_DIR)
+                    .join(conf_name),
+            );
+        }
+        for conf_path in conf_paths {
+            if let Ok(text) = std::fs::read_to_string(&conf_path) {
+                let configured = mandrake_conf::toml_patch::read_game_paths(
+                    &text,
+                    conf_path.parent(),
+                    inputs.home_dir,
+                );
+                if let Some(myth2_dir) = configured.myth2_data {
+                    candidates.push(myth2_dir);
+                }
+            }
+        }
+
+        if let Some(exe_dir) = inputs.exe_dir {
+            candidates.push(exe_dir.to_path_buf());
+        }
+        if let Some(cwd) = inputs.cwd {
+            candidates.push(cwd.to_path_buf());
+        }
+        if let Some(exe_dir) = inputs.exe_dir {
+            candidates.push(exe_dir.join("data"));
+        }
+        if let Some(cwd) = inputs.cwd {
+            candidates.push(cwd.join("data"));
+        }
+
+        if let Some(data_dir) = candidates.into_iter().find(|dir| is_valid_myth2_dir(dir)) {
+            let base_dir = inputs
+                .exe_dir
+                .or(inputs.cwd)
+                .unwrap_or_else(|| Path::new("."));
+            let config =
+                Self::default_myth2_with_os_config(data_dir, base_dir, inputs.os_config_base);
+            return Ok(ResolvedConfig::AutoDiscovered(config));
+        }
+
+        bail!("{MISSING_MYTH2_DATA_HELP}");
     }
 
     pub fn parse(text: &str, base: &Path) -> anyhow::Result<Config> {
@@ -421,21 +653,21 @@ impl Config {
             .ok_or_else(|| anyhow!("no data_dir"))?;
         let game_kind_raw = string(root.get("game_kind"), "game_kind")?;
         let game_item = root.get("game");
-        let (kind, game) = match (game_kind_raw.as_deref(), game_item) {
+        let (kind, game, has_game_plugins) = match (game_kind_raw.as_deref(), game_item) {
             (Some(_), Some(item)) if item.is_str() => {
                 bail!("game and game_kind cannot both be set as strings")
             }
             (None, Some(item)) if item.is_str() => {
                 let raw = item.as_str().expect("checked is_str");
-                (parse_game_kind(raw)?, GameConfig::default())
+                (parse_game_kind(raw)?, GameConfig::default(), false)
             }
             (raw, item) => {
                 let kind = match raw {
                     None => GameKind::Myth2,
                     Some(s) => parse_game_kind(s)?,
                 };
-                let game = match item {
-                    None => GameConfig::default(),
+                let (game, has_plugins) = match item {
+                    None => (GameConfig::default(), false),
                     Some(item) => {
                         let t = item
                             .as_table_like()
@@ -443,9 +675,14 @@ impl Config {
                         GameConfig::parse(t, base)?
                     }
                 };
-                (kind, game)
+                (kind, game, has_plugins)
             }
         };
+        ensure!(
+            kind == GameKind::Myth2
+                || (!has_game_plugins && !game.rotation.iter().any(|r| r.plugins.is_some())),
+            "[game] plugins is only supported for Myth II (game_kind = \"myth2\")"
+        );
         let tfl_wire_raw = string(root.get("tfl_wire"), "tfl_wire")?;
         let has_tfl_wire = tfl_wire_raw.is_some();
         let tfl_wire = match tfl_wire_raw.as_deref() {
@@ -552,6 +789,15 @@ impl Config {
         );
         let m3_assets_dir = explicit_m3_assets_dir
             .unwrap_or_else(|| base.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR));
+        let bot_params = string(root.get("bot_params"), "bot_params")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        let bot_policy = string(root.get("bot_policy"), "bot_policy")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        let lobby_message = string(root.get("lobby_message"), "lobby_message")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let name = string(root.get("name"), "name")?.unwrap_or_else(|| match kind {
             GameKind::Myth3 => "Myth III Server".into(),
             GameKind::Myth2 | GameKind::Tfl => "Myth II Server".into(),
@@ -597,6 +843,30 @@ impl Config {
                 ServerPluginsConfig::parse(t)?
             }
         };
+        let control = match root.get("control") {
+            None => None,
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[control] is not a table"))?;
+                let mut keys = TableKeys::new(t);
+                let bind = string(keys.get("bind"), "[control] bind")?
+                    .ok_or_else(|| anyhow!("[control] bind is required"))?;
+                keys.finish("[control]")?;
+                let addr: SocketAddr = bind
+                    .parse()
+                    .map_err(|e| anyhow!("[control] bind {bind:?}: {e}"))?;
+                ensure!(
+                    addr.ip().is_loopback(),
+                    "[control] bind {bind:?}: must be loopback"
+                );
+                Some(addr)
+            }
+        };
+        ensure!(
+            control.is_none() || (kind == GameKind::Myth2 && !rooms.enabled),
+            "[control] is only supported for a single Myth II server (not with [rooms])"
+        );
         root.finish("")?;
         Ok(Config {
             kind,
@@ -611,6 +881,9 @@ impl Config {
             myth3_data,
             m3_maps_dir,
             m3_assets_dir,
+            bot_params,
+            bot_policy,
+            lobby_message,
             plugins_dir,
             port,
             name,
@@ -620,6 +893,7 @@ impl Config {
             metaserver,
             rooms,
             plugins,
+            control,
         })
     }
 
@@ -659,6 +933,12 @@ impl Config {
             )
         })?;
         Ok(Some(plugin))
+    }
+
+    pub fn effective_plugins_dir(&self) -> PathBuf {
+        self.plugins_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("plugins"))
     }
 
     pub fn game_dir(&self) -> anyhow::Result<PathBuf> {
@@ -743,9 +1023,35 @@ impl Config {
             self.kind
         );
         d.game_name = self.name.as_bytes().to_vec();
-        if let Some(mesh) = g.map {
+        let first_rotation = g.rotation.first();
+        let use_first_rotation =
+            first_rotation.is_some_and(|first| g.map.is_none() || g.map == Some(first.map));
+        let effective_map = g.map.or_else(|| first_rotation.map(|r| r.map));
+        let effective_game_type = if use_first_rotation {
+            first_rotation.and_then(|r| r.game_type).or(g.game_type)
+        } else {
+            g.game_type
+        };
+        let effective_time_limit = if use_first_rotation {
+            first_rotation
+                .and_then(|r| r.time_limit_minutes)
+                .or(g.time_limit_minutes)
+        } else {
+            g.time_limit_minutes
+        };
+        let effective_plugins: Option<&[String]> = if use_first_rotation {
+            first_rotation
+                .and_then(|r| r.plugins.as_deref())
+                .or_else(|| (!g.plugins.is_empty()).then_some(g.plugins.as_slice()))
+        } else if !g.plugins.is_empty() {
+            Some(g.plugins.as_slice())
+        } else {
+            None
+        };
+        if let Some(mesh) = effective_map {
             d.parameters.mesh = mesh;
             if g.description_file.is_none()
+                && effective_plugins.is_none()
                 && self.kind == GameKind::Myth2
                 && self.experimental_m3_maps
             {
@@ -773,13 +1079,20 @@ impl Config {
                 }
             }
         }
-        if let Some(t) = g.game_type {
+        if let Some(plugin_names) = effective_plugins {
+            d.plugins = resolve_myth2_plugin_list(&self.effective_plugins_dir(), plugin_names)?;
+            d.parameters.plugin_count = d.plugins.0.len() as u16;
+        }
+        if let Some(t) = effective_game_type {
             d.parameters.game_type = t;
         }
-        if let Some(m) = g.time_limit_minutes {
+        if let Some(m) = effective_time_limit {
             d.parameters.time_limit = m
                 .checked_mul(TICKS_A_MINUTE)
                 .ok_or_else(|| anyhow!("[game] time_limit_minutes {m} overflows ticks"))?;
+        }
+        if let Some(s) = g.planning_time_seconds {
+            d.parameters.planning_time = s * TICKS_A_SECOND;
         }
         if let Some(v) = g.difficulty {
             d.parameters.difficulty = v;
@@ -790,6 +1103,16 @@ impl Config {
         match g.cooperative {
             Some(true) => d.parameters.options |= COOPERATIVE,
             Some(false) => d.parameters.options &= !COOPERATIVE,
+            None => {}
+        }
+        match g.unit_trading {
+            Some(true) => d.parameters.options |= UNIT_TRADING,
+            Some(false) => d.parameters.options &= !UNIT_TRADING,
+            None => {}
+        }
+        match g.veterans {
+            Some(true) => d.parameters.options |= VETERANS,
+            Some(false) => d.parameters.options &= !(VETERANS | CARRY_VETERANS),
             None => {}
         }
         match self.kind {
@@ -860,7 +1183,7 @@ impl MetaserverHostConfig {
 }
 
 impl GameConfig {
-    fn parse(t: &dyn toml_edit::TableLike, base: &Path) -> anyhow::Result<GameConfig> {
+    fn parse(t: &dyn toml_edit::TableLike, base: &Path) -> anyhow::Result<(GameConfig, bool)> {
         let mut keys = TableKeys::new(t);
         let map = match string(keys.get("map"), "map")? {
             None => None,
@@ -873,11 +1196,29 @@ impl GameConfig {
                 Some([b[0], b[1], b[2], b[3]])
             }
         };
+        let (plugins, has_plugins) = match keys.get("plugins") {
+            None => (Vec::new(), false),
+            Some(item) => (parse_game_plugins(item, "[game] plugins")?, true),
+        };
         let cooperative = match keys.get("cooperative") {
             None => None,
             Some(i) => Some(
                 i.as_bool()
                     .ok_or_else(|| anyhow!("[game] cooperative: not true or false"))?,
+            ),
+        };
+        let unit_trading = match keys.get("unit_trading") {
+            None => None,
+            Some(i) => Some(
+                i.as_bool()
+                    .ok_or_else(|| anyhow!("[game] unit_trading: not true or false"))?,
+            ),
+        };
+        let veterans = match keys.get("veterans") {
+            None => None,
+            Some(i) => Some(
+                i.as_bool()
+                    .ok_or_else(|| anyhow!("[game] veterans: not true or false"))?,
             ),
         };
         let description_file =
@@ -886,24 +1227,253 @@ impl GameConfig {
         let time_limit_minutes = integer(keys.get("time_limit_minutes"), "time_limit_minutes")?
             .map(|v| i32::try_from(v).map_err(|_| anyhow!("time_limit_minutes {v}")))
             .transpose()?;
+        let planning_time_seconds =
+            match integer(keys.get("planning_time_seconds"), "planning_time_seconds")? {
+                None => None,
+                Some(v) => {
+                    ensure!(
+                        (0..=MAX_PLANNING_TIME_SECONDS).contains(&v),
+                        "[game] planning_time_seconds {v}: must be 0..={MAX_PLANNING_TIME_SECONDS}"
+                    );
+                    Some(v as i32)
+                }
+            };
         let difficulty = short(&mut keys, "difficulty")?;
         let max_players = short(&mut keys, "max_players")?;
         let password = string(keys.get("password"), "password")?.unwrap_or_default();
+        let rotation = match keys.get("rotation") {
+            None => Vec::new(),
+            Some(item) => {
+                if let Some(tables) = item.as_array_of_tables() {
+                    let mut entries = Vec::with_capacity(tables.len());
+                    for table in tables.iter() {
+                        entries.push(RotationEntry::parse(table)?);
+                    }
+                    entries
+                } else if let Some(arr) = item.as_array() {
+                    let mut entries = Vec::with_capacity(arr.len());
+                    for v in arr.iter() {
+                        let t = v
+                            .as_inline_table()
+                            .ok_or_else(|| anyhow!("[[game.rotation]]: entry is not a table"))?;
+                        entries.push(RotationEntry::parse(t)?);
+                    }
+                    entries
+                } else {
+                    bail!("[[game.rotation]]: must be an array of tables");
+                }
+            }
+        };
         keys.finish("[game]")?;
-        Ok(GameConfig {
-            description_file,
+        Ok((
+            GameConfig {
+                description_file,
+                map,
+                plugins,
+                game_type,
+                time_limit_minutes,
+                planning_time_seconds,
+                difficulty,
+                max_players,
+                cooperative,
+                unit_trading,
+                veterans,
+                password,
+                rotation,
+            },
+            has_plugins,
+        ))
+    }
+}
+
+impl RotationEntry {
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<RotationEntry> {
+        let mut keys = TableKeys::new(t);
+        let map_str = string(keys.get("map"), "[game.rotation] map")?
+            .ok_or_else(|| anyhow!("[game.rotation] map is required"))?;
+        let b = map_str.as_bytes();
+        ensure!(
+            b.len() == 4
+                && map_str.is_ascii()
+                && !b
+                    .iter()
+                    .any(|c| c.is_ascii_control() || c.is_ascii_whitespace()),
+            "[game.rotation] map {map_str:?}: a mesh tag is four ASCII characters"
+        );
+        let map = [b[0], b[1], b[2], b[3]];
+        let game_type = match integer(keys.get("game_type"), "[game.rotation] game_type")? {
+            None => None,
+            Some(v) => {
+                ensure!(
+                    (0..=15).contains(&v),
+                    "[game.rotation] game_type {v}: must be 0..=15"
+                );
+                Some(v as i16)
+            }
+        };
+        let time_limit_minutes = match integer(
+            keys.get("time_limit_minutes"),
+            "[game.rotation] time_limit_minutes",
+        )? {
+            None => None,
+            Some(v) => {
+                ensure!(
+                    (1..=240).contains(&v),
+                    "[game.rotation] time_limit_minutes {v}: must be 1..=240"
+                );
+                Some(v as i32)
+            }
+        };
+        let plugins = match keys.get("plugins") {
+            None => None,
+            Some(item) => Some(parse_game_plugins(item, "[game.rotation] plugins")?),
+        };
+        keys.finish("[game.rotation]")?;
+        Ok(RotationEntry {
             map,
             game_type,
             time_limit_minutes,
-            difficulty,
-            max_players,
-            cooperative,
-            password,
+            plugins,
         })
     }
 }
 
-fn find_tfl_plugin(
+fn parse_game_plugins(item: &toml_edit::Item, key: &str) -> anyhow::Result<Vec<String>> {
+    let arr = item
+        .as_array()
+        .ok_or_else(|| anyhow!("{key}: must be an array of plugin names"))?;
+    ensure!(
+        arr.len() < MAX_PLUGINS,
+        "{key}: at most {} plugins",
+        MAX_PLUGINS - 1
+    );
+    let mut names = Vec::with_capacity(arr.len());
+    for v in arr.iter() {
+        let raw = v
+            .as_str()
+            .ok_or_else(|| anyhow!("{key}: plugin name is not a string"))?;
+        ensure!(!raw.trim().is_empty(), "{key}: plugin name cannot be empty");
+        ensure!(
+            !raw.bytes().any(|b| b < 0x20 || b == 0x7f),
+            "{key} {raw:?}: contains control characters"
+        );
+        names.push(raw.to_owned());
+    }
+    Ok(names)
+}
+
+struct InstalledMyth2Plugin {
+    plugin_name: String,
+    file_name: String,
+    file_stem: String,
+    header_name: String,
+    checksum: u32,
+    url: Vec<u8>,
+}
+
+fn scan_installed_myth2_plugins(plugins_dir: &Path) -> anyhow::Result<Vec<InstalledMyth2Plugin>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(plugins_dir)
+        .with_context(|| format!("plugins directory {}", plugins_dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+
+    let mut out = Vec::new();
+    for path in paths {
+        let Some(plugin_name) = mandrake_tag::tag_files::plugin_name(&path) else {
+            continue;
+        };
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(archive) = mandrake_tag::TagArchive::from_reader(Box::new(file)) else {
+            continue;
+        };
+        let header = archive.header();
+        if header.r#type != mandrake_tag::tag_files::TYPE_PLUGIN {
+            continue;
+        }
+        if header.signature != mandrake_tag::SBMonoHeader::SIG_DNG2
+            && header.signature != mandrake_tag::SBMonoHeader::SIG_MTH2
+        {
+            continue;
+        }
+        let checksum = u32::from_be_bytes(header.checksum);
+        if checksum == u32::MAX {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let file_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let header_name = header.name_as_str().trim().to_owned();
+        let url = mandrake_net::player_data::until_nul(&header.description).to_vec();
+        out.push(InstalledMyth2Plugin {
+            plugin_name,
+            file_name,
+            file_stem,
+            header_name,
+            checksum,
+            url,
+        });
+    }
+    Ok(out)
+}
+
+pub fn resolve_myth2_plugin_list(
+    plugins_dir: &Path,
+    names: &[String],
+) -> anyhow::Result<PluginList> {
+    if names.is_empty() {
+        return Ok(mandrake_session::net::plugins_for_map(&[]));
+    }
+    ensure!(
+        names.len() < MAX_PLUGINS,
+        "[game] plugins: at most {} plugins",
+        MAX_PLUGINS - 1
+    );
+    let installed = scan_installed_myth2_plugins(plugins_dir)?;
+    let mut resolved = Vec::with_capacity(names.len());
+    for spec in names {
+        let found = installed
+            .iter()
+            .find(|p| {
+                p.plugin_name.eq_ignore_ascii_case(spec) || p.file_name.eq_ignore_ascii_case(spec)
+            })
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|p| !p.header_name.is_empty() && p.header_name.eq_ignore_ascii_case(spec))
+            })
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|p| !p.file_stem.is_empty() && p.file_stem.eq_ignore_ascii_case(spec))
+            })
+            .ok_or_else(|| anyhow!("plugin {spec:?}: not found in {}", plugins_dir.display()))?;
+        resolved.push(Plugin {
+            checksum: found.checksum,
+            name: mandrake_rec::mac_roman::encode(&found.plugin_name),
+            url: found.url.clone(),
+        });
+    }
+    let list = mandrake_session::net::plugins_for_map(&resolved);
+    ensure!(
+        PluginList::read(&list.to_bytes()).ok().as_ref() == Some(&list),
+        "[game] plugins: plugin list does not fit in a game description"
+    );
+    Ok(list)
+}
+
+pub(crate) fn find_tfl_plugin(
     data_dir: &Path,
     spec: &str,
 ) -> Option<mandrake_tag::tag_files::TflExternalPlugin> {
@@ -989,6 +1559,18 @@ fn link(_from: &Path, _to: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_is_for_this_machine_and_a_single_myth2_server() {
+        let parse =
+            |rest: &str| Config::parse(&format!("data_dir = \"d\"\n{rest}"), Path::new("/"));
+        let c = parse("[control]\nbind = \"127.0.0.1:4000\"\n").unwrap();
+        assert_eq!(c.control, Some("127.0.0.1:4000".parse().unwrap()));
+        assert_eq!(parse("").unwrap().control, None);
+        assert!(parse("[control]\n").is_err());
+        assert!(parse("[control]\nbind = \"0.0.0.0:4000\"\n").is_err());
+        assert!(parse("[control]\nbind = \"127.0.0.1:4000\"\n[rooms]\nenabled = true\n").is_err());
+    }
 
     #[test]
     fn a_config_reads_with_its_defaults_and_paths() {
@@ -1450,5 +2032,783 @@ mod tests {
             external_cdn.effective_download_url(),
             Some("https://cdn.example.com/myth-plugins/")
         );
+    }
+
+    fn create_synthetic_myth2_install(dir: &Path) {
+        use mandrake_tag::SBMonoHeader;
+        use mandrake_tag::tag_files::{REQUIRED_PATCHES, TYPE_PATCH};
+
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::write(dir.join("tags").join("small install"), b"synthetic").unwrap();
+        let versions = [2u16, 3, 4, 5, 8];
+        for (name, version) in REQUIRED_PATCHES.iter().zip(versions) {
+            let mut header = vec![0u8; SBMonoHeader::SIZE];
+            header[0..2].copy_from_slice(&TYPE_PATCH.to_be_bytes());
+            header[2..4].copy_from_slice(&version.to_be_bytes());
+            header[124..128].copy_from_slice(b"mth2");
+            std::fs::write(dir.join("plugins").join(name), header).unwrap();
+        }
+    }
+
+    fn fresh_config_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake_server_cfg_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn shipped_server_example_toml_parses_cleanly() {
+        let cfg = Config::parse(include_str!("../server.example.toml"), Path::new(".")).unwrap();
+        assert_eq!(cfg.kind, GameKind::Myth2);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(cfg.name, DEFAULT_SERVER_NAME);
+        assert_eq!(cfg.game.map, Some(DEFAULT_MYTH2_MAP));
+        assert_eq!(cfg.game.game_type, Some(DEFAULT_MYTH2_GAME_TYPE));
+        assert_eq!(
+            cfg.game.time_limit_minutes,
+            Some(DEFAULT_MYTH2_TIME_LIMIT_MINUTES)
+        );
+        assert_eq!(cfg.game.max_players, Some(DEFAULT_MYTH2_MAX_PLAYERS));
+        assert_eq!(cfg.game.cooperative, Some(false));
+        assert!(cfg.game.password.is_empty());
+        assert!(!cfg.plugins.allow_downloads);
+        assert!(!cfg.plugins.allow_peer_uploads);
+        assert_eq!(cfg.effective_download_url(), None);
+        let desc = cfg.description().unwrap();
+        assert_eq!(&desc.parameters.mesh, b"85gi");
+        assert_ne!(desc.parameters.options & HOST_OBSERVER, 0);
+    }
+
+    #[test]
+    fn is_complete_myth2_data_dir_requires_foundation_and_patches() {
+        let tmp = fresh_config_test_dir("complete_m2");
+        assert!(!Config::is_complete_myth2_data_dir(&tmp));
+
+        create_synthetic_myth2_install(&tmp);
+        assert!(Config::is_complete_myth2_data_dir(&tmp));
+
+        std::fs::remove_file(tmp.join("plugins").join("Patch 1.4")).unwrap();
+        assert!(!Config::is_complete_myth2_data_dir(&tmp));
+
+        create_synthetic_myth2_install(&tmp);
+        std::fs::remove_file(tmp.join("tags").join("small install")).unwrap();
+        assert!(!Config::is_complete_myth2_data_dir(&tmp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_myth2_config_has_expected_fields_and_readonly_fallback() {
+        let tmp = fresh_config_test_dir("default_m2");
+        let data_dir = tmp.join("myth2_data");
+        let writable_base = tmp.join("portable");
+        std::fs::create_dir_all(&writable_base).unwrap();
+
+        let cfg = Config::default_myth2(data_dir.clone(), &writable_base);
+        assert_eq!(cfg.kind, GameKind::Myth2);
+        assert_eq!(cfg.data_dir, data_dir);
+        assert_eq!(cfg.plugins_dir, None);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(cfg.name, DEFAULT_SERVER_NAME);
+        assert_eq!(cfg.download_url, None);
+        assert!(cfg.effective_download_url().is_none());
+        assert_eq!(cfg.game.map, Some(*b"85gi"));
+        assert_eq!(cfg.game.game_type, Some(0));
+        assert_eq!(cfg.game.time_limit_minutes, Some(10));
+        assert_eq!(cfg.game.max_players, Some(16));
+        assert_eq!(cfg.films_dir, writable_base.join("films"));
+        assert_eq!(cfg.work_dir, writable_base.join("work"));
+        let desc = cfg.description().unwrap();
+        assert_eq!(&desc.parameters.mesh, b"85gi");
+        assert_eq!(desc.parameters.game_type, 0);
+        assert_eq!(desc.parameters.time_limit, 18000);
+        assert_eq!(desc.parameters.max_players, 16);
+
+        let missing_readonly_base = tmp.join("nonexistent_readonly_base");
+        let os_cfg_base = tmp.join("os_config");
+        std::fs::create_dir_all(&os_cfg_base).unwrap();
+        let fallback_cfg = Config::default_myth2_with_os_config(
+            data_dir,
+            &missing_readonly_base,
+            Some(&os_cfg_base),
+        );
+        assert_eq!(
+            fallback_cfg.films_dir,
+            os_cfg_base.join("mandrake").join("server").join("films")
+        );
+        assert_eq!(
+            fallback_cfg.work_dir,
+            std::env::temp_dir().join("mandrake-server").join("work")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn implicit_server_toml_prefers_cwd_over_portable_exe_dir() {
+        let tmp = fresh_config_test_dir("implicit_toml");
+        let cwd = tmp.join("cwd");
+        let exe_dir = tmp.join("exe");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        std::fs::write(
+            exe_dir.join("server.toml"),
+            "data_dir = \"exe_data\"\nname = \"Exe Server\"\n[game]\nmap = \"85gi\"\n",
+        )
+        .unwrap();
+
+        let inputs = DiscoveryInputs {
+            cwd: Some(&cwd),
+            exe_dir: Some(&exe_dir),
+            os_config_base: None,
+            home_dir: None,
+            env_myth2_data_dir: None,
+        };
+
+        match Config::resolve_default_with(&inputs, Config::is_complete_myth2_data_dir).unwrap() {
+            ResolvedConfig::LoadedFile { config, path } => {
+                assert_eq!(path, exe_dir.join("server.toml"));
+                assert_eq!(config.name, "Exe Server");
+                assert_eq!(config.data_dir, exe_dir.join("exe_data"));
+            }
+            other => panic!("expected LoadedFile from exe_dir, got {other:?}"),
+        }
+
+        std::fs::write(
+            cwd.join("server.toml"),
+            "data_dir = \"cwd_data\"\nname = \"Cwd Server\"\n[game]\nmap = \"85gi\"\n",
+        )
+        .unwrap();
+
+        match Config::resolve_default_with(&inputs, Config::is_complete_myth2_data_dir).unwrap() {
+            ResolvedConfig::LoadedFile { config, path } => {
+                assert_eq!(path, cwd.join("server.toml"));
+                assert_eq!(config.name, "Cwd Server");
+                assert_eq!(config.data_dir, cwd.join("cwd_data"));
+            }
+            other => panic!("expected LoadedFile from cwd, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn myth2_data_discovery_follows_priority_order_and_reports_actionable_error() {
+        let tmp = fresh_config_test_dir("discovery_order");
+        let env_m2 = tmp.join("01_env");
+        let conf_cwd_m2 = tmp.join("02_conf_cwd");
+        let conf_exe_m2 = tmp.join("03_conf_exe");
+        let conf_os_m2 = tmp.join("04_conf_os");
+        let exe_dir = tmp.join("05_exe");
+        let cwd = tmp.join("06_cwd");
+        let os_cfg = tmp.join("os_cfg");
+        let home = tmp.join("user_home");
+
+        for d in [
+            &env_m2,
+            &conf_cwd_m2,
+            &conf_exe_m2,
+            &conf_os_m2,
+            &exe_dir,
+            &cwd,
+            &exe_dir.join("data"),
+            &cwd.join("data"),
+        ] {
+            create_synthetic_myth2_install(d);
+        }
+        std::fs::create_dir_all(os_cfg.join("mandrake")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            cwd.join("mandrake.toml"),
+            format!("[game]\nmyth2_data = {:?}\n", conf_cwd_m2.to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            exe_dir.join("mandrake.toml"),
+            format!("[game]\nmyth2_data = {:?}\n", conf_exe_m2.to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            os_cfg.join("mandrake").join("mandrake.toml"),
+            format!("[game]\nmyth2_data = {:?}\n", conf_os_m2.to_str().unwrap()),
+        )
+        .unwrap();
+
+        let resolve = |env_override: Option<&Path>| -> PathBuf {
+            let inputs = DiscoveryInputs {
+                cwd: Some(&cwd),
+                exe_dir: Some(&exe_dir),
+                os_config_base: Some(&os_cfg),
+                home_dir: Some(&home),
+                env_myth2_data_dir: env_override,
+            };
+            match Config::resolve_default_with(&inputs, Config::is_complete_myth2_data_dir).unwrap()
+            {
+                ResolvedConfig::AutoDiscovered(cfg) => cfg.data_dir,
+                other => panic!("expected AutoDiscovered, got {other:?}"),
+            }
+        };
+
+        assert_eq!(resolve(Some(&env_m2)), env_m2);
+
+        assert_eq!(resolve(None), conf_cwd_m2);
+        std::fs::remove_dir_all(&conf_cwd_m2).unwrap();
+
+        assert_eq!(resolve(None), conf_exe_m2);
+        std::fs::remove_dir_all(&conf_exe_m2).unwrap();
+
+        assert_eq!(resolve(None), conf_os_m2);
+        std::fs::remove_dir_all(&conf_os_m2).unwrap();
+
+        assert_eq!(resolve(None), exe_dir);
+        std::fs::remove_dir_all(exe_dir.join("tags")).unwrap();
+
+        assert_eq!(resolve(None), cwd);
+        std::fs::remove_dir_all(cwd.join("tags")).unwrap();
+
+        assert_eq!(resolve(None), exe_dir.join("data"));
+        std::fs::remove_dir_all(exe_dir.join("data")).unwrap();
+
+        assert_eq!(resolve(None), cwd.join("data"));
+        std::fs::remove_dir_all(cwd.join("data")).unwrap();
+
+        let empty_inputs = DiscoveryInputs {
+            cwd: Some(&cwd),
+            exe_dir: Some(&exe_dir),
+            os_config_base: Some(&os_cfg),
+            home_dir: Some(&home),
+            env_myth2_data_dir: None,
+        };
+        let err = Config::resolve_default_with(&empty_inputs, Config::is_complete_myth2_data_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Myth II folder"), "{err}");
+        assert!(err.contains("mandrake-launcher"), "{err}");
+        assert!(err.contains("server.example.toml"), "{err}");
+        assert!(err.contains("server.toml"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bot_params_and_bot_policy_parse_relative_to_config_dir() {
+        let base = Path::new("/srv/myth2-cfg");
+        let cfg = Config::parse(
+            "data_dir = \"/data/myth2\"\nbot_params = \"bots/custom.bot.toml\"\nbot_policy = \"bots/custom.policy.toml\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.bot_params,
+            Some(PathBuf::from("/srv/myth2-cfg/bots/custom.bot.toml"))
+        );
+        assert_eq!(
+            cfg.bot_policy,
+            Some(PathBuf::from("/srv/myth2-cfg/bots/custom.policy.toml"))
+        );
+
+        let blank = Config::parse(
+            "data_dir = \"/data/myth2\"\nbot_params = \"  \"\nbot_policy = \"\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(blank.bot_params, None);
+        assert_eq!(blank.bot_policy, None);
+    }
+
+    #[test]
+    fn game_veterans_option_controls_veterans_bits() {
+        let base = Path::new(".");
+
+        for (kind_line, map_line) in [
+            ("game_kind = \"myth2\"", "map = \"85gi\""),
+            ("game_kind = \"tfl\"", ""),
+            ("game_kind = \"myth3\"", ""),
+        ] {
+            let omitted = Config::parse(
+                &format!("{kind_line}\ndata_dir = \"d\"\n[game]\n{map_line}\n"),
+                base,
+            )
+            .unwrap();
+            assert_eq!(omitted.game.veterans, None);
+            let omitted_desc = omitted.description().unwrap();
+            let expected_default = match omitted.kind {
+                GameKind::Myth2 => {
+                    mandrake_session::net::host_description(
+                        &mandrake_session::Text(omitted.name.as_bytes().to_vec()),
+                        &mandrake_session::Text::default(),
+                        0,
+                    )
+                    .parameters
+                    .options
+                }
+                GameKind::Tfl => {
+                    mandrake_session::net::tfl_host_description(
+                        &mandrake_session::Text(omitted.name.as_bytes().to_vec()),
+                        &mandrake_session::Text::default(),
+                        omitted.tfl_data_words,
+                    )
+                    .parameters
+                    .options
+                }
+                GameKind::Myth3 => {
+                    mandrake_session::net::m3_host_description(
+                        &mandrake_session::Text(omitted.name.as_bytes().to_vec()),
+                        &mandrake_session::Text::default(),
+                        0,
+                        None,
+                        PluginList::default(),
+                    )
+                    .parameters
+                    .options
+                }
+            };
+            assert_eq!(
+                omitted_desc.parameters.options & (VETERANS | CARRY_VETERANS),
+                expected_default & (VETERANS | CARRY_VETERANS),
+                "omitted veterans must preserve default for {:?}",
+                omitted.kind
+            );
+
+            let disabled = Config::parse(
+                &format!("{kind_line}\ndata_dir = \"d\"\n[game]\n{map_line}\nveterans = false\n"),
+                base,
+            )
+            .unwrap();
+            assert_eq!(disabled.game.veterans, Some(false));
+            let disabled_desc = disabled.description().unwrap();
+            assert_eq!(
+                disabled_desc.parameters.options & (VETERANS | CARRY_VETERANS),
+                0,
+                "veterans = false must clear VETERANS and CARRY_VETERANS for {:?}",
+                disabled.kind
+            );
+
+            let enabled = Config::parse(
+                &format!("{kind_line}\ndata_dir = \"d\"\n[game]\n{map_line}\nveterans = true\n"),
+                base,
+            )
+            .unwrap();
+            assert_eq!(enabled.game.veterans, Some(true));
+            let enabled_desc = enabled.description().unwrap();
+            assert_ne!(
+                enabled_desc.parameters.options & VETERANS,
+                0,
+                "veterans = true must set VETERANS for {:?}",
+                enabled.kind
+            );
+        }
+
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nveterans = \"yes\"\n",
+                base,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unit_trading_planning_time_and_lobby_message_parse_and_apply() {
+        let base = Path::new(".");
+
+        let default_cfg =
+            Config::parse("data_dir = \"d\"\n[game]\nmap = \"85gi\"\n", base).unwrap();
+        assert_eq!(default_cfg.lobby_message, None);
+        assert_eq!(default_cfg.game.unit_trading, None);
+        assert_eq!(default_cfg.game.planning_time_seconds, None);
+
+        let blank_msg = Config::parse(
+            "data_dir = \"d\"\nlobby_message = \"   \"\n[game]\nmap = \"85gi\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(blank_msg.lobby_message, None);
+
+        let enabled = Config::parse(
+            "data_dir = \"d\"\nlobby_message = \"  Mandrake client: https://example.com  \"\n\
+             [game]\nmap = \"85gi\"\nunit_trading = true\nplanning_time_seconds = 45\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            enabled.lobby_message.as_deref(),
+            Some("Mandrake client: https://example.com")
+        );
+        assert_eq!(enabled.game.unit_trading, Some(true));
+        assert_eq!(enabled.game.planning_time_seconds, Some(45));
+        let d_enabled = enabled.description().unwrap();
+        assert_ne!(d_enabled.parameters.options & UNIT_TRADING, 0);
+        assert_eq!(d_enabled.parameters.planning_time, 45 * 30);
+
+        let disabled = Config::parse(
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nunit_trading = false\nplanning_time_seconds = 0\n",
+            base,
+        )
+        .unwrap();
+        let d_disabled = disabled.description().unwrap();
+        assert_eq!(d_disabled.parameters.options & UNIT_TRADING, 0);
+        assert_eq!(d_disabled.parameters.planning_time, 0);
+
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nunit_trading = \"yes\"\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplanning_time_seconds = -1\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplanning_time_seconds = 601\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplanning_time_seconds = \"30\"\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(Config::parse("data_dir = \"d\"\nlobby_message = 42\n", base).is_err());
+    }
+
+    #[test]
+    fn game_rotation_parses_valid_entries_and_rejects_invalid_ones() {
+        let base = Path::new(".");
+
+        let cfg = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             game_type = 0\n\
+             time_limit_minutes = 10\n\
+             [[game.rotation]]\n\
+             map = \"85gi\"\n\
+             game_type = 2\n\
+             time_limit_minutes = 15\n\
+             [[game.rotation]]\n\
+             map = \"10ph\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.game.rotation,
+            vec![
+                RotationEntry {
+                    map: *b"85gi",
+                    game_type: Some(2),
+                    time_limit_minutes: Some(15),
+                    plugins: None,
+                },
+                RotationEntry {
+                    map: *b"10ph",
+                    game_type: None,
+                    time_limit_minutes: None,
+                    plugins: None,
+                },
+            ]
+        );
+        let desc = cfg.description().unwrap();
+        assert_eq!(&desc.parameters.mesh, b"85gi");
+        assert_eq!(desc.parameters.game_type, 2);
+        assert_eq!(desc.parameters.time_limit, 15 * 1800);
+
+        let fallback = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             game_type = 9\n\
+             time_limit_minutes = 12\n\
+             [[game.rotation]]\n\
+             map = \"50gu\"\n",
+            base,
+        )
+        .unwrap();
+        let fallback_desc = fallback.description().unwrap();
+        assert_eq!(&fallback_desc.parameters.mesh, b"50gu");
+        assert_eq!(fallback_desc.parameters.game_type, 9);
+        assert_eq!(fallback_desc.parameters.time_limit, 12 * 1800);
+
+        let explicit_map = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             map = \"87lb\"\n\
+             game_type = 0\n\
+             time_limit_minutes = 8\n\
+             [[game.rotation]]\n\
+             map = \"85gi\"\n\
+             game_type = 2\n\
+             time_limit_minutes = 15\n",
+            base,
+        )
+        .unwrap();
+        let explicit_desc = explicit_map.description().unwrap();
+        assert_eq!(&explicit_desc.parameters.mesh, b"87lb");
+        assert_eq!(explicit_desc.parameters.game_type, 0);
+        assert_eq!(explicit_desc.parameters.time_limit, 8 * 1800);
+
+        for bad in [
+            "data_dir = \"d\"\n[game]\nrotation = 123\n",
+            "data_dir = \"d\"\n[[game.rotation]]\ngame_type = 0\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"abc\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"abcde\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85 g\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85g\u{00e9}\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ngame_type = -1\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ngame_type = 16\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ntime_limit_minutes = 0\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ntime_limit_minutes = 241\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\nunknown = 1\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
+    }
+
+    fn write_synthetic_myth2_plugin(
+        path: &Path,
+        header_name: &str,
+        url: &str,
+        checksum: u32,
+        file_type: i16,
+    ) {
+        use mandrake_tag::header::{SBMonoHeader, encode_c_string};
+        let header = SBMonoHeader {
+            r#type: file_type,
+            version: 1,
+            name: encode_c_string(header_name),
+            description: encode_c_string(url),
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: checksum.to_be_bytes(),
+            flags: 1,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let mut out = Vec::new();
+        header.write(&mut out).unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn game_plugins_and_rotation_plugins_parse_and_validate() {
+        let base = Path::new(".");
+
+        let cfg = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             plugins = [\"WWII Heroes 1.5\", \"WWII: Recon Deluxe\"]\n\
+             [[game.rotation]]\n\
+             map = \"85gi\"\n\
+             [[game.rotation]]\n\
+             map = \"10ph\"\n\
+             plugins = [\"Other Mod\"]\n\
+             [[game.rotation]]\n\
+             map = \"50gu\"\n\
+             plugins = []\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.game.plugins,
+            vec![
+                "WWII Heroes 1.5".to_owned(),
+                "WWII: Recon Deluxe".to_owned()
+            ]
+        );
+        assert_eq!(cfg.game.rotation[0].plugins, None);
+        assert_eq!(
+            cfg.game.rotation[1].plugins,
+            Some(vec!["Other Mod".to_owned()])
+        );
+        assert_eq!(cfg.game.rotation[2].plugins, Some(Vec::new()));
+
+        let too_many: Vec<String> = (0..MAX_PLUGINS).map(|i| format!("\"P{i}\"")).collect();
+        let too_many_toml = format!(
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [{}]\n",
+            too_many.join(", ")
+        );
+        for bad in [
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = \"ModA\"\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [123]\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [\"\"]\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [\"   \"]\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [\"Bad\\nName\"]\n",
+            too_many_toml.as_str(),
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\nplugins = \"ModA\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\nplugins = [\"\"]\n",
+            "game_kind = \"tfl\"\ndata_dir = \"d\"\n[game]\nplugins = [\"ModA\"]\n",
+            "game_kind = \"myth3\"\ndata_dir = \"d\"\n[game]\nplugins = []\n",
+            "game_kind = \"tfl\"\ndata_dir = \"d\"\n[[game.rotation]]\nmap = \"58cm\"\nplugins = []\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn game_plugins_resolve_checksums_and_fail_cleanly_when_missing() {
+        use mandrake_tag::tag_files::{TYPE_PATCH, TYPE_PLUGIN};
+
+        let tmp = fresh_config_test_dir("game_plugins");
+        let plugins_dir = tmp.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        write_synthetic_myth2_plugin(
+            &plugins_dir.join("WWII Heroes 1.5"),
+            "WWII Heroes Internal",
+            "http://example.com/ww2",
+            0x1234_5678,
+            TYPE_PLUGIN,
+        );
+        write_synthetic_myth2_plugin(
+            &plugins_dir.join("recon_deluxe.tag"),
+            "WWII: Recon Deluxe",
+            "http://example.com/recon",
+            0x9abc_def0,
+            TYPE_PLUGIN,
+        );
+        write_synthetic_myth2_plugin(
+            &plugins_dir.join("Patch 1.5"),
+            "Patch 1.5",
+            "",
+            0xdead_beef,
+            TYPE_PATCH,
+        );
+
+        let cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"wwii heroes 1.5\", \"WWII: Recon Deluxe\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let desc = cfg.description().unwrap();
+        assert_eq!(desc.parameters.plugin_count as usize, desc.plugins.0.len());
+        let mut active = desc.plugins.clone();
+        active.remove_gameplay_versions();
+        assert_eq!(active.0.len(), 2);
+        assert_eq!(active.0[0].name, b"WWII Heroes 1.5");
+        assert_eq!(active.0[0].checksum, 0x1234_5678);
+        assert_eq!(active.0[0].url, b"http://example.com/ww2");
+        assert_eq!(active.0[1].name, b"recon_deluxe.tag");
+        assert_eq!(active.0[1].checksum, 0x9abc_def0);
+        assert_eq!(active.0[1].url, b"http://example.com/recon");
+
+        let by_stem = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"recon_deluxe\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let mut stem_active = by_stem.description().unwrap().plugins;
+        stem_active.remove_gameplay_versions();
+        assert_eq!(stem_active.0.len(), 1);
+        assert_eq!(stem_active.0[0].name, b"recon_deluxe.tag");
+        assert_eq!(stem_active.0[0].checksum, 0x9abc_def0);
+
+        let first_rot_vanilla = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 plugins = [\"WWII Heroes 1.5\"]\n\
+                 [[game.rotation]]\n\
+                 map = \"85gi\"\n\
+                 plugins = []\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let mut vanilla_active = first_rot_vanilla.description().unwrap().plugins;
+        vanilla_active.remove_gameplay_versions();
+        assert!(vanilla_active.0.is_empty());
+
+        let missing = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"Does Not Exist\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let err = missing.description().unwrap_err().to_string();
+        assert!(err.contains("Does Not Exist"), "{err}");
+
+        let patch_only = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"Patch 1.5\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        assert!(patch_only.description().is_err());
+
+        let mut base_desc = mandrake_session::net::host_description(
+            &mandrake_session::Text(b"Base".to_vec()),
+            &mandrake_session::Text::default(),
+            0,
+        );
+        base_desc.parameters.mesh = *b"85gi";
+        base_desc.plugins = mandrake_session::net::plugins_for_map(&[Plugin {
+            checksum: 0x1122_3344,
+            name: b"Kept Plugin".to_vec(),
+            url: Vec::new(),
+        }]);
+        base_desc.parameters.plugin_count = base_desc.plugins.0.len() as u16;
+        let desc_path = tmp.join("base.desc");
+        let wire = mandrake_net::wire::Message::new(0, 0, base_desc.to_body());
+        std::fs::write(&desc_path, wire.encode().unwrap()).unwrap();
+
+        let kept_cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\n[game]\ndescription_file = {:?}\n",
+                tmp.to_str().unwrap(),
+                desc_path.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let mut kept_active = kept_cfg.description().unwrap().plugins;
+        kept_active.remove_gameplay_versions();
+        assert_eq!(kept_active.0.len(), 1);
+        assert_eq!(kept_active.0[0].name, b"Kept Plugin");
+        assert_eq!(kept_active.0[0].checksum, 0x1122_3344);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

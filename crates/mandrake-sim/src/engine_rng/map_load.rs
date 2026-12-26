@@ -1871,7 +1871,7 @@ impl MarkerContext<'_> {
         }
         obj.kind = 2;
         obj.owner = index as i16;
-        obj.flags |= 0x0040_0400;
+        obj.flags |= 0x0040_0410;
         if def.flags & 0x1_0000 != 0 {
             obj.flags |= 0x0800_0000;
         }

@@ -246,6 +246,68 @@ pub trait SelectionWorld {
     }
 }
 
+/// The world as picked by a click on the overhead map: with a point, the ground there is what the
+/// press, the polygon and the gesture hit; without one, `world` itself.
+pub struct OverheadMapClick<W> {
+    pub world: W,
+    pub point: Option<(i32, i32)>,
+}
+
+impl<W: SelectionWorld> SelectionWorld for OverheadMapClick<W> {
+    fn press_target(&mut self, cursor: (i16, i16)) -> PressTarget {
+        match self.point {
+            Some(point) => PressTarget::Ground { point },
+            None => self.world.press_target(cursor),
+        }
+    }
+
+    fn band_units(&mut self, rect: PixelRect) -> Vec<u32> {
+        self.world.band_units(rect)
+    }
+
+    fn polygon_target(&mut self, cursor: (i16, i16)) -> PressTarget {
+        match self.point {
+            Some(point) => PressTarget::Ground { point },
+            None => self.world.polygon_target(cursor),
+        }
+    }
+
+    fn pick_up_target(&mut self, cursor: (i16, i16), selection: &[u32]) -> Option<(i16, i16)> {
+        if self.point.is_some() {
+            return None;
+        }
+        self.world.pick_up_target(cursor, selection)
+    }
+
+    fn gesture_point(&mut self, cursor: (i16, i16)) -> Option<(i32, i32)> {
+        self.point.or_else(|| self.world.gesture_point(cursor))
+    }
+
+    fn gesture_facing(&mut self, from: (i16, i16), to: (i16, i16)) -> u16 {
+        self.world.gesture_facing(from, to)
+    }
+
+    fn unit_location(&mut self, id: u32) -> Option<(i32, i32)> {
+        self.world.unit_location(id)
+    }
+
+    fn same_type_flood(&mut self, base: u32) -> Vec<u32> {
+        self.world.same_type_flood(base)
+    }
+
+    fn monster_visible(&mut self, id: u32) -> bool {
+        self.world.monster_visible(id)
+    }
+
+    fn special_against_friendlies(&mut self, selection: &[u32]) -> Vec<u32> {
+        self.world.special_against_friendlies(selection)
+    }
+
+    fn all_controlled(&mut self, selection: &[u32]) -> bool {
+        self.world.all_controlled(selection)
+    }
+}
+
 fn band_rect(a: (i16, i16), c: (i16, i16)) -> PixelRect {
     PixelRect::new(
         i32::from(a.0.min(c.0)),

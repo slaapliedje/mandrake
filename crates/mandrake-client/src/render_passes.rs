@@ -405,7 +405,7 @@ pub(crate) fn encode_world(
         };
         let water_lowered = water_active.filter(|w| w.lowered_buffer().is_some());
         let pre_water_dry =
-            water_lowered.is_some_and(mandrake_render::water::WaterShading::is_physical);
+            water_lowered.is_some_and(mandrake_render::water::WaterShading::uses_offscreen_layers);
         if let Some(water) = water_lowered
             && pre_water_dry
             && !passes.skip.opaque
@@ -433,11 +433,12 @@ pub(crate) fn encode_world(
                 targets.depth,
             );
             let mut pass = begin_opaque_continue(encoder, targets.interface, targets.depth);
-            water.render_under(
+            water.render_under_with_category4(
                 &mut pass,
                 draws.terrain_renderer,
                 draws.terrain_mesh,
                 draws.landscape,
+                !passes.skip.category4 && has_category4_work(draws.sprite_order, draws.reflections),
             );
         }
         mark(encoder, Mark::Category4);

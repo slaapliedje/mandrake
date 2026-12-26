@@ -31,6 +31,7 @@ pub struct ObjectSnapshot {
     pub shading: i16,
     pub shading_slot: u8,
     pub core: Option<FourCC>,
+    pub colour_row: Option<(FourCC, i16)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1081,6 +1082,7 @@ pub fn new_projectile(
             obj.permutation = o.shading;
             obj.shading_slot = o.shading_slot;
             obj.core = o.core;
+            obj.colour_row = o.colour_row;
         }
         if o.collection == obj.collection && o.sequence == obj.sequence {
             obj.frame = o.frame;
@@ -1649,6 +1651,7 @@ impl EngineSpawn<'_, '_> {
             shading: o.permutation,
             shading_slot: o.shading_slot,
             core: o.core,
+            colour_row: world.monster_colour_row(i),
         }
     }
 }
@@ -1985,6 +1988,7 @@ impl SimSpawn<'_> {
             shading: o.permutation,
             shading_slot: o.shading_slot,
             core: o.core,
+            colour_row: w.monster_colour_row(i),
         })
     }
 }
@@ -2009,6 +2013,7 @@ pub fn record_object(p: &FlightProjectile) -> Option<ObjectSnapshot> {
         shading: o.permutation,
         shading_slot: o.shading_slot,
         core: o.core,
+        colour_row: o.colour_row,
     })
 }
 
@@ -2038,6 +2043,7 @@ fn resting_object(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<Obje
         shading: o.permutation,
         shading_slot: o.shading_slot,
         core: o.core,
+        colour_row: o.colour_row,
     })
 }
 
@@ -2067,6 +2073,7 @@ fn scenery_object(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<Obje
         shading: o.permutation,
         shading_slot: o.shading_slot,
         core: o.core,
+        colour_row: o.colour_row,
     })
 }
 
@@ -2097,6 +2104,7 @@ fn dormant_object(
         shading: o.permutation,
         shading_slot: o.shading_slot,
         core: o.core,
+        colour_row: o.colour_row,
     })
 }
 
@@ -2526,5 +2534,183 @@ mod tests {
         assert_eq!(snap.owner_monster, 3);
         assert_eq!(snap.target_monster, 7);
         assert_eq!(snap.target, Some(32768));
+    }
+
+    #[test]
+    fn death_projectile_inherits_colour_row_when_flagged_with_matching_collection() {
+        let unit_tag = FourCC::new(*b"warr");
+        let coll = FourCC::new(*b"wa01");
+        let other_coll = FourCC::new(*b"othr");
+        let mut w = crate::engine_rng::EngineWorld::default();
+        w.cells.width = 64;
+        w.cells.height = 64;
+        w.heights = vec![(0, 0); 64 * 64].into();
+        let hdr = SequenceHeader {
+            number_of_views: 1,
+            frames_per_view: 1,
+            ticks_per_frame: 1,
+            ..Default::default()
+        };
+        w.collections.insert(coll, vec![hdr]);
+        w.collections.insert(other_coll, vec![hdr]);
+
+        let monster = crate::engine_rng::EngineMonster {
+            index: 0,
+            identifier: 1,
+            first_draw: 0,
+            definition: 0,
+            object: EngineObject::new(10, coll),
+            mode: 0,
+            anim_state: 0,
+            speed: 0,
+            position: (2048, 2048),
+            flags: 0,
+            flags_8: 0,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 1,
+            owner: 3,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        };
+        w.monsters.push(monster);
+        w.combat_mut(0).unit = (u32::from_be_bytes(unit_tag.0), 3);
+
+        let obje_tag = FourCC::new(*b"obje");
+        w.catalog.objects.insert(
+            obje_tag,
+            mandrake_tag::ObjectDefinition::from_bytes(obje_tag, &[0u8; 64]).unwrap(),
+        );
+
+        let make_proj = |tag: FourCC, flags: u32, proj_coll: FourCC| {
+            let mut raw = vec![0u8; 256];
+            raw[0..4].copy_from_slice(&flags.to_be_bytes());
+            raw[4..8].copy_from_slice(&proj_coll.0);
+            let mut proj = mandrake_tag::ProjectileDefinition::from_bytes(tag, &raw).unwrap();
+            proj.object = Some(obje_tag);
+            let flight = std::sync::Arc::new(FlightDefinition::new(
+                &proj,
+                mandrake_tag::object::ObjectPhysics::default(),
+                mandrake_tag::SequenceWorldBounds::default(),
+            ));
+            (proj, flight)
+        };
+
+        let body_tag = FourCC::new(*b"body");
+        let diff_tag = FourCC::new(*b"diff");
+        let nofl_tag = FourCC::new(*b"nofl");
+        for (tag, flags, c) in [
+            (body_tag, 1, coll),
+            (diff_tag, 1, other_coll),
+            (nofl_tag, 0, coll),
+        ] {
+            let (proj, flight) = make_proj(tag, flags, c);
+            w.catalog.projectiles.insert(tag, proj);
+            w.catalog.flights.insert(tag, flight);
+        }
+
+        let desc_for = |definition: FourCC, owner_object: i32| ProjectileDescriptor {
+            definition,
+            flags: 0,
+            position: [2048, 2048, 0],
+            velocity: [0; 3],
+            facing: 0,
+            elevation: 0,
+            word_1c: 0,
+            owner_monster: -1,
+            parent: -1,
+            owner_object,
+            target: -1,
+            target_point: [0; 3],
+        };
+
+        let mut rng = mandrake_math::BungieRng::new(1);
+        let mut sites = crate::engine_rng::SiteCounts::default();
+        let mut engine_rng = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        let body_idx = {
+            let mut spawn = EngineSpawn {
+                world: &mut w,
+                rng: &mut engine_rng,
+                source: None,
+                host: None,
+            };
+            new_projectile(&mut spawn, &desc_for(body_tag, 10))
+                .unwrap()
+                .expect("body projectile")
+        };
+        let body = w
+            .projectile_records
+            .iter()
+            .find(|p| p.index == body_idx)
+            .expect("body record");
+        assert_eq!(body.shape.as_ref().unwrap().colour_row, Some((unit_tag, 3)));
+
+        let body_snap = record_object(body).expect("body snapshot");
+        assert_eq!(body_snap.colour_row, Some((unit_tag, 3)));
+        let child_idx = {
+            let mut spawn = EngineSpawn {
+                world: &mut w,
+                rng: &mut engine_rng,
+                source: Some(body_snap),
+                host: None,
+            };
+            new_projectile(&mut spawn, &desc_for(body_tag, body_snap.index))
+                .unwrap()
+                .expect("child projectile")
+        };
+        let child = w
+            .projectile_records
+            .iter()
+            .find(|p| p.index == child_idx)
+            .expect("child record");
+        assert_eq!(
+            child.shape.as_ref().unwrap().colour_row,
+            Some((unit_tag, 3))
+        );
+
+        let diff_idx = {
+            let mut spawn = EngineSpawn {
+                world: &mut w,
+                rng: &mut engine_rng,
+                source: None,
+                host: None,
+            };
+            new_projectile(&mut spawn, &desc_for(diff_tag, 10))
+                .unwrap()
+                .expect("diff collection projectile")
+        };
+        let diff = w
+            .projectile_records
+            .iter()
+            .find(|p| p.index == diff_idx)
+            .expect("diff record");
+        assert_eq!(diff.shape.as_ref().unwrap().colour_row, None);
+
+        let nofl_idx = {
+            let mut spawn = EngineSpawn {
+                world: &mut w,
+                rng: &mut engine_rng,
+                source: None,
+                host: None,
+            };
+            new_projectile(&mut spawn, &desc_for(nofl_tag, 10))
+                .unwrap()
+                .expect("unflagged projectile")
+        };
+        let nofl = w
+            .projectile_records
+            .iter()
+            .find(|p| p.index == nofl_idx)
+            .expect("nofl record");
+        assert_eq!(nofl.shape.as_ref().unwrap().colour_row, None);
     }
 }

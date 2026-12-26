@@ -42,10 +42,11 @@ cp scripts/web/client.html OUT/index.html && cp scripts/web/client.js OUT/
   - `start_game(words)` calls `mandrake_client::web::start`, which installs a panic hook and parses the
     words as the command line, then calls `crate::run`.
   - `set_audio_rate(rate)` and `mix_audio(out) -> bool` are the audio pump (see below).
-  - `net_player_name()`, `net_player_colors()` and `set_net_player(name, colors)` (plus
-    `tfl_net_player` / `set_tfl_net_player` in `mandrake_client::web`) read and write the `[net]`
-    and `[net.tfl]` tables of `mandrake.toml`, so the landing page and the game's player dialog
-    share them.
+  - `net_player_name(conf)`, `net_player_colors(conf)`, `set_net_player(name, colors, conf)`,
+    `tfl_net_player_name(conf)`, `tfl_net_player_colors(conf)`, `set_tfl_net_player(name, colors,
+    conf)`, and `install_conf(name, shipped)` read and write the `[net]` and `[net.tfl]` tables of
+    `net_profile.toml` (falling back to legacy `mandrake.toml` entries and migrating them on
+    `install_conf`), so the landing page and the game's player dialog share them.
   - `report.rs` and `mandrake_client::web::{report_context_json, last_recording_bytes,
     notify_sim_stop}` expose opt-in redacted bug/crash report context and last-recording snapshots
     to the page's `globalThis.m2Report` hook.
@@ -72,7 +73,10 @@ page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the cl
   started with `spawn_app`. The GPU arrives asynchronously, which is why `GameScene::on_gpu` takes
   `late`.
 - `window_surface.rs` chooses `wgpu::Backends::BROWSER_WEBGPU`. The world is drawn into an sRGB
-  view even where the canvas format is not sRGB (`SurfaceFormats`).
+  view even where the canvas format is not sRGB (`SurfaceFormats`). GPU resources call explicit
+  WebGPU `.destroy()` on drop and resize, and `MediaScatterGpu` defers retiring replaced storage
+  buffers across frames with explicit size checks so browsers such as Firefox do not hit
+  invalid-buffer hazards.
 - `audio_out.rs` has no cpal. A thread-local mixer is fed by the page.
 
 ## JavaScript glue (`crates/mandrake-web/js/`)
@@ -86,12 +90,14 @@ page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the cl
 | `mandrake-touch.js` | `installTouchControls(...)`: optional mobile/tablet touch-controls shell overlay (auto-enabled on coarse pointers, overridden with `?touch=1`/`?touch=0`). Maps single-finger tap/drag to left (`Sel`) or right (`Ord`) mouse events, two-finger drag to camera pan (`W`/`S`/`Z`/`X`), and two-finger pinch to zoom (`WheelEvent`), with edge buttons for `Q`/`E` orbit, `Shift`, `T` (`Spec`), `Ctrl` (`Atk`), `Space` (`Stop`), and `G` (`Guard`). |
 
 The page itself is `scripts/web/client.html` and `scripts/web/client.js`. It is the landing page:
-a display preset, the player's name and colours, an optional **Private Room** row when multi-room
-mode is enabled, then Play. When `GET /healthz` reports `"rooms": true` (or `?room=CODE` is in the
-URL for Myth II), the landing card reveals `#room-box` with a room-code field (`^[a-zA-Z0-9_-]{3,24}$`
-or blank for public `lobby`), a **Random** generator, a **Copy Invite Link** button (`<origin>/join/<room>`
-that also selects that room for Play), and a live invite URL preview; single-room deployments leave it
-hidden. The page then:
+a display preset, the player's name and colours, a **Multiplayer AI Bots** tip banner on the Myth II
+landing page (hidden in TFL mode) showing `.bot <num>` lobby chat usage, an optional **Private
+Room** row when multi-room mode is enabled, then Play. When `GET /healthz` reports `"rooms": true`
+(or `?room=CODE` is in the URL for Myth II), the landing card reveals `#room-box` with a room-code
+field (`^[a-zA-Z0-9_-]{3,24}$` or blank for public `lobby`), a **Random** generator, a **Copy Invite
+Link** button (`<origin>/join/<room>` that also selects that room for Play), and a live invite URL
+preview; single-room deployments leave it hidden. The `/join/<room>` invite page served by
+`mandrake-ws-proxy` likewise includes a **Multiplayer AI Bots** `.bot <num>` banner. The page then:
 
 1. Finds the data. If the site serves data, it uses `GET /game/list` and fetches the needed files,
    caching them in the browser's OPFS by version, so a second visit downloads nothing. Otherwise
@@ -162,6 +168,6 @@ in front of the container.
   external registry downloads (same-origin `/plugins/<8-hex>` & `/api/plugins/<8-hex>` and
   dedicated-server `Ours::Downloads` work in `MemoryVfs`), the river-bed disk cache of the enhanced
   water, native filesystem screenshots, and the AV1 HD cutscenes.
-- **Browser support:** a Chromium-family browser with WebGPU on a computer. The page checks for
-  WebGPU, OPFS and a secure context first, and explains what's missing.
+- **Browser support:** a desktop browser with WebGPU (Chromium-family or Firefox with WebGPU
+  enabled), OPFS, and a secure context. The page checks for these first and explains what's missing.
 - **Memory:** wasm32 has a 4 GB address space.

@@ -27,19 +27,18 @@ struct SparkOutput {
     @location(2) @interpolate(flat) temp_alpha_seed: vec4<f32>,
 };
 
-const QUAD_CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(-1.0, -1.0),
-    vec2<f32>(1.0, -1.0),
-    vec2<f32>(1.0, 1.0),
-    vec2<f32>(-1.0, -1.0),
-    vec2<f32>(1.0, 1.0),
-    vec2<f32>(-1.0, 1.0),
-);
-
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: SparkInput) -> SparkOutput {
     var out: SparkOutput;
-    let corner = QUAD_CORNERS[vid % 6u];
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let corner = corners[vid % 6u];
     let pos = inst.pos_size.xyz;
     let base_size = inst.pos_size.w;
     let vel = inst.vel_temp.xyz;

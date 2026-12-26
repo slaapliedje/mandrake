@@ -1774,6 +1774,74 @@ pub fn load_for_game(
     Some(hud)
 }
 
+/// A HUD with empty art and one pause button, for tests (here and in the client).
+#[doc(hidden)]
+pub fn synthetic_hud(width: u32, height: u32) -> Hud {
+    let empty_art = || {
+        Art::from_parts(
+            Vec::new(),
+            mandrake_tag::CollectionTag {
+                bitmap_count: 0,
+                pixels_to_world: 0,
+                palette: Vec::new(),
+                frames: Vec::new(),
+                sequences: Vec::new(),
+                shadow_descriptors: Vec::new(),
+                color_table: Vec::new(),
+                hue_changes: Vec::new(),
+                sequence_instance_flags: Vec::new(),
+                sequence_missing_bitmaps: Vec::new(),
+            },
+        )
+    };
+    let font_tag =
+        mandrake_tag::font::FontTag::from_bytes(&[0u8; mandrake_tag::font::FONT_DEFINITION_SIZE])
+            .expect("empty font tag");
+    let status_dialog = DialogDefinition {
+        version: 0,
+        rect: Rect::new(0, 0, 64, 640),
+        items: vec![mandrake_tag::dialog::DialogItem {
+            kind: FourCC(*b"butt"),
+            id: status_item::PAUSE,
+            field_04: -1,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 544, 64, 594),
+            name: Vec::new(),
+        }],
+    };
+    let control_dialog = DialogDefinition {
+        version: 0,
+        rect: Rect::new(0, 0, 32, 640),
+        items: Vec::new(),
+    };
+    let tags = HudTags {
+        status_dialog,
+        control_dialog,
+        control_captions: Vec::new(),
+        status_art: empty_art(),
+        control_art: empty_art(),
+        family: FontFamily::from_font(FourCC(*b"test"), font_tag),
+        locale: TextLocale::from_stli_bytes(&[]),
+        difficulty_names: None,
+        experience_art: None,
+        prompts: None,
+        fps_family: None,
+        chat_captions: None,
+        alliance_strings: Vec::new(),
+        key_names: crate::key_bindings::KeyNames::default(),
+        dialog_art: None,
+        status_caption_color: [0; 3],
+        tags: TagLookup::empty(),
+    };
+    let setup = HudSetup {
+        title: Vec::new(),
+        mesh_flags: 0,
+        network_game: false,
+        game_options: 0,
+    };
+    Hud::new(tags, setup, width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1928,73 +1996,6 @@ mod tests {
             ),
             b"|bGonen\xd5s Bridge|p King\xd5s Hill |i(Heroic)|p"
         );
-    }
-
-    fn synthetic_hud(width: u32, height: u32) -> Hud {
-        let empty_art = || {
-            Art::from_parts(
-                Vec::new(),
-                mandrake_tag::CollectionTag {
-                    bitmap_count: 0,
-                    pixels_to_world: 0,
-                    palette: Vec::new(),
-                    frames: Vec::new(),
-                    sequences: Vec::new(),
-                    shadow_descriptors: Vec::new(),
-                    color_table: Vec::new(),
-                    hue_changes: Vec::new(),
-                    sequence_instance_flags: Vec::new(),
-                    sequence_missing_bitmaps: Vec::new(),
-                },
-            )
-        };
-        let font_tag = mandrake_tag::font::FontTag::from_bytes(
-            &[0u8; mandrake_tag::font::FONT_DEFINITION_SIZE],
-        )
-        .expect("empty font tag");
-        let status_dialog = DialogDefinition {
-            version: 0,
-            rect: Rect::new(0, 0, 64, 640),
-            items: vec![mandrake_tag::dialog::DialogItem {
-                kind: FourCC(*b"butt"),
-                id: status_item::PAUSE,
-                field_04: -1,
-                fields_08: [0; 4],
-                rect: Rect::new(0, 544, 64, 594),
-                name: Vec::new(),
-            }],
-        };
-        let control_dialog = DialogDefinition {
-            version: 0,
-            rect: Rect::new(0, 0, 32, 640),
-            items: Vec::new(),
-        };
-        let tags = HudTags {
-            status_dialog,
-            control_dialog,
-            control_captions: Vec::new(),
-            status_art: empty_art(),
-            control_art: empty_art(),
-            family: FontFamily::from_font(FourCC(*b"test"), font_tag),
-            locale: TextLocale::from_stli_bytes(&[]),
-            difficulty_names: None,
-            experience_art: None,
-            prompts: None,
-            fps_family: None,
-            chat_captions: None,
-            alliance_strings: Vec::new(),
-            key_names: crate::key_bindings::KeyNames::default(),
-            dialog_art: None,
-            status_caption_color: [0; 3],
-            tags: TagLookup::empty(),
-        };
-        let setup = HudSetup {
-            title: Vec::new(),
-            mesh_flags: 0,
-            network_game: false,
-            game_options: 0,
-        };
-        Hud::new(tags, setup, width, height)
     }
 
     #[test]

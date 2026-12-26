@@ -718,7 +718,7 @@ impl LauncherApp {
                         }
                         ui.end_row();
 
-                        let water_tip = "Enable enhanced water only on maps that have a [water.map.*] configuration";
+                        let water_tip = "See-through water tier (--water: off, low, or enhanced). Low provides lightweight see-through water and reflections without offscreen FFT/SSR/ripple passes for integrated GPUs and older PCs; Enhanced enables full 3D waves, wakes, SSR, caustics, and foam (on configured maps or all maps).";
                         ui.label("Enhanced Water").on_hover_text(water_tip);
                         changed |= enum_combo_with_tooltip(
                             ui,
@@ -727,6 +727,8 @@ impl LauncherApp {
                             &mut self.prefs.enhanced_water,
                             &[
                                 EnhancedWaterPref::Off,
+                                EnhancedWaterPref::LowDemoMaps,
+                                EnhancedWaterPref::LowAllMaps,
                                 EnhancedWaterPref::DemoMaps,
                                 EnhancedWaterPref::AllMaps,
                             ],

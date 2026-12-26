@@ -142,6 +142,7 @@ pub fn format_preset_dump(data: &PresetDumpData) -> String {
             water.swell_wavelength
         ));
         out.push_str(&format!("swell_steepness = {:.3}\n", water.swell_steepness));
+        out.push_str(&format!("shore_waves = {:.3}\n", water.shore_waves));
         out.push_str(&format!("specular = {:.3}\n", water.specular));
         out.push_str(&format!("shore_swash = {:.3}\n", water.shore_swash));
         out.push_str(&format!("foam = {}\n", water.foam));

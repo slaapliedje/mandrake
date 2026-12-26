@@ -6,8 +6,8 @@ standalone Myth II / TFL / Myth III metaserver (`mandrake-metaserver`), a WebSoc
 site (`mandrake-ws-proxy`, including an allowlist-only WebSocket metaserver bridge), and the
 `docker/` folder that packages the server and web client as one container. This file covers the
 server's game loop, its config file, who starts a game (the owner, or the autohost rule),
-dedicated-host metaserver auto-registration, the standalone metaserver, the proxy and the site, and
-how to build and run the container. The network and metaserver protocols are in
+dedicated-server bots, dedicated-host metaserver auto-registration, the standalone metaserver, the
+proxy and the site, and how to build and run the container. The network and metaserver protocols are in
 [networking.md](networking.md); the web client the site serves is in [web.md](web.md); the client's
 own settings files are in [configuration.md](configuration.md).
 
@@ -27,36 +27,43 @@ host with **"Server is Observer"** on:
   so (time limit, victory), the SYNC checksums come from it, and it writes **a film per game**;
 - it logs everything to stdout (`tracing`, filtered by `RUST_LOG`, `info` by default).
 
-The binaries: `mandrake-server` (the dedicated game server), `mandrake-metaserver` (the standalone
-Myth II / TFL / Myth III metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge,
-and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
+The binaries: `mandrake-server` (the dedicated game server), `mandrake-bot` (the standalone
+headless network bot client), `mandrake-metaserver` (the standalone Myth II / TFL / Myth III
+metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge, and web site),
+`mandrake-ws-tunnel` (a test aid), and `mandrake-bot-arena` (the headless Myth II / TFL / Myth III
+bot Elo benchmark and evolutionary parameter trainer). Module map:
 
 | Module | What |
 |-|-|
 | `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`, `MetaserverHostConfig`) |
-| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite announcements (`RoomInviteInfo`, `format_room_invite_chat`), the tick loop, films |
-| `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
-| `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
-| `mandrake_server::match_loop` | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
+| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite and bot welcome whispers (`RoomInviteInfo`, `format_room_invite_chat`, `BOT_WELCOME_CHAT`), the tick loop, films |
+| `mandrake_server::tfl_game` | TFL dedicated-server map checks, army-slot parsing, `TflWorldView` bot driving, films, and campaign progression |
+| `mandrake_server::m3_game` | Myth III dedicated-server map checks, army-slot parsing, `M3WorldView` bot driving, films, and `M3Sim` match hosting |
+| `mandrake_server::match_loop` (private) | shared headless lockstep match runner (`DedicatedGameDriver`, including `step_bots`) reused across Myth II, TFL, and Myth III |
 | `mandrake_server::metaserver_host` | dedicated-host Myth II and Myth III metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and Myth II film uploads |
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
+| `mandrake_server::control` | the control connection of a program that owns the game |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
+| `mandrake_server::bot` | Myth II, TFL, and Myth III dedicated-server tactical bots (`BotWorldView`, `BotCommandEncoder`, `Myth2WorldView`, `TflWorldView`, `M3WorldView`, `BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, `TacticalPolicyNet`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, `.m2rec` behavioral cloning `imitation`, and headless `arena`) |
+| `mandrake_server::bot_client` | standalone headless network bot client (`BotClientConfig`, `BotExitCode`, `BotOutcome`, `MetaserverLookup`, `parse_cli_args`, `resolve_metaserver_target`, `run`) joining stock or Mandrake Myth II, TFL, and Myth III hosts over TCP/UDP or metaserver reverse-connect proxies |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
 | `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
 | `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
 | `mandrake_server::ws` | RFC 6455 framing and handshake, std only |
-| `mandrake_server::site` | the web site on the proxy's port (`SiteConfig`, `site::answer`) |
+| `mandrake_server::site` | the web site on the proxy's port (`SiteConfig`, `site::answer_range`; `site::answer` is a test-only helper) |
 
-The crate uses `mandrake-net` for the protocol, `mandrake-session` for the shared network-game loop,
-default descriptions, and shared metaserver scoring builders, `mandrake-sim`, `mandrake-tfl-sim`,
-and `mandrake-m3-sim` for the three authoritative sims, `mandrake-rec` for films, and `mandrake-tag`
-for game data.
+The crate uses `mandrake-common` for shared types, VFS, and plugin/invite validation,
+`mandrake-conf` for reading `mandrake.toml` game paths during zero-config startup, `mandrake-net`
+for the protocol, `mandrake-session` for the shared network-game loop, default descriptions, and
+shared metaserver scoring builders, `mandrake-sim`, `mandrake-tfl-sim`, and `mandrake-m3-sim` for
+the three authoritative sims, `mandrake-m3-in-m2` for optional experimental Myth III mapsets in
+Myth II, `mandrake-rec` for films, and `mandrake-tag` for game data.
 
 ## `mandrake-server` command line
 
 ```
-mandrake-server CONFIG.toml [--games N] [--lobby-timeout SECONDS]
+mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS] [--bot-params PATH] [--bot-policy PATH]
 ```
 
 It hosts lobbies one after another (`Server::host_one` in a loop) until `--games N` games have
@@ -64,6 +71,24 @@ been played (default: forever). `--lobby-timeout` ends a lobby that hasn't start
 (and the process, after that lobby). Each finished game is logged with its end tick, its
 out-of-sync count and its film. The exit code is non-zero if any game went out of sync, stopped
 (the server's sim hit something it can't run) or had its start refused (the map didn't load).
+
+When `CONFIG.toml` is omitted, `mandrake-server` (`Config::resolve_default`):
+
+1. Looks for `server.toml` in the current working directory first, then beside the executable
+   (`mandrake_common::data_dirs::portable_exe_dir()`), and loads it via `Config::load` if found.
+2. Otherwise auto-discovers a complete Myth II 1.8.5 installation (`Config::is_complete_myth2_data_dir`:
+   a foundation tag archive in `tags/` plus all required 1.8.5 patches from `engine_tag_files`),
+   checking `MYTH2_DATA_DIR`, `[game] myth2_data` in `mandrake.toml` (CWD, beside the executable,
+   or the OS user config directory via `mandrake_conf::toml_patch::read_game_paths`),
+   `portable_exe_dir()`, CWD, `<portable_exe_dir>/data`, and `./data`.
+3. Starts a default Myth II lobby (`Config::default_myth2`) on port `3453` named `"Myth II Server"`
+   (`map = "85gi"`, `game_type = 0` Body Count, `time_limit_minutes = 10`, `max_players = 16`,
+   plugin downloads disabled, and `films_dir`/`work_dir` beside the executable or falling back to
+   the OS config/temp folder when the install folder is read-only).
+
+Release archives include `mandrake-server` (`mandrake-server.exe` on Windows) and
+`crates/mandrake-server/server.example.toml` so players can run local or LAN bot matches out of the
+box or copy `server.example.toml` to `server.toml` to customize settings.
 
 ## Config file (`mandrake_server::config`)
 
@@ -83,16 +108,26 @@ config file's folder.
 | `films_dir` | `films` | where each game's film goes |
 | `work_dir` | `work` | where a game folder is put together when `plugins_dir` is apart from `data_dir` |
 | `download_url` | `config::DEFAULT_DOWNLOAD_URL` (`http://{host}:8080/plugins/`) | base URL for our clients' plugin downloads; `""` offers none |
+| `experimental_m3_maps` | `false` | Myth II only: enable experimental Myth III multiplayer mapsets in Myth II |
+| `myth3_data` | none | Myth II only: optional Myth III install folder for experimental Myth III mapsets |
+| `m3_maps_dir` | `m3_maps` | Myth II only: folder of Myth III MP `.tag` mapsets and balance overlays (relative to config dir) |
+| `m3_assets_dir` | `m3_assets` | Myth II only: folder of imported Myth III base assets (relative to config dir) |
+| `bot_params` | none | optional path to a `BotParams` TOML file overriding all bots' parameters (relative to config dir; `--bot-params` wins) |
+| `bot_policy` | none | optional path to a quantized `Q8` `TacticalPolicyNet` TOML file overriding all bots' policy network (relative to config dir; `--bot-policy` wins) |
 | `[plugins]` | `allow_downloads = false`, `allow_peer_uploads = false`, `max_download_mb = 512`, optional `offered_plugins` | server-wide HTTP and peer `M2PT` plugin transfer policy: HTTP `/plugins/<checksum>` & `/api/plugins/<checksum>` remain off unless enabled; single-room and multi-room proxies strictly serve active third-party lobby plugins and never stock or patch archives |
 | `[game] description_file` | none | a type-6 message as it travels, as the base description |
 | `[game] map` | | the map's mesh tag, four characters (required unless the base has one) |
+| `[game] plugins` | `[]` | Myth II only: optional list of plugin names (filename, header name, or stem in `plugins/`) resolved with wire checksums for the initial lobby and as the default for `[[game.rotation]]` entries |
 | `[game] game_type` | | the game type (0 Body Count, 2 Last Man on the Hill, ...) |
 | `[game] time_limit_minutes` | | the time limit (1800 ticks a minute) |
 | `[game] difficulty` | | |
 | `[game] max_players` | | at most this many players; also the cap on the owner's choice |
 | `[game] cooperative` | | true/false: game option 0x80 |
+| `[game] veterans` | | true/false: game option 0x20 (when false, also clears 0x40) |
 | `[game] password` | `""` | the game's password |
+| `[[game.rotation]]` | `[]` | ordered list of map rotation entries (`map`, optional `game_type`, optional `time_limit_minutes`, and Myth II optional `plugins` override: omit to inherit `[game] plugins`, or set `plugins = []` to switch to stock maps) |
 | `[metaserver]` | none | Myth II and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
+| `[control]` | none | Myth II, one server (not with `[rooms]`): `bind`, a loopback address and port where a controlling program connects (see *A controlling program*) |
 | `[rooms]` | `enabled = false` | on-demand multi-room mode (`RoomsConfig`): `enabled`, `max_rooms` (`8`, clamped `1..=64`), `port_start`..=`port_end` (`3453`..=`3460`), `bind_addr` (`0.0.0.0`), `control_bind` (`127.0.0.1:3452`), `allow_non_loopback_control` (`false`), `idle_timeout_secs` (`120`), `empty_reap_secs` (`30`), `create_rate_limit_per_ip` (`5` per 60 s), `public_host` |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
@@ -149,6 +184,50 @@ the maximum of players). **When the owner leaves, the game ends for everyone**: 
 server closes it; in a game it sends the forced end (Rehost), writes the film once that has come
 back stamped, runs the end barrier and leaves.
 
+### A controlling program (`mandrake_server::control`)
+
+With `[control] bind = "127.0.0.1:PORT"` a program on the same machine owns the game, for a server
+run from a web site or a bot. No player becomes the owner, whatever client they use, and the
+autohost rule is off: the game starts when the program says so.
+
+One program at a time connects over TCP. Both sides send JSON objects, one to a line. A command is
+`{"cmd": NAME, ...}`, with an optional `id` that its reply repeats:
+`{"reply": ID, "ok": true, "result": ...}` or `{"reply": ID, "ok": false, "error": WHY}`.
+
+| Command | When | |
+|-|-|-|
+| `state` | always | sends the state again |
+| `maps` | always | the reply has every network map in the game folder: `map` (tag), `name`, `mapset`, `game_types`, `max_teams`, `plugins` |
+| `game` | lobby | changes the game: `name`, `map`, `plugins` (`[{"name", "checksum"?}]`; a new `map` without them has none), `game_type`, `time_limit` and `planning_time` in seconds (0: none), `difficulty`, `max_players`, and true or false for `teams`, `alliances`, `unit_trading`, `veterans`, `show_enemy`, `cooperative`, `deathmatch`, `tfl`, `anti_clump`. What isn't given stays. Checked as an owner's Game Options are; clears every Ready |
+| `start` | lobby | refused while a player isn't ready, unless `drop_unready` is true, which removes them |
+| `lock`, `password` | lobby | `locked`: true or false; `password`: `""` for none |
+| `boot` | always | `player`: their id |
+| `say` | always | `text`; out of the game also `player` (to one) and `name` (whose line it is, "Server" by default) |
+| `end` | game | ends the game with its scores, as the host's Rehost |
+| `lobby` | postgame | takes everyone back to the lobby |
+| `close` | always | ends the server |
+| `anonymous` | lobby | `aliases` (1 to 64: `{"name", "team", "primary", "secondary", "caste", "coat_of_arms"}`, colours as 0xRRGGBB) shows the players as these, dealt in join order; without `aliases` they are themselves again. See below |
+| `bots` | lobby | `arg`, and `player`: runs that player's `.bot <arg>` as if they owned the game. Without `player` it is the program's own, answered to everyone: `max` fills the map's empty starts. Players' own `.bot` commands only reach the program, which decides who may |
+
+The server sends `{"event": "state"}` on connecting and at each change: `phase` (`lobby`,
+`starting`, `game`, `postgame`), `game` (the settings above, with `map_name`), `players` (`id`,
+`name`, `team_name`, `team`, `ready`, `user_id`, their metaserver account or 0, `bot`, whether it
+is one of the server's bots, and `real_name`), `locked`, `password`, `anonymous` and `games`, the
+number played. `{"event": "chat", "player", "text"}` is a line said to
+everyone, in the lobby, the game or the postgame; whispers and team chat aren't passed on, except
+`.bot` commands, which clients whisper to the server.
+`{"event": "game_end"}` has the `film`, `ticks`, `out_of_sync` and `stopped`.
+
+In an anonymous game the server keeps the players' records itself and sends everyone, the player
+included, the same alias: name, team name, colours, coat of arms and a distinct caste (clients order
+players by caste, which would otherwise tell who is who). Lobby chat is shown under the alias, and
+`real_name` keeps who each player is for the program. Metaserver user IDs stay on player records for
+metaserver scoring, so `.userid` and saved films still carry them. Bots keep their names. A player
+who leaves keeps their alias until the next `anonymous`, so units of someone who dropped keep it too.
+
+The game goes on when the program disconnects, and a new connection starts with the state. A
+postgame with no program connected goes back to the lobby after 30 seconds.
+
 ### The autohost rule (`mandrake_server::autohost`)
 
 A lobby with no owner (only original-game players) starts by the original autohost rule
@@ -166,6 +245,121 @@ after the lobby opened, the server's own player left out:
 After a game with no owner the postgame waits `game::AUTOHOST_RESTART` (30 s, saying "Game will
 restart in 30 seconds.") and restarts with the same players.
 
+## Dedicated-server bots (`mandrake_server::bot`)
+
+Myth II, The Fallen Lords (TFL), and Myth III lobbies on `mandrake-server` support server-side
+tactical bot seats without changing the original wire protocols or `.m2rec` / `.tflrec` / `.m3rec`
+film formats:
+
+- **Lobby commands, difficulty tiers, and bot teams**: `.bot <num> (easy/normal/hard) (team/ffa)`
+  (tokens accepted in any order) sets the bot count (clamped to the map's open army/seat capacity,
+  also accepting `max`/`fill`, `clear`/`off`, and relative `+N`/`-N`), optional lobby bot difficulty
+  (`normal` by default; aliases `medium`/`norm` and `vet`/`veteran` are also accepted), and optional
+  team mode (`ffa`/`solo` by default, or `team`/`teams` when the **Teams** game option is enabled).
+  `.bot (easy/normal/hard)` switches difficulty and `.bot team` / `.bot ffa` toggles bot teaming
+  without changing the count, `.bot 0` clears all bots, and bare `.bot` (or `.bot help` / `.bot ?`)
+  reports the active count, cap, difficulty, and team mode. Mandrake desktop and web clients
+  recognize `.bot` in lobby chat and whisper it privately to player 0 (`ChatTo::Player(0)`);
+  original Myth II 1.8.5, TFL 1.5, and Myth III 1.3.1 clients can whisper `.bot ...` to row 0 or
+  send `!bot ...` in public lobby chat. Each human player joining a Myth II, TFL, or Myth III lobby
+  receives a private `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot`
+  instructions.
+- **Permissions and human presence**: when a lobby has an owner (`Owner`), only the owner may
+  change the bot count (the owner can also click **Boot** on a bot row); in an ownerless autohost
+  lobby, any human player may run `.bot <num>` / `!bot <num>`. Autohost still requires at least
+  one ready human player to start, a lobby with zero humans clears all bots (and reports `0` active
+  players to `RoomManager`), and a running match deserted by all humans ends normally.
+- **Supported modes**: all 13 non-cooperative multiplayer game types (`0..=12`) across Myth II,
+  TFL, and Myth III — **Body Count** (`0`), **Steal the Bacon** (`1`), **Last Man on the Hill**
+  (`2`), **Scavenger Hunt** (`3`), **Flag Rally** (`4`), **Capture the Flag** (`5`), **Balls on
+  Parade** (`6`), **Territories** (`7`), **Captures** (`8`), **King of the Hill** (`9`),
+  **Stampede** (`10`), **Assassin** (`11`), and **Hunting** (`12`). Enabling Co-op removes existing
+  bots with a lobby chat notice.
+- **Map capacity and post-auth eviction**: `owner::max_bots_for_lobby` resolves open army slots per
+  game — `owner::map_army_slots` for Myth II (`MeshTag` palettes and `MeshMapActions` reserved
+  teams), `tfl_game::map_army_slots` for TFL (`TflMesh` unit palettes), and
+  `m3_game::map_army_slots` for Myth III (`M3MeshTag` starting locations / unit palettes and `prta`
+  reserved teams). When **Teams** is enabled, each teamed human group counts as 1 occupied army
+  slot (each solo human counts as 1); in `ffa` mode bots are capped by
+  `min(army_slots - human_teams, max_players - 1 - humans)`, while in `team` mode all bots share 1
+  army slot and scale up to `max_players - 1 - humans` whenever at least 1 army slot is open. While
+  replaceable bot seats exist, the host stays open and unlocked on the metaserver
+  (`metaserver_game_snapshot`, excluding bots from `player_count` and `metaserver_player_ids`); a
+  bot is evicted only after a joining human's `JoinRequest` passes password, gameplay-version, and
+  metaserver checks.
+- **Bot-only team isolation and automatic `Detach` delegation**: every bot `PlayerData` record
+  carries `mandrake_net::ours::BOT_MARK` with `team_locked = 1`, `ready = 1`, and the game's
+  matching player version/build (surviving bots return to the reopened lobby after postgame with
+  `ready = 1` and their bot team preserved). Humans and bots are strictly separated: `team_locked = 1`
+  disables **Join Team** on bot rows, the host rejects `SEAT` and `PlayerDataChanged` attempts for
+  humans to join a bot team or bots to join a human team, and toggling **Teams** off automatically
+  disbands the bot team. In `team` mode with 2 or more bots, the first bot is the locked team
+  captain (promoting the next bot if removed) and at match start automatically splits and detaches
+  units to its bot teammates using the native wire `Detach` command (Myth II cmd 11, TFL cmd 10,
+  Myth III cmd 12); teamed bots strictly command only their own `player_index` units while treating
+  teammates' units as friendly for healing, focus fire, and friendly-fire avoidance.
+- **Game-agnostic world adapter and parameterized tactical brain**: each bot is an in-memory
+  `mandrake_net::Joiner` on `Host` (no extra sockets or threads; compatible with both Mandrake and
+  Stock 1.5 TFL wire modes), answering barriers and `0 ms` pings automatically. During active play
+  (`Server::play` for Myth II, and `DedicatedGameDriver::step_bots` in `match_loop.rs` for TFL and
+  Myth III), `BotMatchRoster` steps one integer-only `BotBrain` per bot (`BotParams::EASY`,
+  `NORMAL`, or `HARD`) against a read-only `BotWorldView` + `BotCommandEncoder` adapter
+  (`Myth2WorldView`, `TflWorldView`, or `M3WorldView`) with a private `BotRng` (never mutating sim
+  state or drawing from the sim RNG). Myth II and Myth III emit a tick-0 `SyncFormation` (TFL uses
+  built-in formations without `SyncFormation`), followed by staggered (`bot_slot * 5` ticks),
+  rate-limited (`1/s` Easy, `2/s` Normal, `3/s` Hard) wire commands stamped by `Host` and recorded
+  into `.m2rec`, `.tflrec`, or `.m3rec`:
+  tag-driven unit classification (`MeleeVanguard`, `RangedDirect`, `ExplosiveArtillery`,
+  `Detonator`, `HealerSupport`, including `duds_in_water` for media-extinguished explosives and
+  Myth III `M3SpecialAbilityKind::Instant` vs `Targeted` special handling), fair perception
+  (ignoring invisible/submerged enemies and staying idle during `planning_time`), 1-cell
+  heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media (including
+  shallow-water) influence grids, humanized reaction latency (`reaction_delay_ticks`), a single
+  virtual-camera attention window (`attention_radius_wu`), bounded perpendicular trajectory juking
+  (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`, active
+  on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill override),
+  mode, outnumbered-FFA, and trade postures (`FlankAttack`, `PokeAndScreen`, `HoldHighGround`,
+  KOTH/LMOTH hill control, Territories, Flag Rally/Scavenger Hunt, Stampede escort, Hunting prey,
+  Steal the Bacon, Captures, Assassin VIP protection/hunt, Capture the Flag defense/attack split,
+  and Balls on Parade home-ball defense/recovery & enemy-ball raiding), learned 4-class and
+  anti-AoE loose formations, squad spacing, wet-dud and friendly-fire splash gating, shoot-step
+  ranged kiting (`Hard`), `PickUp` scavenging (pus packets, explosives, and artifacts),
+  undead-safe non-duplicate healing, satchel/bottle avoidance, and detonator flanking/specials.
+- **Runtime bot overrides and sidecar discovery (`resolve_bot_overrides`)**: mapmakers and server
+  operators can supply custom trained `BotParams` (`.bot.toml`) and `TacticalPolicyNet`
+  (`.policy.toml`) files for any Myth II, TFL, or Myth III match. Params and policy are resolved
+  independently at match start in priority order:
+  1. explicit `--bot-params` / `--bot-policy` CLI flag or `bot_params` / `bot_policy` key in
+     `server.toml`,
+  2. plugin sidecars beside active plugin files in reverse load order (top plugin wins):
+     `<plugin_path>.bot.toml`, then `<plugin_dir>/<plugin_stem>.bot.toml` (and `.policy.toml`),
+  3. per-map sidecars under `<game_dir>/bots/<mesh>.bot.toml` and `<mesh>.policy.toml`
+     (`<mesh>` sanitized to ASCII alphanumeric).
+  Missing or malformed TOML files log a warning and fall back to the next tier or the game's
+  built-in `BotDifficulty::params_for` / `TacticalPolicyNet::default_for` defaults without
+  blocking match start.
+- **Headless benchmark, behavioral cloning, and trainer (`mandrake-bot-arena`)**: runs
+  multi-threaded socket-free lockstep `Simulation` (Myth II), `TflSim` (TFL), and `M3Sim`
+  (Myth III) matches plus Myth II `.m2rec` film replays. `bench`, `train`, and `refine-policy`
+  accept `--game <myth2|tfl|myth3>` (default `myth2`, resolving `MYTH2_DATA_DIR`, `TFL_DATA_DIR`,
+  or `MYTH3_DATA_DIR` / `--data-dir` and default maps `85gi,10ph,50gu`, `58cm`, or `20ca`),
+  `--plugins <name1,name2,...>` to layer mod/map plugin archives on top of base tags, and
+  `--game-types <0,1,4,...>` (aliases `--game-type`, `--modes`; validated `0..=12`, rotating across
+  all supported `(map, mode)` pairs):
+  `mandrake-bot-arena bench` computes mirrored-seed W/L/D, Elo + 95% CI, damage trade,
+  friendly-fire, wet-dud, and projectile dodge rates (with optional `--films-dir` to write
+  `.m2rec`/`.tflrec`/`.m3rec` films); `mandrake-bot-arena imitate` performs pure-Rust `.m2rec`
+  behavioral cloning of macro postures, formations, and pairwise focus-fire target priority into a
+  quantized `Q8` `TacticalPolicyNet`; `mandrake-bot-arena refine-policy` runs L2-anchored mirrored
+  self-play output-head refinement (defaulting `--init baked` to `TacticalPolicyNet::default_for`);
+  `mandrake-bot-arena train` runs antithetic rank-weighted diagonal NES `BotParams` tuning within
+  humanization clamps using per-game presets (`BotDifficulty::params_for`). Modders can train
+  plugin-specific bot profiles with
+  `mandrake-bot-arena train --plugins MyMod --maps <4CC> --game-types 0,5 --out plugins/MyMod.bot.toml`
+  and `mandrake-bot-arena refine-policy --plugins MyMod --maps <4CC> --game-types 0,5 --out plugins/MyMod.policy.toml`,
+  then drop the resulting sidecars beside the plugin for automatic runtime loading in
+  `mandrake-server`.
+
 ## One lobby and its games (`mandrake_server::game`)
 
 `Server::new(config)` prepares the game folder, the description and `films_dir`.
@@ -176,11 +370,11 @@ restart in 30 seconds.") and restarts with the same players.
    carrying `SERVER_MARK`, which also turns on the host's hardening, see networking.md). The loop
    polls the endpoint, handles `HostEvent`s (Hello, the owner's requests, its Start, its leaving),
    runs the autohost rule when there is no owner, logs latencies every 10 s, and waits for
-   arrivals (`Endpoint::wait`, 5 ms at most). When `Server::room_invite` is configured (set by
-   `ServerRoomBackend::spawn_room` from the room code and optional `[rooms] public_host`), each
-   joining player receives a lobby chat line (`format_room_invite_chat`) showing the room's
-   `https://<public_host>/join/<room>` invite link or room code fallback across native, web, and
-   original 1.8.5 clients.
+   arrivals (`Endpoint::wait`, 5 ms at most). When a human player joins the lobby (never player 0
+   or a virtual bot seat), the server whispers the room's `https://<public_host>/join/<room>`
+   invite link or room code fallback (`format_room_invite_chat`) if `Server::room_invite` is
+   configured, followed in Myth II, TFL, and Myth III lobbies by `BOT_WELCOME_CHAT` explaining
+   `.bot <num>` / `!bot <num>` across native, web, and original clients.
 2. **Start with the map loaded first.** Before the Start goes out, the server takes the new-game
    data the Start will give (`Host::start_preview`), loads the map and the sim from it
    (`game::start_sim_with`), and only then sends the Start (`Host::start`) with the same seeds. A
@@ -247,7 +441,41 @@ Reverse-connect proxy requests from the metaserver (`HostProxyConnect`) are boun
 `MAX_PENDING_PROXY_DIALS` (8) concurrent outbound dials and checked against
 `proxy_target_allowed` (wrapping `mandrake_net::metaserver::is_private_or_special_ip`), rejecting
 private/special IPs unless `allow_private_proxy_connect = true`. Accepted outbound streams attach
-to the host via `Endpoint::accept_outbound_peer`.
+to the host via `Endpoint::accept_outbound_stream`.
+
+## Standalone network bot client (`mandrake-bot`, `mandrake_server::bot_client`)
+
+`mandrake-bot` connects to any Myth II 1.8.5, The Fallen Lords 1.5, or Myth III 1.3.1 game host
+(original or Mandrake) as one or more ordinary external joining players, runs a single local
+deterministic lockstep simulation (`Simulation` with `NetRole::Joiner`, `TflSim`, or `M3Sim`), and
+drives all bot seats through the shared `mandrake_server::bot::BotMatchRoster`.
+
+```sh
+mandrake-bot [<HOST:PORT>] [OPTIONS]
+```
+
+- **Direct and metaserver joins**: pass `<HOST:PORT>` for direct LAN/IP joins, add
+  `--metaserver-join` for no-greeting metaserver / reverse-connect proxy endpoints, or pass
+  `--metaserver <HOST:PORT>` with `--meta-login` / `--meta-password` (or `MANDRAKE_META_PASSWORD`),
+  optional `--meta-room <I16>`, and `--meta-game-id <U32>` or `--meta-game-name <STR>` to look up a
+  listed game's host or proxy `ip:port` via `MetaserverClient` and join automatically with
+  no-greeting framing.
+- **Game & bot options**: `--game <myth2|tfl|myth3>` (default `myth2`), `--tfl-wire <mandrake|1.5>`
+  (default `1.5`), `--password <STRING>` (fallback `MANDRAKE_BOT_PASSWORD`), `--user-id <U32>`,
+  `--count <1..=15>` (clamped to lobby capacity; seat 0 runs the shared lockstep sim and secondary
+  seats promote to primary if seat 0 is booted), `--difficulty <easy|normal|hard>` (default
+  `normal`), `--team` / `--ffa` (default `--ffa`), `--name <NAME>`, `--team-name <NAME>` (default
+  `"Bots"`), `--bot-params <PATH>`, `--bot-policy <PATH>`, `--data-dir <PATH>` (auto-discovered if
+  omitted), `--plugins-dir <PATH>`, `--games <N>` (default `0` = stay across restarts),
+  `--lobby-timeout <SECS>` (default `180`), `--idle-leave-secs <SECS>` (default `10`), and
+  `--films-dir <PATH>`.
+- **External peer identity**: `mandrake-bot` joins without `BOT_MARK`, so `mandrake-server` hosts
+  keep their in-process virtual bot management completely separate and honor external bot `SEAT`
+  team requests.
+- **Exit codes**: `0` clean exit (reached `--games`, kicked, host closed, lobby timeout, or no
+  humans left), `1` CLI/config error, `2` network/join/metaserver error, `3` missing assets or
+  unsupported mode (co-op, mid-game join, network savegame, missing map/plugin), `4` runtime sim
+  stop or out-of-sync.
 
 ## Standalone metaserver (`mandrake-metaserver`, `mandrake_server::metaserver`)
 
@@ -368,6 +596,12 @@ browser would. With `--once` it exits when the first connection ends.
 | `web_root` | none | the web client's files |
 | `game_dir` | none | its `tags/` served under `/game/tags/` |
 | `plugins_dir` | none | served under `/game/plugins/` |
+| `tfl_dir` | none | TFL game folder whose `tags/` (plus valid `tags/plugins/*.gor` and non-private `tags/Local/`) are served under `/game/tfl/` |
+| `experimental_m3_maps` | `false` | enable experimental Myth III mapset discovery and plugin checksum serving |
+| `serve_m3_maps` | `false` | when `experimental_m3_maps = true`, also list and serve `m3_maps_dir` `.tag`/balance files under `/game/m3_maps/` |
+| `m3_maps_dir` | none | Myth III MP `.tag` mapsets and balance overlays folder for `/game/m3_maps/` and `/plugins/<checksum>` |
+| `m3_assets_dir` | none | optional Myth III base assets folder used when resolving experimental Myth III mapset checksums |
+| `myth3_data` | none | optional Myth III install folder used when resolving experimental Myth III mapset checksums |
 | `downloads_dir` | none | our clients' plugin downloads, `/plugins/<checksum>` and `/api/plugins/<checksum>` |
 | `offered_plugins` | all | only these file names of `downloads_dir` |
 | `allow_downloads` | `false` (`[plugins]` in `proxy.toml`) | opt-in HTTP plugin serving (`[plugins] allow_downloads = true` or `SiteConfig::allow_downloads`) |
@@ -390,6 +624,9 @@ answered by the site (`site::answer_range`) on the same port:
 | `/game/list` | JSON list of every served game file: `path`, `size`, `version` (`site::game_list`) | `no-store` |
 | `/game/tags/<name>` | `game_dir/tags/<name>` | `no-store` |
 | `/game/plugins/<name>` | `plugins_dir/<name>` | `no-store` |
+| `/game/tfl/list` | JSON list of served TFL files (`site::tfl_list`) | `no-store` |
+| `/game/tfl/tags/<name>`, `/game/tfl/tags/plugins/<name>`, `/game/tfl/tags/Local/<group>/<name>` | `tfl_dir/tags/...` (valid `.gor` plugins; excludes private `RECO` group) | `no-store` |
+| `/game/m3_maps/<name>` | `m3_maps_dir/<name>` (`.tag` and balance overlays when `experimental_m3_maps` and `serve_m3_maps` are enabled) | `no-store` |
 | `/plugins/<checksum>` & `/api/plugins/<checksum>` | the active custom plugin matching that 8-hex header checksum (with `X-Plugin-Sha256` and `X-Plugin-Name`) | `no-store` |
 
 The web client downloads the game data through `/game/` once and keeps it in the browser's
@@ -420,6 +657,7 @@ No game data and no plugins are ever in the image: they are mounted read-only at
 | `docker/compose.yaml` | the service, its ports, mounts and hardening |
 | `docker/entrypoint.sh` | the supervisor (installed as `/usr/local/bin/myth2-entrypoint`) |
 | `docker/server.toml` | the image's default server config (`/etc/myth2/server.toml`) |
+| `docker/tfl-server.toml` | the image's default TFL server config (`/etc/myth2/tfl-server.toml`, port 3454) |
 | `docker/proxy.toml` | the image's default proxy config: WebSocket, web client, plugin downloads |
 | `docker/proxy-site.toml` | `proxy.toml` plus the mounted game data served under `/game/` |
 | `docker/third-party-licenses.sh` | writes `THIRD-PARTY-LICENSES` for the image from `Cargo.lock` |
@@ -545,6 +783,10 @@ cargo test -p mandrake-server --lib     # config parsing and errors, autohost ru
 cargo test -p mandrake-server --test ws_join   # an mandrake_net Joiner through the proxy over a WebSocket to
                                          # a loopback host: join, Ready, start barrier, a command
                                          # stamped back, and the host's leaving closes it
+cargo test -p mandrake-server --test lobby_bots --test bot_brain --test bot_matches --test bot_client
+                                         # .bot lobby permissions, map_army_slots clamping, post-auth
+                                         # eviction, tag-driven tactical brain, 600+ tick lockstep
+                                         # matches + .m2rec film replay, and mandrake-bot client flows
 cargo clippy -p mandrake-server --all-targets -- -D warnings
 ```
 

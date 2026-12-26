@@ -1203,6 +1203,36 @@ pub struct TeamUnitSprites {
     pub bitmaps: Vec<(usize, usize)>,
 }
 
+pub fn collect_unit_sprites(
+    unit_visuals: &BTreeMap<FourCC, UnitSpriteVisual>,
+    unit_collections: &BTreeMap<FourCC, (FourCC, FourCC)>,
+    corpse_sequences: &FastMap<(FourCC, u8), crate::unit_anim::SequenceVisual>,
+) -> BTreeMap<FourCC, std::collections::BTreeSet<usize>> {
+    unit_visuals
+        .iter()
+        .map(|(&arch, v)| {
+            let mut sprites: std::collections::BTreeSet<usize> = v
+                .sequences
+                .values()
+                .flat_map(|s| &s.frames)
+                .flat_map(|f| f.views.iter().flatten())
+                .map(|view| view.atlas_index)
+                .collect();
+            if let Some(&(_, coll_id)) = unit_collections.get(&arch) {
+                sprites.extend(
+                    corpse_sequences
+                        .iter()
+                        .filter(|&(&(coll, _), _)| coll == coll_id)
+                        .flat_map(|(_, s)| &s.frames)
+                        .flat_map(|f| f.views.iter().flatten())
+                        .map(|view| view.atlas_index),
+                );
+            }
+            (arch, sprites)
+        })
+        .collect()
+}
+
 pub fn team_unit_sprites(
     team: &team_colours::TeamColours,
     units: &BTreeMap<FourCC, (FourCC, FourCC)>,
@@ -1560,7 +1590,7 @@ pub fn extract_artifact_attack_sequences(arti: &[u8]) -> Option<ArtifactAttackSe
 
 pub fn collect_unit_archetypes_and_morphs(
     mesh_tag: &MeshTag,
-    catalog: Option<&mandrake_sim::projectile_groups::ProjectileCatalog>,
+    engine_groups: Option<&crate::corpse::EngineDeathGroups<'_>>,
 ) -> (
     Vec<FourCC>,
     Vec<MorphMonsTarget>,
@@ -1580,7 +1610,11 @@ pub fn collect_unit_archetypes_and_morphs(
     }
     let mut morph_mons_targets: Vec<MorphMonsTarget> = Vec::new();
     let mut artifact_attack_sequences: Vec<ArtifactAttackSequences> = Vec::new();
-    if let Some(catalog) = catalog {
+    if let Some(eg) = engine_groups {
+        for &unit_tag in eg.monster_unit_tags() {
+            push_unit_arch(unit_tag);
+        }
+        let catalog = eg.catalog();
         for proj in catalog.projectiles.values() {
             if let Some(unit_id) = raw_tag_ref(&proj.raw, 0x90) {
                 push_unit_arch(unit_id);
@@ -2353,5 +2387,144 @@ mod tests {
         );
         assert_eq!(img_green_a, img_green_b);
         assert_eq!(builder.images.len(), 2);
+    }
+
+    #[test]
+    fn collect_unit_sprites_includes_corpse_sequences_for_matching_collection() {
+        let unit = FourCC::new(*b"warr");
+        let core = FourCC::new(*b"wcor");
+        let coll = FourCC::new(*b"wa01");
+        let other_coll = FourCC::new(*b"othr");
+
+        let seq_with = |atlas_index: usize| crate::unit_anim::SequenceVisual {
+            sequence: mandrake_tag::CollectionSequence {
+                index: 0,
+                name: String::new(),
+                flags: 0,
+                pixels_to_world: 1,
+                num_views: 1,
+                frames_per_view: 1,
+                ticks_per_frame: 1,
+                key_frame: -1,
+                loop_frame: 0,
+                bitmap_indices: vec![0],
+                shadow_indices: vec![-1],
+                bounds: mandrake_tag::SequenceBounds::default(),
+            },
+            frames: vec![FrameVisual {
+                views: vec![Some(ViewSprite {
+                    atlas_index,
+                    world_size: [1.0, 1.0],
+                })],
+                ..FrameVisual::default()
+            }],
+            object_bounds: mandrake_tag::SequenceWorldBounds::default(),
+        };
+
+        let mut unit_visuals = BTreeMap::new();
+        unit_visuals.insert(
+            unit,
+            UnitSpriteVisual {
+                sequences: crate::seqmap::SeqMap::from_iter([(0usize, seq_with(10))]),
+                ..UnitSpriteVisual::default()
+            },
+        );
+        let unit_collections = BTreeMap::from([(unit, (core, coll))]);
+        let mut corpse_sequences = FastMap::default();
+        corpse_sequences.insert((coll, 5), seq_with(42));
+        corpse_sequences.insert((other_coll, 5), seq_with(99));
+
+        let collected = collect_unit_sprites(&unit_visuals, &unit_collections, &corpse_sequences);
+        let sprites = collected.get(&unit).expect("unit sprites");
+        assert!(sprites.contains(&10));
+        assert!(sprites.contains(&42));
+        assert!(!sprites.contains(&99));
+    }
+
+    #[test]
+    fn collect_unit_archetypes_includes_spawned_monster_unit_tags_from_engine_groups() {
+        let palette_unit = FourCC::new(*b"wamo");
+        let veteran_unit = FourCC::new(*b"wam1");
+        let mesh = MeshTag {
+            mesh_id: FourCC::new(*b"test"),
+            landscape_tag: FourCC::new(*b"test"),
+            media_tag: FourCC::new(*b"test"),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width: 1,
+            cell_height: 1,
+            total_cells: 0,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 1,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: vec![mandrake_tag::mesh::MarkerPaletteEntry {
+                marker_type: 3,
+                flags: 0,
+                tag_id: palette_unit,
+                user_data: [0; 24],
+            }],
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        };
+
+        let mut world = mandrake_sim::engine_rng::EngineWorld::default();
+        let push_monster = |w: &mut mandrake_sim::engine_rng::EngineWorld, unit: u32| {
+            let index = w.monsters.len();
+            w.monsters.push(mandrake_sim::engine_rng::EngineMonster {
+                index,
+                identifier: index as i16 + 1,
+                first_draw: 0,
+                definition: 0,
+                object: mandrake_sim::engine_rng::EngineObject::new(
+                    index as i32,
+                    FourCC::new(*b"test"),
+                ),
+                mode: 0,
+                anim_state: 0,
+                speed: 0,
+                position: (0, 0),
+                flags: 0,
+                flags_8: 0,
+                neighbours: 0,
+                impassable: 0,
+                ambient: None,
+                unmodelled: None,
+                mirrored: false,
+                team: 0,
+                owner: 0,
+                facing: 0,
+                formation: Default::default(),
+                cell_link: 0,
+                flying_height: 0,
+            });
+            w.combat.push(mandrake_sim::attack_ai::MonsterCombat {
+                unit: (unit, 0),
+                ..Default::default()
+            });
+        };
+        push_monster(&mut world, u32::from_be_bytes(palette_unit.0));
+        push_monster(&mut world, u32::from_be_bytes(veteran_unit.0));
+        push_monster(&mut world, u32::from_be_bytes(veteran_unit.0));
+        push_monster(&mut world, 0);
+        push_monster(&mut world, u32::MAX);
+
+        let eg = crate::corpse::EngineDeathGroups::of(&world);
+        assert_eq!(eg.monster_unit_tags(), &[veteran_unit, palette_unit]);
+
+        let (without_eg, _, _) = collect_unit_archetypes_and_morphs(&mesh, None);
+        assert_eq!(without_eg, vec![palette_unit]);
+
+        let (with_eg, _, _) = collect_unit_archetypes_and_morphs(&mesh, Some(&eg));
+        assert_eq!(with_eg, vec![palette_unit, veteran_unit]);
     }
 }

@@ -221,6 +221,101 @@ impl Spectrum {
     }
 }
 
+pub(super) struct SharedFftPipelines {
+    pub(super) bgl: wgpu::BindGroupLayout,
+    pub(super) init_pipeline: wgpu::RenderPipeline,
+    pub(super) butterfly_pipeline: wgpu::RenderPipeline,
+    pub(super) pack_pipeline: wgpu::RenderPipeline,
+    pub(super) downsample_pipeline: wgpu::RenderPipeline,
+}
+
+impl SharedFftPipelines {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Water FFT Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Water FFT WGSL"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Water FFT Pipeline Layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let targets = [
+            Some(wgpu::ColorTargetState {
+                format: FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            Some(wgpu::ColorTargetState {
+                format: FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
+        let make_pipeline = |label: &str, fs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fft"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    targets: &targets,
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self {
+            bgl,
+            init_pipeline: make_pipeline("Water FFT Init Pipeline", "fs_fft_init"),
+            butterfly_pipeline: make_pipeline("Water FFT Butterfly Pipeline", "fs_fft_butterfly"),
+            pack_pipeline: make_pipeline("Water FFT Pack Pipeline", "fs_fft_pack"),
+            downsample_pipeline: make_pipeline(
+                "Water FFT Downsample Pipeline",
+                "fs_fft_downsample",
+            ),
+        }
+    }
+}
+
 pub struct FftWaves {
     device: wgpu::Device,
     texture: wgpu::Texture,
@@ -258,6 +353,23 @@ impl Drop for FftWaves {
 
 impl FftWaves {
     pub fn new(device: &wgpu::Device, settings: FftSettings) -> Self {
+        let shared = SharedFftPipelines::new(device);
+        Self::with_shared_pipelines(device, settings, &shared)
+    }
+
+    pub(super) fn new_with_shared(
+        device: &wgpu::Device,
+        settings: FftSettings,
+        shared: &super::SharedWaterPipelines,
+    ) -> Self {
+        Self::with_shared_pipelines(device, settings, shared.fft())
+    }
+
+    fn with_shared_pipelines(
+        device: &wgpu::Device,
+        settings: FftSettings,
+        shared: &SharedFftPipelines,
+    ) -> Self {
         use wgpu::util::DeviceExt;
 
         let mut tex_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
@@ -330,35 +442,7 @@ impl FftWaves {
             work_b[1].create_view(&wgpu::TextureViewDescriptor::default()),
         ];
 
-        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Water FFT Bind Group Layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                tex_entry(1),
-                tex_entry(2),
-                tex_entry(3),
-            ],
-        });
-
+        let bgl = &shared.bgl;
         let tiles = [TILE_METERS[0], TILE_METERS[1], TILE_METERS[2], 0.0];
         let choppiness = settings.choppiness.max(0.0);
         let base_uniforms = FftUniforms {
@@ -375,7 +459,7 @@ impl FftWaves {
         let make_bg = |label: &str, ubuf: &wgpu::Buffer, src: usize| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
-                layout: &bgl,
+                layout: bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -418,57 +502,6 @@ impl FftWaves {
             make_bg("Water FFT Stage BG", &ubuf, p & 1)
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Water FFT WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Water FFT Pipeline Layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let targets = [
-            Some(wgpu::ColorTargetState {
-                format: FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-            Some(wgpu::ColorTargetState {
-                format: FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-        ];
-        let make_pipeline = |label: &str, fs_entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_fft"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs_entry),
-                    targets: &targets,
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let init_pipeline = make_pipeline("Water FFT Init Pipeline", "fs_fft_init");
-        let butterfly_pipeline = make_pipeline("Water FFT Butterfly Pipeline", "fs_fft_butterfly");
-        let pack_pipeline = make_pipeline("Water FFT Pack Pipeline", "fs_fft_pack");
-        let downsample_pipeline =
-            make_pipeline("Water FFT Downsample Pipeline", "fs_fft_downsample");
-
         Self {
             device: device.clone(),
             texture,
@@ -482,10 +515,10 @@ impl FftWaves {
             init_uniform,
             bg_read,
             stage_bgs,
-            init_pipeline,
-            butterfly_pipeline,
-            pack_pipeline,
-            downsample_pipeline,
+            init_pipeline: shared.init_pipeline.clone(),
+            butterfly_pipeline: shared.butterfly_pipeline.clone(),
+            pack_pipeline: shared.pack_pipeline.clone(),
+            downsample_pipeline: shared.downsample_pipeline.clone(),
             choppiness,
             last_update: None,
             pending_encode: AtomicBool::new(false),

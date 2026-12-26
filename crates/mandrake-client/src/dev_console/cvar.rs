@@ -196,6 +196,7 @@ impl CvarTomlKey {
             }
             TomlEncoding::WaterMode => match value.as_str()? {
                 "enhanced" | "auto" => Some(TomlValue::Str("enhanced".to_owned())),
+                "low" | "low-auto" => Some(TomlValue::Str("low".to_owned())),
                 "off" => Some(TomlValue::Str("off".to_owned())),
                 _ => None,
             },
@@ -227,7 +228,7 @@ pub struct CvarEntry {
 
 pub const SAMPLING_CHOICES: &[&str] = &["nearest", "linear", "bicubic", "sharp"];
 pub const SPRITE_FILTER_CHOICES: &[&str] = &["nearest", "linear", "sharp", "lanczos2"];
-pub const WATER_CHOICES: &[&str] = &["off", "enhanced", "auto"];
+pub const WATER_CHOICES: &[&str] = &["off", "low", "low-auto", "enhanced", "auto"];
 pub const FIRE_CHOICES: &[&str] = &["off", "enhanced"];
 pub const AO_CHOICES: &[&str] = &["off", "low", "high"];
 pub const REVERB_CHOICES: &[&str] = &["auto", "on", "off"];
@@ -348,7 +349,7 @@ impl CvarRegistry {
         });
         r.register(CvarMeta {
             name: "render.water",
-            description: "Enhanced water mode (off, enhanced, auto)",
+            description: "Enhanced water mode (off, low, low-auto, enhanced, auto)",
             default: CvarValue::enum_val("auto", WATER_CHOICES),
             bounds: CvarBounds::EnumChoices(WATER_CHOICES),
             toml_key: Some(CvarTomlKey::encoded(
@@ -489,6 +490,13 @@ impl CvarRegistry {
             default: CvarValue::Float(0.45),
             bounds: CvarBounds::FloatRange { min: 0.0, max: 1.0 },
             toml_key: Some(CvarTomlKey::direct(&["water"], "swell_steepness")),
+        });
+        r.register(CvarMeta {
+            name: "water.shore_waves",
+            description: "Hybrid shore-concentric wave alignment (1 = shore-parallel concentric waves, 0 = legacy planar)",
+            default: CvarValue::Float(1.0),
+            bounds: CvarBounds::FloatRange { min: 0.0, max: 1.0 },
+            toml_key: Some(CvarTomlKey::direct(&["water"], "shore_waves")),
         });
 
         r.register(CvarMeta {
@@ -821,7 +829,7 @@ impl CvarRegistry {
                     }
                     TomlEncoding::WaterMode => {
                         let water_maps = match item.raw_value.as_str() {
-                            Some("auto") => {
+                            Some("auto" | "low-auto") => {
                                 mandrake_conf::compute_configured_water_maps(&current, None)
                             }
                             _ => Vec::new(),

@@ -1,9 +1,121 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 
 pub const SSR_HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const SHADER_SRC: &str = include_str!("../../shaders/water_ssr.wgsl");
+
+pub(super) struct SharedSsrPipelines {
+    device: wgpu::Device,
+    bgl: OnceLock<wgpu::BindGroupLayout>,
+    pipeline: OnceLock<wgpu::RenderPipeline>,
+}
+
+impl SharedSsrPipelines {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+            bgl: OnceLock::new(),
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    fn bgl(&self) -> &wgpu::BindGroupLayout {
+        self.bgl.get_or_init(|| {
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("Water SSR Pack Bind Group Layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                            count: None,
+                        },
+                    ],
+                })
+        })
+    }
+
+    fn pipeline(&self) -> &wgpu::RenderPipeline {
+        self.pipeline.get_or_init(|| {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Water SSR Pack WGSL"),
+                    source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
+                });
+            let pipeline_layout =
+                self.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("Water SSR Pack Pipeline Layout"),
+                        bind_group_layouts: &[Some(self.bgl())],
+                        immediate_size: 0,
+                    });
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Water SSR Pack Pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_ssr_pack"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_ssr_pack"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: SSR_HALF_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pipeline_compiled(&self) -> bool {
+        self.pipeline.get().is_some()
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -41,8 +153,7 @@ struct SsrSourceCache {
 }
 
 pub(super) struct WaterSsr {
-    bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    shared: Arc<SharedSsrPipelines>,
     uniform_buffer: wgpu::Buffer,
     depth_sampler: wgpu::Sampler,
     _dummy_texture: wgpu::Texture,
@@ -69,7 +180,18 @@ impl Drop for WaterSsr {
 }
 
 impl WaterSsr {
+    #[cfg(test)]
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let shared = Arc::new(SharedSsrPipelines::new(device));
+        Self::new_with_shared(device, queue, shared)
+    }
+
+    pub(super) fn new_with_shared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Arc<SharedSsrPipelines>,
+    ) -> Self {
         use wgpu::util::DeviceExt;
 
         let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -161,86 +283,8 @@ impl WaterSsr {
             ..Default::default()
         });
 
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Water SSR Pack Bind Group Layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-            ],
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Water SSR Pack WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Water SSR Pack Pipeline Layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Water SSR Pack Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_ssr_pack"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_ssr_pack"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SSR_HALF_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
         Self {
-            bgl,
-            pipeline,
+            shared,
             uniform_buffer,
             depth_sampler,
             _dummy_texture: dummy_texture,
@@ -252,6 +296,10 @@ impl WaterSsr {
             bound_dummy: true,
             cache: Mutex::new(None),
         }
+    }
+
+    pub(super) fn prewarm(&self) {
+        let _ = self.shared.pipeline();
     }
 
     pub(super) fn dummy_view(&self) -> wgpu::TextureView {
@@ -359,7 +407,7 @@ impl WaterSsr {
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Water SSR Pack Bind Group"),
-            layout: &self.bgl,
+            layout: self.shared.bgl(),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -560,7 +608,7 @@ impl WaterSsr {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.shared.pipeline());
         pass.set_bind_group(0, &cached.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }

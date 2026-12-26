@@ -40,7 +40,7 @@ Prebuilt releases are not code-signed with a paid developer certificate (macOS b
 - **Windows (SmartScreen):** Click **More info** → **Run anyway**.
 - **macOS (Gatekeeper):** Because releases are ad-hoc signed rather than notarized with an Apple Developer ID, macOS Sequoia (15+) shows `"Mandrake.app" is damaged and can't be opened` on downloaded apps (and removed the old Right-click → Open bypass). Remove the download quarantine flag in Terminal from your Myth II folder:
   ```bash
-  xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app"
+  xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app" mandrake-server
   ```
   *(Tip: you can also open Terminal, type `xattr -dr com.apple.quarantine ` with a trailing space, drag `Mandrake.app` and `Mandrake Ballistic.app` from Finder into the Terminal window, and press **Return**.)*
 
@@ -56,7 +56,7 @@ Mandrake is **fully portable**: its settings file (`mandrake.toml`), multiplayer
   --conf mandrake.original.toml
   ```
 - **Persistent Multiplayer Profile & Myth II Import:** Multiplayer identity and metaserver settings are stored separately in `net_profile.toml` (written with `0600` permissions on Unix and redacted from debug output) so switching graphics presets never loses your profile. On first run, Mandrake automatically imports existing networking and metaserver settings from Myth II's `preferences/` folder read-only, and `mandrake-launcher`'s Controls tab can import your existing Myth II keybindings and mouse/control options directly from `preferences/input`.
-- **Unified Plugin Presets:** Third-party plugins can carry `*.preset.toml` sidecars (combining `[lighting]`, directional sun & cast shadows, `[fog]`, `[water]`, and `[projectile_lighting]`). Author presets visually in **Mandrake Ballistic**'s live Myth II Preset Studio, sync community presets and inspect active sidecars from `mandrake-launcher`'s Plugins tab, or validate preset files headlessly with `mandrake --check-preset FILE... [--strict]`.
+- **Unified Plugin Presets:** Third-party plugins can carry `*.preset.toml` sidecars or embedded `"mandrake.preset.toml"` `text` tags (combining `[lighting]`, directional sun & cast shadows, `[fog]`, `[water]`, `[projectile_lighting]`, and swap-in `.256` landscape colormaps). Author presets visually in **Mandrake Ballistic**'s live Myth II Preset Studio, sync community presets and inspect active sidecars from `mandrake-launcher`'s Plugins tab, or validate preset files headlessly with `mandrake --check-preset FILE... [--strict]`.
 
 ---
 
@@ -175,6 +175,7 @@ Run `mandrake --help` for the full list. Common flags:
 | `--console-open` | Start with the floating in-game settings console (`~`) open |
 | `--ao off\|low\|high` | Opt-in half-resolution GTAO ambient occlusion on terrain and opaque 3D models (`off` by default) |
 | `--lighting-sun-softness FACTOR` | Directional sun 24-tap PCSS shadow penumbra softness (`0` to `3`, default `1`; `0` for fixed contact PCF) |
+| `--water enhanced\|low\|off` | Water quality: `enhanced` (full FFT waves, reflections, caustics, foam), `low` (lightweight animated surface + shore waves), or `off` (original media) |
 | `--fire enhanced\|off` | Enable HDR fire, explosions, magic/lightning bloom, colored sparks, shockwave ripples, and dynamic light bounce (Myth II & Myth III) |
 | `--night-brightness PCT` | Adjust night-map ambient brightness (`-50` to `+100`) while keeping dynamic lighting and shadows active |
 | `--enhancement-packs PACK,...` | Override type-6 enhancement pack precedence (e.g. detail texture packs) |
@@ -191,9 +192,16 @@ Run `mandrake --help` for the full list. Common flags:
 
 ---
 
-## Self-Hosting: Dedicated Server & Web Client
+## Self-Hosting: Dedicated Server, Local AI Bots & Web Client
 
-The dedicated server (`mandrake-server`), WebSocket proxy (`mandrake-ws-proxy`), and WebGPU browser client (`mandrake-web`) are designed for self-hosting via Docker or from source.
+Every release archive ships **`mandrake-server`** (`mandrake-server.exe` on Windows) alongside `server.example.toml` for zero-config local and LAN Myth II hosting (including tactical AI bots), and the full server + WebSocket proxy (`mandrake-ws-proxy`) + WebGPU browser client (`mandrake-web`) can also be self-hosted via Docker or from source.
+
+### Local / LAN Dedicated Server & AI Bots (Zero Config)
+
+1. Run **`mandrake-server.exe`** (Windows) or **`./mandrake-server`** (macOS / Linux) with no arguments. It automatically finds your Myth II 1.8.5 folder (beside the executable, via `[game] myth2_data` from `mandrake-launcher`, or via `MYTH2_DATA_DIR`) and hosts `"Myth II Server"` on TCP port `3453`.
+2. In Mandrake (or original Myth II 1.8.5), open **Multiplayer → Join Game** and join **`"Myth II Server"`** (`127.0.0.1:3453`). The first Mandrake player to join owns the lobby and can change maps, modes, and plugins in **Game Options**.
+3. Type **`.bot 3`** in Myth II lobby chat (or `!bot 3` from original Myth II 1.8.5) to add tactical AI bots in Body Count, Last Man on the Hill, or King of the Hill (`.bot 0` to clear).
+4. To customize the port, server name, password, TFL / Myth III hosting, or metaserver auto-registration, copy `server.example.toml` to `server.toml` beside `mandrake-server` (preserved across launcher updates) or pass `mandrake-server my-server.toml`.
 
 ### Docker (Server + Web Client)
 

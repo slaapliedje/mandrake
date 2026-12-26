@@ -1,0 +1,68 @@
+# Example configuration for mandrake-server.
+#
+# By default, running `mandrake-server` with no arguments automatically finds
+# your Myth II 1.8.5 installation and hosts a local/LAN lobby on TCP port 3453.
+#
+# To customize settings:
+#   1. Copy this file to `server.toml` beside `mandrake-server` (or in your
+#      current folder), edit as needed, and run `mandrake-server`; OR
+#   2. Pass a custom file explicitly: `mandrake-server my-server.toml`
+#
+# Relative paths below are resolved relative to this config file's folder.
+
+# Game to host: "myth2" (default), "tfl", or "myth3".
+game_kind = "myth2"
+
+# Path to your game folder (the folder containing `tags/` and `plugins/`).
+# Examples:
+#   data_dir = "."
+#   data_dir = "~/Games/Myth II"
+#   data_dir = "C:/Games/Myth II"
+data_dir = "."
+
+# TCP port to listen on (default: 3453).
+port = 3453
+
+# Server observer & lobby name shown in Multiplayer -> Join Game.
+name = "Myth II Server"
+
+# Folder where a `.m2rec` film recording of every finished match is saved.
+films_dir = "films"
+
+[game]
+# Four-character mesh tag ID for the initial lobby map ("85gi" = Gimble in the Wabe).
+# The first Mandrake player to join owns the lobby and can change maps, modes,
+# and plugins freely in Game Options.
+#
+# Tip: in Myth II lobbies (Body Count, Last Man on the Hill, King of the Hill),
+# type `.bot <num> (easy/normal/hard)` in lobby chat — e.g. `.bot 3`, `.bot 3 hard`,
+# or `.bot hard 3` (or `!bot 3` from original Myth II 1.8.5), or `.bot 0` to clear.
+map = "85gi"
+
+# Game type: 0 = Body Count, 1 = Capture the Flag, 2 = Last Man on the Hill,
+# 3 = Territories, 4 = Steal the Bacon, 8 = Hunting, 9 = King of the Hill.
+game_type = 0
+
+# Match time limit in minutes.
+time_limit_minutes = 10
+
+# Maximum lobby seats (including the server's observer slot; up to 16).
+max_players = 16
+
+# Cooperative campaign mode (disables bots when true).
+cooperative = false
+
+# Optional join password (leave empty for an open LAN/local lobby).
+password = ""
+
+[plugins]
+# Keep custom plugin HTTP downloads and peer M2PT uploads disabled by default.
+allow_downloads = false
+allow_peer_uploads = false
+
+# Optional: auto-register this dedicated host in a Myth II or Myth III metaserver room.
+# [metaserver]
+# host = "metaserver.example.com:6321"
+# login = ""
+# password = ""
+# room_id = 0

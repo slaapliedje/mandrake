@@ -35,19 +35,18 @@ struct GroundCardOutput {
     @location(4) @interpolate(flat) size_flip: vec2<f32>,
 };
 
-const CARD_CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
-    vec2<f32>(-0.5, 0.0),
-    vec2<f32>(0.5, 0.0),
-    vec2<f32>(0.5, 1.0),
-    vec2<f32>(-0.5, 0.0),
-    vec2<f32>(0.5, 1.0),
-    vec2<f32>(-0.5, 1.0),
-);
-
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: GroundCardInput) -> GroundCardOutput {
     var out: GroundCardOutput;
-    let corner = CARD_CORNERS[vid % 6u];
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, 0.0),
+        vec2<f32>(0.5, 0.0),
+        vec2<f32>(0.5, 1.0),
+        vec2<f32>(-0.5, 0.0),
+        vec2<f32>(0.5, 1.0),
+        vec2<f32>(-0.5, 1.0),
+    );
+    let corner = corners[vid % 6u];
     let base = inst.base_width.xyz;
     let width = inst.base_width.w;
     let height = inst.height_lean_seed.x;

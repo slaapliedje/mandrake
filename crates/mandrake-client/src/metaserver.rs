@@ -11,8 +11,7 @@ use mandrake_session::metaserver::{
     MetaserverStartupAction, MetaserverStartupTarget, parse_host_port,
 };
 pub use mandrake_session::metaserver_scoring::{
-    MetaserverRecordingStream, RECORDING_COMMAND_CHUNK_SIZE, RECORDING_HEADER_CHUNK_SIZE,
-    player_records_from_new_game,
+    MetaserverRecordingStream, RECORDING_HEADER_CHUNK_SIZE, player_records_from_new_game,
 };
 use mandrake_session::metaserver_scoring::{
     Myth2RawPlayer, Myth2RawPlayerRanking, Myth2RawTeam, Myth2RawTeamRanking, Myth2ScoreInput,

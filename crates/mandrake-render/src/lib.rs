@@ -83,6 +83,7 @@ pub use upload_budget::{
     STREAM_BUDGET_MB_MIN, StreamingStats, UploadBudgetConfig, UploadPriority,
 };
 pub use vertex::{OccluderVertex, TerrainVertex};
+pub use water::SharedWaterPipelines;
 
 pub const SCENE_UNIFORMS_WGSL: &str = include_str!("../shaders/scene_uniforms.wgsl");
 pub const FOG_WGSL: &str = include_str!("../shaders/fog.wgsl");

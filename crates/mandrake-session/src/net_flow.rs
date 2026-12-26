@@ -2138,6 +2138,14 @@ impl Session {
                 self.net_push(NetRequest::LoadVeterans { name: name.clone() });
                 return;
             }
+            DotCommand::Bot(line) => {
+                if net.lobby.players.iter().any(crate::net::is_our_server) {
+                    self.requests
+                        .push(Request::NetChatTo(ChatTo::Player(0), line.clone()));
+                    return;
+                }
+                vec![dot::BOTS_DEDICATED_ONLY.to_vec()]
+            }
             command => dot::lines(command, &net.lobby, &local),
         };
         for line in lines {

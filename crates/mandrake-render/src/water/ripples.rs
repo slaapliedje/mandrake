@@ -41,6 +41,78 @@ struct RippleUniforms {
     disturbances_vel: [[f32; 4]; MAX_DISTURBANCES],
 }
 
+pub(super) struct SharedRipplePipelines {
+    pub(super) layout: wgpu::BindGroupLayout,
+    pub(super) pipeline: wgpu::RenderPipeline,
+}
+
+impl SharedRipplePipelines {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Water Ripple Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1),
+                texture_entry(2),
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Water Ripples WGSL"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Water Ripple Pipeline Layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Water Ripple Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_ripple"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_ripple"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { layout, pipeline }
+    }
+}
+
 /// The heightfield, its two states and the step's pipeline.
 pub struct RippleField {
     /// Kept alive for `views`.
@@ -84,12 +156,66 @@ impl RippleField {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         floor: &wgpu::TextureView,
+        grid_dims: (u32, u32),
+        info: &[[f32; 4]],
+        grid: [f32; 3],
+        meters_per_cell: f32,
+        strength: f32,
+        damping: f32,
+    ) -> Option<Self> {
+        Self::new_inner(
+            device,
+            queue,
+            floor,
+            grid_dims,
+            info,
+            grid,
+            meters_per_cell,
+            strength,
+            damping,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_shared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        floor: &wgpu::TextureView,
+        grid_dims: (u32, u32),
+        info: &[[f32; 4]],
+        grid: [f32; 3],
+        meters_per_cell: f32,
+        strength: f32,
+        damping: f32,
+        shared: &super::SharedWaterPipelines,
+    ) -> Option<Self> {
+        Self::new_inner(
+            device,
+            queue,
+            floor,
+            grid_dims,
+            info,
+            grid,
+            meters_per_cell,
+            strength,
+            damping,
+            Some(shared),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        floor: &wgpu::TextureView,
         (w, h): (u32, u32),
         info: &[[f32; 4]],
         grid: [f32; 3],
         meters_per_cell: f32,
         strength: f32,
         damping: f32,
+        shared: Option<&super::SharedWaterPipelines>,
     ) -> Option<Self> {
         let wet = |i: usize| info[i][2] > 0.5 && info[i][1] > info[i][0];
         let (mut c0, mut r0, mut c1, mut r1) = (u32::MAX, u32::MAX, 0u32, 0u32);
@@ -169,37 +295,18 @@ impl RippleField {
         for b in &uniform_buffers {
             queue.write_buffer(b, 0, bytemuck::bytes_of(&uniforms));
         }
-        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let local_shared;
+        let shared_ripple = match shared {
+            Some(s) => s.ripple(),
+            None => {
+                local_shared = SharedRipplePipelines::new(device);
+                &local_shared
+            }
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Water Ripple Layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                texture_entry(1),
-                texture_entry(2),
-            ],
-        });
         let group = |state: usize, uniform: usize| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Water Ripple Bind Group"),
-                layout: &layout,
+                layout: &shared_ripple.layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -217,40 +324,7 @@ impl RippleField {
             })
         };
         let bind_groups = [[group(0, 0), group(0, 1)], [group(1, 0), group(1, 1)]];
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Water Ripples WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_SRC.into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Water Ripple Pipeline Layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Water Ripple Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_ripple"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_ripple"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = shared_ripple.pipeline.clone();
         let levels = info.iter().map(|v| [v[1], v[0], v[2]]).collect::<Vec<_>>();
         Some(Self {
             _textures: textures,

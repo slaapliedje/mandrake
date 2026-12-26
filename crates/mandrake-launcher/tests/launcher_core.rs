@@ -759,7 +759,7 @@ fn duplicate_binding_detection_is_scoped_per_profile() {
 
 #[test]
 fn tabs_profile_mapping_and_clone_with_controls_edits() {
-    assert_eq!(LauncherTab::ALL.len(), 9);
+    assert_eq!(LauncherTab::ALL.len(), 10);
     assert_eq!(LauncherTab::ALL[1], LauncherTab::Plugins);
     assert_eq!(LauncherTab::Plugins.label(), "Plugins");
     assert_eq!(LauncherTab::Plugins.capture_filename(), "02_plugins.png");
@@ -769,6 +769,9 @@ fn tabs_profile_mapping_and_clone_with_controls_edits() {
     assert_eq!(LauncherTab::ALL[7], LauncherTab::Bagrada);
     assert_eq!(LauncherTab::Bagrada.label(), "Bagrada");
     assert_eq!(LauncherTab::Bagrada.capture_filename(), "08_bagrada.png");
+    assert_eq!(LauncherTab::ALL[8], LauncherTab::Server);
+    assert_eq!(LauncherTab::Server.label(), "Server");
+    assert_eq!(LauncherTab::Server.capture_filename(), "09_server.png");
 
     assert_eq!(
         ControlsProfile::for_game(Game::Myth2),
@@ -1109,12 +1112,45 @@ turbidity = 1.2
         vec!["00tm", "85tl", "85tn"]
     );
 
+    let mut low_demo = loaded.preferences.clone();
+    low_demo.enhanced_water = EnhancedWaterPref::LowDemoMaps;
+    let saved_low_demo = store
+        .save_custom_preferences("water-test", &low_demo)
+        .expect("save low demo maps");
+    assert!(saved_low_demo.contains("water = \"low\""));
+    assert_eq!(
+        extract_display_water_maps(&saved_low_demo),
+        vec!["85tc", "85tk", "85tl", "85tn"]
+    );
+    let after_low_add = store
+        .save_custom_per_map("water-test", per_map_with_cr01)
+        .expect("save per-map under low demo");
+    assert_eq!(
+        extract_display_water_maps(&after_low_add),
+        vec!["85tc", "85tk", "85tl", "85tn", "cr01"]
+    );
+    let after_low_remove = store
+        .save_custom_per_map("water-test", "")
+        .expect("remove per-map under low demo");
+    assert_eq!(
+        extract_display_water_maps(&after_low_remove),
+        vec!["85tc", "85tk", "85tl", "85tn"]
+    );
+
     let mut all_maps = loaded.preferences.clone();
     all_maps.enhanced_water = EnhancedWaterPref::AllMaps;
     let saved_all = store
         .save_custom_preferences("water-test", &all_maps)
         .expect("save all maps");
     assert!(extract_display_water_maps(&saved_all).is_empty());
+
+    let mut low_all = loaded.preferences.clone();
+    low_all.enhanced_water = EnhancedWaterPref::LowAllMaps;
+    let saved_low_all = store
+        .save_custom_preferences("water-test", &low_all)
+        .expect("save low all maps");
+    assert!(saved_low_all.contains("water = \"low\""));
+    assert!(extract_display_water_maps(&saved_low_all).is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1255,7 +1291,12 @@ fn global_game_folders_caches_validation_with_zero_per_frame_rescans() {
     let m2_dir = base.join("Myth II");
     std::fs::create_dir_all(m2_dir.join("tags")).unwrap();
     let m2_small = m2_dir.join("tags").join("small install");
-    std::fs::write(&m2_small, minimal_dng2_header()).unwrap();
+    let dng2 = minimal_dng2_header();
+    std::fs::write(&m2_small, &dng2).unwrap();
+    std::fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+    for patch in mandrake_tag::tag_files::REQUIRED_PATCHES {
+        std::fs::write(m2_dir.join("plugins").join(patch), &dng2).unwrap();
+    }
 
     let tfl_dir = base.join("Myth_TFL");
     std::fs::create_dir_all(tfl_dir.join("tags")).unwrap();

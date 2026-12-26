@@ -112,6 +112,7 @@ pub(super) fn build_water_shading(
     texels: Option<&LandscapeTexels>,
     rgba: Option<&[u8]>,
     preset: &M2PresetState,
+    shared: &mandrake_render::water::SharedWaterPipelines,
 ) -> mandrake_render::water::WaterShading {
     let mut settings = preset.water;
     if settings.light_direction.is_none()
@@ -122,7 +123,7 @@ pub(super) fn build_water_shading(
             Some(light_from_angles(preset.sun_elevation, preset.sun_azimuth));
         settings.sun_aligned_light = true;
     }
-    let mut water = mandrake_render::water::WaterShading::new(
+    let mut water = mandrake_render::water::WaterShading::new_with_shared(
         device,
         queue,
         terrain_renderer,
@@ -132,6 +133,7 @@ pub(super) fn build_water_shading(
         &settings,
         billboard_renderer.interface_format,
         billboard_renderer,
+        Some(shared),
     );
     water.update_terrain(device, queue, mesh, terrain_mesh);
     if let (Some(texels), Some(rgba)) = (texels, rgba) {

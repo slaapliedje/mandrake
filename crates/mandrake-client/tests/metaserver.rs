@@ -52,7 +52,7 @@ struct LoopbackCaptured {
     start_time_limits: Vec<i32>,
     scores: Vec<GameScorePacket>,
     recording_header: Vec<u8>,
-    recording_commands: Vec<u8>,
+    recording_commands: Vec<Vec<u8>>,
     recording_final_tick: Option<u32>,
     logged_out: bool,
     wire_order: Vec<&'static str>,
@@ -558,7 +558,7 @@ fn handle_room_conn(
                 MetaserverPacket::RecordingStreamCommand(chunk) => {
                     let mut cap = captured.lock().unwrap();
                     cap.wire_order.push("recording_command");
-                    cap.recording_commands.extend_from_slice(&chunk);
+                    cap.recording_commands.push(chunk.clone());
                 }
                 MetaserverPacket::RecordingStreamEnd { final_tick } => {
                     let mut cap = captured.lock().unwrap();
@@ -1003,7 +1003,7 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
         options: 0,
         plugins: Vec::new(),
     });
-    let header_chunks = streamer.build_header_chunks(&rec_game, &[], b"Streamed Match");
+    let header_chunks = streamer.build_header_chunks(&rec_game, &[]);
     assert!(!header_chunks.is_empty());
     assert!(
         header_chunks
@@ -1064,9 +1064,31 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
     assert_eq!(cap.scores.len(), 1);
     assert_eq!(cap.recording_final_tick, Some(300));
 
-    let mut assembled = Vec::new();
+    // As the original game streams a film: a bare header, then one command per message. The
+    // metaserver may pack them into blocks; a block per command is the simplest valid film.
+    assert_eq!(mandrake_rec::header::data_offset(&cap.recording_header), 0);
+    assert_eq!(
+        cap.recording_commands,
+        commands
+            .iter()
+            .map(CommandPacket::to_bytes)
+            .collect::<Vec<_>>()
+    );
+    let mut assembled = mandrake_rec::writer::tag_header(
+        b"Streamed Match",
+        mandrake_rec::writer::RECORDING_GROUP,
+        FourCC(*b"film"),
+        mandrake_rec::writer::RECORDING_VERSION,
+    )
+    .to_vec();
     assembled.extend_from_slice(&cap.recording_header);
-    assembled.extend_from_slice(&cap.recording_commands);
+    for command in &cap.recording_commands {
+        assembled.extend_from_slice(&0u32.to_be_bytes());
+        assembled.extend_from_slice(&(command.len() as u16).to_be_bytes());
+        assembled.extend_from_slice(&1u16.to_be_bytes());
+        assembled.extend_from_slice(command);
+    }
+    assembled.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
     let data_offset = mandrake_rec::header::data_offset(&assembled);
     assembled[data_offset + 8..data_offset + 12].copy_from_slice(&300u32.to_be_bytes());
     let parsed = Recording::from_bytes(&assembled).expect("streamed .m2rec parses cleanly");
@@ -1651,7 +1673,7 @@ fn myth2_host_midgame_quit_sends_tied_game_score_before_sync_game_remove_and_gua
 
         let teams = metaserver_game_player_teams_from_sim(*active_game_id, sim, Some(&ngd));
         session.metaserver_event(MetaserverSessionEvent::GamePlayerTeamsReady(teams));
-        for chunk in recording_stream.build_header_chunks(&ngd, &[], name) {
+        for chunk in recording_stream.build_header_chunks(&ngd, &[]) {
             session.metaserver_event(MetaserverSessionEvent::RecordingHeaderChunk(chunk));
         }
         drain(

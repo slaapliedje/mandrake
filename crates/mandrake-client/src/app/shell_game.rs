@@ -219,6 +219,23 @@ impl<T> BackgroundLoad<T> {
         }
     }
 
+    pub(super) fn retire_into(mut self, retiring: &mut Vec<std::thread::JoinHandle<()>>) {
+        self.progress.cancel();
+        reap_retiring_loads(retiring);
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        if retiring.len() >= MAX_RETIRING_LOADS {
+            let oldest = retiring.remove(0);
+            let _ = oldest.join();
+        }
+        retiring.push(handle);
+    }
+
     fn finish(mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -280,9 +297,29 @@ impl<T> Drop for BackgroundLoad<T> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cancel_background_slot<T>(slot: &mut Option<BackgroundLoad<T>>) {
-    if let Some(mut bg) = slot.take() {
-        bg.cancel_and_join();
+const MAX_RETIRING_LOADS: usize = 2;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn reap_retiring_loads(retiring: &mut Vec<std::thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < retiring.len() {
+        if retiring[i].is_finished() {
+            let finished = retiring.swap_remove(i);
+            let _ = finished.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn retire_background_slot<T>(
+    slot: &mut Option<BackgroundLoad<T>>,
+    retiring: &mut Vec<std::thread::JoinHandle<()>>,
+) {
+    reap_retiring_loads(retiring);
+    if let Some(bg) = slot.take() {
+        bg.retire_into(retiring);
     }
 }
 
@@ -296,6 +333,7 @@ enum PreloadSync {
 #[cfg(not(target_arch = "wasm32"))]
 fn reconcile_speculative_preload<T>(
     slot: &mut Option<BackgroundLoad<T>>,
+    retiring: &mut Vec<std::thread::JoinHandle<()>>,
     target: Option<&GameStart>,
     defer_spawn: bool,
 ) -> PreloadSync {
@@ -307,7 +345,7 @@ fn reconcile_speculative_preload<T>(
                 bg.poll_into_cache();
                 return PreloadSync::Keep;
             }
-            cancel_background_slot(slot);
+            retire_background_slot(slot, retiring);
             if defer_spawn {
                 PreloadSync::Keep
             } else {
@@ -316,7 +354,9 @@ fn reconcile_speculative_preload<T>(
         }
         None => {
             if slot.as_ref().is_some_and(|bg| bg.speculative) {
-                cancel_background_slot(slot);
+                retire_background_slot(slot, retiring);
+            } else {
+                reap_retiring_loads(retiring);
             }
             PreloadSync::Keep
         }
@@ -326,11 +366,12 @@ fn reconcile_speculative_preload<T>(
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_fading_out_preload<T>(
     slot: &mut Option<BackgroundLoad<T>>,
+    retiring: &mut Vec<std::thread::JoinHandle<()>>,
     game: &GameStart,
     can_overlap: bool,
 ) -> PreloadSync {
     if !can_overlap {
-        cancel_background_slot(slot);
+        retire_background_slot(slot, retiring);
         return PreloadSync::Keep;
     }
     if let Some(bg) = slot.as_mut()
@@ -340,7 +381,7 @@ fn prepare_fading_out_preload<T>(
         bg.poll_into_cache();
         return PreloadSync::Keep;
     }
-    cancel_background_slot(slot);
+    retire_background_slot(slot, retiring);
     PreloadSync::Spawn
 }
 
@@ -400,9 +441,19 @@ fn level_args(base: &Args, game: &GameStart) -> Args {
                 base.enhancement_pack_selection(),
                 crate::args::EnhancementPackSelection::None
             ) {
-                for (name, _) in
-                    crate::map_load::enhancement_packs(&base.archive, &base.plugin, false)
-                {
+                let conf_path = crate::conf::to_read(base.conf.as_deref(), base.is_headless());
+                let cfg_dir = crate::conf::presets::sidecar_config_dir(
+                    base.conf.as_deref(),
+                    conf_path.as_deref(),
+                    base.is_headless(),
+                );
+                for (name, _) in crate::map_load::enhancement_packs_with_config_dir(
+                    &base.archive,
+                    cfg_dir.as_deref(),
+                    &base.plugin,
+                    &[],
+                    false,
+                ) {
                     if !args
                         .enhancement_packs
                         .iter()
@@ -509,6 +560,8 @@ impl Myth2Scene {
         event_loop: &ActiveEventLoop,
         draw: bool,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        reap_retiring_loads(&mut self.retiring_loads);
         let session_started = Instant::now();
         let window = host.map_size();
         let logical = self.app.as_ref().map(|app| app.dialog_ui().logical);
@@ -745,7 +798,12 @@ impl Myth2Scene {
                         let can_overlap =
                             self.app.is_none() && host.gpu().is_some() && !fail_next_load;
                         if matches!(
-                            prepare_fading_out_preload(&mut self.bg_load, &game, can_overlap),
+                            prepare_fading_out_preload(
+                                &mut self.bg_load,
+                                &mut self.retiring_loads,
+                                &game,
+                                can_overlap,
+                            ),
                             PreloadSync::Spawn
                         ) {
                             info!(
@@ -771,7 +829,7 @@ impl Myth2Scene {
                 Request::DropGame => {
                     if self.load.drop_game(reloads) {
                         #[cfg(not(target_arch = "wasm32"))]
-                        cancel_background_slot(&mut self.bg_load);
+                        retire_background_slot(&mut self.bg_load, &mut self.retiring_loads);
                         self.pending_map = None;
                         self.drop_map(host);
                     }
@@ -875,7 +933,7 @@ impl Myth2Scene {
         speculative: bool,
         fail_next_load: bool,
     ) -> Result<(), String> {
-        cancel_background_slot(&mut self.bg_load);
+        retire_background_slot(&mut self.bg_load, &mut self.retiring_loads);
         let Some(gpu) = host.gpu() else {
             return Err("no GPU available".to_owned());
         };
@@ -1002,7 +1060,12 @@ impl Myth2Scene {
                     .as_ref()
                     .is_some_and(|menu| menu.awaiting_first_briefing_frame());
                 if matches!(
-                    reconcile_speculative_preload(&mut self.bg_load, target.as_ref(), defer_spawn),
+                    reconcile_speculative_preload(
+                        &mut self.bg_load,
+                        &mut self.retiring_loads,
+                        target.as_ref(),
+                        defer_spawn,
+                    ),
                     PreloadSync::Spawn
                 ) && let Some(game) = target
                 {
@@ -1061,7 +1124,7 @@ impl Myth2Scene {
                         self.poll_background_load(host, event_loop, false);
                         return;
                     }
-                    cancel_background_slot(&mut self.bg_load);
+                    retire_background_slot(&mut self.bg_load, &mut self.retiring_loads);
                     match self.spawn_background_load(host, &game, false, fail_next_load) {
                         Ok(()) => {
                             self.load.begin_background(self.load_clock());
@@ -1297,7 +1360,7 @@ impl Myth2Scene {
         error!("the level didn't load: {error}");
         self.load = LoadFlow::Idle;
         #[cfg(not(target_arch = "wasm32"))]
-        cancel_background_slot(&mut self.bg_load);
+        retire_background_slot(&mut self.bg_load, &mut self.retiring_loads);
         self.pending_map = None;
         self.pending_args = None;
         self.drop_map(host);

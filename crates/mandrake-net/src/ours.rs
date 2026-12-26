@@ -3,7 +3,12 @@ use crate::wire::{Body, WireError};
 
 pub const SERVER_MARK: [u8; 6] = *b"m2sv\x00\x01";
 pub const CLIENT_MARK: [u8; 6] = *b"m2cl\x00\x01";
+pub const BOT_MARK: [u8; 6] = *b"m2bt\x00\x01";
 pub const VERSION: u16 = 1;
+
+pub fn is_bot_record(p: &crate::player_data::PlayerData) -> bool {
+    p.field_22 == BOT_MARK
+}
 
 pub mod kind {
     pub const HELLO: u16 = 0x40;

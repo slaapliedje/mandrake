@@ -43,6 +43,8 @@ pub(crate) struct Myth2Scene {
     pub(super) load: LoadFlow,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) bg_load: Option<crate::app::shell_game::BackgroundLoad>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) retiring_loads: Vec<std::thread::JoinHandle<()>>,
     pub(super) pending_map: Option<Startup>,
     pub(super) pending_args: Option<crate::args::Args>,
     pub(super) load_times: LoadTimes,
@@ -85,6 +87,8 @@ impl Myth2Scene {
             load: LoadFlow::default(),
             #[cfg(not(target_arch = "wasm32"))]
             bg_load: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            retiring_loads: Vec::new(),
             pending_map: None,
             pending_args: None,
             load_times: LoadTimes::default(),
@@ -381,6 +385,8 @@ impl GameScene for Myth2Scene {
     }
 
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::app::shell_game::reap_retiring_loads(&mut self.retiring_loads);
         self.wire_net_waker(host);
         if self.rebuilds.is_some() {
             self.rebuild_step(host, event_loop);
@@ -431,8 +437,13 @@ impl GameScene for Myth2Scene {
 
     fn release_gpu(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(mut bg) = self.bg_load.take() {
-            bg.cancel_and_join();
+        {
+            if let Some(mut bg) = self.bg_load.take() {
+                bg.cancel_and_join();
+            }
+            for handle in self.retiring_loads.drain(..) {
+                let _ = handle.join();
+            }
         }
         if let Some(app) = self.app.as_mut() {
             app.release_window();
@@ -505,6 +516,79 @@ mod tests {
             Arc::strong_count(&gpu_sentinel),
             1,
             "worker holding GPU resources must exit before release_gpu returns"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn retire_background_slot_is_non_blocking_and_release_gpu_joins_retiring_loads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut scene = Myth2Scene::new();
+        let progress = Arc::new(crate::startup::LoadProgress::default());
+        let worker_progress = progress.clone();
+        let gpu_sentinel = Arc::new(());
+        let worker_gpu = gpu_sentinel.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_w = entered.clone();
+        let allow_exit = Arc::new(AtomicBool::new(false));
+        let allow_exit_w = allow_exit.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _held_gpu = worker_gpu;
+            entered_w.store(true, Ordering::Release);
+            while !allow_exit_w.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(worker_progress.is_cancelled());
+            let _ = tx;
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let target = mandrake_session::GameStart {
+            start: mandrake_session::LevelStart::NewGame,
+            mesh: mandrake_common::FourCC(*b"87lb"),
+            difficulty: 2,
+            plugins: Vec::new(),
+            veterans: Vec::new(),
+            reset_rankings: false,
+            film: None,
+            restore: false,
+            net: None,
+        };
+        scene.bg_load = Some(crate::app::shell_game::BackgroundLoad::with_handle(
+            target,
+            false,
+            progress.clone(),
+            rx,
+            Some(handle),
+        ));
+
+        crate::app::shell_game::retire_background_slot(
+            &mut scene.bg_load,
+            &mut scene.retiring_loads,
+        );
+        assert!(progress.is_cancelled());
+        assert!(scene.bg_load.is_none());
+        assert_eq!(
+            scene.retiring_loads.len(),
+            1,
+            "still-running load worker must retire asynchronously without blocking UI thread"
+        );
+        assert_eq!(Arc::strong_count(&gpu_sentinel), 2);
+
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            allow_exit.store(true, Ordering::Release);
+        });
+        assert!(scene.release_gpu());
+        unblocker.join().unwrap();
+        assert!(scene.retiring_loads.is_empty());
+        assert_eq!(
+            Arc::strong_count(&gpu_sentinel),
+            1,
+            "release_gpu must join all retired load workers before returning"
         );
     }
 }

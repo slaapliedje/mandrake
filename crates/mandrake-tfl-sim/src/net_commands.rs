@@ -139,6 +139,20 @@ impl TflSim {
         })
     }
 
+    pub fn player_team_for_net_id(&self, net_id: u8) -> Option<(i16, i16)> {
+        let target = i16::from(net_id);
+        let player_index = self
+            .data
+            .film
+            .header
+            .players
+            .iter()
+            .position(|p| p.net_id == target)?;
+        let claims = self.team_claims().ok()?;
+        let team = claims.player_teams.get(player_index).copied().unwrap_or(-1);
+        Some((player_index as i16, team))
+    }
+
     fn player_table_mut(&mut self) -> Result<&mut PlayerTable, Stop> {
         if self.player_table.is_none() {
             let claims = self.map_team_claims()?;

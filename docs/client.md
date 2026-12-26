@@ -4,9 +4,13 @@
 around one deterministic simulation (`mandrake_sim::Simulation`, `mandrake_tfl_sim::TflSim` for The
 Fallen Lords, or `mandrake_m3_sim::M3Sim` for Myth III). It is a **library**, so the browser runs
 the same code (see [web.md](web.md)).
-`src/main.rs` is the native start: it sets up a `tracing` logger on stderr, then calls
-`mandrake_client::run` with `mandrake_client::parse_command_line`'s arguments: the command line with the
-settings file's `[display]` keys for the flags it doesn't give (`conf::parse_args`).
+`src/main.rs` is the native start: it handles `--check-preset` early (without touching config or
+opening a window), aligns the portable config directory with `--conf` via
+`user_dirs::extract_conf_arg` / `user_dirs::init_from_conf`, raises the open-file descriptor limit
+(`raise_nofile_limit()`), installs the tee log writer (mirroring logs to `logs/` and stderr) and
+panic hook (`crash_report::install_panic_hook()`), then calls `mandrake_client::run` with
+`mandrake_client::parse_command_line`'s arguments: the command line with the settings file's
+`[display]` keys for the flags it doesn't give (`conf::parse_args`).
 
 ## Startup (`src/lib.rs`, `run`)
 
@@ -36,7 +40,7 @@ settings file's `[display]` keys for the flags it doesn't give (`conf::parse_arg
    - `headless_run::run_headless` if `--headless` or `--screenshot` was given;
    - otherwise `app::window::run_window`.
 
-At exit, `interface_config::save_at_exit` writes back the control-bar state (see
+At exit, `interface_config::save_at_exit` writes back `status_bar_visible` and `control_bar` (see
 [configuration.md](configuration.md)).
 
 **Finding the game.** The command line names the tag archive with `--archive` (for example
@@ -55,7 +59,9 @@ the client finds:
 (Myth II and Myth III); pass `--no-local` to disable `local/` overrides in single-player. General
 `local/` overrides are always disabled in multiplayer games and film replays to preserve
 determinism (in Myth II, `local/formations/` is still read in live multiplayer unless `--no-local`
-or `--formation-addon stock` is passed, since formation definitions are broadcast on tick 1). Type-6
+or `--formation-addon stock` is passed, since formation definitions are broadcast on tick 1;
+client-side `local/observer constants/` is likewise read unless `--no-local` or an explicit
+`--camera-addon` choice is passed). Type-6
 enhancement packs (detail textures, HD sprites) are
 auto-discovered and ranked against active plugins (`map_load::enhancement_packs_for_plugins`) so
 conflicting detail texture packs resolve cleanly, or pinned explicitly with `--enhancement-packs` /
@@ -80,8 +86,11 @@ files. Its own settings live in the user's config folder.
 - `app::shell::Shell` is the winit `ApplicationHandler`, and it lives as long as the process.
   `ShellHost` owns the window, the wgpu device and surface (`ShellGpu`), the audio device,
   fullscreen, the frame cap (`app::fps_cap`), vsync, the screenshot key and the window title.
-- The game inside the window is a `GameScene` (`app/game_scene.rs`). The shell gives it the input it
-  doesn't handle itself, and calls it once per frame. There are three implementations:
+- The game inside the window is a `GameScene` (`app/game_scene.rs`), which also exposes
+  `game_tick()` across Myth II, TFL, and Myth III so the hang watchdog (`app/guard.rs`:
+  `HangPhase`, `PhaseGuard`, `enter_phase`, 20 s `HANG_SECS` threshold) can report the active
+  phase and game tick if a frame stalls. The shell gives the scene the input it doesn't handle
+  itself, and calls it once per frame. There are three implementations:
   - `app::myth2_scene::Myth2Scene`: Myth II's menus (`app::shell_menu::Menu`) and its current map
     (`app::ClientApp`). Loading between them is run by `app::shell_game::LoadFlow`.
   - `tfl::shell::TflApp`: The Fallen Lords.
@@ -166,7 +175,7 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
 
   Setting `modern_mouse_controls = true` under `[controls.options]` (or `[tfl.controls.options]`, also available in the launcher's Controls tab and live via `camera.modern_mouse` in the settings console) switches to modern RTS mouse controls across Myth II, TFL, and Myth III: left click/drag selects and band-selects units (double left-click floods same-type units; left click also confirms explicit Attack Ground / Special Ability targeting), while right click moves/attacks/picks up (double right-click focus-fires) and right drag sets facing. In Myth III, right-dragging with no commandable units selected still orbits the camera.
 
-  `picking.rs` and `mandrake_render::mesh_pick::pick_ground` find the unit or ground under the cursor.
+  `picking.rs` and `mandrake_view::mesh_pick::pick_ground` find the unit or ground under the cursor.
   `attack_click.rs`, `move_marker.rs` and `selection_rules.rs` handle attack clicks, the move
   markers and who may be selected. **Shift+drag** on the overhead minimap dynamically resizes it
   (`minimap.rs`: `begin_resize`, `resize_drag`), matching the original 1.8.5 engine.
@@ -188,7 +197,7 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
 Pressing **`Shift+Backquote` (`~`)** (or **`F8`** when `F8` is not bound to `show_key_bindings`)
 toggles a floating dark TUI settings console rendered
 below the top status bar through `OverlayRenderer` and the game's own `FontFamily`
-(`dev_console/{mod,cvar,commands,render}.rs`), shared across Myth II, The Fallen Lords, and Myth
+(`dev_console/{mod,cvar,host_common,render}.rs` and `dev_console/commands/`), shared across Myth II, The Fallen Lords, and Myth
 III (`app/dev_console_host.rs`, `tfl/dev_console_host.rs`, `m3/dev_console_host.rs`), with
 semantic log output, hairline-framed prompt, and compact game/map/mode footer status. The console
 is strictly client-side and never mutates simulation state, RNG, or stamped commands.
@@ -216,6 +225,7 @@ is strictly client-side and never mutates simulation state, RNG, or stamped comm
   `ao_radius`, `ao_strength`, `resolution_scale`), `lighting.*` (`sun_azimuth`, `sun_elevation`,
   `sun_intensity`, `sun_shadow_strength`, `sun_softness` for contact-hardening PCSS sun shadow
   penumbra softness in `0.0..=3.0`, also emitted by `preset.dump`), `fog.*` (`density`, `height`),
+  `water.*` (`swell_height`, `swell_wavelength`, `swell_steepness`, `shore_waves`),
   `audio.*` (`volume`, `sound_3d`, `hrtf`, `reverb`), `camera.*` (`edge_scroll`, `confine_cursor`,
   `mouse_wheel`, `modern_mouse` persisted to `[controls.options]` / `[tfl.controls.options]`
   `modern_mouse_controls`), and `stream.*` (`enabled`, `budget_mb`).
@@ -366,7 +376,7 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 
 | Where | What |
 |---|---|
-| beside `mandrake` executable (or `<config>/mandrake/` via `user_dirs::config_file`) | `mandrake.toml` (all settings), `net_profile.toml` (multiplayer identity & metaserver profile, `0600` on Unix), `progress.txt`, `m3-progress.txt`, `tfl/`, `downloads/` |
+| beside `mandrake` executable (or `<config>/mandrake/` via `user_dirs::config_file`, aligned to `--conf` when passed) | `mandrake.toml` (all settings), `net_profile.toml` (multiplayer identity & metaserver profile, `0600` on Unix), `launcher.toml`, `plugins.toml`, `progress.txt`, `m3-progress.txt`, `tfl/`, `downloads/`, `logs/`, `crash/` |
 | `$XDG_DATA_HOME/mandrake/cutscenes-hd/` | optional HD cutscenes |
 | `$XDG_CACHE_HOME/myth2/water-bed/` | enhanced-water river-bed cache |
 | the pictures folder's `Screenshots` | screenshots |
@@ -380,13 +390,13 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Area | Files |
 |---|---|
 | Start | `lib.rs`, `main.rs`, `args.rs`, `startup.rs`, `map_load.rs`, `game_files.rs`, `tfl_game.rs`, `folder_picker.rs` |
-| Window, scenes, menus | `app/shell.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu.rs`, `app/shell_game.rs`, `app/shell_net.rs`, `app/replay_theater.rs`, `app/window.rs`, `app/view_settings.rs` |
+| Window, scenes, menus | `app/shell.rs`, `app/guard.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu.rs`, `app/shell_game.rs`, `app/shell_net.rs`, `app/dev_console_host.rs`, `app/replay_theater.rs`, `app/window.rs`, `app/view_settings.rs` |
 | One map | `app/mod.rs` (`ClientApp`), `app/tick.rs`, `app/input.rs`, `app/orders.rs`, `app/camera.rs`, `app/render.rs`, `app/gpu.rs`, `app/recording.rs`, `app/save_game.rs`, `app/detach.rs`, `myth2_rig.rs` (`Myth2RenderRig`) |
 | Input | `controls.rs`, `controls_tfl.rs`, `local_input.rs`, `selection_input.rs`, `selection_rules.rs`, `picking.rs`, `attack_click.rs`, `game_speed.rs`, `key_bindings.rs` |
 | Camera | `camera_control.rs`, `start_camera.rs` |
-| What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `asset_stream/` (`mod.rs`, `detail.rs`, `hd_sprites.rs`, `m3.rs`), `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
+| What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `asset_stream/` (`mod.rs`, `detail.rs`, `hd_sprites.rs`, `m3.rs`), `team_colours.rs`, `landscape_override.rs`, `fast_hash.rs`, `media.rs` (water drawing, not audio or video) |
 | Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs` (+ `lighting/projectiles.rs`, `lighting/tfl.rs`), `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
-| Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `commands.rs`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
+| Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `host_common.rs`, `commands/`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
 | Settings & presets | `conf.rs` (+ `conf/layered.rs`, `conf/presets.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs`, `crash_report.rs` |
 | Network & metaserver | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs`, `net_menu_common.rs`, `metaserver.rs`, `invite.rs`, `plugin_fetch/` (`mod.rs`, `http.rs`, `resolve.rs`, `install.rs`, `wasm.rs`, `console.rs`) |

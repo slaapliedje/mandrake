@@ -738,7 +738,10 @@ impl LauncherApp {
         }
         self.invite_resolve_rx = None;
         self.modal = None;
-        let session_args = [OsString::from("--net-join"), OsString::from(resolved_addr)];
+        let session_args = [
+            OsString::from("--join-lobby"),
+            OsString::from(resolved_addr),
+        ];
         self.trigger_play_with_session_args(ctx, &session_args);
     }
 
@@ -1170,6 +1173,17 @@ impl LauncherApp {
         });
     }
 
+    pub(super) fn missing_bundled_binaries(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.server_bin.is_none() {
+            missing.push("mandrake-server");
+        }
+        if self.ballistic_bin.is_none() {
+            missing.push("mandrake-ballistic");
+        }
+        missing
+    }
+
     pub(super) fn start_update_install(&mut self, ctx: Option<&egui::Context>) {
         if self.running_rx.is_some() {
             return;
@@ -1180,6 +1194,10 @@ impl LauncherApp {
         let target = modal.target;
         let (release, location) = match &modal.phase {
             UpdatePhase::Available {
+                release,
+                install_check: Ok(loc),
+            }
+            | UpdatePhase::UpToDate {
                 release,
                 install_check: Ok(loc),
             } if release.asset.is_some() && release.checksums_asset.is_some() => {
@@ -1284,13 +1302,14 @@ impl LauncherApp {
             return;
         };
 
+        let mut installed_ok = false;
         match event {
             UpdateWorkerEvent::CheckCompleted(Ok(mut outcome)) => {
+                let install_check = outcome
+                    .install_check
+                    .clone()
+                    .unwrap_or_else(check_can_self_update_current);
                 if outcome.is_newer {
-                    let install_check = outcome
-                        .install_check
-                        .clone()
-                        .unwrap_or_else(check_can_self_update_current);
                     outcome.install_check = Some(install_check.clone());
                     self.available_update = Some((*outcome).clone());
                     modal.phase = UpdatePhase::Available {
@@ -1301,6 +1320,7 @@ impl LauncherApp {
                     self.available_update = None;
                     modal.phase = UpdatePhase::UpToDate {
                         release: outcome.release,
+                        install_check,
                     };
                 }
                 self.update_rx = None;
@@ -1341,12 +1361,17 @@ impl LauncherApp {
                     modal.phase = UpdatePhase::Installed { release, outcome };
                 }
                 self.update_rx = None;
+                installed_ok = true;
             }
             UpdateWorkerEvent::InstallCompleted(Err(message)) => {
                 let release = modal.phase.release().cloned();
                 modal.phase = UpdatePhase::Error { message, release };
                 self.update_rx = None;
             }
+        }
+        if installed_ok {
+            self.server_bin = resolve_server_binary();
+            self.refresh_ballistic_binary();
         }
     }
 
@@ -1390,6 +1415,7 @@ impl LauncherApp {
 
     pub(super) fn reload_after_game_exit(&mut self) {
         self.refresh_ballistic_binary();
+        self.server_bin = resolve_server_binary();
         self.store.refresh();
         self.plugins_tab.invalidate_caches();
         self.plugins_tab.reload_registry_settings(&self.config_dir);
@@ -1617,6 +1643,21 @@ impl LauncherApp {
         self.poll_bagrada_events();
         self.poll_update_events();
         self.poll_report_modal_tasks(ctx);
+        self.server_process.poll();
+        if let Some(rx) = &self.server_films_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.server_films_picker_rx = None;
+                    if let Some(path) = picked {
+                        self.server_config.films_dir = path.to_string_lossy().into_owned();
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.server_films_picker_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     pub(super) fn step_capture_script(&mut self, ctx: &egui::Context) {

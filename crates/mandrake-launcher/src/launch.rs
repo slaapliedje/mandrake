@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 pub use mandrake_common::desktop::{
     ENV_LAUNCHED_BY_LAUNCHER, LaunchCommand, LaunchOutcome, quote_arg, resolve_ballistic_binary,
     resolve_ballistic_binary_from, resolve_mandrake_binary, resolve_mandrake_binary_from,
-    run_mandrake_blocking, run_mandrake_blocking_with_env, spawn_detached_command,
-    truncate_stderr_tail,
+    resolve_server_binary, resolve_server_binary_from, run_mandrake_blocking,
+    run_mandrake_blocking_with_env, spawn_detached_command, truncate_stderr_tail,
 };
 use mandrake_tag::tfl::Game;
 
@@ -236,6 +236,18 @@ pub fn build_replay_session_args(game: Game, game_dir: &Path, film_path: &Path) 
     let mut args = vec![OsString::from("--replay"), film_path.as_os_str().to_owned()];
     if game == Game::Myth2 && film_is_in_myth2_recordings(game_dir, film_path) {
         args.push(OsString::from("--session"));
+    }
+    args
+}
+
+pub fn build_join_server_session_args(port: u16, password: &str) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--join-lobby"),
+        OsString::from(format!("127.0.0.1:{port}")),
+    ];
+    if !password.is_empty() {
+        args.push(OsString::from("--net-password"));
+        args.push(OsString::from(password));
     }
     args
 }
@@ -476,5 +488,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_join_server_session_args_formats_loopback_and_optional_password() {
+        let open = build_join_server_session_args(3453, "");
+        assert_eq!(
+            open,
+            vec![
+                OsString::from("--join-lobby"),
+                OsString::from("127.0.0.1:3453"),
+            ]
+        );
+
+        let locked = build_join_server_session_args(4000, "secret pw");
+        assert_eq!(
+            locked,
+            vec![
+                OsString::from("--join-lobby"),
+                OsString::from("127.0.0.1:4000"),
+                OsString::from("--net-password"),
+                OsString::from("secret pw"),
+            ]
+        );
+
+        let persistent_extra = "--vsync on";
+        let cmd = build_launch_command(&LaunchSpec {
+            binary: Path::new("/opt/mandrake/mandrake"),
+            game: Game::Myth2,
+            game_dir: Path::new("/games/myth2"),
+            conf_path: Path::new("/cfg/mandrake.toml"),
+            plugin_args: &[],
+            extra_args: persistent_extra,
+            session_args: &locked,
+            experimental_m3_maps: false,
+            myth2_dir: None,
+            myth3_dir: None,
+        })
+        .expect("build join server command");
+        assert_eq!(persistent_extra, "--vsync on");
+        let argv: Vec<String> = cmd
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &argv[argv.len() - 6..],
+            &[
+                "--vsync",
+                "on",
+                "--join-lobby",
+                "127.0.0.1:4000",
+                "--net-password",
+                "secret pw",
+            ]
+        );
     }
 }

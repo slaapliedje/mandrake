@@ -25,14 +25,14 @@ Engine:
 - [films.md](films.md): `mandrake-rec`. The film format, recording, replay.
 - [session.md](session.md): `mandrake-session`. Game setup, saves, campaign flow, the menu state machine, metaserver session & scoring core.
 - [networking.md](networking.md): `mandrake-net`. The wire protocol compatible with 1.8.5, metaserver wire protocol (Myth II, TFL, & Myth III), lobby, orders, drops, reverse-connect.
-- [server.md](server.md): `mandrake-server`. The dedicated server (Myth II, TFL, Myth III), dedicated-host metaserver auto-registration, standalone `mandrake-metaserver`, the WebSocket proxy & metaserver bridge, Docker.
+- [server.md](server.md): `mandrake-server`. The dedicated server (Myth II, TFL, Myth III, including Myth II tactical bots), dedicated-host metaserver auto-registration, standalone `mandrake-metaserver`, the WebSocket proxy & metaserver bridge, Docker.
 - [tfl.md](tfl.md): `mandrake-tfl-sim`. *Myth: The Fallen Lords* and what it shares with Myth II.
 - [myth3.md](myth3.md): `mandrake-m3-sim`, `mandrake-m3-render`, and `mandrake-ballistic`. *Myth III: The
   Wolf Age* (1.3.1) formats, runtime plugins/`local/` overrides, skeletal models, simulation,
   rendering, dialogs, the map/tag editor, and verification.
 
-- Client:
-  [client.md](client.md): `mandrake-client`. Startup, the game switch, the main loop, input and controls,
+Client:
+- [client.md](client.md): `mandrake-client`. Startup, the game switch, the main loop, input and controls,
   camera, interpolation between ticks, async asset streaming, settings files.
 - [rendering.md](rendering.md): `mandrake-view` and `mandrake-render`. The wgpu passes, shaders, terrain,
   sprites, models, fog, lighting, point-light & directional sun shadows, GTAO ambient occlusion,
@@ -59,8 +59,8 @@ mandrake-math             (none)
 mandrake-tag              -> mandrake-common, mandrake-math
 mandrake-conf             -> mandrake-common, mandrake-tag
 mandrake-rec              -> mandrake-common
-mandrake-smacker          -> mandrake-common
-mandrake-mov              -> mandrake-common
+mandrake-smacker          (none; dev-only: mandrake-common)
+mandrake-mov              (none; dev-only: mandrake-common)
 mandrake-audio            -> mandrake-common, mandrake-math, mandrake-tag
 mandrake-view             -> mandrake-common, mandrake-math, mandrake-tag
 mandrake-sprites          -> mandrake-common, mandrake-math, mandrake-tag, mandrake-sim, mandrake-view
@@ -78,7 +78,7 @@ mandrake-m3-in-m2-render  -> mandrake-common, mandrake-m3-in-m2, mandrake-m3-ren
 mandrake-dialogs          -> mandrake-common, mandrake-math, mandrake-tag, mandrake-view, mandrake-session, mandrake-net
 mandrake-launcher         -> mandrake-common, mandrake-conf, mandrake-session, mandrake-tag, mandrake-m3-in-m2
 mandrake-ballistic        -> mandrake-common, mandrake-m3-in-m2, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
-mandrake-server           -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session
+mandrake-server           -> mandrake-common, mandrake-conf, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session
 mandrake-reports          -> mandrake-common
 mandrake-client           -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
                              mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-render, mandrake-m3-render,
@@ -98,7 +98,8 @@ The graph keeps some boundaries, so keep them when you change code:
   data, and `mandrake-render` / `mandrake-m3-render` draw them.
 - `mandrake-audio` has no device. It owns the software mixer and `SoundManager`; the client opens the
   output device.
-- `mandrake-smacker` and `mandrake-mov` depend only on `mandrake-common`.
+- `mandrake-smacker` and `mandrake-mov` have no runtime workspace dependencies (`mandrake-common` is
+  dev-only).
 
 ### One paragraph per crate
 
@@ -249,19 +250,21 @@ them on the CPU. See [interface.md](interface.md).
 - Renderers: `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `OverlayRenderer`, `FireShading`
   (`--fire enhanced` HDR fire, explosions, color-preserving bloom, embers, and ripples),
   `point_shadow` (shared 4-face point-light shadow atlas for up to 6 shadowed lights),
-  `sun_shadow` (camera-fitted orthographic directional sun shadow map with 9-tap PCF), and
+  `sun_shadow` (camera-fitted orthographic directional sun shadow map with 24-tap PCSS, falling back
+  to 9-tap contact PCF when softness is `0`), and
   `gtao` (`GtaoPass`, half-resolution depth-only ambient occlusion).
 - Interface and targets: `InterfaceScaler`, `InterfacePresenter`, `ScreenFade`, `SceneScaleTarget`,
   `GrowableGpuBuffer` and `OffscreenTarget` (`gpu_buf`), plus `upload_budget` (`BudgetedUploadQueue`,
   `UploadPriority`, `UploadBudgetConfig`, `StreamingStats`) for budgeted per-frame streaming uploads.
 - Shared data: the uniform block `SceneUniforms` (up to `MAX_LIGHTS = 16` point lights, including
-  subtractive negative-intensity lights), the WGSL shaders in `shaders/`, and the enhanced water
-  (`water::WaterShading`: choppy `128x128` GPU Stockham FFT cascades with prevailing calm-breeze
-  travel and configurable fetch/depth-gated 3D Gerstner open-water swells, half-resolution hybrid
-  SSR + fast heightfield reflections, dual-path volume scattering + precomputed slope-divergence
-  caustics, channel flow advection, velocity-dipole Kelvin wakes, and stochastic surf/wake/whitecap
-  foam, with `update_settings` and `requires_rebuild_for` for live parameter editing without
-  reallocating FFT textures).
+  subtractive negative-intensity lights), the WGSL shaders in `shaders/`, and the water renderer
+  (`water::WaterShading`: lightweight `--water low` tier `WaterQuality::Low`, plus `--water enhanced`
+  with choppy `128x128` GPU Stockham FFT cascades, prevailing calm-breeze travel, hybrid
+  shore-concentric waves and configurable fetch/depth-gated 3D Gerstner open-water swells,
+  half-resolution hybrid SSR + fast heightfield reflections, dual-path volume scattering +
+  precomputed slope-divergence caustics, channel flow advection, velocity-dipole Kelvin wakes, and
+  stochastic surf/wake/whitecap foam, with `update_settings` and `requires_rebuild_for` for live
+  parameter editing without reallocating FFT textures).
 
 It re-exports `mandrake-view`'s modules. See [rendering.md](rendering.md).
 
@@ -294,14 +297,14 @@ skeletal scenery, and water passes inside the Myth II render pipeline when enabl
 
 There is no device and no I/O. See [audio.md](audio.md).
 
-**mandrake-smacker**: a pure-Rust Smacker video decoder (SMK2/SMK4) depending only on `mandrake-common`,
-for Myth II and TFL cutscenes: `Smacker`, `Decoder`, `Frame`, audio chunks. See
-[audio.md](audio.md#cutscenes).
+**mandrake-smacker**: a pure-Rust Smacker video decoder (SMK2/SMK4) with no runtime workspace
+dependencies (`mandrake-common` is dev-only), for Myth II and TFL cutscenes: `Smacker`, `Decoder`,
+`Frame`, audio chunks. See [audio.md](audio.md#cutscenes).
 
-**mandrake-mov**: a pure-Rust QuickTime `.mov` / ISO-BMFF cutscene decoder depending only on
-`mandrake-common`, for Myth III and Myth II `.mov` cutscenes: `Mov`, `MovHeader`, `MovDecoder`,
-`container::MovContainer`, `mp4v::VideoDecoder` (MPEG-4 Part 2 Simple Profile), and
-`aac::AudioDecoder` (AAC-LC and PCM). See [audio.md](audio.md#cutscenes).
+**mandrake-mov**: a pure-Rust QuickTime `.mov` / ISO-BMFF cutscene decoder with no runtime workspace
+dependencies (`mandrake-common` is dev-only), for Myth III and Myth II `.mov` cutscenes: `Mov`,
+`MovHeader`, `MovDecoder`, `container::MovContainer`, `mp4v::VideoDecoder` (MPEG-4 Part 2 Simple
+Profile), and `aac::AudioDecoder` (AAC-LC and PCM). See [audio.md](audio.md#cutscenes).
 
 **mandrake-dialogs**: the original game's dialogs.
 - `EngineDialogs` implements `mandrake_session::FrontEnd`. It is built from the game's dialog tags and
@@ -335,6 +338,8 @@ reviewing and submitting opt-in bug/crash reports (`bug_report`, dev-depends on 
 for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`), browsing live Bagrada
 Metaserver API v1 multi-title rooms, device-code account linking, room chat/whispers, and companion-mode
 direct Myth II / TFL / Myth III room & game launching (`bagrada_api/`, `app/bagrada_tab.rs`),
+hosting and joining local dedicated servers via the dedicated Server tab and Join Server action
+(`server_host`, `app/server_tab.rs`),
 opening `mandrake-ballistic` (Myth II Studio / Preset Studio & Myth III Editor), and launching
 `mandrake` (including one-off `Join Invite...` multiplayer invite resolution and `Replay Film...`
 saved-film quick-launching without modifying persistent `extra_args`).
@@ -356,12 +361,16 @@ validation and one-click `mandrake --play` launch. See [myth3.md](myth3.md).
 (including WebSocket metaserver rooms and game join). JS glue lives in `js/`.
 It runs `mandrake-client` unchanged. See [web.md](web.md).
 
-**mandrake-server**: the dedicated server, WebSocket proxy, and standalone metaserver.
+**mandrake-server**: the dedicated server, WebSocket proxy, standalone metaserver, and headless bot arena.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III whose own player only
-  observes. Runs its own sim from stamped commands, writes one film per game, can auto-register
+  observes. Runs its own sim from stamped commands, writes one film per game, supports Myth II
+  tactical bot seats controlled from the lobby with `.bot <num> (easy/normal/hard)` (`bot`), can auto-register
   Myth II and Myth III lobbies with a metaserver (`metaserver_host`), and optionally manages an
   on-demand multi-room pool (`rooms/{mod,backend,control}`: `RoomManager`, per-IP creation rate limits,
   idle/empty room reaping, loopback control API).
+- `mandrake-bot-arena` binary: multi-threaded headless Myth II bot self-play benchmark (`bench`),
+  `.m2rec` behavioral-cloning policy trainer (`imitate`), human-anchored self-play policy refiner
+  (`refine-policy`), and evolutionary parameter trainer (`train`) built on `bot::{arena, imitation, policy}`.
 - `mandrake-metaserver` binary: standalone Myth II / TFL / Myth III metaserver (login + room servers, chat,
   buddy/order lists, game hosting & reverse-connect proxy coordination, scoring, and film uploads).
 - `mandrake-ws-proxy` binary (`proxy/{mod,config,rooms_bridge,session}` + shared `http`): carries

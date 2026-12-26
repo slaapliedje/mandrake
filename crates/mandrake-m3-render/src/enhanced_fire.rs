@@ -1242,6 +1242,40 @@ mod tests {
         );
     }
 
+    // Older Metal compilers reject file-scope composite constants emitted with global constructors.
+    #[test]
+    fn fire_shaders_have_no_named_composite_module_constants() {
+        for (name, src) in [
+            (
+                "m3_fire_ground.wgsl",
+                M3EnhancedFireRenderer::ground_card_shader_src(),
+            ),
+            (
+                "m3_fire_volume.wgsl",
+                M3EnhancedFireRenderer::volume_shader_src(),
+            ),
+            (
+                "m3_fire_sparks.wgsl",
+                M3EnhancedFireRenderer::spark_shader_src(),
+            ),
+            (
+                "m3_fire_post.wgsl",
+                M3EnhancedFireRenderer::post_shader_src(),
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("failed to parse {name}: {}", e.emit_to_string(src)));
+            for (_, constant) in module.constants.iter() {
+                if let Some(const_name) = constant.name.as_deref() {
+                    assert!(
+                        matches!(module.types[constant.ty].inner, naga::TypeInner::Scalar(_)),
+                        "{name} declares non-scalar module constant `{const_name}`"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn instance_struct_sizes_are_aligned() {
         assert_eq!(std::mem::size_of::<GroundFireCardInstance>(), 48);

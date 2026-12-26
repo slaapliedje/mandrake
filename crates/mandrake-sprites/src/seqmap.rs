@@ -19,6 +19,16 @@ impl<V> Default for SeqMap<V> {
     }
 }
 
+impl<V> FromIterator<(usize, V)> for SeqMap<V> {
+    fn from_iter<I: IntoIterator<Item = (usize, V)>>(iter: I) -> Self {
+        let mut map = Self::default();
+        for (k, v) in iter {
+            map.insert(k, v);
+        }
+        map
+    }
+}
+
 impl<V> SeqMap<V> {
     pub fn new() -> Self {
         Self::default()

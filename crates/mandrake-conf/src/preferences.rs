@@ -141,6 +141,8 @@ impl FogPref {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EnhancedWaterPref {
     Off,
+    LowDemoMaps,
+    LowAllMaps,
     #[default]
     DemoMaps,
     AllMaps,
@@ -883,26 +885,30 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
                 }
             }
         }
-        let water_enabled = match display.get("water") {
-            Some(item) => {
-                item.as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("enhanced"))
-                    || item.as_bool() == Some(true)
-            }
-            None => false,
-        };
-        if water_enabled {
+        if let Some(item) = display.get("water") {
             let has_maps = display
                 .get("water_maps")
                 .and_then(|i| i.as_array())
                 .is_some_and(|a| !a.is_empty());
-            prefs.enhanced_water = if has_maps {
-                EnhancedWaterPref::DemoMaps
+            if item
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("enhanced"))
+                || item.as_bool() == Some(true)
+            {
+                prefs.enhanced_water = if has_maps {
+                    EnhancedWaterPref::DemoMaps
+                } else {
+                    EnhancedWaterPref::AllMaps
+                };
+            } else if item.as_str().is_some_and(|s| s.eq_ignore_ascii_case("low")) {
+                prefs.enhanced_water = if has_maps {
+                    EnhancedWaterPref::LowDemoMaps
+                } else {
+                    EnhancedWaterPref::LowAllMaps
+                };
             } else {
-                EnhancedWaterPref::AllMaps
-            };
-        } else if display.contains_key("water") {
-            prefs.enhanced_water = EnhancedWaterPref::Off;
+                prefs.enhanced_water = EnhancedWaterPref::Off;
+            }
         }
         if let Some(item) = display.get("ao") {
             if let Some(b) = item.as_bool() {
@@ -1126,7 +1132,10 @@ pub fn sync_configured_water_maps_after_per_map(
     merged_toml: &str,
 ) -> Result<String, String> {
     let prefs = read_preferences(merged_toml)?;
-    if prefs.enhanced_water != EnhancedWaterPref::DemoMaps {
+    if !matches!(
+        prefs.enhanced_water,
+        EnhancedWaterPref::DemoMaps | EnhancedWaterPref::LowDemoMaps
+    ) {
         return Ok(merged_toml.to_owned());
     }
     let maps = compute_configured_water_maps(merged_toml, Some(existing_toml));
@@ -1179,6 +1188,11 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
     };
     let (water_str, water_maps_val) = match prefs.enhanced_water {
         EnhancedWaterPref::Off => ("off", Value::Strs(Vec::new())),
+        EnhancedWaterPref::LowDemoMaps => (
+            "low",
+            Value::Strs(compute_configured_water_maps(text, None)),
+        ),
+        EnhancedWaterPref::LowAllMaps => ("low", Value::Strs(Vec::new())),
         EnhancedWaterPref::DemoMaps => (
             "enhanced",
             Value::Strs(compute_configured_water_maps(text, None)),
@@ -1868,5 +1882,41 @@ stream_budget_mb = 4.0 # budget note
             p.stream_budget_mb_tenths = 160;
             assert_eq!(p.preset(), expected_kind);
         }
+    }
+
+    #[test]
+    fn low_water_preferences_round_trip_and_sync_configured_maps() {
+        let low_cfg = "[display]\nwater = \"low\"\nwater_maps = [\"85tl\"]\n";
+        let mut prefs = read_preferences(low_cfg).expect("read low demo");
+        assert_eq!(prefs.enhanced_water, EnhancedWaterPref::LowDemoMaps);
+        assert_eq!(prefs.preset(), PreferencesPreset::Custom);
+
+        let written_low_cfg = write_preferences(low_cfg, &prefs).expect("write low demo");
+        assert!(written_low_cfg.contains("water = \"low\""));
+        assert_eq!(
+            extract_display_water_maps(&written_low_cfg),
+            vec!["85tl", "85tn"]
+        );
+        assert_eq!(
+            read_preferences(&written_low_cfg).unwrap().enhanced_water,
+            EnhancedWaterPref::LowDemoMaps
+        );
+
+        let with_extra_map = format!("{written_low_cfg}\n[water.map.cr01]\nturbidity = 1.1\n");
+        let synced = sync_configured_water_maps_after_per_map(&written_low_cfg, &with_extra_map)
+            .expect("sync low demo maps");
+        assert_eq!(
+            extract_display_water_maps(&synced),
+            vec!["85tl", "85tn", "cr01"]
+        );
+
+        prefs.enhanced_water = EnhancedWaterPref::LowAllMaps;
+        let written_low_all = write_preferences(&synced, &prefs).expect("write low all");
+        assert!(written_low_all.contains("water = \"low\""));
+        assert!(extract_display_water_maps(&written_low_all).is_empty());
+        assert_eq!(
+            read_preferences(&written_low_all).unwrap().enhanced_water,
+            EnhancedWaterPref::LowAllMaps
+        );
     }
 }

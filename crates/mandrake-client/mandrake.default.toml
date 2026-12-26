@@ -53,8 +53,8 @@
 # ui_filter = "lanczos2"    # --ui-filter: sharp, nearest, linear or lanczos2
 # sprite_filter = "sharp"   # --sprite-filter: linear, sharp, nearest or lanczos2
 # sampling = "software"     # --sampling: software, linear, bicubic or sharp
-# water = "off"             # --water: enhanced or off
-# water_maps = ["85tl"]     # --water-maps: only these maps' water enhanced (default all)
+# water = "off"             # --water: enhanced, low (lightweight see-through water for integrated GPUs / older PCs) or off
+# water_maps = ["85tl"]     # --water-maps: only these maps' water enhanced/low (default all)
 # fire = "off"              # --fire: enhanced or off
 # ao = "off"                # --ao: off (default), low or high (opt-in half-resolution GTAO)
 
@@ -1331,6 +1331,11 @@ swell_height = 0.16
 swell_wavelength = 11.5
 # Trochoidal 3D swell crest pinching and horizontal orbital sway, 0 to 1.
 swell_steepness = 0.45
+# Hybrid shore-concentric wave alignment, 0 to 1: near shorelines and around islands, swells and
+# coastal wavelets align parallel to each shore and roll inward while river corridors carry
+# downstream current ripples and calm lakes transition to isotropic chop offshore. 0 restores a
+# single global planar wave direction across the whole map.
+shore_waves = 1.0
 
 # Gusts (cat's paws): a slow, smooth patch field drifting with the wind scales the ripples
 # locally, rough patches and glassy calm between (generated too).

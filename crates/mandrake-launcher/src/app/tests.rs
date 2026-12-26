@@ -1,5 +1,13 @@
 use super::*;
 
+fn write_required_myth2_patches(m2_dir: &Path, dng2: &[u8]) {
+    let plugins = m2_dir.join("plugins");
+    std::fs::create_dir_all(&plugins).expect("create m2 plugins");
+    for patch in mandrake_tag::tag_files::REQUIRED_PATCHES {
+        std::fs::write(plugins.join(patch), dng2).expect("write m2 patch");
+    }
+}
+
 #[test]
 fn menu_art_options_deduplicates_800x600_and_preserves_missing_selection() {
     let installed = vec![
@@ -157,6 +165,7 @@ fn can_play_blocks_only_tfl_while_tfl_sprite_cache_job_is_active() {
 
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(tfl_dir.join("tags")).expect("create tfl tags");
     std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).expect("write tfl tag");
     std::fs::create_dir_all(m3_dir.join("tags")).expect("create m3 tags");
@@ -283,6 +292,7 @@ fn update_modal_state_transitions_and_play_and_running_guards() {
     dng2[124..128].copy_from_slice(b"dng2");
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
 
     let mut app = LauncherApp::new(dir.clone(), None, None, None);
     app.folders
@@ -430,6 +440,11 @@ fn update_modal_renders_all_phases_in_dark_and_light_themes() {
         UpdatePhase::Checking,
         UpdatePhase::UpToDate {
             release: release.clone(),
+            install_check: Ok(loc.clone()),
+        },
+        UpdatePhase::UpToDate {
+            release: release.clone(),
+            install_check: Err("Self-update disabled for Cargo dev build".to_owned()),
         },
         UpdatePhase::Available {
             release: release.clone(),
@@ -1037,6 +1052,7 @@ fn import_myth2_controls_auto_detects_preselects_active_imports_persists_and_pre
     dng2[124..128].copy_from_slice(b"dng2");
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
 
     let prefs_dir = m2_dir.join("Preferences");
     std::fs::create_dir_all(&prefs_dir).expect("create Preferences dir");
@@ -1964,6 +1980,7 @@ fn save_and_play_footer_and_clone_modal_save_custom_preset_and_launch() {
     dng2[124..128].copy_from_slice(b"dng2");
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
 
     let ctx = egui::Context::default();
     LauncherApp::configure_style(&ctx);
@@ -2084,6 +2101,7 @@ fn ballistic_entry_points_and_plugin_notice_forward_data_dirs_theme_and_plugin()
 
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(m3_dir.join("tags")).expect("create m3 tags");
     std::fs::write(m3_dir.join("tags/small.tag"), &dng2).expect("write m3 tag");
 
@@ -2250,6 +2268,7 @@ fn join_invite_modal_and_replay_film_quick_launch_leave_extra_args_untouched() {
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::create_dir_all(m2_dir.join("recordings")).expect("create m2 recordings");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(tfl_dir.join("tags/Local/RECO")).expect("create tfl reco");
     std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).expect("write tfl tag");
 
@@ -2340,8 +2359,8 @@ fn join_invite_modal_and_replay_film_quick_launch_leave_extra_args_untouched() {
         assert!(
             join_cli
                 .windows(2)
-                .any(|w| w == ["--net-join", "play.example.com:3456"]),
-            "expected --net-join in {join_cli:?}"
+                .any(|w| w == ["--join-lobby", "play.example.com:3456"]),
+            "expected --join-lobby in {join_cli:?}"
         );
         if let Some(rx) = app.running_rx.take() {
             let outcome = rx.recv().expect("receive join completion");
@@ -2439,6 +2458,7 @@ fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_compan
 
     std::fs::create_dir_all(m2_dir.join("tags")).unwrap();
     std::fs::write(m2_dir.join("tags/small install"), &dng2).unwrap();
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(tfl_dir.join("tags")).unwrap();
     std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).unwrap();
     std::fs::create_dir_all(m3_dir.join("tags")).unwrap();
@@ -3131,6 +3151,324 @@ fn bagrada_account_card_minimize_expand_persistence_auto_transitions_and_chat_re
             "member name row height should be readable body size (>= 13pt), got {member_row_h}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn server_tab_ordering_capture_filenames_and_render_in_dark_and_light() {
+    let bagrada_pos = LauncherTab::ALL
+        .iter()
+        .position(|&t| t == LauncherTab::Bagrada)
+        .expect("Bagrada tab present");
+    let server_pos = LauncherTab::ALL
+        .iter()
+        .position(|&t| t == LauncherTab::Server)
+        .expect("Server tab present");
+    let advanced_pos = LauncherTab::ALL
+        .iter()
+        .position(|&t| t == LauncherTab::Advanced)
+        .expect("Advanced tab present");
+    assert_eq!(server_pos, bagrada_pos + 1);
+    assert_eq!(advanced_pos, server_pos + 1);
+
+    let filenames: std::collections::BTreeSet<&str> = LauncherTab::ALL
+        .iter()
+        .map(|t| t.capture_filename())
+        .collect();
+    assert_eq!(filenames.len(), LauncherTab::ALL.len());
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-server-tab-render-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    app.active_tab = LauncherTab::Server;
+
+    for theme in [LauncherTheme::Dark, LauncherTheme::Light] {
+        let ctx = egui::Context::default();
+        LauncherApp::configure_style(&ctx);
+        app.active_theme = theme;
+        app.apply_active_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(980.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::Panel::top("server_tab_test_header").show(ui, |ui| {
+                app.render_header(ui);
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.render_server_tab(ui);
+            });
+        });
+        assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_extra_args() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-join-server-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m2_dir = dir.join("myth2");
+    std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
+    let mut dng2 = vec![0u8; 128];
+    dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    dng2[124..128].copy_from_slice(b"dng2");
+    std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
+
+    let fake_server = dir.join("fake-server.sh");
+    std::fs::write(&fake_server, "#!/bin/sh\nsleep 30\n").expect("write fake server");
+    let fake_mandrake = dir.join("fake-mandrake.sh");
+    std::fs::write(&fake_mandrake, "#!/bin/sh\nexit 0\n").expect("write fake mandrake");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    app.mandrake_bin = PathBuf::from("/bin/sh");
+    app.folders
+        .set_dir(&dir, Game::Myth2, &m2_dir)
+        .expect("set m2 dir");
+    app.state.game = Game::Tfl;
+    app.state.extra_args = "--vsync on".to_owned();
+
+    app.server_process
+        .start(
+            Path::new("/bin/sh"),
+            &fake_server,
+            Game::Myth2,
+            3477,
+            "arena-pw".to_owned(),
+            None,
+        )
+        .expect("start fake server");
+
+    let ctx = egui::Context::default();
+    app.join_running_server(&ctx);
+
+    assert_eq!(app.state.game, Game::Myth2);
+    assert_eq!(app.state.extra_args, "--vsync on");
+    let active = app.active_launch.as_ref().expect("active launch recorded");
+    assert_eq!(active.game, Game::Myth2);
+    assert!(
+        active
+            .cli_args
+            .windows(2)
+            .any(|w| w == ["--join-lobby", "127.0.0.1:3477"]),
+        "expected --join-lobby 127.0.0.1:3477 in {:?}",
+        active.cli_args
+    );
+    assert!(
+        active
+            .cli_args
+            .windows(2)
+            .any(|w| w == ["--net-password", "arena-pw"]),
+        "expected --net-password arena-pw in {:?}",
+        active.cli_args
+    );
+
+    if let Some(rx) = app.running_rx.take() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+    app.server_process.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_to_date_reinstall_repair_flow_and_missing_server_ui_and_running_guard() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-uptodate-repair-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    let release = sample_release_info();
+    let loc = InstallLocation {
+        install_root: dir.join("install"),
+        launcher_exe: dir.join("install/mandrake-launcher"),
+        is_macos_bundle: false,
+    };
+
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::Checking,
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.apply_update_event(UpdateWorkerEvent::CheckCompleted(Ok(Box::new(
+        UpdateCheckOutcome {
+            release: release.clone(),
+            is_newer: false,
+            install_check: Some(Ok(loc.clone())),
+        },
+    ))));
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::UpToDate {
+            install_check: Ok(_),
+            ..
+        })
+    ));
+
+    let (_tx_game, rx_game) = mpsc::channel();
+    app.running_rx = Some(rx_game);
+    app.start_update_install(None);
+    assert!(
+        matches!(
+            app.update_modal.as_ref().map(|m| &m.phase),
+            Some(UpdatePhase::UpToDate { .. })
+        ),
+        "reinstall must not start while a game session is running"
+    );
+    app.running_rx = None;
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    fn render_texts(ctx: &egui::Context, mut f: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(980.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, &mut f);
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    app.server_bin = None;
+    app.ballistic_bin = Some(PathBuf::from("/opt/mandrake/mandrake-ballistic"));
+    let texts = render_texts(&ctx, |ui| {
+        app.render_update_modal(ui.ctx());
+    });
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("mandrake-server is missing")),
+        "expected missing mandrake-server warning in {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Reinstall / Repair v0.2.0")),
+        "expected prominent repair button in {texts:?}"
+    );
+
+    let server_texts = render_texts(&ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_server_tab(ui);
+        });
+    });
+    assert!(
+        server_texts
+            .iter()
+            .any(|t| t.contains("Check / Repair Install")),
+        "expected Check / Repair Install button on server tab in {server_texts:?}"
+    );
+
+    app.server_bin = Some(PathBuf::from("/opt/mandrake/mandrake-server"));
+    let clean_texts = render_texts(&ctx, |ui| {
+        app.render_update_modal(ui.ctx());
+    });
+    assert!(
+        !clean_texts.iter().any(|t| t.contains("is missing")),
+        "no missing-binary warning when companions are present: {clean_texts:?}"
+    );
+    assert!(
+        clean_texts.iter().any(|t| t == "Reinstall"),
+        "expected subtle Reinstall button when up to date: {clean_texts:?}"
+    );
+
+    let mut no_sums = release.clone();
+    no_sums.checksums_asset = None;
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::UpToDate {
+            release: no_sums,
+            install_check: Ok(loc.clone()),
+        },
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.start_update_install(None);
+    assert!(
+        matches!(
+            app.update_modal.as_ref().map(|m| &m.phase),
+            Some(UpdatePhase::UpToDate { .. })
+        ),
+        "reinstall must refuse release without SHA256SUMS.txt"
+    );
+
+    let mut local_release = release.clone();
+    if let Some(asset) = local_release.asset.as_mut() {
+        asset.download_url = "http://127.0.0.1:1/mandrake-v0.2.0-linux-x86_64.tar.gz".to_owned();
+    }
+    if let Some(sums) = local_release.checksums_asset.as_mut() {
+        sums.download_url = "http://127.0.0.1:1/SHA256SUMS.txt".to_owned();
+    }
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::UpToDate {
+            release: local_release,
+            install_check: Ok(loc.clone()),
+        },
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.start_update_install(None);
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Downloading { .. })
+    ));
+    app.update_rx = None;
+
+    app.apply_update_event(UpdateWorkerEvent::Verifying);
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Verifying { .. })
+    ));
+    app.apply_update_event(UpdateWorkerEvent::Installing);
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Installing { .. })
+    ));
+    app.apply_update_event(UpdateWorkerEvent::InstallCompleted(Ok(InstallOutcome {
+        launcher_exe: loc.launcher_exe,
+        is_macos_bundle: false,
+        updated_files: vec!["mandrake-launcher".to_owned(), "mandrake-server".to_owned()],
+    })));
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Installed { .. })
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

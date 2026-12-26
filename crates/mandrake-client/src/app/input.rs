@@ -503,6 +503,7 @@ impl ClientApp {
         );
         self.attack_ground_step(step);
         let mut selection = self.selected_unit_ids.clone();
+        let overhead_map_click = self.minimap_click_location.take();
         let mut world = PickWorld::myth2(
             &self.sim,
             &self.mesh_tag,
@@ -519,7 +520,8 @@ impl ClientApp {
                 view_bars(&self.ui),
                 media::local_time(self.sim.current_tick),
             ),
-        );
+        )
+        .with_overhead_map_click(overhead_map_click);
         let selection_mode = self.selection_mode();
         let machine = &mut self.selection_machine;
         machine.left_drag_bands = self.controls.options.left_click_doesnt_gesture;
@@ -1185,8 +1187,11 @@ impl ClientApp {
             .is_some_and(|mm| mm.map.takes(x - origin.0, y - origin.1))
     }
 
-    fn ui_blocks_right_click(&self, x: i32, y: i32) -> bool {
-        self.hud.as_ref().is_some_and(|h| h.bar_at(x, y).is_some()) || self.minimap_contains(x, y)
+    fn minimap_order_point(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        let origin = world_frame(self.ui.logical.0, self.ui.logical.1).1;
+        self.minimap
+            .as_ref()
+            .and_then(|mm| mm.map.order_point(x - origin.0, y - origin.1))
     }
 
     fn minimap_reset_zoom(&mut self, x: i32, y: i32) -> bool {
@@ -1199,24 +1204,32 @@ impl ClientApp {
     fn minimap_press(&mut self, x: i32, y: i32, pressed: bool) -> bool {
         let origin = world_frame(self.ui.logical.0, self.ui.logical.1).1;
         let (fx, fy) = (x - origin.0, y - origin.1);
-        let Some(mm) = self.minimap.as_mut() else {
-            return false;
-        };
         if !pressed {
+            let Some(mm) = self.minimap.as_mut() else {
+                return false;
+            };
             let was = mm.dragging;
             mm.dragging = false;
             mm.map.release();
             return was;
         }
-        if self.mouse_left_down || !mm.map.takes(fx, fy) {
+        if self.mouse_left_down || !self.minimap.as_ref().is_some_and(|mm| mm.map.takes(fx, fy)) {
             return false;
         }
         let shift = self.held_keys.is_down(MythKey::SHIFT);
         let option = self.held_keys.is_down(MythKey::OPTION);
         if option {
-            return false;
+            let point = self
+                .minimap
+                .as_ref()
+                .and_then(|mm| mm.map.order_point(fx, fy));
+            self.minimap_click_location = point;
+            return point.is_none();
         }
         if shift {
+            let Some(mm) = self.minimap.as_mut() else {
+                return false;
+            };
             if self.held_keys.is_down(MythKey::CONTROL) || self.mouse_right_down {
                 return mm.map.reset_zoom_at(fx, fy);
             }
@@ -1226,6 +1239,22 @@ impl ClientApp {
             }
             return false;
         }
+        let targeting_order = matches!(
+            self.selection_mode(),
+            command_bar::SELECTION_MODE_ATTACK_GROUND | command_bar::SELECTION_MODE_SPECIAL
+        ) && !self.selected_unit_ids.is_empty()
+            && !self.selection_machine.looking();
+        if targeting_order {
+            let point = self
+                .minimap
+                .as_ref()
+                .and_then(|mm| mm.map.order_point(fx, fy));
+            self.minimap_click_location = point;
+            return point.is_none();
+        }
+        let Some(mm) = self.minimap.as_mut() else {
+            return false;
+        };
         let target = mm.map.click(fx, fy, true);
         mm.dragging = true;
         if let Some(p) = target {
@@ -1883,6 +1912,9 @@ impl ClientApp {
                             return;
                         }
                         if pressed {
+                            if !self.minimap_contains(cx, cy) {
+                                self.minimap_click_location = None;
+                            }
                             self.chat_click();
                         }
                         self.mouse_left_down = pressed;
@@ -1914,11 +1946,25 @@ impl ClientApp {
                         {
                             return;
                         }
-                        if pressed
-                            && !self.controls.options.right_click_through_ui
-                            && self.ui_blocks_right_click(cx, cy)
-                        {
-                            return;
+                        if pressed {
+                            if self.minimap_contains(cx, cy) {
+                                let point = self.minimap_order_point(cx, cy);
+                                self.minimap_click_location = point;
+                                if point.is_none() && !self.controls.options.right_click_through_ui
+                                {
+                                    return;
+                                }
+                            } else {
+                                self.minimap_click_location = None;
+                                if !self.controls.options.right_click_through_ui
+                                    && self
+                                        .hud
+                                        .as_ref()
+                                        .is_some_and(|h| h.bar_at(cx, cy).is_some())
+                                {
+                                    return;
+                                }
+                            }
                         }
                         self.mouse_right_down = pressed;
                         if pressed {
@@ -2036,6 +2082,7 @@ impl ClientApp {
         self.mouse_left_down = false;
         self.mouse_right_down = false;
         self.pressed_since_poll = (false, false);
+        self.minimap_click_location = None;
         if let Some(hud) = self.hud.as_mut()
             && hud.tracking()
         {
@@ -2719,5 +2766,262 @@ mod tests {
                 rendered_eye[i]
             );
         }
+    }
+
+    fn minimap_test_app() -> (ClientApp, (i32, i32), (i32, i32)) {
+        let mut app = test_client_app();
+        app.sim.engine.mode = 1;
+        app.sim.engine.local_player = 0;
+        app.sim
+            .engine
+            .players
+            .players
+            .push(mandrake_sim::players::Player {
+                flags: 0,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            });
+        app.sim
+            .engine
+            .players
+            .teams
+            .push(mandrake_sim::players::Team {
+                flags: 0,
+                players: 1,
+                player: 0,
+            });
+        app.sim.engine.mesh_cells = (16, 16);
+        app.sim.engine.cells =
+            mandrake_sim::passability::MeshCells::from_mesh(&app.mesh_tag).into();
+        app.sim.engine.monster_definitions.push(
+            mandrake_sim::engine_rng::MonsterDefinition::from_bytes(
+                mandrake_common::FourCC(*b"test"),
+                &[0u8; 0x300],
+            )
+            .expect("synthetic monster def"),
+        );
+        app.sim
+            .engine
+            .monsters
+            .push(mandrake_sim::engine_rng::EngineMonster {
+                index: 0,
+                identifier: 42,
+                first_draw: 0,
+                definition: 0,
+                object: mandrake_sim::engine_rng::EngineObject::new(
+                    0,
+                    mandrake_common::FourCC(*b"test"),
+                ),
+                mode: 1,
+                anim_state: 0x1a,
+                speed: 0,
+                position: (0, 0),
+                flags: 0,
+                flags_8: 0,
+                ambient: None,
+                unmodelled: None,
+                mirrored: false,
+                team: 0,
+                owner: 0,
+                facing: 0,
+                impassable: 0,
+                neighbours: 0,
+                formation: Default::default(),
+                cell_link: 0,
+                flying_height: 0,
+            });
+        app.hud = Some(crate::hud::synthetic_hud(1280, 720));
+        let tables = [
+            crate::minimap::BlipTable {
+                shading: vec![0; 256],
+                index: [0xff; 20],
+            },
+            crate::minimap::BlipTable {
+                shading: vec![0; 256],
+                index: [0xff; 20],
+            },
+        ];
+        let mut overhead = crate::minimap::OverheadMap::from_map(
+            vec![1; 100 * 100],
+            100,
+            100,
+            tables,
+            (16, 16),
+            0,
+            (1280, 720),
+            false,
+        );
+        overhead.state = crate::minimap::MapState::Shown;
+        overhead.rect = [20, 1100, 120, 1200];
+        overhead.overlay.fill(1);
+        let origin = world_frame(app.ui.logical.0, app.ui.logical.1).1;
+        let click_frame = (1150, 70);
+        let click_logical = (click_frame.0 + origin.0, click_frame.1 + origin.1);
+        let expected_world = overhead
+            .order_point(click_frame.0, click_frame.1)
+            .expect("minimap test pixel is active");
+        let start = crate::world_view::MinimapStart {
+            mesh_cells: (16, 16),
+            team_colors: Vec::new(),
+            team_mode: false,
+            view: crate::world_view::MinimapView {
+                visibility: Vec::new(),
+                rules: crate::minimap::BlipRules {
+                    mode: 1,
+                    game_type: 0,
+                    game_options: 0,
+                    local_team: 0,
+                    local_player: 0,
+                    team_mode: false,
+                    solo_replay: false,
+                    allied_selectable: false,
+                    alliances: Default::default(),
+                },
+                local_team: 0,
+                game_options: 0,
+            },
+        };
+        let mut mm = crate::minimap::Minimap::from_rgba(
+            &vec![0xff; 8 * 8 * 4],
+            8,
+            8,
+            0,
+            &start,
+            (1280, 720),
+        )
+        .expect("synthetic minimap");
+        mm.map = overhead;
+        app.minimap = Some(mm);
+        app.set_selection(vec![42]);
+        app.current_cursor_pos = (click_logical.0 as f32, click_logical.1 as f32);
+        (app, click_logical, expected_world)
+    }
+
+    fn mouse_event(app: &mut ClientApp, button: MouseButton, state: ElementState) {
+        #[allow(deprecated)]
+        app.window_event(WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state,
+            button,
+        });
+    }
+
+    #[test]
+    fn attack_ground_left_click_on_minimap_orders_minimap_point_without_moving_camera() {
+        let (mut app, _, expected_world) = minimap_test_app();
+        app.hud.as_mut().unwrap().attack_ground_mode();
+        let observer_before = app.observer.origin;
+
+        mouse_event(&mut app, MouseButton::Left, ElementState::Pressed);
+        assert_eq!(app.observer.origin, observer_before);
+        assert_eq!(app.minimap_click_location, Some(expected_world));
+
+        let action = app.poll_action();
+        app.step_selection(action);
+        assert_eq!(app.minimap_click_location, None);
+        assert!(app.sim.local_commands.iter().any(|cmd| matches!(
+            cmd,
+            mandrake_sim::QueuedCommand::AttackLocation(loc)
+                if (loc.point.0, loc.point.1) == expected_world && loc.unit_ids == vec![42]
+        )));
+    }
+
+    #[test]
+    fn right_click_attack_ground_on_minimap_not_blocked_and_orders_same_tick() {
+        let (mut app, _, expected_world) = minimap_test_app();
+        app.controls.options.right_click_through_ui = false;
+        app.controls.options.right_click = controls::RightClick::AttackGround;
+        app.selection_machine.right_click = selection_input::RightClickMode::AttackGround;
+
+        mouse_event(&mut app, MouseButton::Right, ElementState::Pressed);
+        assert!(app.mouse_right_down);
+        assert_eq!(app.minimap_click_location, Some(expected_world));
+
+        let action = app.poll_action();
+        app.step_selection(action);
+        assert_eq!(
+            app.selection_mode(),
+            command_bar::SELECTION_MODE_ATTACK_GROUND
+        );
+        assert!(app.sim.local_commands.iter().any(|cmd| matches!(
+            cmd,
+            mandrake_sim::QueuedCommand::AttackLocation(loc)
+                if (loc.point.0, loc.point.1) == expected_world && loc.unit_ids == vec![42]
+        )));
+    }
+
+    #[test]
+    fn right_click_gesture_move_on_minimap_orders_move_at_minimap_point_on_release() {
+        let (mut app, _, expected_world) = minimap_test_app();
+        app.controls.options.right_click_through_ui = false;
+        app.controls.options.right_click = controls::RightClick::GestureMove;
+        app.selection_machine.right_click = selection_input::RightClickMode::GestureMove;
+
+        mouse_event(&mut app, MouseButton::Right, ElementState::Pressed);
+        assert!(app.mouse_right_down);
+        assert_eq!(app.minimap_click_location, Some(expected_world));
+
+        let action = app.poll_action();
+        app.step_selection(action);
+        assert_eq!(
+            app.selection_machine.press_pick(),
+            selection_input::PressPick::Ground(expected_world)
+        );
+        assert_eq!(app.minimap_click_location, None);
+
+        mouse_event(&mut app, MouseButton::Right, ElementState::Released);
+        let action = app.poll_action();
+        app.step_selection(action);
+        assert!(app.walking_orders.contains(&42));
+        assert!(app.sim.local_commands.iter().any(|cmd| matches!(
+            cmd,
+            mandrake_sim::QueuedCommand::Movement(m)
+                | mandrake_sim::QueuedCommand::MatchedMovement(m, _)
+                if m.points == vec![expected_world] && m.unit_ids == vec![42]
+        )));
+    }
+
+    #[test]
+    fn option_left_click_on_minimap_sets_order_point_instead_of_moving_camera() {
+        let (mut app, _, expected_world) = minimap_test_app();
+        let observer_before = app.observer.origin;
+        app.held_keys.press(MythKey::OPTION);
+
+        mouse_event(&mut app, MouseButton::Left, ElementState::Pressed);
+        assert_eq!(app.observer.origin, observer_before);
+        assert_eq!(app.minimap_click_location, Some(expected_world));
+        assert!(app.mouse_left_down);
+    }
+
+    #[test]
+    fn fast_press_and_release_preserves_minimap_click_location_until_step_selection() {
+        let (mut app, _, expected_world) = minimap_test_app();
+        app.hud.as_mut().unwrap().attack_ground_mode();
+
+        mouse_event(&mut app, MouseButton::Left, ElementState::Pressed);
+        mouse_event(&mut app, MouseButton::Left, ElementState::Released);
+        assert_eq!(app.minimap_click_location, Some(expected_world));
+
+        let action = app.poll_action();
+        app.step_selection(action);
+        assert_eq!(app.minimap_click_location, None);
+        assert!(app.sim.local_commands.iter().any(|cmd| matches!(
+            cmd,
+            mandrake_sim::QueuedCommand::AttackLocation(loc)
+                if (loc.point.0, loc.point.1) == expected_world
+        )));
+    }
+
+    #[test]
+    fn normal_left_click_on_minimap_moves_camera_and_does_not_set_order_point() {
+        let (mut app, _, _) = minimap_test_app();
+        let observer_before = app.observer.origin;
+
+        mouse_event(&mut app, MouseButton::Left, ElementState::Pressed);
+        assert_ne!(app.observer.origin, observer_before);
+        assert_eq!(app.minimap_click_location, None);
+        assert!(!app.mouse_left_down);
     }
 }

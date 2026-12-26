@@ -28,10 +28,10 @@ Rules for builds and tests:
   and `MYTH3_DATA_DIR` unset.
 - When you add a test, keep it self-contained. If it needs input, use a small synthetic fixture
   inside the crate.
-- Integration tests for each sim crate are one binary each: `crates/mandrake-sim/tests/all/main.rs`,
-  `crates/mandrake-tfl-sim/tests/all/main.rs` (except `tests/float_targets.rs`), and
-  `crates/mandrake-m3-sim/tests/all/main.rs`. A new file in `tests/all/` runs only if `main.rs`
-  lists it with a `mod` line.
+- Integration tests for `mandrake-sim` and `mandrake-m3-sim` are one binary each:
+  `crates/mandrake-sim/tests/all/main.rs` and `crates/mandrake-m3-sim/tests/all/main.rs` (a new file
+  in `tests/all/` runs only if `main.rs` lists it with a `mod` line). `mandrake-tfl-sim` uses
+  standard per-file integration tests in `crates/mandrake-tfl-sim/tests/`.
 - Run the client with your data (see [README.md](README.md)), for example:
   `cargo run --release -p mandrake-client -- --archive "$MYTH2_DATA_DIR/tags/small install"`.
 
@@ -115,10 +115,11 @@ of that budget and measure it with `mandrake --replay FILM --frame-budget 10` (s
   (`amiga/`): no threads, windows or file I/O in it.
 - **`mandrake-audio` has no audio device.** It owns the software mixer and `SoundManager`; `mandrake-client`
   opens the OS audio output.
-- **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` depend only
-  on `mandrake-common`. `mandrake-conf` owns shared TOML settings/controls/preferences parsing and
-  format-preserving patching for both `mandrake-client` and `mandrake-launcher`. Shared native desktop
-  helpers (file dialogs, process launching, atomic file writes) live in `mandrake-common::desktop`.
+- **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` have zero
+  runtime workspace dependencies (`mandrake-common` is dev-only). `mandrake-conf` owns shared TOML
+  settings/controls/preferences parsing and format-preserving patching for both `mandrake-client`
+  and `mandrake-launcher`. Shared native desktop helpers (file dialogs, process launching, atomic
+  file writes) live in `mandrake-common::desktop`.
 - **Shared code comes before copies.** The Fallen Lords and Myth III reuse Myth II's shell, dialogs,
   input, settings, audio mixer, and shared renderers where possible, and `mandrake-ballistic` reuses
   `mandrake-m3-render` for its 3D editor viewport. Extend the shared code rather than copying it into

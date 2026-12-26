@@ -589,6 +589,7 @@ impl ClientApp {
             if rewound {
                 rig.reset_landscape_for_rewind(
                     self.terrain_texture.as_ref(),
+                    self.water_color_texture.as_ref(),
                     self.water.as_ref(),
                     &self.mesh_tag,
                 );

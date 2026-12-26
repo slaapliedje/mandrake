@@ -845,6 +845,7 @@ pub fn unit_object(
         player: -1,
         shading_slot: drawn.shape.map_or(0, |s| s.shading_slot),
         core: sprite_mgr.unit_core_ids.get(&unit.archetype).copied(),
+        colour_row: unit.colour_row,
         transfer: (0, 0, 0),
         monster: Some(crate::drawn::MonsterDraw {
             id: unit.id,

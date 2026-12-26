@@ -231,6 +231,7 @@ pub struct M3Menus {
     metaserver_settings: MetaserverSettings,
     disk_metaserver_host_override: Option<String>,
     cli_metaserver_host: Option<String>,
+    pending_join_lobby: Option<(Text, Text)>,
     pending_metaserver_startup: Option<Option<MetaserverAction>>,
     metaserver_settings_path: Option<PathBuf>,
     game_dir: PathBuf,
@@ -385,6 +386,14 @@ impl M3Menus {
         );
         net.set_metaserver_startup_requested(args.metaserver_startup_requested());
         let initial_game_name = crate::m3::metaserver::default_m3_game_name(&net_settings);
+        let pending_join_lobby = args.interactive_join_address().map(|addr| {
+            let password = args
+                .net_password
+                .as_deref()
+                .map(|p| Text(p.as_bytes().to_vec()))
+                .unwrap_or_default();
+            (Text(addr.as_bytes().to_vec()), password)
+        });
         let pending_metaserver_startup = if args.metaserver_startup_requested() {
             let shared_m2 = if metaserver_settings.login.0.is_empty() && !args.metaserver_guest {
                 let m2_dir = Some(mandrake_common::data_dirs::myth2_dir())
@@ -462,6 +471,7 @@ impl M3Menus {
             metaserver_settings,
             disk_metaserver_host_override,
             cli_metaserver_host,
+            pending_join_lobby,
             pending_metaserver_startup,
             metaserver_settings_path: net_settings_path,
             game_dir: game_dir.to_path_buf(),
@@ -1196,7 +1206,10 @@ impl M3Menus {
         let mut combined = M3MenuStep::default();
         if game.is_none() {
             self.net.step(&mut self.session);
-            if let Some(connect_action) = self.pending_metaserver_startup.take() {
+            if let Some((address, password)) = self.pending_join_lobby.take() {
+                self.session
+                    .act(Action::JoinByAddress { address, password });
+            } else if let Some(connect_action) = self.pending_metaserver_startup.take() {
                 self.session.act(Action::Multiplayer);
                 if let Some(action) = connect_action {
                     self.session.metaserver_action(action);

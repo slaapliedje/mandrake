@@ -35,7 +35,7 @@ cd /tmp && tar xzf /in/mandrake.tar.gz && cd mandrake
 ln -s /game/data data
 echo "--- contents"; ls -l
 if [ -e /nix ]; then echo "FAIL: /nix exists in the container"; exit 1; fi
-for bin in ./mandrake ./mandrake-launcher ./mandrake-ballistic; do
+for bin in ./mandrake ./mandrake-launcher ./mandrake-ballistic ./mandrake-server; do
     [ -x "$bin" ] || { echo "FAIL: missing $bin"; exit 1; }
     echo "--- ldd $bin"; ldd "$bin"
     if ldd "$bin" | grep -q '/nix/store\|not found'; then echo "FAIL: ldd $bin"; exit 1; fi
@@ -56,6 +56,10 @@ echo "--- ./mandrake-ballistic --help"
 ballistic_help="$(./mandrake-ballistic --help 2>&1 || true)"
 echo "$ballistic_help"
 echo "$ballistic_help" | grep -q 'Usage: mandrake-ballistic' || { echo "FAIL: mandrake-ballistic --help"; exit 1; }
+echo "--- ./mandrake-server --help"
+server_help="$(./mandrake-server --help 2>&1)"
+echo "$server_help"
+echo "$server_help" | grep -q 'usage: mandrake-server' || { echo "FAIL: mandrake-server --help"; exit 1; }
 echo "--- ./mandrake.sh --help"; ./mandrake.sh --help | head -5
 # The headless run draws one frame of Down a Broken Path (le3e) after 30 ticks on Mesa's lavapipe
 # (the container has no GPU), which loads the tags, the sim and wgpu's dlopened Vulkan.
@@ -91,12 +95,16 @@ build() {
         --bin mandrake-launcher --target "$triple.$glibc" -- -C link-arg=-Wl,--allow-shlib-undefined
     CARGO_TARGET_DIR="$target_dir" cargo-zigbuild rustc --locked --release -p mandrake-ballistic \
         --bin mandrake-ballistic --target "$triple.$glibc" -- -C link-arg=-Wl,--allow-shlib-undefined
+    CARGO_TARGET_DIR="$target_dir" cargo-zigbuild rustc --locked --release -p mandrake-server \
+        --bin mandrake-server --target "$triple.$glibc" -- -C link-arg=-Wl,--allow-shlib-undefined
     local bin="$target_dir/$triple/release/mandrake"
     local launcher_bin="$target_dir/$triple/release/mandrake-launcher"
     local ballistic_bin="$target_dir/$triple/release/mandrake-ballistic"
+    local server_bin="$target_dir/$triple/release/mandrake-server"
     [ -x "$bin" ] || die "no binary at $bin"
     [ -x "$launcher_bin" ] || die "no binary at $launcher_bin"
     [ -x "$ballistic_bin" ] || die "no binary at $ballistic_bin"
+    [ -x "$server_bin" ] || die "no binary at $server_bin"
 
     stage="$target_dir/stage"
     rm -rf "$stage"
@@ -105,9 +113,10 @@ build() {
     cp "$bin" "$out/mandrake"
     cp "$launcher_bin" "$out/mandrake-launcher"
     cp "$ballistic_bin" "$out/mandrake-ballistic"
-    strip "$out/mandrake" "$out/mandrake-launcher" "$out/mandrake-ballistic"
+    cp "$server_bin" "$out/mandrake-server"
+    strip "$out/mandrake" "$out/mandrake-launcher" "$out/mandrake-ballistic" "$out/mandrake-server"
     cp crates/mandrake-client/mandrake.default.toml crates/mandrake-client/mandrake.original.toml \
-        crates/mandrake-client/mandrake.modernretro.toml "$out/"
+        crates/mandrake-client/mandrake.modernretro.toml crates/mandrake-server/server.example.toml "$out/"
     cp scripts/dist/mandrake.sh "$out/mandrake.sh"
     chmod 755 "$out/mandrake.sh"
     sed "s/@VERSION@/$ver/" scripts/dist/README.txt >"$out/README.txt"
@@ -116,7 +125,7 @@ build() {
         >"$out/THIRD-PARTY-LICENSES"
 
     local max b
-    for b in "$out/mandrake" "$out/mandrake-launcher" "$out/mandrake-ballistic"; do
+    for b in "$out/mandrake" "$out/mandrake-launcher" "$out/mandrake-ballistic" "$out/mandrake-server"; do
         if readelf -l "$b" | grep -q /nix/store; then die "$(basename "$b") interpreter is in /nix/store"; fi
         if readelf -d "$b" | grep -qi 'rpath\|runpath'; then die "$(basename "$b") has an rpath"; fi
         max="$(max_glibc "$b")"

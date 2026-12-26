@@ -1255,7 +1255,13 @@ pub fn answer_range(
         [name] => {
             let root = config.web_root.as_ref()?;
             let n = segment(name)?;
-            root.join(&n).is_file().then(|| page_file(root, &n))
+            if root.join(&n).is_file() {
+                Some(page_file(root, &n))
+            } else if !n.contains('.') && root.join(format!("{n}.html")).is_file() {
+                Some(page_file(root, &format!("{n}.html")))
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -1411,6 +1417,10 @@ pub fn render_join_page(
     user-select: all;
     overflow-wrap: anywhere;
   }}
+  code.inline {{
+    display: inline;
+    user-select: text;
+  }}
 </style>
 </head>
 <body>
@@ -1424,6 +1434,10 @@ pub fn render_join_page(
   <p class="note">{status_note}</p>
   <a class="btn btn-primary" href="{browser_href}">Play in Browser (WebGPU)</a>
   <a class="btn btn-secondary" href="{deep_esc}">Open in Mandrake Desktop</a>
+  <div class="box">
+    <div class="box-label">Multiplayer AI Bots</div>
+    Tip: type <code class="inline">.bot &lt;num&gt; (easy/normal/hard)</code> in lobby chat to add AI bots (<code class="inline">.bot 0</code> to clear).
+  </div>
   <div class="box">
     <div class="box-label">Direct TCP/IP (Desktop or Original 1.8.5)</div>
     <code>{tcp_esc}</code>
@@ -2556,6 +2570,8 @@ mod tests {
         assert!(html.contains("href=\"/?room=dwarves42\""));
         assert!(html.contains("href=\"mandrake://join/example.com/dwarves42\""));
         assert!(html.contains("example.com:3453"));
+        assert!(html.contains(".bot &lt;num&gt; (easy/normal/hard)"));
+        assert!(html.contains("add AI bots"));
         assert!(!html.contains("<tag>"));
         assert!(html.contains("&lt;tag&gt;"));
 
@@ -2597,6 +2613,49 @@ mod tests {
                 assert_eq!(header(&rep_crlf, "X-Injected: "), None);
             }
         }
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn extensionless_html_fallback_serves_html_and_respects_exact_files() {
+        let (c, base) = site("extless-html");
+        let web = base.join("web");
+        fs::write(
+            web.join("bot-stats.html"),
+            "<!doctype html><title>Stats</title>",
+        )
+        .unwrap();
+        fs::write(web.join("bot-stats.json"), r#"{"ok":true}"#).unwrap();
+        fs::write(web.join("plain"), "raw-bytes").unwrap();
+        fs::write(web.join("plain.html"), "<!doctype html>").unwrap();
+
+        let page = answer(&c, "/bot-stats", None, None).unwrap();
+        assert_eq!(page.status(), "200");
+        assert_eq!(
+            header(&page, "Content-Type: ").as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(matches!(&page, Reply::File { path, .. } if path.ends_with("bot-stats.html")));
+
+        let json = answer(&c, "/bot-stats.json", None, None).unwrap();
+        assert_eq!(json.status(), "200");
+        assert_eq!(
+            header(&json, "Content-Type: ").as_deref(),
+            Some("application/json")
+        );
+        assert!(matches!(&json, Reply::File { path, .. } if path.ends_with("bot-stats.json")));
+
+        let exact = answer(&c, "/plain", None, None).unwrap();
+        assert_eq!(exact.status(), "200");
+        assert_eq!(
+            header(&exact, "Content-Type: ").as_deref(),
+            Some("application/octet-stream")
+        );
+        assert!(matches!(&exact, Reply::File { path, .. } if path.ends_with("plain")));
+
+        assert!(answer(&c, "/missing-page", None, None).is_none());
+        assert!(answer(&c, "/missing.json", None, None).is_none());
 
         fs::remove_dir_all(base).unwrap();
     }

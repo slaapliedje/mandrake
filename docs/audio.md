@@ -163,8 +163,8 @@ runtime workspace dependencies (`mandrake-common` in `dev-dependencies` only):
 - A `Frame` exposes `pixels()` (palette indices), `palette()`, `rgba()` and `audio` (a list of
   `AudioChunk`; `Samples::to_i16`).
 - Audio is either raw PCM or Huffman-coded DPCM. Bink audio tracks are flagged but not decoded.
-- The modules are `bits` (an LSB-first bit reader), `huffman` and `video` (palette update and 4x4
-  block decode).
+- The modules are `bits` (an LSB-first bit reader), `huffman`, `video` (palette update and 4x4
+  block decode), and `audio` (PCM and Huffman-coded DPCM track decode).
 - Benchmark: `cargo run --release -p mandrake-smacker --example smk-bench -- FILE.smk`.
 
 ### mandrake-mov

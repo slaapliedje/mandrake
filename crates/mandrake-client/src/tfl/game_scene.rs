@@ -516,7 +516,7 @@ impl GameView {
     pub(super) fn new_with_tags(
         args: &Args,
         view: &ViewSettings,
-        map: TflMap,
+        mut map: TflMap,
         replay: Option<TflReplay>,
         tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
     ) -> Self {
@@ -583,7 +583,7 @@ impl GameView {
             ),
             None => info!("TFL: no mesh tag read; the camera has no edges"),
         }
-        let look = super::scene::TflLook::new(args, &map, view, false);
+        let look = super::scene::TflLook::new(args, &mut map, view, false);
         let telemetry_mode = match mode {
             0 => "film_replay",
             NETWORK_GAME_MODE => {
@@ -1216,6 +1216,12 @@ impl TflApp {
                         depth
                     }
                 };
+                let shared_water = self
+                    .water_pipelines
+                    .get_or_insert_with(|| {
+                        mandrake_render::water::SharedWaterPipelines::new(gpu.device)
+                    })
+                    .clone();
                 let scene = game.scene.get_or_insert_with(|| {
                     let _phase =
                         crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflSceneNew);
@@ -1232,6 +1238,7 @@ impl TflApp {
                         &game.map,
                         game.replay.as_ref(),
                     );
+                    scene.set_shared_water_pipelines(shared_water);
                     if let Some(look) = game.look.take() {
                         scene.set_look(look);
                     }

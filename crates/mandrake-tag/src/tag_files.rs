@@ -121,6 +121,20 @@ impl EngineTagFiles {
     pub fn complete(&self) -> bool {
         self.missing_patches.is_empty() && self.missing_plugins.is_empty()
     }
+
+    pub fn missing_summary(&self) -> Option<String> {
+        if self.complete() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !self.missing_patches.is_empty() {
+            parts.push(format!("patches: {}", self.missing_patches.join(", ")));
+        }
+        if !self.missing_plugins.is_empty() {
+            parts.push(format!("plugins: {}", self.missing_plugins.join(", ")));
+        }
+        Some(parts.join("; "))
+    }
 }
 
 fn international_files(game_dir: &Path) -> Vec<PathBuf> {
@@ -1467,11 +1481,22 @@ mod order_tests {
             ]
         );
         assert!(files.complete());
+        assert_eq!(files.missing_summary(), None);
 
         installed.retain(|f| f.name != "Patch 1.2");
         let files = order_engine_tag_files(&tag_file, &installed, &["Gone"], "x");
         assert_eq!(files.missing_plugins, ["Gone"]);
         assert_eq!(files.missing_patches, ["Patch 1.2"]);
+        assert_eq!(
+            files.missing_summary().as_deref(),
+            Some("patches: Patch 1.2; plugins: Gone")
+        );
+
+        let patches_only = order_engine_tag_files(&tag_file, &installed, &[], "x");
+        assert_eq!(
+            patches_only.missing_summary().as_deref(),
+            Some("patches: Patch 1.2")
+        );
     }
 
     #[test]

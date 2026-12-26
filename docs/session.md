@@ -14,7 +14,7 @@ side is the client ([client.md](client.md)). That split is the point of the crat
 interface can replace `mandrake-dialogs` without touching the game flow, and every flow rule is testable
 without game data.
 
-Dependencies: `mandrake-common`, `mandrake-tag` (to build the catalog from tags), `mandrake-rec` (film and save
+Dependencies: `mandrake-common`, `mandrake-m3-in-m2`, `mandrake-tag` (to build the catalog from tags), `mandrake-rec` (film and save
 headers, veterans, naming), `mandrake-net` (only its data types: game descriptions, player records,
 lobby rules, and `mandrake_net::endpoint::Endpoint` for the shared network loop), `tracing`. It must
 never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
@@ -42,8 +42,8 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 | `mandrake_session::metaserver_scoring` | shared metaserver scoring and chunked recording-upload builders (`GameScoreSnapshot`, `build_game_player_teams`, `build_game_score_packet`, `MetaserverRecordingStream`) reused across Myth II, TFL, and `mandrake-server` |
 | `session::net_flow` (private, `src/net_flow.rs`) | the multiplayer state transitions, part of `Session` |
 | `mandrake_session::net_game` | `NetLoop`: one network game's loop on an endpoint, shared by client and server |
-| `mandrake_session::solo_flow` | Shared solo campaign, film, and saved-game flow helpers used across Myth II, TFL, and Myth III |
-| `mandrake_session::tfl` + `tfl_flow.rs` | TFL's menus (`TflSession`), see [tfl.md](tfl.md) |
+| `session::solo_flow` (private, `src/solo_flow.rs`) | Shared solo campaign, film, and saved-game flow helpers used across Myth II, TFL, and Myth III |
+| `mandrake_session::tfl` + `tfl_flow.rs` | TFL's menus and lobby/plugin helpers (`Session::new_tfl`, `Session::set_tfl`, `Session::set_tfl_external_plugins`), see [tfl.md](tfl.md) |
 | `mandrake_session::m3` + `m3_flow.rs` | Myth III's campaign, prefs (`M3Prefs`), films, saves, and `Session::new_m3` flow; see [myth3.md](myth3.md) |
 
 ## The boundary
@@ -100,7 +100,7 @@ whole campaign path through the trait; use it as the template for a new interfac
 |-|-|-|
 | `MainMenu` | `MainMenu`: which buttons work, the menu music tracks | Saved Films / Saved Games / Replay Intro are enabled by folder listings the client sends unasked |
 | `NewGame` | `NewGame`: campaigns, level list, difficulties, art, gameplay options | also as an overlay over a game (Revert with no save) |
-| `Loading` | none | black: fade out, load, fade in |
+| `Loading` | `Loading`: level name, progress fraction, and progress-bar visibility | black: fade out, load, fade in (updated via `GameEvent::LoadingProgress { name, fraction, visible }`) |
 | `Briefing` | `Briefing`: art, title, text, captions, narration | |
 | `Playing { overlay }` | `Overlay`: `Hints`, `Paused`, `SaveGame`, `SavedGames`, `NewGame`, `UnitTrading` | `None` means the game has the input |
 | `CampaignEnd` | `Narration` | the game epilogue after the last level |
@@ -109,9 +109,8 @@ whole campaign path through the trait; use it as the template for a new interfac
 | `FilmReport` | `PostgameReport` | a film's end: its report over black |
 | `SavedGames` | `SavedGames`: list, snapshot, date, Delete question | |
 | `Restoring` | `Restoring`: name and progress (0..256) | a saved game's film replaying |
-| `Cutscene` | `Cutscene { name }` | a video from the `cutscenes` folder |
+| `Cutscene` | `Cutscene { name, movie, m3 }` | a Myth II (`cutscenes/`), TFL (`movie`), or Myth III (`m3`) video |
 | `Net` | `mandrake_session::net::NetScreen` | the multiplayer screens |
-| `Tfl` | `mandrake_session::tfl::TflScreen` | only from `TflSession`, never from `Session` |
 | `Quit` | none | the program should exit |
 
 Each struct carries exactly what the original dialog shows, with booleans for enabled buttons
@@ -150,9 +149,10 @@ front end that does not render the original font, and `Text::from_plain_utf8` go
 
 Events the client sends without a request: `FilmsListed`, `SavesListed` and `IntroFound` whenever
 the main menu is shown (the original game rebuilds the menu each time and enables buttons from
-what the folders hold then), `MissionAdvanced(n)` as the map's objectives advance (for the hints
-dialog), `Restoring { ticks }` while a save replays, and `MapOver { report, veterans }` when the
-map ends (after its last seconds), with the end code inside the report.
+what the folders hold then), `LoadingProgress { name, fraction, visible }` while loading,
+`MissionAdvanced(n)` as the map's objectives advance (for the hints dialog), `Restoring { ticks }`
+while a save replays, and `MapOver { report, veterans }` when the map ends (after its last
+seconds), with the end code inside the report.
 
 `GameStart` says how to start: `start: LevelStart` (`NewGame`, `ChangeMap` or `Restart`, which
 decide the solo game options, see `mandrake_sim::players::solo_game_options`), `mesh`, `difficulty`,
@@ -343,16 +343,21 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
 - On configuration code `net::CODE_START` (100) every peer builds the same new-game data
   (`mandrake_net::game_description::new_game_data` from the description, the sorted players with Ready
   set, and the local id) into `NetGameStart`. Both the simulation and the film start from it, so it
-  must be identical on all peers.
+  must be identical on all peers. Mid-game joins (`NetEvent::Midgame`, gated by
+  `RoomGame::allows_midgame` on the metaserver) enter `start_net_load_from` with the host's
+  in-progress state, and hosted network saved games carry their saved-game metadata in
+  `NetSavedGame`.
 - Co-operative games with Show Narration play the level's prologue and epilogue (options `0x880`).
 - `net::is_our_server` recognises the dedicated server's invisible player record; it is never
   shown as a player ([server.md](server.md)).
 - `Action::SaveReplay` in `endi` copies the last recording as `Netgame- <name>`
   (`net::NETGAME_FILM_PREFIX`).
 - `chat_commands` implements the dot commands typed into lobby chat (`chat_commands::parse` into
-  `DotCommand`). Their output goes only to this machine's chat list; `.savevets` / `.loadvets`
-  write and read veterans tables in the `veterans` folder (`chat_commands::save_veterans`,
-  `chat_commands::load_veterans`).
+  `DotCommand`). Their output goes only to this machine's chat list, with one exception:
+  `DotCommand::Bot(Text)` (`.bot ...`) whispers to player 0 via
+  `Request::NetChatTo(ChatTo::Player(0), ...)` so dedicated servers can act on it. `.savevets` /
+  `.loadvets` write and read veterans tables in the `veterans` folder
+  (`chat_commands::save_veterans`, `chat_commands::load_veterans`).
 
 ### Metaserver session and shared scoring (`metaserver.rs`, `metaserver_scoring.rs`)
 
@@ -418,10 +423,10 @@ lobby. The PC client's Myth II, TFL and Myth III menus and the V4's `m2view` use
 
 ## TFL
 
-`mandrake_session::tfl::TflSession` is the same idea for Myth: The Fallen Lords' simpler menus, producing
-`Screen::Tfl(TflScreen)` and taking `tfl::TflAction`, with the same `rules` (through
-`rules::TFL_EPILOGUE`) and `Progress`. TFL network games use the same `Session` with
-`Session::set_tfl` (their own data checksums). See [tfl.md](tfl.md).
+Myth: The Fallen Lords' menus and network lobbies run inside the same `Session` via
+`Session::new_tfl`, `Session::set_tfl` (switching data checksums and TFL lobby rules), and
+`Session::set_tfl_external_plugins`, sharing `rules` (through `rules::TFL_EPILOGUE`) and `Progress`.
+See [tfl.md](tfl.md).
 
 ## Invariants
 
@@ -450,7 +455,11 @@ cargo test -p mandrake-session
   code, campaign end, restart with the original veterans).
 - `tests/rules.rs`: `level_list` and `postgame` tables.
 - `tests/second_front_end.rs`: a whole campaign path driven only through `FrontEnd` and `Screen`.
-- `tests/net.rs`: the multiplayer screens and their transitions, with fake `NetEvent`s.
+- `tests/net.rs`, `tests/net_tfl.rs`, `tests/net_m3.rs`, `tests/m3_in_m2.rs`: the multiplayer
+  screens and their transitions across Myth II, TFL, Myth III, and Myth III maps in Myth II, with
+  fake `NetEvent`s.
+- `tests/metaserver.rs`, `tests/metaserver_m3.rs`: metaserver login, rooms, compatibility checks,
+  startup targets, and game hosting/joining.
 - `tests/plugin_fetch.rs`: missing-plugin resolution, confirmation, cancellation, hot-mount catalog refresh, and auto-resume across Saved Films, multiplayer lobbies, and Metaserver rooms.
 - `tests/cutscenes.rs`, `tests/films.rs`, `tests/save_film.rs`, `tests/save_manage.rs`,
   `tests/film_manage.rs`, `tests/quicksave.rs`, `tests/saves.rs`, `tests/save_game.rs`: the

@@ -601,7 +601,9 @@ impl Lobby {
                 .and_then(|id| self.player_by_wire_id(id))
                 .is_some_and(|p| {
                     let pid = i32::from(u16::try_from(p.net_id).unwrap_or(u16::MAX));
-                    (p.team == -1 || p.team == pid) && p.team_locked == 0
+                    !mandrake_net::ours::is_bot_record(p)
+                        && (p.team == -1 || p.team == pid)
+                        && p.team_locked == 0
                 });
             return mandrake_net::lobby::TeamButton {
                 enabled: open && !fixed,
@@ -896,6 +898,23 @@ pub fn net_mapsets(
         .collect()
 }
 
+/// The game types a map's entry flags allow, one bit each.
+pub fn game_type_mask(map_flags: u32) -> u32 {
+    let mut mask = map_flags;
+    if mask & 0x200 != 0 {
+        mask |= 0x4000;
+    }
+    if mask & 0x80 != 0 {
+        mask |= 0x8000;
+    }
+    mask
+}
+
+/// A Myth II description's plugin list for a map that needs `plugins`.
+pub fn plugins_for_map(plugins: &[Plugin]) -> PluginList {
+    PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), plugins)
+}
+
 pub fn choose_map(description: &mut GameDescription, mapset: &NetMapset, map: &NetMap) {
     description.parameters.mesh = map.mesh.0;
     description.map_name = map.name.0.clone();
@@ -905,9 +924,7 @@ pub fn choose_map(description: &mut GameDescription, mapset: &NetMapset, map: &N
         map.plugins.as_slice()
     };
     description.plugins = match GameKind::of(description) {
-        GameKind::Myth2 => {
-            PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), plugins)
-        }
+        GameKind::Myth2 => plugins_for_map(plugins),
         GameKind::Tfl | GameKind::Myth3 => PluginList(plugins.to_vec()),
     };
     description.parameters.plugin_count = description.plugins.0.len() as u16;

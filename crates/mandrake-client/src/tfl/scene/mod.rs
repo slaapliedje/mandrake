@@ -37,8 +37,8 @@ use weather::TflWeather;
 
 pub(crate) use cull::tfl_region;
 #[cfg(all(test, feature = "slow-tests"))]
-pub(super) use ground::{TFL_FOOTPRINT_SHADE, tag_blend_table};
-pub(crate) use ground::{TflStains, tfl_landscape_texels};
+pub(super) use ground::TFL_FOOTPRINT_SHADE;
+pub(crate) use ground::{TflStains, tag_blend_table, tfl_landscape_texels};
 pub(crate) use look::TflLook;
 
 pub(super) const LOCAL_TEAM: i16 = 0;
@@ -274,6 +274,7 @@ pub(crate) struct TflScene {
     sun_shadow_map: mandrake_render::SunShadowMap,
     detail_applied: bool,
     applied_detail: Option<usize>,
+    water_pipelines: std::sync::OnceLock<mandrake_render::water::SharedWaterPipelines>,
     water: Option<crate::tfl_water::TflWater>,
     water_followed: bool,
     water_time: FrameTime,
@@ -302,6 +303,13 @@ struct TflPendingDetail {
 impl TflScene {
     pub(crate) fn model_pick(&self) -> &crate::tfl_models::ModelPick {
         self.models.pick()
+    }
+
+    pub(crate) fn set_shared_water_pipelines(
+        &self,
+        shared: mandrake_render::water::SharedWaterPipelines,
+    ) {
+        let _ = self.water_pipelines.set(shared);
     }
 
     pub(crate) fn new(
@@ -433,6 +441,7 @@ impl TflScene {
             sun_shadow_map,
             detail_applied: false,
             applied_detail: None,
+            water_pipelines: std::sync::OnceLock::new(),
             water: None,
             water_followed: false,
             water_time: FrameTime::whole(0),

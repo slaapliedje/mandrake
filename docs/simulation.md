@@ -20,7 +20,7 @@ Related parts: [data-formats.md](data-formats.md) (tags, meshes, archives), [fil
 flow, saves and veterans from the shell's side), [networking.md](networking.md) (the wire
 protocol that carries commands), [server.md](server.md) (the dedicated server, which runs this
 simulation headless), [tfl.md](tfl.md) (the separate `mandrake-tfl-sim` for The Fallen Lords; `mandrake-sim`
-plays 1.8.5 only).
+plays Myth II 1.8.4/1.8.5 only).
 
 ## Purpose and boundaries
 
@@ -55,7 +55,8 @@ Runs on x86_64, aarch64 and wasm32 with the same results (see "Floating point" b
 | `mandrake_math::Fixed16` | Signed Q16.16 fixed point in an `i32` (`Fixed16::ONE` is `1 << 16`). `*` is `(a as i64 * b as i64) >> 16` truncated to `i32`; there are checked and saturating variants (`Fixed16::checked_mul`, `Fixed16::saturating_mul`, ...). `from_f32`/`to_f32` exist for set-up and display only. |
 | `mandrake_math::Vec3Fixed` | Three `Fixed16`s with the usual vector operations (dot, cross, length via an integer square root). |
 | `mandrake_math::Angle512` | A binary angle, 512 units per turn (`Angle512::DEG_90` is 128). |
-| `mandrake_math::sin`, `mandrake_math::cos`, `mandrake_math::atan2` | Table lookups on `Angle512`: a 512-entry sine table and a 64-entry octant threshold table for `atan2`. No floating point. |
+| `mandrake_math::trig::{sin, cos, atan2}` | Table lookups on `Angle512`: a 512-entry sine table and a 64-entry octant threshold table for `atan2`. No floating point. |
+| `mandrake_math::engine` | The original engine's 1024-entry `SINE`, `COSINE`, and `TANGENT` tables, plus `isqrt`, `distance2d`, and `arctangent`. |
 | `mandrake_math::BungieRng` | The original game's linear congruential generator: `state = state * 1664525 + 1013904223` (wrapping `u32`). `BungieRng::step` advances and returns the state, `BungieRng::next_u16` returns the high 16 bits of the new state (the value the original engine's random function returns), `BungieRng::next_range(min, max)` is `min + (next_u16 * (max - min)) >> 16` and makes no draw when `min >= max`. `BungieRng::DEFAULT_SEED` is `0xfded`. |
 
 `mandrake_sim::Angle` is an alias for `Angle512`, used by the simplified unit layer
@@ -67,12 +68,13 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 
 | Module (`mandrake_sim::...`) | What it holds |
 |---|---|
-| `lib.rs` (crate root) | `Simulation`, the tick body, the command stage and every command handler, the local player's command queue, SYNC queueing |
+| `lib.rs` + `simulation/` | `Simulation` (split across private `simulation/{commands, construct, local_commands, movement, tick}.rs`): constructors, tick body, command stage and handlers, local command queue, SYNC queueing |
 | `setup` | `Simulation::set_up_map` and its two halves, `SetupRole`, `MapSource`, `MapSetup`; the start constructors `Simulation::replay_film`, `Simulation::start_network_game` |
-| `engine_rng/` | Split across `mod.rs`, `commands.rs`, `markers.rs`, `objects.rs`, `spatial.rs`, `tick.rs`: `EngineRng` (counted draws), `EngineWorld` (the ported engine's world state), `EngineMonster`, `EngineObject`, the map load (`map_load_with_options`), `GameParameters`, `ReplayGame`, `Unmodelled`, `update_monsters` and most per-monster logic |
+| `engine_rng/` | Split across `mod.rs`, `commands.rs`, `hooks.rs`, `map_load.rs`, `markers.rs`, `objects.rs`, `spatial.rs`, `tick.rs`: `EngineRng` (counted draws), `EngineWorld` (the ported engine's world state), `EngineMonster`, `EngineObject`, the map load (`map_load_with_options`), `GameParameters`, `ReplayGame`, `Unmodelled`, `update_monsters` and most per-monster logic |
+| `draw_site` | Named opaque `u32` draw-site and stop-site constants shared by `EngineRng` and `Unmodelled` |
 | `game_state` | `GameState`: game state word, timer, flags, `end_game`, winner, `GameEnd` |
 | `players` | `GameSetup`, players and teams at map load, `SoloGame`, `set_random_seed`, game option constants |
-| `gameplay` | The gameplay version (`GAMEPLAY_1_8_3`, `GAMEPLAY_1_8_5`), `compute_gameplay_version`, `replay_clamp` |
+| `gameplay` | The gameplay version (`GAMEPLAY_1_8_3`, `GAMEPLAY_1_8_4` / `0x731`, `GAMEPLAY_1_8_5`), `compute_gameplay_version`, `replay_clamp` |
 | `entities` | `UnitEntity` (the simplified per-unit view the client draws), `UnitState`, deterministic hashers for maps keyed by unit id or tag id |
 | `engine_move` | The monster movement model `EngineMover`, movement definitions, modes, the 1024-entry trig tables |
 | `passability` | Mesh cell terrain types and flags (`MeshCells`), the impassable masks, `move_monster` |
@@ -96,7 +98,8 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 | `model_effects`, `model_animations`, `models` | Model effects started by map actions; flip-book model animations (gates, drawbridges, windmills); the mesh cells models block |
 | `connectors` | Walls between scenery posts, taken down when a post is gone |
 | `carried_objects` | Giving a monster an object, pick-ups, inventories, artifacts |
-| `artifact_order` | The order of artifact definitions as the map load reaches them |
+| `artifact_order` | `LoadOrder { artifacts, projectiles }`: the order of artifact and projectile definitions as the map load reaches them |
+| `tutorial_heal` (private) | Tutorial-specific healing rule |
 | `flags` | Flags and goals of the multiplayer game types (capture the flag, Rugby goal-crossing scoring, and similar) |
 | `ally` | The 16x16 alliance matrix and its changes |
 | `map_actions/` | Split across `map_actions.rs` and `map_actions/{ambient,effects,goal,group_actions,invisible,knot,lock,math,orders,platoon,query_units,scoring,test_units,unit_control,visibility}.rs`: the map-action script interpreter (`MapActions`, `MapAction`) covering all 62/62 Myth II 1.8.5 registered map-action procedures |
@@ -129,7 +132,7 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 
 The simulation holds two views of the world.
 
-1. **The engine model**, `Simulation::engine: Option<engine_rng::EngineWorld>`. This is the port
+1. **The engine model**, `Simulation::engine: engine_rng::EngineWorld`. This is the port
    of the original engine's state: monsters (`EngineWorld::monsters`, up to
    `engine_rng::MONSTER_CAPACITY` = 400 records, in array order), scenery, objects, projectile
    records, mesh cells, map actions, players and teams, alliances, fire, wind, particles,
@@ -142,15 +145,14 @@ The simulation holds two views of the world.
    (`UnitEntity::engine: Option<engine_move::EngineMover>`). The client draws from this layer.
 
 During the monster stage the movers are lent to the engine model and returned after it
-(`lend_movers` / `return_movers_to` in `lib.rs`), and positions are published back to the units
-(`publish_movement`); `sync_unit_vitality` copies each living monster's vitality into the unit's
-health at the end of every tick body. Units without a movement model fall back to simple
-straight-line locomotion (`UnitEntity::tick_step`), which only matters when no engine model is
-loaded (a bare mesh without the map load).
-
-The combat queue in `combat::CombatState` (`order_attack`, `release_attack`,
-`impact_projectile`) is a simplified combat path for units without the engine model. With the
-engine model loaded, attacks, projectiles and damage all run through the engine code.
+(`lend_movers` / `return_movers_to` in `simulation/tick.rs`), and positions are published back to the
+units (`publish_movement`); `sync_unit_vitality` copies each living monster's vitality into the
+unit's health at the end of every tick body. All movement, attacks, projectiles, and damage run
+through the engine model. Recent parity rules in the engine model include applying the
+`game_options::LEADERS` experience bonus only when the leader monster definition is loaded,
+preserving unit definitions and colours on mid-game join, preserving order source for orders issued
+during map load, using the built-in `FormationDefinition::STATIC_DEFAULT` for non-player/map-script
+moves, and preserving held unit sequences and mid-body bursts on death.
 
 ### The engine stop
 
@@ -168,7 +170,7 @@ wrong position in the random sequence) and its stages are skipped:
   move without the engine's rules.
 - A live game (`Simulation::halt_on_stop`, set by `SetupRole::Game { live: true }` and by
   `Simulation::start_network_game`) runs no more ticks: `Simulation::ticks_stopped` is true.
-- A map load that stopped leaves no game (`engine` is `None` with `engine_stop` set).
+- A map load that stopped leaves `engine_stop` set and no further ticks run.
 
 The client shows the stop on screen (its `stop_text`), and replay tools report it with its tick.
 A new stop is a bug to fix by porting the missing branch, never by approximating it.
@@ -262,7 +264,8 @@ can draw, so moving one reorders the random sequence):
 3. While a replay runs, the gameplay version is clamped (`gameplay::replay_clamp`, at most
    `GAMEPLAY_1_8_5`).
 4. Scripted input (`Simulation::scripted_input`), then `stamp_local_commands`: the local player's
-   queued commands get their tick and player (see "Command input").
+   queued commands get their tick and player (see "Command input"). On the first body of a frame,
+   `self.engine.game.game_sound_requests.clear()` clears the previous frame's sound requests.
 5. The SYNC snapshot: at a nonzero multiple of `SYNC_SNAPSHOT_TICKS` (512),
    `sync_snapshot = (rng.state, tick)`, before any stage of the tick draws.
 6. `execute_monster_commands(tick)`: every queued command with a tick up to this one.
@@ -270,23 +273,21 @@ can draw, so moving one reorders the random sequence):
    (a SYNC_FORMATION command, stamped with the next batch).
 8. `update_lightning`: lightning heads run along their beams, with damage and stains.
 9. `update_projectile_flight`: projectiles in flight move, collide and detonate.
-10. `update_unit_movement`: movers the engine model does not drive this tick.
-11. The simplified combat queue (`update_combat_monsters`, `update_combat_projectiles`).
-12. `update_engine_monsters`: `EngineWorld::update_monsters` (every monster in array order:
+10. `update_engine_monsters`: `EngineWorld::update_monsters` (every monster in array order:
     re-planning, animation, mode handlers, movement, attacks, damage).
-13. `update_engine_mesh_effects`.
-14. `update_engine_map_actions`: the map actions run in bodies whose tick is a multiple of 32.
-15. `update_explosions`.
-16. `update_engine_fire_and_wind`: the particle clock, model effects, fire and mirror groups,
+11. `update_engine_mesh_effects`.
+12. `update_engine_map_actions`: the map actions run in bodies whose tick is a multiple of 32.
+13. `update_explosions`.
+14. `update_engine_fire_and_wind`: the particle clock, model effects, fire and mirror groups,
     connectors (when one is changing), wind.
-17. `update_engine_model_animations`.
-18. Flag positions, then `update_engine_player_statistics` (statistics, rankings, and the game
+15. `update_engine_model_animations`, followed by `self.engine.ingame_fade.update()`.
+16. Flag positions, then `update_engine_player_statistics` (statistics, rankings, and the game
     actions the statistics take: eliminating a team, ending the game, the winner).
-19. `sync_unit_vitality`.
-20. `current_tick += 1`; `end_of_tick_body`: the game timer and state dispatch
+17. `sync_unit_vitality`.
+18. `current_tick += 1`; `end_of_tick_body`: the game timer and state dispatch
     (`game_state::GameState::end_of_tick_body`), the veterans table at game over;
     `count_down_sync` (solo game SYNCs).
-21. The port's rolling `state_checksum` (see below).
+19. The port's rolling `state_checksum` (see below).
 
 How many bodies run per frame is the client's decision (`game_speed::GameSpeed::advance` at
 normal speed runs one tick per 30 Hz poll and at most 4 per frame, scaled above normal speed); it
@@ -360,11 +361,12 @@ tick, in queue order:
 | 5 ATTACK_LOCATION | Attack a point (`EngineWorld::attack_location_command`). |
 | 6 PICK_UP | `EngineWorld::execute_pick_up_command`. |
 | 7 RENAME, 11 DETACH, 12 UNIT_ADJUSTMENT | Name filter flags, giving units to a teammate, the pre-game unit trade. |
+| 8 ROTATION | Rotate unit facing (`CommandType::Rotation` -> `execute_rotation`). |
 | 9 DROP_PLAYER | `EngineWorld::drop_player` (`drop_player` module): units go to a teammate, or the team is eliminated. |
 | 10 CHAT, 13 SKETCH, 15 PRESET_SELECTION | Nothing in the game: the client's. |
+| 14 ALLY | Toggle an alliance (game option `0x2000` only). |
 | 16 SYNC_FORMATION | The player's formation definition. |
 | 17 INVENTORY, 18 INVENTORY_DROP, 19 INVENTORY_PREV, 20 INVENTORY_NEXT | Use, drop, and cycle carried inventory items (`carried_objects`). |
-| ALLY | Toggle an alliance (game option `0x2000` only). |
 | 22 ADD_PLAYER, 25 SAVE_LOADED, 26 REPLACE_PLAYER, 27 SET_TEAM_CAPTAIN | Players joining or replaced, and the end of a saved game's restore (`save_restore`). |
 
 Types 21, 23, 24 and above 27 are skipped here (they are system commands or unused); any other
@@ -713,26 +715,32 @@ The simulation's tests that need no game data:
   explosions, the alliance matrix, drop player and detach (`net_game`), formations, and similar.
 - `mandrake-math`'s unit tests: the generator's known sequence and range bounds (`rng`), fixed point,
   trig and vectors.
-- The integration tests in `crates/mandrake-sim/tests/all/` that use synthetic data only:
-  `combat_sequencing` (attack release and impact order), `projectile_flight` (a ranged attack flies
-  and detonates), `general_commands` and `local_commands` (command headers and the tick they run
-  in), `part_action` and `model_effects` (map-action procs), `mac_roman_names` (a film's non-ASCII
-  names survive the reader, the simulation and the writer), and `float_targets` (the pinned
-  library-float hashes: what the simulation keeps must hash the same on every target, and the raw
-  bits must match glibc on Linux or the wasm `libm` on wasm32).
+- The integration tests in `crates/mandrake-sim/tests/all/` (listed in `main.rs`) use synthetic data
+  only, covering area damage groups (`area_damage_group`), ambient LPGRs (`monster_ambient_lpgr`),
+  carried objects (`carried_objects`), collectionless projectiles (`collectionless_projectile`),
+  command timing (`command_units_timing`), film commands & digests (`film_commands`, `film_digest`),
+  lightning (`lightning`), map-action procs (`ctrl_dele`, `legion_action`, `ma2_procs`, `map_procs`,
+  `mung_action`, `tsg_mod_sweep`, `tuni_devi`, `tuni_subjects`), map-load catalogs/sounds
+  (`map_load_catalogs`, `map_load_sounds`), model animations & effects (`model_anim`,
+  `model_effect_matrices`), selection & observer movement (`monster_selection`, `observer_movement`),
+  save restore (`save_restore`), spatial groups (`spatial_groups`), and hardening (`sim_hardening`,
+  `play_stops`, `mode1_reset_no_mover`, `bp_thrown`, `detonate_engine_record`,
+  `post_v060_review_fixes`).
+- Cross-target float-hash verification lives in `crates/mandrake-sim/examples/float_targets.rs`
+  (an example binary, not a test), alongside `examples/tick_cost.rs`.
 
 Run them inside the dev shell:
 
 ```
 cargo test -p mandrake-math
 cargo test -p mandrake-sim
-cargo test -p mandrake-sim --test all float_targets::
+cargo run -p mandrake-sim --example float_targets
 ```
 
 ### One test binary
 
 `mandrake-sim` sets `autotests = false` and declares one integration test target, `all`, at
-`crates/mandrake-sim/tests/all/main.rs`. Each test file is a module listed there (`mod combat_sequencing;`
+`crates/mandrake-sim/tests/all/main.rs`. Each test file is a module listed there (`mod film_commands;`
 and so on); a new file in `tests/all/` runs only once it has a `mod` line in `main.rs`. Run one file's
 tests with `cargo test -p mandrake-sim --test all <module>::`. The draw log and the other diagnostic logs
 are thread-local, so tests running in parallel threads do not see each other's draws; keep new

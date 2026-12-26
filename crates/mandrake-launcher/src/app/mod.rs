@@ -4,6 +4,7 @@ mod chrome;
 mod controls_tab;
 mod modals;
 mod report_modal;
+mod server_tab;
 mod state;
 mod tabs;
 #[cfg(test)]
@@ -39,9 +40,10 @@ use crate::controls::{
 use crate::folders::{FolderValidation, GlobalGameFolders, game_label, game_short_label};
 use crate::invite_join::{parse_launcher_invite_input, resolve_invite_target};
 use crate::launch::{
-    BallisticLaunchSpec, LaunchOutcome, LaunchSpec, build_ballistic_command, build_launch_command,
-    build_replay_session_args, default_recordings_start_dir, resolve_ballistic_binary,
-    resolve_mandrake_binary, run_mandrake_from_launcher, spawn_detached_command, split_extra_args,
+    BallisticLaunchSpec, LaunchOutcome, LaunchSpec, build_ballistic_command,
+    build_join_server_session_args, build_launch_command, build_replay_session_args,
+    default_recordings_start_dir, resolve_ballistic_binary, resolve_mandrake_binary,
+    resolve_server_binary, run_mandrake_from_launcher, spawn_detached_command, split_extra_args,
 };
 use crate::launcher_state::{
     LAUNCHER_SCALE_DEFAULT_PCT, LAUNCHER_SCALE_MAX_PCT, LAUNCHER_SCALE_MIN_PCT,
@@ -60,6 +62,7 @@ use crate::per_map::{
 use crate::plugins_tab::PluginsTabState;
 use crate::png_out::write_rgba_png;
 use crate::presets::{PresetId, PresetStore, ShippedPreset, validate_custom_name};
+use crate::server_host::{ManagedServerProcess, ServerHostConfig};
 use crate::tfl_sprite_cache::{
     TflCacheJobKind, TflCacheNotice, TflCacheState, TflSpriteCacheManager, format_status_summary,
 };
@@ -86,11 +89,12 @@ pub enum LauncherTab {
     Controls,
     PerMapOptions,
     Bagrada,
+    Server,
     Advanced,
 }
 
 impl LauncherTab {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::GamesAndFolders,
         Self::Plugins,
         Self::Display,
@@ -99,6 +103,7 @@ impl LauncherTab {
         Self::Controls,
         Self::PerMapOptions,
         Self::Bagrada,
+        Self::Server,
         Self::Advanced,
     ];
 
@@ -112,6 +117,7 @@ impl LauncherTab {
             Self::Controls => "Controls",
             Self::PerMapOptions => "Per-Map Options",
             Self::Bagrada => "Bagrada",
+            Self::Server => "Server",
             Self::Advanced => "Advanced",
         }
     }
@@ -126,7 +132,8 @@ impl LauncherTab {
             Self::Controls => "06_controls.png",
             Self::PerMapOptions => "07_per_map.png",
             Self::Bagrada => "08_bagrada.png",
-            Self::Advanced => "09_advanced.png",
+            Self::Server => "09_server.png",
+            Self::Advanced => "10_advanced.png",
         }
     }
 }
@@ -178,6 +185,7 @@ pub(super) enum UpdatePhase {
     Checking,
     UpToDate {
         release: ReleaseInfo,
+        install_check: Result<InstallLocation, String>,
     },
     Available {
         release: ReleaseInfo,
@@ -208,7 +216,7 @@ impl UpdatePhase {
     pub(super) fn release(&self) -> Option<&ReleaseInfo> {
         match self {
             Self::Checking => None,
-            Self::UpToDate { release }
+            Self::UpToDate { release, .. }
             | Self::Available { release, .. }
             | Self::Downloading { release, .. }
             | Self::Verifying { release }
@@ -277,6 +285,7 @@ pub struct LauncherApp {
     config_dir: PathBuf,
     mandrake_bin: PathBuf,
     ballistic_bin: Option<PathBuf>,
+    server_bin: Option<PathBuf>,
     folders: GlobalGameFolders,
     folder_inputs: [String; 3],
     store: PresetStore,
@@ -307,6 +316,13 @@ pub struct LauncherApp {
 
     plugins_tab: PluginsTabState,
     bagrada: bagrada_tab::BagradaTabState,
+    server_config: ServerHostConfig,
+    server_process: ManagedServerProcess,
+    server_map_search: String,
+    server_show_password: bool,
+    server_show_meta_password: bool,
+    server_log_last_rev: u64,
+    server_films_picker_rx: Option<Receiver<Option<PathBuf>>>,
     tfl_sprite_cache: TflSpriteCacheManager,
     experimental_m3_maps: bool,
     m3_in_m2_status: M3InM2AssetStatus,
@@ -357,6 +373,7 @@ impl LauncherApp {
     ) -> Self {
         let mandrake_bin = resolve_mandrake_binary();
         let ballistic_bin = resolve_ballistic_binary();
+        let server_bin = resolve_server_binary();
         let folders = GlobalGameFolders::load(&config_dir);
         let store = PresetStore::discover(config_dir.clone());
         let mut state = LauncherState::load(&config_dir);
@@ -396,6 +413,7 @@ impl LauncherApp {
         let controls_profile = ControlsProfile::for_game(state.game);
         let per_map_game = PerMapGame::for_game(state.game);
         let (plugins_tab, plugins_load_err) = PluginsTabState::load(&config_dir);
+        let (server_config, server_load_err) = ServerHostConfig::load_from_config_dir(&config_dir);
         let bagrada = bagrada_tab::BagradaTabState::new(
             &config_dir,
             &state.bagrada_api_base,
@@ -422,6 +440,7 @@ impl LauncherApp {
             config_dir,
             mandrake_bin,
             ballistic_bin,
+            server_bin,
             folders,
             folder_inputs,
             store,
@@ -449,6 +468,13 @@ impl LauncherApp {
             per_map_add_notice: None,
             plugins_tab,
             bagrada,
+            server_config,
+            server_process: ManagedServerProcess::new(),
+            server_map_search: String::new(),
+            server_show_password: false,
+            server_show_meta_password: false,
+            server_log_last_rev: 0,
+            server_films_picker_rx: None,
             tfl_sprite_cache: TflSpriteCacheManager::new(),
             experimental_m3_maps,
             m3_in_m2_status,
@@ -463,7 +489,7 @@ impl LauncherApp {
             update_modal: None,
             available_update: None,
             status_notice: None,
-            error_notice: plugins_load_err,
+            error_notice: plugins_load_err.or(server_load_err),
             launch_error: None,
             active_launch: None,
             running_rx: None,
@@ -530,6 +556,10 @@ impl LauncherApp {
 }
 
 impl eframe::App for LauncherApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.server_process.stop();
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_tasks(ctx);
     }
@@ -592,6 +622,7 @@ impl eframe::App for LauncherApp {
                         LauncherTab::Controls => self.render_controls_tab(ui),
                         LauncherTab::PerMapOptions => self.render_per_map_tab(ui),
                         LauncherTab::Bagrada => self.render_bagrada_tab(ui),
+                        LauncherTab::Server => self.render_server_tab(ui),
                         LauncherTab::Advanced => self.render_advanced_tab(ui),
                     });
             });
@@ -614,8 +645,10 @@ impl eframe::App for LauncherApp {
 fn enhanced_water_label(pref: EnhancedWaterPref) -> &'static str {
     match pref {
         EnhancedWaterPref::Off => "Off",
-        EnhancedWaterPref::DemoMaps => "Configured Maps Only",
-        EnhancedWaterPref::AllMaps => "All Maps",
+        EnhancedWaterPref::LowDemoMaps => "Low (Configured Maps)",
+        EnhancedWaterPref::LowAllMaps => "Low (All Maps)",
+        EnhancedWaterPref::DemoMaps => "Enhanced (Configured Maps)",
+        EnhancedWaterPref::AllMaps => "Enhanced (All Maps)",
     }
 }
 

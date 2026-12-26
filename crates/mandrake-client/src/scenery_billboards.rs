@@ -562,6 +562,7 @@ mod tests {
                     sun_shadow_strength: None,
                     water: None,
                     terrain_texture: Some(&terrain_tex),
+                    water_color_texture: None,
                     landscape_detail: None,
                     detail_textures: false,
                     detail_packs: &[],

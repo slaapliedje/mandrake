@@ -28,17 +28,29 @@ pub(crate) fn ensure_game_data(args: &mut Args) -> anyhow::Result<bool> {
                     return Ok(false);
                 };
                 let dir = Game::Myth2.normalize_game_dir(&picked);
-                if Game::Myth2.validate_game_dir(Some(&dir)).is_valid() {
-                    let archive = dir.join("tags").join("small install");
-                    save_game_dir("myth2_data", &dir);
-                    mandrake_common::data_dirs::set_from_settings(Some(dir), None);
-                    args.archive = archive;
-                    return Ok(true);
+                match Game::Myth2.validate_game_dir(Some(&dir)) {
+                    mandrake_tag::tfl::game::FolderValidation::Valid { .. } => {
+                        let archive = dir.join("tags").join("small install");
+                        save_game_dir("myth2_data", &dir);
+                        mandrake_common::data_dirs::set_from_settings(Some(dir), None);
+                        args.archive = archive;
+                        return Ok(true);
+                    }
+                    mandrake_tag::tfl::game::FolderValidation::Invalid { hint } => {
+                        show_notice(
+                            "Mandrake — Game Data Not Found",
+                            &format!(
+                                "{hint}.\nPlease select your Myth II: Soulblighter 1.8.5 folder."
+                            ),
+                        );
+                    }
+                    mandrake_tag::tfl::game::FolderValidation::Unconfigured => {
+                        show_notice(
+                            "Mandrake — Game Data Not Found",
+                            "That folder does not contain tags/small install.\nPlease select your Myth II: Soulblighter folder.",
+                        );
+                    }
                 }
-                show_notice(
-                    "Mandrake — Game Data Not Found",
-                    "That folder does not contain tags/small install.\nPlease select your Myth II: Soulblighter folder.",
-                );
             }
         }
         Game::Tfl => {

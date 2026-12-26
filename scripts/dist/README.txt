@@ -15,7 +15,9 @@ Quick Start
        mandrake-launcher (or mandrake-launcher.exe / Mandrake.app)
        mandrake (or mandrake.exe)
        mandrake-ballistic (or mandrake-ballistic.exe / Mandrake Ballistic.app)
+       mandrake-server (or mandrake-server.exe)
        mandrake.original.toml
+       server.example.toml
        tags/
        plugins/
        recordings/
@@ -46,7 +48,7 @@ First-Launch Warnings (Unsigned Builds)
       xattr -dr com.apple.quarantine
   (with a trailing space), drag Mandrake.app and "Mandrake Ballistic.app"
   into the Terminal window, and press Return — or run:
-      xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app"
+      xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app" mandrake-server
   from your Myth II folder.
 
 Portable Settings & Cache
@@ -77,6 +79,25 @@ To author Myth II visual presets and tags or edit Myth III 3D maps, tags, and
 plugins, open Mandrake Ballistic from mandrake-launcher or run
 mandrake-ballistic directly (mandrake-ballistic.exe on Windows,
 Mandrake Ballistic.app on macOS, or ./mandrake-ballistic on Linux).
+
+Dedicated Server & Local AI Bots (mandrake-server)
+--------------------------------------------------
+Every release archive includes mandrake-server (mandrake-server.exe on Windows)
+with zero-config local and LAN Myth II startup:
+1. Double-click mandrake-server.exe (Windows) or double-click / run
+   ./mandrake-server in Terminal (macOS / Linux). It automatically finds your
+   Myth II folder (beside the executable or from mandrake-launcher's settings)
+   and hosts "Myth II Server" on TCP port 3453.
+2. Launch Myth II in Mandrake (or original Myth II 1.8.5), open
+   Multiplayer -> Join Game, and join "Myth II Server". As the first Mandrake
+   player to join, you own the lobby and can pick any map, mode, or plugin in
+   Game Options.
+3. In Myth II lobbies (Body Count, Last Man on the Hill, or King of the Hill),
+   type .bot 3 in lobby chat (or !bot 3 from original Myth II 1.8.5) to add
+   tactical AI bot opponents (.bot 0 to clear).
+4. To customize the port, server name, password, game, or metaserver hosting,
+   copy server.example.toml to server.toml beside mandrake-server and edit it
+   (your custom server.toml is preserved across launcher updates).
 
 Steam Deck (Gaming Mode)
 ------------------------

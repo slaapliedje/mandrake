@@ -406,6 +406,39 @@ pub(crate) fn enhancement_packs_in_dirs(
     discovered
 }
 
+pub(crate) fn myth2_enhancement_dirs(
+    archive_path: &Path,
+    config_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(cfg) = config_dir {
+        dirs.push(crate::conf::presets::resolve_ci_subdir(cfg, "enhancements"));
+    }
+    if let Some(plugins) = archive_path
+        .parent()
+        .and_then(Path::parent)
+        .map(|g| g.join("plugins"))
+    {
+        dirs.push(plugins);
+    }
+    dirs
+}
+
+pub(crate) fn enhancement_packs_with_config_dir(
+    archive_path: &Path,
+    config_dir: Option<&Path>,
+    names: &[String],
+    active_plugins: &[&str],
+    auto_discover: bool,
+) -> Vec<(String, PathBuf)> {
+    let dirs = myth2_enhancement_dirs(archive_path, config_dir);
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    enhancement_packs_in_dirs(&dirs, names, active_plugins, auto_discover)
+}
+
+#[cfg(test)]
 pub(crate) fn enhancement_packs(
     archive_path: &Path,
     names: &[String],
@@ -414,20 +447,14 @@ pub(crate) fn enhancement_packs(
     enhancement_packs_for_plugins(archive_path, names, &[], auto_discover)
 }
 
+#[cfg(test)]
 pub(crate) fn enhancement_packs_for_plugins(
     archive_path: &Path,
     names: &[String],
     active_plugins: &[&str],
     auto_discover: bool,
 ) -> Vec<(String, PathBuf)> {
-    let Some(dir) = archive_path
-        .parent()
-        .and_then(Path::parent)
-        .map(|g| g.join("plugins"))
-    else {
-        return Vec::new();
-    };
-    enhancement_packs_in_dirs(&[dir], names, active_plugins, auto_discover)
+    enhancement_packs_with_config_dir(archive_path, None, names, active_plugins, auto_discover)
 }
 
 pub(crate) fn explicit_addon_names(
@@ -1254,6 +1281,76 @@ mod tests {
             ),
             None,
             "missing named add-on does not fall back to another add-on"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_dir_enhancements_precede_game_plugins_and_keep_game_dir_read_only() {
+        let (root, archive) = make_plugin_dir(
+            "cfg-enhancements",
+            &[
+                ("Shared Landscape Pack", TYPE_ENHANCEMENT),
+                ("Game Only Pack", TYPE_ENHANCEMENT),
+            ],
+        );
+        let cfg_dir = root.join("user_config");
+        let cfg_enh = cfg_dir.join("Enhancements");
+        std::fs::create_dir_all(&cfg_enh).unwrap();
+        write_type6_tag_plugin(
+            &cfg_enh.join("Shared Landscape Pack"),
+            "Shared Landscape Pack",
+            1,
+            *b".256",
+            *b"swp1",
+            &[1, 2, 3, 4],
+        );
+        write_type6_tag_plugin(
+            &cfg_enh.join("User Only Pack"),
+            "User Only Pack",
+            1,
+            *b".256",
+            *b"swp2",
+            &[5, 6, 7, 8],
+        );
+
+        let auto = enhancement_packs_with_config_dir(&archive, Some(&cfg_dir), &[], &[], true);
+        assert_eq!(
+            auto,
+            vec![
+                (
+                    "Shared Landscape Pack".to_owned(),
+                    cfg_enh.join("Shared Landscape Pack")
+                ),
+                ("User Only Pack".to_owned(), cfg_enh.join("User Only Pack")),
+                (
+                    "Game Only Pack".to_owned(),
+                    root.join("plugins").join("Game Only Pack")
+                ),
+            ],
+            "<config_dir>/Enhancements must precede <game_dir>/plugins and win on duplicate pack names"
+        );
+
+        let explicit = enhancement_packs_with_config_dir(
+            &archive,
+            Some(&cfg_dir),
+            &[
+                "User Only Pack".to_owned(),
+                "Shared Landscape Pack".to_owned(),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(
+            explicit,
+            vec![
+                ("User Only Pack".to_owned(), cfg_enh.join("User Only Pack")),
+                (
+                    "Shared Landscape Pack".to_owned(),
+                    cfg_enh.join("Shared Landscape Pack")
+                ),
+            ]
         );
 
         let _ = std::fs::remove_dir_all(&root);

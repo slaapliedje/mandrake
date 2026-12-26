@@ -44,6 +44,7 @@ fn tfl_enhancement_packs_respect_explicit_list_none_and_tfl_dir_precedence() {
     let auto = resolve_tfl_enhancement_packs(
         &tfl_root,
         &archive,
+        None,
         &[],
         &crate::args::EnhancementPackSelection::Auto,
     );
@@ -59,6 +60,7 @@ fn tfl_enhancement_packs_respect_explicit_list_none_and_tfl_dir_precedence() {
     let none = resolve_tfl_enhancement_packs(
         &tfl_root,
         &archive,
+        None,
         &[],
         &crate::args::EnhancementPackSelection::None,
     );
@@ -67,6 +69,7 @@ fn tfl_enhancement_packs_respect_explicit_list_none_and_tfl_dir_precedence() {
     let explicit = resolve_tfl_enhancement_packs(
         &tfl_root,
         &archive,
+        None,
         &[],
         &crate::args::EnhancementPackSelection::Explicit(vec![
             "Shared Pack".to_owned(),
@@ -84,10 +87,36 @@ fn tfl_enhancement_packs_respect_explicit_list_none_and_tfl_dir_precedence() {
     let missing = resolve_tfl_enhancement_packs(
         &tfl_root,
         &archive,
+        None,
         &[],
         &crate::args::EnhancementPackSelection::Explicit(vec!["No Such Pack".to_owned()]),
     );
     assert!(missing.is_empty());
+
+    let cfg_dir = root.join("config");
+    let cfg_enh = cfg_dir.join("Enhancements");
+    std::fs::create_dir_all(&cfg_enh).unwrap();
+    write_enhancement_pack(&cfg_enh, "Shared Pack");
+    write_enhancement_pack(&cfg_enh, "Config TFL Pack");
+    let with_cfg = resolve_tfl_enhancement_packs(
+        &tfl_root,
+        &archive,
+        Some(&cfg_dir),
+        &[],
+        &crate::args::EnhancementPackSelection::Auto,
+    );
+    assert_eq!(
+        with_cfg,
+        vec![
+            (
+                "Config TFL Pack".to_owned(),
+                cfg_enh.join("Config TFL Pack")
+            ),
+            ("Shared Pack".to_owned(), cfg_enh.join("Shared Pack")),
+            ("TFL Pack".to_owned(), tfl_plugins.join("TFL Pack")),
+            ("Myth2 Pack".to_owned(), m2_plugins.join("Myth2 Pack")),
+        ]
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -873,6 +902,7 @@ fn tfl_static_caster_grid_queries_only_eligible_casters_in_xz_rect() {
             player: -1,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
             monster: None,
         };
@@ -1039,11 +1069,13 @@ fn tfl_headless_look_disables_async_streaming_and_spawns_zero_workers() {
         landscape_shading: Default::default(),
         reverb: None,
     };
-    let map = crate::tfl_map::TflMap {
+    let mut map = crate::tfl_map::TflMap {
         tfl_mesh,
         mesh,
         mesh_name: "test".to_owned(),
         texture: None,
+        water_color_texture: None,
+        landscape_blend_table: None,
         archive,
         film: None,
         film_bytes: None,
@@ -1055,7 +1087,7 @@ fn tfl_headless_look_disables_async_streaming_and_spawns_zero_workers() {
     let view = crate::app::view_settings::ViewSettings::of(&args);
     assert!(view.async_streaming);
 
-    let headless_look = TflLook::new(&args, &map, &view, true);
+    let headless_look = TflLook::new(&args, &mut map, &view, true);
     assert!(!headless_look.view.async_streaming);
 
     let streamer = crate::asset_stream::AssetStreamer::new(

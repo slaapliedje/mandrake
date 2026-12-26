@@ -79,6 +79,8 @@ pub struct M2PresetState {
     pub sun_azimuth: f32,
     pub sun_intensity: f32,
     pub sun_shadow_strength: f32,
+    pub sun_softness: Option<f32>,
+    pub default_sun_softness: Option<f32>,
     pub sun_color: [f32; 3],
 
     pub lighting_enabled: bool,
@@ -89,6 +91,10 @@ pub struct M2PresetState {
     pub has_light_intensity_override: bool,
     pub preserve_zero_darkness: bool,
     pub night_brightness: i16,
+    pub lighting_landscape_tag: Option<String>,
+    pub lighting_landscape_file: Option<String>,
+    pub neutral_landscape_shading: Option<bool>,
+    pub default_neutral_landscape_shading: Option<bool>,
 
     pub fog_mode: M2PresetFogMode,
     pub has_fog_override: bool,
@@ -105,6 +111,8 @@ pub struct M2PresetState {
 
     pub water_enabled: bool,
     pub water: WaterSettings,
+    pub water_landscape_tag: Option<String>,
+    pub water_landscape_file: Option<String>,
 
     pub ao_quality: AoQuality,
     pub ao_radius: f32,
@@ -144,6 +152,8 @@ impl M2PresetState {
             sun_azimuth: DEFAULT_SUN_AZIMUTH,
             sun_intensity: 1.0,
             sun_shadow_strength: 0.65,
+            sun_softness: None,
+            default_sun_softness: None,
             sun_color: DEFAULT_SUN_COLOR,
 
             lighting_enabled: false,
@@ -154,6 +164,10 @@ impl M2PresetState {
             has_light_intensity_override: false,
             preserve_zero_darkness: false,
             night_brightness: 0,
+            lighting_landscape_tag: None,
+            lighting_landscape_file: None,
+            neutral_landscape_shading: None,
+            default_neutral_landscape_shading: None,
 
             fog_mode: M2PresetFogMode::HeightFog,
             has_fog_override: true,
@@ -170,6 +184,8 @@ impl M2PresetState {
 
             water_enabled: false,
             water: WaterSettings::default(),
+            water_landscape_tag: None,
+            water_landscape_file: None,
 
             ao_quality: AoQuality::Off,
             ao_radius: DEFAULT_AO_RADIUS,
@@ -216,6 +232,19 @@ impl M2PresetState {
         } else {
             None
         }
+    }
+
+    pub fn effective_sun_softness(&self) -> f32 {
+        self.sun_softness
+            .or(self.default_sun_softness)
+            .unwrap_or(mandrake_render::DEFAULT_SUN_SOFTNESS)
+            .clamp(0.0, 3.0)
+    }
+
+    pub fn effective_neutral_landscape_shading(&self) -> bool {
+        self.neutral_landscape_shading
+            .or(self.default_neutral_landscape_shading)
+            .unwrap_or(false)
     }
 
     pub fn apply_night_brightness_tint(&self) -> [f32; 3] {

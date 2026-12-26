@@ -153,6 +153,7 @@ fn collectionless_projectile_creates_steps_and_detonates_without_shape_or_stain_
         shading: 7,
         shading_slot: 2,
         core: Some(OWNER_CORE),
+        colour_row: None,
     };
     let desc = ProjectileDescriptor {
         definition: PROJ,

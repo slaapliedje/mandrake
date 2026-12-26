@@ -66,20 +66,20 @@ pub(crate) fn run_tfl(args: &Args, game_dir: &std::path::Path) -> anyhow::Result
     }
     let plugin = resolve_cli_tfl_plugin(game_dir, args);
     let plugin_path = plugin.as_ref().map(|p| p.path.as_path());
-    let map = load_tfl_map_with_plugin(
+    let mut map = load_tfl_map_with_plugin(
         game_dir,
         args.replay.as_deref(),
         args.mesh.as_deref(),
         plugin_path,
     )?;
     if let Some(spec) = args.capture_spec() {
-        return super::headless::capture_tfl_video(&map, game_dir, args, &spec, plugin_path);
+        return super::headless::capture_tfl_video(&mut map, game_dir, args, &spec, plugin_path);
     }
     let Some(out) = args.screenshot.as_deref() else {
         let replay = TflReplay::new_as_with_plugin(game_dir, &map, 0, plugin_path);
         return run_tfl_window(args, map, replay);
     };
-    super::headless::run_tfl_headless(args, game_dir, &map, out, plugin_path)
+    super::headless::run_tfl_headless(args, game_dir, &mut map, out, plugin_path)
 }
 
 pub(crate) fn run_tfl_window(
@@ -184,6 +184,7 @@ pub(super) struct Menus {
     pub(super) metaserver_settings: mandrake_session::MetaserverSettings,
     pub(super) disk_metaserver_host_override: Option<String>,
     pub(super) cli_metaserver_host: Option<String>,
+    pub(super) pending_join_lobby: Option<(mandrake_session::Text, mandrake_session::Text)>,
     pub(super) pending_metaserver_startup: Option<Option<mandrake_session::MetaserverAction>>,
     pub(super) game_dir: std::path::PathBuf,
 }
@@ -373,6 +374,14 @@ impl Menus {
         } else {
             None
         };
+        let pending_join_lobby = args.interactive_join_address().map(|addr| {
+            let password = args
+                .net_password
+                .as_deref()
+                .map(|p| mandrake_session::Text(p.as_bytes().to_vec()))
+                .unwrap_or_default();
+            (mandrake_session::Text(addr.as_bytes().to_vec()), password)
+        });
         let pending_metaserver_startup = Self::prepare_metaserver_startup(
             args,
             &mut session,
@@ -411,6 +420,7 @@ impl Menus {
             metaserver_settings,
             disk_metaserver_host_override,
             cli_metaserver_host,
+            pending_join_lobby,
             pending_metaserver_startup,
             game_dir: game_dir.to_path_buf(),
         })
@@ -662,7 +672,10 @@ impl Menus {
             return self.movie_frame(*movie);
         }
         self.net.step(&mut self.session);
-        if let Some(connect_action) = self.pending_metaserver_startup.take() {
+        if let Some((address, password)) = self.pending_join_lobby.take() {
+            self.session
+                .act(mandrake_session::Action::JoinByAddress { address, password });
+        } else if let Some(connect_action) = self.pending_metaserver_startup.take() {
             self.session.act(mandrake_session::Action::Multiplayer);
             if let Some(action) = connect_action {
                 self.session.metaserver_action(action);
@@ -785,6 +798,7 @@ pub(crate) struct TflApp {
     pub(super) audio: Option<AudioLink>,
     pub(super) depth: Option<((u32, u32), wgpu::TextureView)>,
     pub(super) scene_scale: Option<mandrake_render::SceneScaleTarget>,
+    pub(super) water_pipelines: Option<mandrake_render::water::SharedWaterPipelines>,
     pub(super) size: (u32, u32),
     pub(super) exit: bool,
     pub(super) load: LoadFlow<TflLaunch>,
@@ -970,6 +984,7 @@ impl TflApp {
             ui: None,
             depth: None,
             scene_scale: None,
+            water_pipelines: None,
             size: (args.width, args.height),
             exit: false,
             load: LoadFlow::Idle,
@@ -2668,6 +2683,8 @@ mod startup_tests {
             mesh,
             mesh_name: "Test TFL Map".to_owned(),
             texture: None,
+            water_color_texture: None,
+            landscape_blend_table: None,
             archive,
             film: None,
             film_bytes: None,

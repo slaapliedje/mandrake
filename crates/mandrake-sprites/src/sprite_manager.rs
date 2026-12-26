@@ -148,6 +148,29 @@ impl SpriteSet {
 }
 
 impl SpriteSet {
+    /// A team-colour row with one sprite, for tests (here and in the client).
+    #[doc(hidden)]
+    pub fn insert_test_team_sprite(
+        &mut self,
+        unit: FourCC,
+        player: i16,
+        base: usize,
+        target: usize,
+    ) {
+        Arc::make_mut(&mut self.scenery_objects.team_colours)
+            .rows
+            .insert(
+                (unit, player),
+                team_colours::TeamTable {
+                    base: 0,
+                    primary: [0; 4],
+                    secondary: [0; 4],
+                },
+            );
+        self.team_atlas.insert((unit, player, base), target);
+        self.team_rows.insert((unit, player));
+    }
+
     /// The team-colour rows first drawn since the last call that the set has no sprites for,
     /// decoded: the caller makes its team-cache atlas from them. None when nothing is missing.
     pub fn team_cache_update(&mut self, sim: &Simulation) -> Option<SpriteAtlasBuilder> {
@@ -167,7 +190,7 @@ impl SpriteSet {
             .into_iter()
             .filter(|r| !self.team_rows.contains(r) && cache.sources.contains_key(&r.0))
             .collect();
-        cache.rows = drawn;
+        cache.rows.extend(drawn);
         self.team_cache_rebuild()
     }
 
@@ -394,7 +417,7 @@ impl SpriteSet {
         }
 
         let (unit_archetypes, morph_mons_targets, artifact_attack_sequences) =
-            collect_unit_archetypes_and_morphs(mesh_tag, engine_groups.map(|g| g.catalog()));
+            collect_unit_archetypes_and_morphs(mesh_tag, engine_groups);
 
         for arch in unit_archetypes {
             if unit_visuals.contains_key(&arch) {
@@ -853,19 +876,8 @@ impl SpriteSet {
             })
             .unwrap_or_default();
 
-        let unit_sprites: BTreeMap<FourCC, std::collections::BTreeSet<usize>> = unit_visuals
-            .iter()
-            .map(|(&arch, v)| {
-                let sprites = v
-                    .sequences
-                    .values()
-                    .flat_map(|s| &s.frames)
-                    .flat_map(|f| f.views.iter().flatten())
-                    .map(|view| view.atlas_index)
-                    .collect();
-                (arch, sprites)
-            })
-            .collect();
+        let unit_sprites =
+            collect_unit_sprites(&unit_visuals, &unit_collections, &corpse_sprites.sequences);
         let team_sources = team_unit_sprites(
             team_colours,
             &unit_collections,

@@ -37,7 +37,8 @@ use tracing::{debug, info};
 pub(crate) fn render_headless_frame(
     mesh_tag: &MeshTag,
     connectors: &MeshConnectorList,
-    (texture, detail): (
+    (texture, water_color_texture, detail): (
+        Option<&TerrainTexture>,
         Option<&TerrainTexture>,
         Option<&mandrake_render::detail::LandscapeDetail>,
     ),
@@ -121,6 +122,7 @@ pub(crate) fn render_headless_frame(
                 sun_shadow_strength: lighting.sun.map(|s| s.shadow_strength),
                 water: water_settings,
                 terrain_texture: texture,
+                water_color_texture,
                 landscape_detail: detail,
                 detail_textures: false,
                 detail_packs: &[],
@@ -263,6 +265,7 @@ pub(crate) fn render_headless_frame(
                 lightning_random: &mut lightning_random,
                 landscape: RigLandscapeMode::Whole {
                     texture,
+                    water_color_texture,
                     water_settings,
                     edits: landscape_edits,
                 },

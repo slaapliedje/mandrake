@@ -1,5 +1,8 @@
 use crate::conf::layered::map_key;
 use crate::controls::line_of;
+use crate::landscape_override::{
+    LandscapeSource, PresetOrigin, parse_landscape_tag_fourcc, validate_landscape_rel_path,
+};
 use mandrake_tag::tfl::Game;
 use mandrake_view::water::{WaterColorMode, WaterSettings};
 use std::collections::BTreeMap;
@@ -20,11 +23,18 @@ enum WaterEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct WaterTablePatch {
     entries: Vec<WaterEntry>,
+    pub(crate) landscape: Option<LandscapeSource>,
 }
 
 impl WaterTablePatch {
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.landscape.is_none()
+    }
+
+    pub(crate) fn has_explicit_river_bed(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e, WaterEntry::Bool("river_bed", _)))
     }
 
     pub(crate) fn apply(&self, settings: &mut WaterSettings) {
@@ -94,6 +104,7 @@ impl WaterTablePatch {
                     "swell_height" => settings.swell_height = v,
                     "swell_wavelength" => settings.swell_wavelength = v,
                     "swell_steepness" => settings.swell_steepness = v,
+                    "shore_waves" => settings.shore_waves = v,
                     "gust_scale" => settings.gust_scale = v,
                     "gust_strength" => settings.gust_strength = v,
                     "gust_speed" => settings.gust_speed = v,
@@ -121,6 +132,9 @@ impl WaterTablePatch {
 
     pub(crate) fn extend(&mut self, other: &Self) {
         self.entries.extend_from_slice(&other.entries);
+        if other.landscape.is_some() {
+            self.landscape = other.landscape.clone();
+        }
     }
 }
 
@@ -243,6 +257,7 @@ fn water_float_key(key: &str) -> Option<&'static str> {
         "swell_height" => Some("swell_height"),
         "swell_wavelength" => Some("swell_wavelength"),
         "swell_steepness" => Some("swell_steepness"),
+        "shore_waves" => Some("shore_waves"),
         "gust_scale" => Some("gust_scale"),
         "gust_strength" => Some("gust_strength"),
         "gust_speed" => Some("gust_speed"),
@@ -266,10 +281,13 @@ fn water_float_key(key: &str) -> Option<&'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_water_entry(
     key: &str,
     item: &toml_edit::Item,
     title: &str,
+    is_map: bool,
+    origin: PresetOrigin<'_>,
     at: Option<usize>,
     patch: &mut WaterTablePatch,
     report: &mut dyn FnMut(Option<usize>, String),
@@ -279,6 +297,54 @@ fn parse_water_entry(
     } else {
         format!("{title}: ")
     };
+    if matches!(key, "landscape_tag" | "landscape_file") {
+        if !is_map {
+            report(
+                at,
+                format!("{prefix}`{key}` is only allowed in a [water.map.<mesh tag>] table"),
+            );
+            return;
+        }
+        match key {
+            "landscape_tag" => match item.as_str() {
+                Some(s) => match parse_landscape_tag_fourcc(s) {
+                    Ok(tag) => patch.landscape = Some(LandscapeSource::Tag(tag)),
+                    Err(msg) => report(at, format!("{prefix}{msg}")),
+                },
+                None => report(
+                    at,
+                    format!("{prefix}`landscape_tag` must be a 4-character tag ID string"),
+                ),
+            },
+            "landscape_file" => match origin {
+                PresetOrigin::EmbeddedTag => {
+                    report(
+                        at,
+                        format!(
+                            "{prefix}landscape_file is not supported in embedded plugin presets; use landscape_tag instead"
+                        ),
+                    );
+                }
+                PresetOrigin::Filesystem(base_dir) => match item.as_str() {
+                    Some(s) => match validate_landscape_rel_path(s) {
+                        Ok(()) => {
+                            patch.landscape = Some(LandscapeSource::File {
+                                base_dir: base_dir.map(Path::to_path_buf),
+                                rel_path: s.to_owned(),
+                            });
+                        }
+                        Err(msg) => report(at, format!("{prefix}{msg}")),
+                    },
+                    None => report(
+                        at,
+                        format!("{prefix}`landscape_file` must be a relative path string"),
+                    ),
+                },
+            },
+            _ => unreachable!(),
+        }
+        return;
+    }
     let ok = match key {
         "color_mode" => match item.as_str() {
             Some("color") => {
@@ -353,7 +419,7 @@ fn parse_water_entry(
                         let valid = match k {
                             "swell_height" => v >= 0.0,
                             "swell_wavelength" => v >= 2.0,
-                            "swell_steepness" => (0.0..=1.0).contains(&v),
+                            "swell_steepness" | "shore_waves" => (0.0..=1.0).contains(&v),
                             _ => true,
                         };
                         if valid {
@@ -379,13 +445,26 @@ fn parse_water_entry(
 fn parse_water_table_patch(
     table: &dyn toml_edit::TableLike,
     title: &str,
+    origin: PresetOrigin<'_>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) -> WaterTablePatch {
     let mut patch = WaterTablePatch::default();
+    let both_landscape =
+        table.contains_key("landscape_tag") && table.contains_key("landscape_file");
     for (key, item) in table.iter() {
         let at = line(table, key);
-        parse_water_entry(key, item, title, at, &mut patch, report);
+        parse_water_entry(key, item, title, true, origin, at, &mut patch, report);
+    }
+    if both_landscape {
+        let at = line(table, "landscape_file").or_else(|| line(table, "landscape_tag"));
+        report(
+            at,
+            format!(
+                "{title}: cannot set both `landscape_tag` and `landscape_file` in the same map table"
+            ),
+        );
+        patch.landscape = None;
     }
     patch
 }
@@ -394,6 +473,7 @@ fn parse_water_maps(
     maps: &dyn toml_edit::TableLike,
     section: &str,
     game: Game,
+    origin: PresetOrigin<'_>,
     out: &mut BTreeMap<String, WaterTablePatch>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
@@ -412,15 +492,34 @@ fn parse_water_maps(
             );
             continue;
         }
-        let patch = parse_water_table_patch(table, &title, line, report);
+        let patch = parse_water_table_patch(table, &title, origin, line, report);
         out.entry(map_key(game, tag)).or_default().extend(&patch);
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_water_section(
     table: &dyn toml_edit::TableLike,
     prefix: &str,
     default_game: Game,
+    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) -> WaterPresetLayer {
+    parse_water_section_with_origin(
+        table,
+        prefix,
+        default_game,
+        PresetOrigin::Filesystem(None),
+        line,
+        report,
+    )
+}
+
+pub(crate) fn parse_water_section_with_origin(
+    table: &dyn toml_edit::TableLike,
+    prefix: &str,
+    default_game: Game,
+    origin: PresetOrigin<'_>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) -> WaterPresetLayer {
@@ -444,7 +543,15 @@ pub(crate) fn parse_water_section(
                 let sec = sub("map");
                 match item.as_table_like() {
                     Some(maps) => {
-                        parse_water_maps(maps, &sec, default_game, &mut layer.maps, line, report);
+                        parse_water_maps(
+                            maps,
+                            &sec,
+                            default_game,
+                            origin,
+                            &mut layer.maps,
+                            line,
+                            report,
+                        );
                     }
                     None => {
                         report(
@@ -469,6 +576,7 @@ pub(crate) fn parse_water_section(
                                         maps,
                                         &sec,
                                         Game::Tfl,
+                                        origin,
                                         &mut layer.maps,
                                         line,
                                         report,
@@ -503,24 +611,31 @@ pub(crate) fn parse_water_section(
                     }
                 }
             }
-            _ => parse_water_entry(key, item, &title, at, &mut layer.default, report),
+            _ => parse_water_entry(
+                key,
+                item,
+                &title,
+                false,
+                origin,
+                at,
+                &mut layer.default,
+                report,
+            ),
         }
     }
     layer
 }
 
-pub(crate) fn merge_in(
-    settings: &mut WaterSettings,
+fn parse_water_text(
     text: &str,
     source: &str,
-    game: Game,
-    mesh: Option<&str>,
-) {
+    origin: PresetOrigin<'_>,
+) -> Option<WaterPresetLayer> {
     let doc = match toml_edit::Document::parse(text.to_owned()) {
         Ok(doc) => doc,
         Err(e) => {
             tracing::warn!("{source}: not TOML, ignored: {e}");
-            return;
+            return None;
         }
     };
     let line = |table: &dyn toml_edit::TableLike, key: &str| {
@@ -532,40 +647,162 @@ pub(crate) fn merge_in(
     let mut report = |_at: Option<usize>, message: String| {
         tracing::warn!("{source}: {message}");
     };
-    let layer = parse_water_section(doc.as_table(), "", Game::Myth2, &line, &mut report);
-    layer.apply_for(settings, game, mesh);
+    Some(parse_water_section_with_origin(
+        doc.as_table(),
+        "",
+        Game::Myth2,
+        origin,
+        &line,
+        &mut report,
+    ))
 }
 
-pub(crate) fn load_with_presets(
+#[cfg(test)]
+pub(crate) fn merge_in(
+    settings: &mut WaterSettings,
+    text: &str,
+    source: &str,
+    game: Game,
+    mesh: Option<&str>,
+) {
+    merge_in_with_origin(
+        settings,
+        text,
+        source,
+        PresetOrigin::Filesystem(None),
+        game,
+        mesh,
+    );
+}
+
+#[cfg(test)]
+fn merge_in_with_origin(
+    settings: &mut WaterSettings,
+    text: &str,
+    source: &str,
+    origin: PresetOrigin<'_>,
+    game: Game,
+    mesh: Option<&str>,
+) {
+    if let Some(layer) = parse_water_text(text, source, origin) {
+        layer.apply_for(settings, game, mesh);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WaterMapLandscapeInfo {
+    pub(crate) landscape: Option<LandscapeSource>,
+    pub(crate) explicit_map_river_bed: bool,
+}
+
+pub(crate) fn resolve_map_landscape_info(
     conf: Option<&Path>,
     headless: bool,
     game: Game,
     mesh: &str,
     sidecars: &[WaterPresetLayer],
-) -> WaterSettings {
-    let mut base = WaterSettings::default();
-    merge_in(
-        &mut base,
+) -> WaterMapLandscapeInfo {
+    let key = map_key(game, mesh);
+    let mut out = WaterMapLandscapeInfo::default();
+    let mut observe_layer = |layer: &WaterPresetLayer| {
+        if let Some(patch) = layer.maps.get(&key) {
+            if patch.landscape.is_some() {
+                out.landscape = patch.landscape.clone();
+            }
+            if patch.has_explicit_river_bed() {
+                out.explicit_map_river_bed = true;
+            }
+        }
+    };
+    if let Some(shipped) = parse_water_text(
         &DEFAULT_WATER_TOML,
         "mandrake.default.toml",
-        game,
-        Some(mesh),
-    );
+        PresetOrigin::Filesystem(None),
+    ) {
+        observe_layer(&shipped);
+    }
+    for sidecar in sidecars {
+        observe_layer(sidecar);
+    }
+    if let Some(conf_path) = crate::conf::to_read(conf, headless)
+        && let Ok(text) = crate::conf::read_table(&conf_path, &["water"])
+        && let Some(user_layer) = parse_water_text(
+            &text,
+            &conf_path.display().to_string(),
+            PresetOrigin::Filesystem(conf_path.parent()),
+        )
+    {
+        observe_layer(&user_layer);
+    }
+    out
+}
+
+pub(crate) fn load_with_presets_and_swap(
+    conf: Option<&Path>,
+    headless: bool,
+    game: Game,
+    mesh: &str,
+    sidecars: &[WaterPresetLayer],
+    water_swapped_landscape: bool,
+) -> WaterSettings {
+    let mut base = WaterSettings::default();
+    let key = map_key(game, mesh);
+    let mut explicit_map_river_bed = false;
+    if let Some(shipped) = parse_water_text(
+        &DEFAULT_WATER_TOML,
+        "mandrake.default.toml",
+        PresetOrigin::Filesystem(None),
+    ) {
+        shipped.apply_for(&mut base, game, Some(mesh));
+        if shipped
+            .maps
+            .get(&key)
+            .is_some_and(WaterTablePatch::has_explicit_river_bed)
+        {
+            explicit_map_river_bed = true;
+        }
+    }
     for sidecar in sidecars {
         sidecar.apply_for(&mut base, game, Some(mesh));
+        if sidecar
+            .maps
+            .get(&key)
+            .is_some_and(WaterTablePatch::has_explicit_river_bed)
+        {
+            explicit_map_river_bed = true;
+        }
     }
-    let (settings, _, diagnostics) = crate::conf::load_table(
-        crate::conf::to_read(conf, headless),
+    let conf_path = crate::conf::to_read(conf, headless);
+    let base_dir = conf_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let (mut settings, _, diagnostics) = crate::conf::load_table(
+        conf_path,
         &["water"],
         || base,
         |text, source| {
             let mut settings = base;
-            merge_in(&mut settings, text, source, game, Some(mesh));
+            if let Some(user_layer) =
+                parse_water_text(text, source, PresetOrigin::Filesystem(base_dir.as_deref()))
+            {
+                if user_layer
+                    .maps
+                    .get(&key)
+                    .is_some_and(WaterTablePatch::has_explicit_river_bed)
+                {
+                    explicit_map_river_bed = true;
+                }
+                user_layer.apply_for(&mut settings, game, Some(mesh));
+            }
             (settings, Vec::new())
         },
     );
     for d in &diagnostics {
         tracing::warn!("{d}");
+    }
+    if water_swapped_landscape && !explicit_map_river_bed {
+        settings.river_bed = false;
     }
     settings
 }
@@ -642,7 +879,7 @@ mod tests {
         let mut custom = WaterSettings::default();
         merge_in(
             &mut custom,
-            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nswell_height = 0.32\nswell_wavelength = 15.5\nswell_steepness = 0.62\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
+            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nswell_height = 0.32\nswell_wavelength = 15.5\nswell_steepness = 0.62\nshore_waves = 0.35\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
             "test.toml",
             Game::Myth2,
             None,
@@ -656,13 +893,14 @@ mod tests {
         assert!((custom.swell_height - 0.32).abs() < 1e-6);
         assert!((custom.swell_wavelength - 15.5).abs() < 1e-6);
         assert!((custom.swell_steepness - 0.62).abs() < 1e-6);
+        assert!((custom.shore_waves - 0.35).abs() < 1e-6);
         assert!(!custom.foam);
         assert!((custom.foam_strength - 1.35).abs() < 1e-6);
         assert!(!custom.flow);
         assert!((custom.flow_speed - 0.55).abs() < 1e-6);
 
         let bad_doc = toml_edit::Document::parse(
-            "swell_height = -0.1\nswell_wavelength = 1.2\nswell_steepness = 1.4\n".to_owned(),
+            "swell_height = -0.1\nswell_wavelength = 1.2\nswell_steepness = 1.4\nshore_waves = -0.2\n".to_owned(),
         )
         .expect("valid toml");
         let mut bad_diags = Vec::new();
@@ -675,10 +913,113 @@ mod tests {
                 bad_diags.push(m);
             },
         );
-        assert_eq!(bad_diags.len(), 3, "{bad_diags:?}");
+        assert_eq!(bad_diags.len(), 4, "{bad_diags:?}");
         let mut unchanged = WaterSettings::default();
         bad_layer.apply_for(&mut unchanged, Game::Myth2, None);
         assert_eq!(unchanged, WaterSettings::default());
+    }
+
+    #[test]
+    fn water_landscape_keys_validate_layer_and_default_river_bed_off_when_swapped() {
+        let parse_with_diags = |src: &str, origin: PresetOrigin<'_>| {
+            let doc = toml_edit::Document::parse(src.to_owned()).unwrap();
+            let mut diags = Vec::new();
+            let line = |_: &dyn toml_edit::TableLike, _: &str| None;
+            let layer = parse_water_section_with_origin(
+                doc.as_table(),
+                "water",
+                Game::Myth2,
+                origin,
+                &line,
+                &mut |_, m| diags.push(m),
+            );
+            (layer, diags)
+        };
+
+        let (_, root_err) =
+            parse_with_diags("landscape_tag = \"wt01\"\n", PresetOrigin::Filesystem(None));
+        assert_eq!(root_err.len(), 1);
+        assert!(root_err[0].contains("only allowed in a [water.map.<mesh tag>]"));
+
+        let (_, both_err) = parse_with_diags(
+            "[map.01tf]\nlandscape_tag = \"wt01\"\nlandscape_file = \"bed.256\"\n",
+            PresetOrigin::Filesystem(None),
+        );
+        assert_eq!(both_err.len(), 1);
+        assert!(both_err[0].contains("cannot set both"));
+
+        let (embedded_layer, emb_diags) = parse_with_diags(
+            "[map.01tf]\nlandscape_file = \"bed.256\"\nturbidity = 1.4\n",
+            PresetOrigin::EmbeddedTag,
+        );
+        assert_eq!(emb_diags.len(), 1);
+        assert!(emb_diags[0].contains("not supported in embedded plugin presets"));
+        assert!(embedded_layer.maps["01tf"].landscape.is_none());
+        let mut emb_settings = WaterSettings::default();
+        embedded_layer.apply_for(&mut emb_settings, Game::Myth2, Some("01tf"));
+        assert!((emb_settings.turbidity - 1.4).abs() < 1e-6);
+
+        let base_dir = Path::new("sidecars");
+        let (sidecar_a, diags_a) = parse_with_diags(
+            "river_bed = true\n[map.01tf]\nlandscape_tag = \"wt01\"\n[tfl.map.03di]\nlandscape_tag = \"tw03\"\nriver_bed = true\n",
+            PresetOrigin::Filesystem(Some(base_dir)),
+        );
+        assert!(diags_a.is_empty(), "{diags_a:?}");
+
+        let (sidecar_b, diags_b) = parse_with_diags(
+            "[map.01tf]\nlandscape_file = \"beds/01tf.256\"\n",
+            PresetOrigin::Filesystem(Some(base_dir)),
+        );
+        assert!(diags_b.is_empty(), "{diags_b:?}");
+
+        let info_m2 = resolve_map_landscape_info(
+            None,
+            true,
+            Game::Myth2,
+            "01tf",
+            &[sidecar_a.clone(), sidecar_b.clone()],
+        );
+        assert_eq!(
+            info_m2.landscape,
+            Some(LandscapeSource::File {
+                base_dir: Some(base_dir.to_path_buf()),
+                rel_path: "beds/01tf.256".to_owned(),
+            })
+        );
+        assert!(!info_m2.explicit_map_river_bed);
+
+        let swapped_settings = load_with_presets_and_swap(
+            None,
+            true,
+            Game::Myth2,
+            "01tf",
+            &[sidecar_a.clone(), sidecar_b.clone()],
+            true,
+        );
+        assert!(
+            !swapped_settings.river_bed,
+            "water-swapped landscape must default river_bed to false when omitted in [water.map.<mesh>]"
+        );
+
+        let lighting_only_swap_settings = load_with_presets_and_swap(
+            None,
+            true,
+            Game::Myth2,
+            "01tf",
+            &[sidecar_a.clone(), sidecar_b],
+            false,
+        );
+        assert!(
+            lighting_only_swap_settings.river_bed,
+            "lighting-only landscape swap keeps river_bed = true"
+        );
+
+        let explicit_river_bed_settings =
+            load_with_presets_and_swap(None, true, Game::Tfl, "03di", &[sidecar_a], true);
+        assert!(
+            explicit_river_bed_settings.river_bed,
+            "explicit river_bed = true in [water.tfl.map.<mesh>] must win even when water swapped the landscape"
+        );
     }
 }
 

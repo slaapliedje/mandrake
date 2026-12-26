@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use mandrake_common::FourCC;
 use mandrake_net::metaserver::wire::{
     GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer, NO_METASERVER_ID,
     TeamResult,
@@ -12,12 +11,10 @@ use mandrake_rec::CommandPacket;
 use mandrake_rec::header::MonsterInitializer;
 use mandrake_rec::m3::M3PlayerInfo;
 use mandrake_rec::writer::{
-    BlockSizes, MAX_BLOCK_BYTES, NewGameData, RECORDING_GROUP, RECORDING_VERSION,
-    initializer_block, recording_header, tag_header,
+    BlockSizes, MAX_BLOCK_BYTES, NewGameData, initializer_block, recording_header,
 };
 
 pub const RECORDING_HEADER_CHUNK_SIZE: usize = 1024;
-pub const RECORDING_COMMAND_CHUNK_SIZE: usize = 1024;
 
 const NEW_GAME_TIME_LIMIT_OFFSET: usize = 0x08;
 const NEW_GAME_PLAYER_COUNT_OFFSET: usize = 0x22c;
@@ -570,13 +567,15 @@ pub fn build_m3_game_score_packet(input: &M3GameScoreInput<'_>) -> GameScorePack
     packet
 }
 
+/// Streams a film to the metaserver the way the original game does: the recording header and
+/// initializers with no tag header in front, then each command in a message of its own. The
+/// metaserver writes the tag header, packs the commands into blocks, ends the film with a last
+/// block and fills in the ending time it is sent last.
 #[derive(Debug, Default)]
 pub struct MetaserverRecordingStream {
     active: bool,
     header_sent: bool,
     streamed_commands: usize,
-    block_buf: Vec<u8>,
-    block_count: u16,
 }
 
 impl MetaserverRecordingStream {
@@ -597,8 +596,6 @@ impl MetaserverRecordingStream {
         if !active {
             self.header_sent = false;
             self.streamed_commands = 0;
-            self.block_buf.clear();
-            self.block_count = 0;
         }
     }
 
@@ -606,7 +603,6 @@ impl MetaserverRecordingStream {
         &mut self,
         game: &NewGameData,
         initializers: &[MonsterInitializer],
-        name: &[u8],
     ) -> Vec<Vec<u8>> {
         if !self.active || self.header_sent {
             return Vec::new();
@@ -616,21 +612,16 @@ impl MetaserverRecordingStream {
             initializers: init_block.len(),
             ..BlockSizes::default()
         };
-        let tag_hdr = tag_header(name, RECORDING_GROUP, FourCC(*b"film"), RECORDING_VERSION);
-        let rec_hdr = recording_header(0, game, 0, sizes, false);
-        let mut full = Vec::with_capacity(tag_hdr.len() + rec_hdr.len() + init_block.len());
-        full.extend_from_slice(&tag_hdr);
-        full.extend_from_slice(&rec_hdr);
+        let mut full = recording_header(0, game, 0, sizes, false).to_vec();
         full.extend_from_slice(&init_block);
         self.header_sent = true;
         self.streamed_commands = 0;
-        self.block_buf.clear();
-        self.block_count = 0;
         full.chunks(RECORDING_HEADER_CHUNK_SIZE)
             .map(|c| c.to_vec())
             .collect()
     }
 
+    /// One message per command not yet sent, as the film stores it.
     pub fn drain_command_chunks(&mut self, commands: &[CommandPacket]) -> Vec<Vec<u8>> {
         if !self.active || !self.header_sent {
             return Vec::new();
@@ -645,17 +636,15 @@ impl MetaserverRecordingStream {
                 if kind == 0 || encoded.len() > MAX_BLOCK_BYTES {
                     continue;
                 }
-                if self.block_buf.len() + encoded.len() > MAX_BLOCK_BYTES {
-                    self.flush_block(&mut out, false);
-                }
-                self.block_buf.extend_from_slice(&encoded);
-                self.block_count = self.block_count.wrapping_add(1);
+                out.push(encoded);
             }
             self.streamed_commands = commands.len();
         }
         out
     }
 
+    /// The commands still to send. The ending time goes in the end message, and the metaserver
+    /// writes the last block.
     pub fn finish(
         &mut self,
         commands: &[CommandPacket],
@@ -665,26 +654,9 @@ impl MetaserverRecordingStream {
             self.set_active(false);
             return (Vec::new(), None);
         }
-        let mut out = self.drain_command_chunks(commands);
-        self.flush_block(&mut out, true);
+        let out = self.drain_command_chunks(commands);
         self.set_active(false);
         (out, Some(final_tick))
-    }
-
-    fn flush_block(&mut self, out: &mut Vec<Vec<u8>>, last: bool) {
-        if self.block_buf.is_empty() && !last {
-            return;
-        }
-        let mut block = Vec::with_capacity(8 + self.block_buf.len());
-        block.extend_from_slice(&u32::from(last).to_be_bytes());
-        block.extend_from_slice(&(self.block_buf.len() as u16).to_be_bytes());
-        block.extend_from_slice(&self.block_count.to_be_bytes());
-        block.extend_from_slice(&self.block_buf);
-        self.block_buf.clear();
-        self.block_count = 0;
-        for chunk in block.chunks(RECORDING_COMMAND_CHUNK_SIZE) {
-            out.push(chunk.to_vec());
-        }
     }
 }
 
@@ -831,27 +803,34 @@ mod tests {
     }
 
     #[test]
-    fn recording_stream_chunks_header_commands_and_end() {
+    fn recording_stream_sends_a_bare_header_and_a_message_per_command() {
         let game = NewGameData::solo(&mandrake_rec::writer::SoloNewGame {
-            mesh: FourCC(*b"02wi"),
+            mesh: mandrake_common::FourCC(*b"02wi"),
             difficulty: 2,
             seed: 0x1234_5678,
             options: 0,
             plugins: Vec::new(),
         });
         let mut stream = MetaserverRecordingStream::new();
-        assert!(stream.build_header_chunks(&game, &[], b"Test").is_empty());
+        assert!(stream.build_header_chunks(&game, &[]).is_empty());
 
         stream.set_active(true);
-        let hdr = stream.build_header_chunks(&game, &[], b"Session Film");
-        assert!(!hdr.is_empty());
+        let hdr = stream.build_header_chunks(&game, &[]);
         assert!(stream.header_sent());
         assert!(hdr.iter().all(|c| c.len() <= RECORDING_HEADER_CHUNK_SIZE));
+        let header = hdr.concat();
+        assert_eq!(
+            header.len(),
+            mandrake_rec::writer::HEADER_SIZE + initializer_block(&[]).len()
+        );
+        assert_eq!(mandrake_rec::header::data_offset(&header), 0);
 
-        let cmd = CommandPacket::parse(1, 0, 1, &[1, 2, 3, 4]);
-        let _mid = stream.drain_command_chunks(std::slice::from_ref(&cmd));
-        let (final_chunks, final_tick) = stream.finish(&[cmd], 456);
-        assert!(!final_chunks.is_empty());
+        let first = CommandPacket::parse(1, 0, 1, &[1, 2, 3, 4]);
+        let second = CommandPacket::parse(2, 0, 1, &[5, 6, 7, 8]);
+        let mid = stream.drain_command_chunks(std::slice::from_ref(&first));
+        assert_eq!(mid, vec![first.to_bytes()]);
+        let (final_chunks, final_tick) = stream.finish(&[first, second.clone()], 456);
+        assert_eq!(final_chunks, vec![second.to_bytes()]);
         assert_eq!(final_tick, Some(456));
         assert!(!stream.is_active());
     }

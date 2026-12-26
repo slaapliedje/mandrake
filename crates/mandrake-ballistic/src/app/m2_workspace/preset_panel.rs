@@ -419,6 +419,12 @@ impl BallisticApp {
                                             .text("Swell Steepness"),
                                     )
                                     .changed();
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.water.shore_waves, 0.0..=1.0)
+                                            .text("Shore-Concentric Waves"),
+                                    )
+                                    .changed();
                             }
                             preset_changed |= ui
                                 .checkbox(&mut p.water.ripples, "Surface Ripples")

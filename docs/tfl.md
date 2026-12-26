@@ -1,11 +1,12 @@
 # Myth: The Fallen Lords support
 
-The workspace plays two games: Myth II: Soulblighter 1.8.5 and Myth: The Fallen Lords (TFL),
-whose reference is the original TFL 1.5 engine running on the retail data. This part covers
-everything TFL-specific: the separate deterministic simulation crate `mandrake-tfl-sim`, the TFL
-readers in `mandrake-tag`, `mandrake-rec`, `mandrake-net` and `mandrake-session`, and the client's game switch, which
-picks one game at startup and sends a TFL run down its own path. That path still uses the
-shared shell, dialogs, input, settings and renderer.
+The workspace plays three games: Myth II: Soulblighter 1.8.5, Myth: The Fallen Lords (TFL),
+and Myth III: The Wolf Age (1.3.1). TFL's reference is the original TFL 1.5 engine running on the
+retail data. This part covers everything TFL-specific: the separate deterministic simulation crate
+`mandrake-tfl-sim`, the TFL readers in `mandrake-tag`, `mandrake-rec`, `mandrake-net` and
+`mandrake-session`, and the client's game switch, which picks one game at startup and sends a TFL
+run down its own path. That path still uses the shared shell, dialogs, input, settings and
+renderer.
 
 Related parts: [simulation.md](simulation.md) (Myth II's sim, which this one mirrors),
 [data-formats.md](data-formats.md) (Myth II's tag formats that TFL's readers reuse),
@@ -64,7 +65,9 @@ The code expects a TFL 1.5 install: the retail data (the 1.2 CD's `.gor` archive
   matches one by checksum via `find_tfl_external_plugin_by_checksum`). `tfl_data_checksums` computes
   the install's two data words (base tag-archive checksum + active plugin checksum) for films and
   multiplayer. Bundled `*.preset.toml` and `*.lighting.toml` sidecars (and `presets/*.toml` /
-  `lighting/*.toml`) in `<tfl dir>/tags/plugins/` are discovered and live-watched automatically by
+  `lighting/*.toml`) in `<tfl dir>/tags/plugins/`, as well as embedded `"mandrake.preset.toml"`
+  `text` tags inside `.gor` plugins (including swap-in `.256` landscape colormaps via
+  `landscape_tag` / `landscape_file`), are discovered and live-watched automatically by
   `mandrake-client` (`conf/presets.rs`).
 - The install is treated as **read-only**. The client writes its own TFL films to
   `<config dir>/tfl/RECO` (`our_films_dir` in `tfl_live.rs`), and Saved Films lists those before
@@ -332,11 +335,12 @@ original engine uses for a solo level.
 
 ### Entry points
 
-- `mandrake_tfl_sim::TflSim::new(game_dir, film)` sets a map up from a TFL film's bytes.
-  `TflSim::set_up` does the same with the film's monster initializers (a campaign film), and
-  hands back the half-built sim along with the stop if set-up stops. `TflSim::set_up_as` also
-  sets the game mode (`TflSim::game_mode`: 0 replay, 1 network, 2 solo); a film read from disk
-  is mode 0.
+- `mandrake_tfl_sim::TflSim::new(game_dir, film)` delegates directly to `TflSim::set_up(game_dir,
+  film)` (both load the film's monster initializers; `set_up` returns the half-built sim alongside
+  the `Stop` if set-up stops, while `new` maps that to `Result<Self, Stop>`). Also available:
+  `TflSim::new_with_plugin`, `TflSim::new_recording` (enabling RNG draw logging), and
+  `TflSim::set_up_as` (setting `TflSim::game_mode`: 0 replay, 1 network, 2 solo; a film read from
+  disk is mode 0).
 - `TflSim::step()` runs one tick and returns `Result<(), Stop>`. `TflSim::tick` counts the ticks
   done.
 - **There is no set-up without a film.** A live game is set up from a film that has a header
@@ -384,12 +388,10 @@ original.
 `TflSim::step` runs these stages in order. This order is part of the determinism contract,
 because each stage draws from the one RNG:
 
-1. **Unfinished orders check.** If a map action gave a monster order the port cannot carry out
-   (an `mandrake_tfl_sim::Order` that is not `done`), stop.
-2. **Sync sample.** At every tick that is a multiple of 512, except 0, record
+1. **Sync sample.** At every tick that is a multiple of 512, except 0, record
    `(tick, rng state)` in `map_actions.game.sync_sample`. This happens before any stage of that
    tick.
-3. `execute_monster_commands`: the film's commands for this tick, in order. A command whose
+2. `execute_monster_commands`: the film's commands for this tick, in order. A command whose
    player byte is not -1 or a valid player index is skipped. Command types:
    - 1 sync
    - 2 general
@@ -398,27 +400,33 @@ because each stage draws from the one RNG:
    - 5 attack a point
    - 6 pick up
    - 7 rename
+   - 8 drop player
+   - 9 chat
    - 10 detach
+   - 11 unit adjustment
+   - 12 sketch
+   - 13 save loaded
 
-   Any other type is a stop.
-4. `update_lightning`
-5. `update_projectiles`
-6. `update_monsters`, in two loops:
+   Unknown command types are ignored (`Ok(())`).
+3. `update_lightning`
+4. `update_projectiles`
+5. `update_monsters`, in two loops:
    - **First loop** (`targets.rs`): only the monsters in slots `tick & 0x3f`, `+64`, `+128`, ...
      look for targets. Slot 0 also swaps the sight maps, and the local team's monsters mark what
      they see.
    - **Second loop:** for every live monster, animate its object, plan its movement if it has an
      order (flag 0x20), then run its action handler: idle, celebrating, moving, attacking,
-     picking up, healing, knocked down, flinching or dodging. Any other action is a stop.
-7. `update_mesh_effects`
-8. `update_map_actions`, which does nothing unless `tick & 0x1f == 0` (every 32 ticks). On its
+     picking up, healing, knocked down, flinching, dodging, paralyzed (12), or stunned (13). Any
+     other action is a stop.
+6. `update_mesh_effects`
+7. `update_map_actions`, which does nothing unless `tick & 0x1f == 0` (every 32 ticks). On its
    first call it activates the actions flagged 1. Then it triggers every active action whose
    time has come. It rebuilds the spatial groups lazily and resets the attack AI's records.
-9. `update_explosions`
-10. `update_particle_clock`
-11. `update_player_statistics`. After the game ends, it records the permanent rankings once.
-12. `update_model_effects`
-13. `tick += 1`
+8. `update_explosions`
+9. `update_particle_clock`
+10. `update_player_statistics`. After the game ends, it records the permanent rankings once.
+11. `update_model_effects`
+12. `tick += 1`, followed by `self.update_game_time()`
 
 Compared with Myth II's tick (see [simulation.md](simulation.md)), TFL has no fire, wind, mirror
 groups, connectors, animating scenery or model animations. It has no pause or game-speed
@@ -456,10 +464,11 @@ the tick and the reason (`TflReplay::status`).
   1664525, addend 1013904223) and returns the state's **high 16 bits**. Seed 0 becomes 0xfded
   (`BungieRng::DEFAULT_SEED`), as in Myth II.
 - Every draw names its call site (`TflRng::draw(site)`, `site` a constant of
-  `mandrake_tfl_sim::draw_site` such as `draw_site::PROJECTILE_LIFETIME`) and is appended to `TflRng::log` as an
-  `mandrake_tfl_sim::Draw { site, state }` holding the state *before* the draw. This lets a run be
-  compared with the original draw for draw. The log is never cleared, so a long game's log
-  grows by one 8-byte entry per draw.
+  `mandrake_tfl_sim::draw_site` such as `draw_site::PROJECTILE_LIFETIME`). Recording into
+  `TflRng::log` (`mandrake_tfl_sim::Draw { site, state }`, holding the state *before* the draw) is
+  opt-in (`record: false` in `TflRng::new`; enabled via `TflRng::new_recording`,
+  `TflRng::with_recording(seed, true)`, or `TflRng::set_recording(true)`). When enabled, the log is
+  never cleared, so a run can be compared with the original draw for draw.
 - Draw forms:
   - `draw_mod(site, n)` is the engine's `random() % n`, computed as `(r & 0xffff) % n`. It
     returns `None` for `n <= 0`, where the engine would divide by zero.
@@ -539,18 +548,17 @@ every target. The raw hashes are pinned per C library family: glibc on x86_64 an
 Linux, and musl's libm on wasm32. Those two families differ in some last bits without changing
 a table entry.
 
-**Why `float_targets.rs` is its own test binary.** All other integration tests of the crate are
-modules of one binary (`tests/all/main.rs`, see below). `float_targets` is kept separate because
-the cross-target check builds it alone, for each target, and runs it by name:
+**Why `float_targets.rs` is its own test binary.** `mandrake-tfl-sim` uses standard per-file
+integration tests in `crates/mandrake-tfl-sim/tests/` (`float_targets.rs` and `net_commands.rs`).
+`float_targets` is kept self-contained because the cross-target check builds it alone, for each
+target, and runs it by name:
 
 - On aarch64 it runs under qemu-user.
 - On wasm32-wasip1 it runs under wasmtime.
 - On wasm32-unknown-unknown a test binary has no output, so the file exports `hash_stride`,
   `hash_name` and `hash` as `extern "C"` functions, and a small node script calls them.
 
-Folding it into `all` would drag the data-reading film tests into those builds, and the
-by-name lookup of the `float_targets-*` binary would break. Myth II does the same with
-`mandrake_sim::float_targets` and an example binary.
+Myth II does the same with `mandrake_sim::float_targets` and an example binary.
 
 ### Module map
 
@@ -559,27 +567,28 @@ by-name lookup of the `float_targets-*` binary would break. Myth II does the sam
 | `lib.rs` | `TflSim`, `Stop`, `film_difficulty`, `film_game_options`, `step`, `update_monsters`, marker object placement |
 | `data` | `TflData`: the tag archive, the film, the mesh, definitions read once as raw `Def`s, sequence headers, sounds and key points per collection |
 | `setup` (private) | map set-up, markers, monster palette and coloured unit copies (`UnitCopy`), `MonsterInitializer`, `film_monster_initializers` |
-| `rng`, `trig` | the RNG with its draw log; fixed-point trig and the float target hashes |
+| `rng`, `trig`, `draw_site` | the RNG with opt-in draw log; fixed-point trig and float target hashes; named draw-site/stop-site constants |
 | `objects` | 0x40-byte objects (`TflObject`), `set_object_shape`, `DatumPool` (slot and salt allocation) |
 | `monsters` | 0x80-byte monsters (`TflMonster`), action changes, idle, `animate_object` |
 | `targets` (private) | `update_monsters`' first loop: target search in 64-tick strides |
 | `movement`, `paths`, `obstacles` (`movement` private) | movement planning; best-first path search over a 64x64 cell window (at most 14 points); leg-end obstacle avoidance and `arcsine` |
 | `terrain` | ground height, closed cell sides, media coverage |
-| `commands` | film commands (sync, general, movement, target, attack point, pick up, rename, detach); formations (`command_places`); the C library heapsort the engine uses |
+| `commands`, `net_commands`, `net_game` | film and multiplayer commands (sync, general, movement, target, attack point, pick up, rename, drop player, chat, detach, unit adjustment, sketch, save loaded); formations (`command_places`); lockstep network game state; the C library heapsort the engine uses |
 | `combat`, `attacks` (`attacks` private), `attack` | choosing and firing attacks; the attack AI and the `atta` action |
 | `damage`, `knock_down` (private) | damage, deaths, removal, explosions (`damage::Explosions`); knocked-down monsters |
 | `projectiles` | projectiles and projectile groups, `update_projectiles` |
-| `lightning` | lightning bolts |
+| `lightning`, `lightning_action` | lightning bolts and the `ligh` map-action proc |
 | `carried_objects` (private) | giving objects to monsters |
 | `models`, `model_effects` (`models` private) | model markers and the cells they close; model effects (`moef`) |
 | `mesh_effects` | ring-shaped mesh deformations from projectile groups |
 | `particles` | the map's particle system clock (rain, snow) as game state |
 | `map_actions`, `actions` (private), `group_actions` | map action records and parameter walks; running, activating and triggering; the group procs |
-| `procs`, `legion`, `suicide`, `invisible`, `knot`, `geometry_filter` (private), `sniffing` | individual map action procs: `look`, `obco`, `foll`, `obmo`, `snif`, `lpgr`, `legi`, `suic`, `invi`, world knots, `geom`, and the tutorial's input sniffing |
+| `procs`, `legion`, `suicide`, `invisible`, `knot`, `shaman`, `move_marker_action`, `geometry_filter` (private), `sniffing` | individual map action procs: `look`, `obco`, `foll`, `obmo`, `snif`, `lpgr`, `legi`, `suic`, `invi`, `sham`, `moma`, world knots, `geom`, and the tutorial's input sniffing |
+| `flags`, `player_colours` | multiplayer game-type flags/goals and player team colours |
 | `groups` | spatial groups and supergroups, `isqrt` |
 | `sight` | the local team's visibility and explored maps (`SightMaps`) |
 | `statistics` | scores, rankings, permanent rankings carried between levels, the epilogue report's numbers |
-| `sounds`, `stains`, `local_groups`, `tracking` | presentation event queues (sounds, stains/blood/footprints, local projectile groups, camera interest events) |
+| `sounds`, `stains`, `local_groups`, `tracking`, `tc2_trace` | presentation event queues (sounds, stains/blood/footprints, local projectile groups, camera interest events) and diagnostic tracing |
 
 ## Networking and Metaserver (`mandrake_net::game_kind`, `mandrake_net::tfl`, `mandrake_dialogs::tfl`)
 
@@ -686,20 +695,23 @@ TFL, it returns into `tfl::shell::run_tfl` and never touches Myth II's startup.
 
 How the game is chosen (`chosen_game` in `tfl_game.rs`):
 
-1. `--game soulblighter|tfl` (or the settings file's `[game] game`) decides when given. It parses
-   with `args::parse_game`, over `mandrake_tag::tfl::Game`'s `FromStr`, which also accepts `myth2` and
-   `fallen lords`.
-2. Otherwise the game is TFL if `--replay` names a TFL film (by its header, looked up in
-   `tags/Local/RECO` if it is a bare name), or if `--tfl-data` holds TFL data (`Game::detect`).
-3. Otherwise it is Myth II: Soulblighter. Nothing asks (there is no startup chooser):
-   one settings file serves both games, and `--game tfl` starts TFL with it.
+1. `--m3-map` or `--m3-balance` always routes to Myth II (running Myth III maps inside Myth II).
+2. `--game soulblighter|tfl|myth3` (or the settings file's `[game] game`) decides when given. It
+   parses with `args::parse_game`, over `mandrake_tag::tfl::Game`'s `FromStr`, which also accepts
+   `myth2`, `fallen lords`, and `m3`.
+3. Otherwise the game is Myth III if `--m3-data` holds Myth III data or `--archive` points at
+   `small.tag` inside a Myth III folder (`Game::detect == Some(Game::Myth3)`), or TFL if `--replay`
+   names a TFL film (by its header, looked up in `tags/Local/RECO` if it is a bare name) or if
+   `--tfl-data` holds TFL data (`Game::detect == Some(Game::Tfl)`).
+4. Otherwise it is Myth II: Soulblighter. Nothing asks (there is no startup chooser):
+   one settings file serves all three games, and `--game tfl` or `--game myth3` selects the game.
 
 What a TFL run reuses and what is its own:
 
 | area | shared with Myth II | TFL's own |
 |---|---|---|
-| shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell.rs` + `tfl/game_scene.rs`, `TflApp`), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
-| menus | the dialog engine, `mandrake_session::Screen::Tfl`, the cutscene player, the post-game page, shared `mandrake_hud::menu_sound` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
+| shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell.rs` + `tfl/game_scene.rs`, `TflApp`, reporting active `game_tick()` to the hang watchdog), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
+| menus | the dialog engine, `mandrake_session::Session` (`Session::new_tfl`), the cutscene player, the post-game page, shared `mandrake_hud::menu_sound` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
 | sim state to drawing | `world_view::WorldView`, read by every drawing module; the interpolation between ticks | the adapter `world_view/tfl.rs` and `TflReplay` (`tfl_game.rs`), which work out each object's colours when it appears |
 | rendering | the frame's passes, the model renderer, the sprite path, point-light & directional sun shadows, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local.rs` with `Rules::Tfl`), fog, lighting, projectile lighting, and enhanced water config (keys `tfl.map` / `[water.tfl.map.*]` / `[projectile_lighting.tfl.*]` and unified plugin presets) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene/{mod,cache,cull,ground,look,passes,weather}.rs`) |
 | interface | score line layout (`scores.rs`), `F10` Film Theater replay HUD (`replay_hud/`, `tfl/replay_theater.rs`) | status bar and HUD (`tfl_hud.rs`), score table (`tfl_hud_scores.rs`), the 8-bit overhead map (`tfl_minimap.rs`) |
@@ -724,11 +736,12 @@ Self-contained tests need no game data:
   - the particle clock and density (`particles.rs`);
   - the statistics' elimination, the winner and permanent rankings (`statistics.rs`);
   - the map action memory layout, legion geometry, sniffing flags, and the tracking observer.
-
-  One unit test in `damage.rs` needs TFL data and a film, and skips or fails without them.
-- **`float_targets`** (`cargo test -p mandrake-tfl-sim --test float_targets`) pins the trig tables'
-  hash and the C library's raw results. Run it after touching anything in `trig.rs` or any use
-  of `sin`/`cos`/`atan`. If the tables hash changes, the sim's angles changed on that target.
+- **`mandrake-tfl-sim` integration tests**:
+  - `float_targets` (`cargo test -p mandrake-tfl-sim --test float_targets`) pins the trig tables'
+    hash and the C library's raw results. Run it after touching anything in `trig.rs` or any use
+    of `sin`/`cos`/`atan`. If the tables hash changes, the sim's angles changed on that target.
+  - `net_commands` (`cargo test -p mandrake-tfl-sim --test net_commands`) exercises TFL multiplayer
+    commands, drop-player, chat, and unit adjustment without game data.
 - **`mandrake-tag` TFL readers** (`cargo test -p mandrake-tag tfl::`) work on synthetic data:
   - a built `.gor` reads back, and a short or untiled one is refused;
   - `Game::detect` on a temporary folder;
@@ -738,17 +751,12 @@ Self-contained tests need no game data:
   - string splitting, dialog version checks, the 256-byte `inte`;
   - the shading table and team colour rule;
   - definition sizes against the original engine's table.
-- **`mandrake-rec`**: `a_myth_ii_film_is_not_a_tfl_film`. The other TFL film test reads a film
-  file that doesn't ship.
+- **`mandrake-rec`**: `a_myth_ii_film_is_not_a_tfl_film` and the synthetic header tests in
+  `tests/tfl_header.rs`.
 - **`mandrake-session`** (`cargo test -p mandrake-session tfl::`): preferences parsing, narration style
   codes, level movies and their skip rules, level header fields.
-- **`mandrake-net`**: the server's TFL drop-player and heartbeat unit tests in `server.rs`.
-
-The integration tests in `crates/mandrake-tfl-sim/tests/all/` are a single binary. Each file is a
-module listed in `tests/all/main.rs`, and a new file runs only once it is listed there. One
-file's tests run with `cargo test -p mandrake-tfl-sim --test all <module>::`. Only self-contained
-tests ship there; tests that replay films need TFL data and films that are not part of this
-tree. Keep `float_targets.rs` out of `all`, for the reason given above.
+- **`mandrake-net`**: the server's TFL drop-player and heartbeat unit tests in `server.rs` and
+  `tests/tfl.rs`.
 
 **Checking determinism with your own data and films.** With a TFL 1.5 install, set
 `TFL_DATA_DIR` to it and replay films with the bench example:

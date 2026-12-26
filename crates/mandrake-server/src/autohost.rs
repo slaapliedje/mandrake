@@ -9,6 +9,7 @@ pub struct Seat {
     pub id: i32,
     pub team: i32,
     pub ready: bool,
+    pub bot: bool,
 }
 
 pub fn counts_ready(kind: GameKind, ready: u32) -> bool {
@@ -42,10 +43,14 @@ impl Autohost {
             .collect();
         let n = counted.len() as i32;
         let mut ready = 0;
+        let mut ready_humans = 0;
         let mut sides = 0;
         for s in &counted {
             if s.ready {
                 ready += 1;
+                if !s.bot {
+                    ready_humans += 1;
+                }
                 if s.team == -1 {
                     sides += 1;
                 }
@@ -55,7 +60,7 @@ impl Autohost {
             }
         }
         let need = ((n + 1) / 2).max(2);
-        ready >= need && sides >= if cooperative { 1 } else { 2 }
+        ready_humans >= 1 && ready >= need && sides >= if cooperative { 1 } else { 2 }
     }
 
     pub fn abort(&mut self) -> Option<Action> {
@@ -104,7 +109,12 @@ mod tests {
     use super::*;
 
     fn seat(id: i32, team: i32, ready: bool) -> Seat {
-        Seat { id, team, ready }
+        Seat {
+            id,
+            team,
+            ready,
+            bot: false,
+        }
     }
 
     #[test]
@@ -179,6 +189,7 @@ mod tests {
             id,
             team,
             ready: counts_ready(GameKind::Tfl, 0),
+            bot: false,
         }
     }
 
@@ -250,5 +261,27 @@ mod tests {
         assert_eq!(a.poll(6000, &seats, 0, false).len(), 1);
         assert_eq!(a.abort(), Some(Action::Say("Game start aborted.".into())));
         assert_eq!(a.abort(), None);
+    }
+
+    #[test]
+    fn bots_never_start_without_a_ready_human() {
+        let host = seat(0, -1, true);
+        let bot = |id| Seat {
+            id,
+            team: -1,
+            ready: true,
+            bot: true,
+        };
+        assert!(!Autohost::holds(&[host, bot(1), bot(2)], 0, false));
+        assert!(!Autohost::holds(
+            &[host, seat(1, -1, false), bot(2), bot(3)],
+            0,
+            false
+        ));
+        assert!(Autohost::holds(
+            &[host, seat(1, -1, true), bot(2)],
+            0,
+            false
+        ));
     }
 }

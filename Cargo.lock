@@ -1568,7 +1568,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "m2-rec-dump"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "m2-tag-dump"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "m2replay"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "m2soft"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-sprites",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "m2view"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "m2replay",
  "m2soft",
@@ -1644,7 +1644,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mandrake-audio"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "clap",
  "mandrake-common",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-ballistic"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-client"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-common"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-conf"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-tag",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-dialogs"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "image",
  "mandrake-common",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-hud"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "mandrake-audio",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-launcher"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "eframe",
  "egui",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-m3-in-m2"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-sim",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-m3-in-m2-render"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-m3-in-m2",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-m3-render"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "bytemuck",
  "image",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-m3-sim"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1844,21 +1844,21 @@ dependencies = [
 
 [[package]]
 name = "mandrake-math"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mandrake-mov"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
 ]
 
 [[package]]
 name = "mandrake-net"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-rec",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-rec"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "byteorder",
  "mandrake-common",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-render"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "bytemuck",
  "image",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-reports"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "flate2",
  "mandrake-common",
@@ -1900,10 +1900,11 @@ dependencies = [
 
 [[package]]
 name = "mandrake-server"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "mandrake-common",
+ "mandrake-conf",
  "mandrake-m3-in-m2",
  "mandrake-m3-sim",
  "mandrake-net",
@@ -1912,6 +1913,8 @@ dependencies = [
  "mandrake-sim",
  "mandrake-tag",
  "mandrake-tfl-sim",
+ "serde",
+ "serde_json",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
@@ -1919,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-session"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-m3-in-m2",
@@ -1931,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-sim"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1943,14 +1946,14 @@ dependencies = [
 
 [[package]]
 name = "mandrake-smacker"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
 ]
 
 [[package]]
 name = "mandrake-sprites"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "image",
@@ -1966,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-tag"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "byteorder",
  "jpeg-encoder",
@@ -1978,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-tfl-sim"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1989,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-view"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "bytemuck",
  "mandrake-common",
@@ -1999,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-web"
-version = "0.7.2"
+version = "0.8.2"
 dependencies = [
  "mandrake-client",
  "mandrake-common",

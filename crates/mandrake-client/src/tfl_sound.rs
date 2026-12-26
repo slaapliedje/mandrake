@@ -804,6 +804,8 @@ mod tests {
             mesh,
             mesh_name: "test".to_owned(),
             texture: None,
+            water_color_texture: None,
+            landscape_blend_table: None,
             archive,
             film: None,
             film_bytes: None,

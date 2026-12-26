@@ -4,24 +4,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use mandrake_server::config::Config;
+use mandrake_net::game_kind::GameKind;
+use mandrake_server::config::{Config, ResolvedConfig};
+use mandrake_server::control::Control;
 use mandrake_server::game::Server;
 use mandrake_server::rooms::{RoomManager, ServerRoomBackend, run_control_server};
 use tracing::{info, warn};
 
-const USAGE: &str = "usage: mandrake-server CONFIG.toml [--games N] [--lobby-timeout SECONDS]";
+const USAGE: &str = "usage:\n  mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS] [--bot-params PATH] [--bot-policy PATH]\n  mandrake-server --film-stats FILM.m2rec --data-dir DIR [--plugins-dir DIR] [--out JSON]";
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stdout)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
     let mut config: Option<PathBuf> = None;
     let mut games: Option<u32> = None;
     let mut lobby_timeout: Option<Duration> = None;
+    let mut bot_params: Option<PathBuf> = None;
+    let mut bot_policy: Option<PathBuf> = None;
+    let mut film_stats: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut plugins_dir: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -38,6 +39,40 @@ fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow!("--lobby-timeout SECONDS\n{USAGE}"))?;
                 lobby_timeout = Some(parse_lobby_timeout(&raw)?);
             }
+            "--bot-params" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--bot-params PATH\n{USAGE}"))?;
+                bot_params = Some(PathBuf::from(raw));
+            }
+            "--bot-policy" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--bot-policy PATH\n{USAGE}"))?;
+                bot_policy = Some(PathBuf::from(raw));
+            }
+            "--film-stats" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--film-stats FILM.m2rec\n{USAGE}"))?;
+                film_stats = Some(PathBuf::from(raw));
+            }
+            "--data-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--data-dir DIR\n{USAGE}"))?;
+                data_dir = Some(PathBuf::from(raw));
+            }
+            "--plugins-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--plugins-dir DIR\n{USAGE}"))?;
+                plugins_dir = Some(PathBuf::from(raw));
+            }
+            "--out" => {
+                let raw = args.next().ok_or_else(|| anyhow!("--out JSON\n{USAGE}"))?;
+                out_path = Some(PathBuf::from(raw));
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -46,8 +81,61 @@ fn main() -> anyhow::Result<()> {
             _ => bail!("{a}?\n{USAGE}"),
         }
     }
-    let path = config.ok_or_else(|| anyhow!("{USAGE}"))?;
-    let config = Config::load(&path)?;
+
+    if let Some(film_path) = film_stats {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .init();
+        let data_dir =
+            data_dir.ok_or_else(|| anyhow!("--film-stats requires --data-dir DIR\n{USAGE}"))?;
+        let summary = mandrake_server::stats::replay_film_stats(
+            &film_path,
+            &data_dir,
+            plugins_dir.as_deref(),
+        )?;
+        let mut json = serde_json::to_string_pretty(&summary)?;
+        json.push('\n');
+        if let Some(out) = out_path {
+            std::fs::write(&out, json).with_context(|| format!("writing {}", out.display()))?;
+        } else {
+            print!("{json}");
+        }
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stdout)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let mut config = match config {
+        Some(path) => Config::load(&path)?,
+        None => match Config::resolve_default()? {
+            ResolvedConfig::LoadedFile { config, path } => {
+                info!("mandrake-server: loaded config {}", path.display());
+                config
+            }
+            ResolvedConfig::AutoDiscovered(config) => {
+                info!(
+                    "mandrake-server: auto-discovered Myth II data at {}",
+                    config.data_dir.display()
+                );
+                config
+            }
+        },
+    };
+    if let Some(path) = bot_params {
+        config.bot_params = Some(path);
+    }
+    if let Some(path) = bot_policy {
+        config.bot_policy = Some(path);
+    }
     let stop_at_tick = std::env::var("M2_TEST_STOP_AT_TICK")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -84,6 +172,22 @@ fn main() -> anyhow::Result<()> {
         server.game_dir.display(),
         server.config.films_dir.display()
     );
+    if server.config.kind == GameKind::Myth2 {
+        info!(
+            "mandrake-server: listening on port {} ({addr}) — in Myth II, open Multiplayer -> Join Game, join {:?}, and type .bot 3 in lobby chat",
+            server.config.port, server.config.name
+        );
+    } else {
+        info!(
+            "mandrake-server: listening on port {} ({addr}) — open Multiplayer -> Join Game and join {:?}",
+            server.config.port, server.config.name
+        );
+    }
+    if let Some(bind) = server.config.control {
+        let listener = TcpListener::bind(bind).with_context(|| format!("[control] bind {bind}"))?;
+        info!("mandrake-server: control on {}", listener.local_addr()?);
+        server.control = Some(Control::listen(listener, server.game_dir.clone())?);
+    }
     if let Some(meta) = &server.config.metaserver {
         info!(
             "mandrake-server: metaserver {}:{} room {} (login: {})",
@@ -125,7 +229,7 @@ fn main() -> anyhow::Result<()> {
             stopped += 1;
             info!("mandrake-server: a start refused, the players kept in the lobby: {why}");
         }
-        if lobby.timed_out {
+        if lobby.timed_out || server.control.as_ref().is_some_and(|c| c.closed) {
             break;
         }
     }

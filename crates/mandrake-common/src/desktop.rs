@@ -238,6 +238,68 @@ fn ballistic_binary_name() -> &'static str {
     }
 }
 
+fn server_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "mandrake-server.exe"
+    } else {
+        "mandrake-server"
+    }
+}
+
+pub fn resolve_server_binary_from(
+    env_override: Option<&OsStr>,
+    sibling_exe: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(custom) = env_override.filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(custom);
+        return candidate.is_file().then_some(candidate);
+    }
+    let name = server_binary_name();
+    if let Some(exe) = sibling_exe
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        if let Some(portable_dir) = crate::data_dirs::portable_dir_from_exe(exe) {
+            for app_name in ["Mandrake Server.app", "Mandrake.app"] {
+                let bundled = portable_dir
+                    .join(app_name)
+                    .join("Contents")
+                    .join("MacOS")
+                    .join(name);
+                if bundled.is_file() {
+                    return Some(bundled);
+                }
+            }
+            if portable_dir != dir {
+                let beside_bundle = portable_dir.join(name);
+                if beside_bundle.is_file() {
+                    return Some(beside_bundle);
+                }
+            }
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_server_binary() -> Option<PathBuf> {
+    let env_override = std::env::var_os("MANDRAKE_SERVER_BIN");
+    let exe = std::env::current_exe().ok();
+    let path_env = std::env::var_os("PATH");
+    resolve_server_binary_from(env_override.as_deref(), exe.as_deref(), path_env.as_deref())
+}
+
 pub fn resolve_ballistic_binary_from(
     env_override: Option<&OsStr>,
     sibling_exe: Option<&Path>,
@@ -1581,6 +1643,85 @@ mod tests {
         fs::write(&custom_override, b"").unwrap();
         assert_eq!(
             resolve_ballistic_binary_from(
+                Some(custom_override.as_os_str()),
+                Some(&launcher_exe),
+                Some(&path_env),
+            ),
+            Some(custom_override)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_server_binary_checks_env_sibling_macos_bundles_path_and_none() {
+        let root = unique_temp_dir("resolve-server");
+        let name = server_binary_name();
+        let launcher_exe = root
+            .join("Mandrake.app")
+            .join("Contents")
+            .join("MacOS")
+            .join(launcher_binary_name());
+        fs::create_dir_all(launcher_exe.parent().unwrap()).unwrap();
+        fs::write(&launcher_exe, b"").unwrap();
+
+        let path_dir = root.join("path-bin");
+        fs::create_dir_all(&path_dir).unwrap();
+        let path_env = std::env::join_paths([&path_dir]).unwrap();
+
+        assert_eq!(resolve_server_binary_from(None, None, None), None);
+        assert_eq!(
+            resolve_server_binary_from(None, Some(&launcher_exe), Some(&path_env)),
+            None
+        );
+
+        let missing_override = root.join("missing-server");
+        assert_eq!(
+            resolve_server_binary_from(
+                Some(missing_override.as_os_str()),
+                Some(&launcher_exe),
+                Some(&path_env),
+            ),
+            None
+        );
+
+        let path_server = path_dir.join(name);
+        fs::write(&path_server, b"").unwrap();
+        assert_eq!(
+            resolve_server_binary_from(None, Some(&launcher_exe), Some(&path_env)),
+            Some(path_server)
+        );
+
+        let beside_bundle = root.join(name);
+        fs::write(&beside_bundle, b"").unwrap();
+        assert_eq!(
+            resolve_server_binary_from(None, Some(&launcher_exe), Some(&path_env)),
+            Some(beside_bundle)
+        );
+
+        let bundled_server = root
+            .join("Mandrake Server.app")
+            .join("Contents")
+            .join("MacOS")
+            .join(name);
+        fs::create_dir_all(bundled_server.parent().unwrap()).unwrap();
+        fs::write(&bundled_server, b"").unwrap();
+        assert_eq!(
+            resolve_server_binary_from(None, Some(&launcher_exe), Some(&path_env)),
+            Some(bundled_server)
+        );
+
+        let direct_sibling = launcher_exe.parent().unwrap().join(name);
+        fs::write(&direct_sibling, b"").unwrap();
+        assert_eq!(
+            resolve_server_binary_from(None, Some(&launcher_exe), Some(&path_env)),
+            Some(direct_sibling)
+        );
+
+        let custom_override = root.join("custom-server");
+        fs::write(&custom_override, b"").unwrap();
+        assert_eq!(
+            resolve_server_binary_from(
                 Some(custom_override.as_os_str()),
                 Some(&launcher_exe),
                 Some(&path_env),

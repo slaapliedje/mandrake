@@ -22,6 +22,7 @@ pub struct EngineObject {
     pub permutation: i16,
     pub shading_slot: u8,
     pub core: Option<FourCC>,
+    pub colour_row: Option<(FourCC, i16)>,
     pub velocity: [i16; 3],
     pub flags: u32,
     pub kind: u8,
@@ -61,6 +62,7 @@ impl EngineObject {
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             velocity: [0; 3],
             flags: 0,
             kind: 0,
@@ -384,6 +386,16 @@ pub fn animate_object(obj: &mut EngineObject, headers: &[SequenceHeader]) {
 impl EngineWorld {
     pub fn collection_core(&self, collection: FourCC) -> Option<FourCC> {
         self.collection_table0_cores.get(&collection).copied()
+    }
+
+    pub(crate) fn monster_colour_row(&self, i: usize) -> Option<(FourCC, i16)> {
+        let m = self.monsters.get(i)?;
+        if let Some(s) = self.morphed_units.get(&i) {
+            Some((s.unit, m.owner))
+        } else {
+            let (tag, player) = self.combat(i).unit;
+            (tag != 0).then_some((FourCC::new(tag.to_be_bytes()), player))
+        }
     }
 
     pub(crate) fn solid_copies(&self) -> impl Iterator<Item = &FadeRecord> {

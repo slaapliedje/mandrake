@@ -63,6 +63,25 @@ impl RippleWind {
         self.wind_scale = wind_scale;
     }
 
+    pub fn set_calm_directionality(&mut self, calm_directionality: f32) {
+        let next = if calm_directionality.is_finite() {
+            calm_directionality.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if (self.calm_directionality - next).abs() > 1.0e-6 {
+            self.calm_directionality = next;
+            self.wind = None;
+            self.logged = false;
+        }
+    }
+
+    pub fn game_wind_blend(&self, wind: Option<[i32; 3]>) -> f32 {
+        let (game, _) = self.game_wind(wind);
+        let x = (game / 0.5).clamp(0.0, 1.0);
+        (x * x * (3.0 - 2.0 * x)) as f32
+    }
+
     /// The game's wind (16.16 world units per tick) as metres per second, and its direction in
     /// render space (x falls with the world x, z grows with the world y).
     fn game_wind(&self, wind: Option<[i32; 3]>) -> (f64, f64) {
@@ -90,7 +109,7 @@ impl RippleWind {
         let windiness = calm_dir + (1.0 - calm_dir) * t;
         let direction = if t <= 0.0 {
             self.calm_direction_rad
-        } else if t >= 1.0 || (calm_dir <= 0.0 && self.calm_direction_rad == 0.0) {
+        } else if t >= 1.0 || calm_dir <= 1.0e-6 {
             game_direction
         } else {
             let bx = (1.0 - t) * self.calm_direction_rad.cos() + t * game_direction.cos();
@@ -173,5 +192,33 @@ mod tests {
         assert_eq!(clamped.update(None).1, 1.0);
         let mut neg = RippleWind::with_calm_breeze(1.589, 2.8, 1.5, -0.4, calm_rad);
         assert_eq!(neg.update(None).1, 0.0);
+    }
+
+    #[test]
+    fn live_calm_directionality_and_game_wind_blend_track_shore_waves_mode() {
+        let calm_rad = 32.0_f64.to_radians();
+        let mut w = RippleWind::with_calm_breeze(1.589, 2.8, 1.5, 0.0, calm_rad);
+        assert_eq!(w.game_wind_blend(None), 0.0);
+        let (_, w0, dir0) = w.update(None);
+        assert_eq!(w0, 0.0);
+        assert!((dir0 - calm_rad).abs() < 1e-12);
+        assert!(w.take_log().is_some());
+
+        w.set_calm_directionality(0.68);
+        let (_, w_legacy, _) = w.update(None);
+        assert!((w_legacy - 0.68).abs() < 1e-6);
+        assert!(w.take_log().is_some());
+
+        w.set_calm_directionality(f32::NAN);
+        assert_eq!(w.update(None).1, 0.0);
+
+        let v_for_half =
+            ((0.25 * 512.0 / (TICKS_PER_SECOND * f64::from(1.589f32))) * 65536.0).round() as i32;
+        let blend_half = w.game_wind_blend(Some([0, v_for_half, 0]));
+        assert!((blend_half - 0.5).abs() < 0.02, "{blend_half}");
+        let (_, w_light, dir_light) = w.update(Some([0, v_for_half, 0]));
+        assert!((w_light - f64::from(blend_half)).abs() < 1e-6);
+        assert!((dir_light - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(w.game_wind_blend(Some([20 * 65536, 0, 0])), 1.0);
     }
 }

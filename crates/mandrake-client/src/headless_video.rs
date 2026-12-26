@@ -257,6 +257,8 @@ pub(crate) fn run_myth2_video_capture(
         mesh_name,
         mesh_data,
         terrain_texture,
+        water_color_texture,
+        water_landscape_swapped,
         landscape_detail,
         hd_sprite_packs,
         archive,
@@ -321,6 +323,7 @@ pub(crate) fn run_myth2_video_capture(
             args.conf.as_deref(),
             mesh_tag.mesh_id.as_str(),
             &presets.water,
+            water_landscape_swapped,
         )
     };
     if let Some(settings) = water_settings.as_mut() {
@@ -466,6 +469,7 @@ pub(crate) fn run_myth2_video_capture(
                 sun_shadow_strength: lighting.sun.map(|s| s.shadow_strength),
                 water: water_settings.as_ref(),
                 terrain_texture: terrain_texture.as_ref(),
+                water_color_texture: water_color_texture.as_ref(),
                 landscape_detail: landscape_detail.as_deref(),
                 detail_textures: false,
                 detail_packs: &[],

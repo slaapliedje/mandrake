@@ -472,7 +472,7 @@ pub(super) fn send_chat(dialog: &mut Dialog, actions: &mut Vec<Action>, lobby: b
     dialog.set_enabled(SEND, false);
 }
 
-pub(super) fn add_replies(
+pub(crate) fn add_replies(
     lobby: &LobbyScreen<'_>,
     dialog: &mut Dialog,
     rows: &[PlayerRow],

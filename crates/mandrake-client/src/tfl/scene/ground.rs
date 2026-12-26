@@ -308,10 +308,7 @@ pub(crate) struct TflStains {
 
 impl TflStains {
     pub(crate) fn new(map: &TflMap, mut texels: LandscapeTexels) -> Self {
-        match map
-            .tag(b".256", map.tfl_mesh.landscape_tag)
-            .and_then(|d| tag_blend_table(&d))
-        {
+        match map.landscape_blend_table.clone() {
             Some(table) => texels.set_blend_table(table),
             None => texels.prepare_stains(),
         }
@@ -419,7 +416,7 @@ impl TflStains {
     }
 }
 
-pub(in crate::tfl) fn tag_blend_table(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn tag_blend_table(data: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| {
         data.get(at..at + 4)
             .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))

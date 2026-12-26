@@ -92,21 +92,25 @@ fn vnoise3(x: vec3<f32>) -> f32 {
     return mix(nxy0, nxy1, u.z);
 }
 
-const OCT_ROT: mat3x3<f32> = mat3x3<f32>(
-    vec3<f32>(0.80, -0.48, 0.36),
-    vec3<f32>(0.60, 0.64, -0.48),
-    vec3<f32>(0.00, 0.60, 0.80),
-);
+// Inline rotation avoids a module-scope mat3x3 constant, which older Metal
+// compilers emit with a global constructor and reject at pipeline creation.
+fn oct_rot(p: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.80 * p.x + 0.60 * p.y,
+        -0.48 * p.x + 0.64 * p.y + 0.60 * p.z,
+        0.36 * p.x - 0.48 * p.y + 0.80 * p.z,
+    );
+}
 
 fn fbm3(p_in: vec3<f32>) -> f32 {
     var p = p_in;
     var sum = 0.0;
     var amp = 0.54;
     sum += amp * vnoise3(p);
-    p = OCT_ROT * p * 2.07 + vec3<f32>(17.3, 9.1, 31.7);
+    p = oct_rot(p) * 2.07 + vec3<f32>(17.3, 9.1, 31.7);
     amp *= 0.5;
     sum += amp * vnoise3(p);
-    p = OCT_ROT * p * 2.03 + vec3<f32>(11.9, 23.4, 7.2);
+    p = oct_rot(p) * 2.03 + vec3<f32>(11.9, 23.4, 7.2);
     amp *= 0.5;
     sum += amp * vnoise3(p);
     return sum / 0.945;
@@ -122,7 +126,7 @@ fn billow_fbm3(p_in: vec3<f32>) -> f32 {
         let ridge = 1.0 - abs(n * 2.0 - 1.0);
         sum += amp * (ridge * ridge);
         norm += amp;
-        p = OCT_ROT * p * 2.11 + vec3<f32>(13.7, 29.3, 7.1);
+        p = oct_rot(p) * 2.11 + vec3<f32>(13.7, 29.3, 7.1);
         amp *= 0.48;
     }
     return clamp(sum / norm, 0.0, 1.0);

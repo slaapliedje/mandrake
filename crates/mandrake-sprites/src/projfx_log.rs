@@ -80,6 +80,7 @@ impl ProjfxLog {
                             permutation: 0,
                             shading_slot: 0,
                             core: None,
+                            colour_row: None,
                             transfer: (int(17)? as u8, int(18)? as u8, int(19)? as u8),
                         },
                     ));
