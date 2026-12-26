@@ -17,6 +17,7 @@ use mandrake_session::net::NetSettings;
 use mandrake_session::net_game::{FrameStep, NetFrame, NetLoop, NetNews, PollClock};
 use mandrake_sim::Simulation;
 use mandrake_sim::game_speed::{GameMode, GameSpeed, NORMAL_INDEX, NetGate};
+use mandrake_sim::net_game::SystemEvent;
 
 mandrake_session::net_sim_adapters!(pub(crate), Simulation, GameSpeed, NetGate);
 
@@ -213,6 +214,15 @@ impl Net {
         sim.net_end_of_batch(step.requested);
         self.core
             .send_outgoing(&mut SimNet(sim), Vec::new(), |_| {});
+    }
+
+    /// The host's speed changes and pauses since the last call; the pace takes the speed at once
+    /// (the client's `show_system_events`).
+    pub(crate) fn system_events(&mut self, sim: &mut Simulation) -> Vec<SystemEvent> {
+        if let Some(index) = sim.net_game_speed() {
+            self.speed.set_network_index(index);
+        }
+        sim.take_system_events()
     }
 
     /// The game is over and its film is written.

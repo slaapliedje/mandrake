@@ -2266,5 +2266,10 @@ Shared with the client in mandrake-hud: `net_lines`, `key_bindings::rows`, `Hud:
 `finish_chat`, `MapState::engine_state`.
 
 Guard, Rename and Rotate Units do nothing in the client's Myth II either. Not done: night lighting
-keys, the replay HUD, the volume keys, the host-lost line, and the pause and speed messages of a
-network game.
+keys, the replay HUD and the volume keys.
+
+A network game's messages: the host's speed changes show the popup, a pause shows "SERVER PAUSED"
+for as long as it lasts, and a lost host shows the game's own line for 4 seconds before the level
+closes. The speed keys do nothing for a joiner. Checked against a PC host patched to send the
+commands: 0 out of sync. The PC host lets only 30 ticks a second through at any speed, so a faster
+game does not run faster on either side.

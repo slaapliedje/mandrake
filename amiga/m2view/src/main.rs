@@ -111,6 +111,7 @@ use m2soft::maggie::{MaggieLandscape, MaggieSpans};
 use m2soft::sprites::{SpritePages, SpriteStore, Sprites, draw_sprites};
 use mandrake_hud::net_lines;
 use mandrake_sim::Simulation;
+use mandrake_sim::net_game::SystemEvent;
 use mandrake_sprites::corpse::EngineDeathGroups;
 use mandrake_sprites::decode::SpriteAtlasBuilder;
 use mandrake_sprites::drawn_world::drawn_world_kept_into;
@@ -1086,6 +1087,9 @@ fn net_line(hud: &mandrake_hud::hud::Hud, index: usize, arg: &[u8]) -> Vec<u8> {
     net_lines::networking_string(&strings, index, arg)
 }
 
+/// How long the level stays up, saying so, after a network game's host has gone.
+const HOST_GONE_HOLD: Duration = Duration::from_secs(4);
+
 /// The popups' clock (the game speed and preset popups): 30 a second of real time, as the
 /// client's input polls.
 fn popup_now(start: Instant) -> i32 {
@@ -1916,6 +1920,8 @@ fn run(
     );
     let (mut sim_clock, mut last_real) = (Duration::ZERO, Duration::ZERO);
     let mut scores_toggled = false;
+    // A network game whose host went away: since when, and the line that says so.
+    let mut host_gone: Option<(Instant, Vec<u8>)> = None;
     let mut level_end = None;
     let (mut paused, mut dropped) = (false, false);
     let mut dialog_input = Vec::new();
@@ -2104,6 +2110,8 @@ fn run(
                         }
                     }
                     A::Quit => input |= 1,
+                    // A network game runs at the host's speed.
+                    A::GameSpeedUp | A::GameSpeedDown if net.is_some() => {}
                     A::GameSpeedUp | A::GameSpeedDown => {
                         if let Some(index) = speed.adjust(a == A::GameSpeedUp, shift) {
                             println!("game speed {}/256 (index {index})", speed.speed());
@@ -2264,8 +2272,19 @@ fn run(
         // A network game: the stamped commands in, then the ticks its pace allows this frame.
         let mut net_frame = None;
         if let Some(n) = net.as_mut() {
-            if n.poll(&mut game.sim).host_lost && !n.ended() {
+            if n.poll(&mut game.sim).host_lost && !n.ended() && host_gone.is_none() {
                 println!("net: the host is gone at tick {}", game.sim.current_tick);
+                let line = bars
+                    .as_ref()
+                    .map(|b| net_line(&b.hud, net_lines::STRING_HOST_LOST, b""))
+                    .unwrap_or_default();
+                println!("console: {}", String::from_utf8_lossy(&line));
+                host_gone = Some((Instant::now(), line));
+            }
+            if host_gone
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() >= HOST_GONE_HOLD)
+            {
                 break;
             }
             net_frame = Some(n.frame(&mut game.sim));
@@ -2428,6 +2447,12 @@ fn run(
                 game.sim.end_recording();
             }
             n.after_batch(&mut game.sim, f.step);
+            for event in n.system_events(&mut game.sim) {
+                println!("net: {event:?} at tick {}", game.sim.current_tick);
+                if let (SystemEvent::Speed { index, .. }, Some(b)) = (event, bars.as_mut()) {
+                    b.hud.show_speed_popup(index, popup_now(start));
+                }
+            }
             if game.sim.engine.game.game_over && !net_over_told {
                 net_over_told = true;
                 n.map_over();
@@ -3026,7 +3051,13 @@ fn run(
                 hud_selection = Some(p.selected.clone());
             }
             hud.update_console(mandrake_sprites::media::local_time(game.sim.current_tick));
-            hud.stop_line = mandrake_hud::console::stop_text(&game.sim);
+            // The Pause button stays pressed while a dialog holds the game; a network game the
+            // host has paused says so, as nothing else would show why it stopped.
+            let host_paused = net.is_some() && game.sim.net_paused();
+            hud.set_paused(paused || host_paused);
+            hud.stop_line = mandrake_hud::console::stop_text(&game.sim)
+                .or_else(|| host_gone.as_ref().map(|(_, line)| line.clone()))
+                .or_else(|| host_paused.then(|| b"SERVER PAUSED".to_vec()));
             let keyed = o.scores
                 || scores_toggled
                 || inp.controls.is_held(
