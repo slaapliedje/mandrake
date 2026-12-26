@@ -2236,3 +2236,15 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   free for all 5,674 (34), 85gi 8,162 (48) with 27 units sent about by five overhead-map orders.
   No battle in any of them, so explosions in a network game are still untested.
 - `--net-orders` needs a film of a network game: our two test films have one player's orders.
+
+### Attack ground, and a fight over the network (2026-12-26)
+
+- Holding Control (the attack-ground modifier) did nothing on the V4: the client's three
+  `attack_ground_*` steps were never called. Now they are, in its order, so a Control-click (or a
+  right click with `right_click = "attack_ground"`) attacks the ground, on the overhead map too.
+- Dead units leave the selection after each tick: the status bar went on counting them, and orders
+  still named them. The PC client looks to have the same fault (nothing drops them there either;
+  not checked by playing it). Units that change id are followed, as in the client.
+- V4 against the PC on 82ps, 26 attack-ground orders, dwarves throwing at the ground among their own
+  thrall until only the dwarves were left: 3,290 ticks, 0 out of sync, team colours on the pieces.
+  Scripted with `--key-at T:63:0.6 --click-at T+0.25:X:Y` (Control is needed again for each throw).

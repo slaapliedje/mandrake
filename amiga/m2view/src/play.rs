@@ -19,7 +19,8 @@ use mandrake_hud::hud::Hud;
 use mandrake_hud::local_input::{PresetEffect, PresetPoll};
 use mandrake_hud::picking::Myth2World;
 use mandrake_hud::selection_input::{
-    self as si, ActionBuilder, InputAction, Outcome, PressContext, RightClickMode, SelectionMachine,
+    self as si, ActionBuilder, AttackGroundStep, InputAction, Outcome, PressContext,
+    RightClickMode, SelectionMachine,
 };
 use mandrake_hud::selection_rules;
 use mandrake_hud::unit_info;
@@ -29,7 +30,7 @@ use mandrake_sprites::interface_state::OrderFlagHide;
 use mandrake_sprites::media;
 use mandrake_sprites::move_marker::{self, LocalSprites, RemoveMode};
 use mandrake_sprites::sprite_manager::SpriteManager;
-use mandrake_sprites::unit_anim::UnitAnimator;
+use mandrake_sprites::unit_anim::{self, UnitAnimator};
 use mandrake_tag::{MeshTag, MonsterSoundType};
 use mandrake_view::camera::Camera;
 
@@ -127,6 +128,15 @@ impl Play {
             state.clear_selection = false;
         }
         let action = self.actions.poll(state);
+        // The client's three attack-ground steps: a right press (by its option) before the click
+        // is judged, the key's release after it, then the key itself.
+        self.machine.modern_mouse_controls = input.controls.options.modern_mouse_controls;
+        let replay = sim.engine.mode == 0;
+        let step = self
+            .machine
+            .attack_ground_right_press(&action, &self.selected, replay);
+        self.attack_ground_step(step, sim, hud.as_deref_mut());
+        let mode = mode_of(hud.as_deref());
         // A click while the teammates' or the alliances' menu is up only ends the menu.
         let menu_exit = matches!(mode, SELECTION_MODE_DETACH | SELECTION_MODE_ALLY)
             && if self.machine.state() == si::State::Idle {
@@ -198,6 +208,11 @@ impl Play {
         if ordered && let Some(h) = hud.as_deref_mut() {
             h.console.clear();
         }
+        let keys_run = !mouse_busy && !f.test(si::CLEAR_SELECTION);
+        if keys_run && mode_of(hud.as_deref()) == SELECTION_MODE_ATTACK_GROUND {
+            let step = self.machine.attack_ground_countdown(&action);
+            self.attack_ground_step(step, sim, hud.as_deref_mut());
+        }
         // The number keys and the preset key, held over ticks.
         let poll = PresetPoll {
             mouse_busy,
@@ -238,6 +253,12 @@ impl Play {
         {
             self.center = Some(false);
         }
+        if keys_run {
+            let step = self
+                .machine
+                .attack_ground_key(&action, &self.selected, replay);
+            self.attack_ground_step(step, sim, hud.as_deref_mut());
+        }
         for (a, shift) in input.take_presses() {
             match a {
                 ControlAction::SelectAll
@@ -265,6 +286,26 @@ impl Play {
         }
     }
 
+    /// The client's `attack_ground_step`: the mode in which a click attacks the ground.
+    fn attack_ground_step(
+        &mut self,
+        step: AttackGroundStep,
+        sim: &mut Simulation,
+        hud: Option<&mut Hud>,
+    ) {
+        if step == AttackGroundStep::None {
+            return;
+        }
+        self.clear_marks(sim, None);
+        if let Some(h) = hud {
+            match step {
+                AttackGroundStep::Enter => h.attack_ground_mode(),
+                AttackGroundStep::Exit => h.console.clear(),
+                AttackGroundStep::None | AttackGroundStep::Refused => {}
+            }
+        }
+    }
+
     /// As the client's `set_selection`: the drawn units take their frames from this.
     fn set_selection(&mut self, sim: &mut Simulation, mut ids: Vec<u32>, hud: Option<&mut Hud>) {
         let mut seen = std::collections::HashSet::new();
@@ -280,6 +321,25 @@ impl Play {
         }
         self.order_hide.units.clear();
         self.selected = ids;
+    }
+
+    /// Units that died leave the selection, so the status bar and the next orders are without
+    /// them.
+    pub fn drop_dead(&mut self, sim: &mut Simulation, hud: Option<&mut Hud>) {
+        let alive = |id: &u32| sim.units.get(id).is_some_and(|u| u.is_alive());
+        if self.selected.iter().all(alive) {
+            return;
+        }
+        let left = self.selected.iter().copied().filter(alive).collect();
+        self.set_selection(sim, left, hud);
+    }
+
+    /// Units that go on under another id (the client's `follow_renamed_units`).
+    pub fn follow_renamed(&mut self, renamed: &[(u32, u32)]) {
+        if !renamed.is_empty() {
+            unit_anim::follow_renamed(&mut self.selected, renamed);
+            unit_anim::follow_renamed(&mut self.order_hide.units, renamed);
+        }
     }
 
     /// The client's `select_all`: every own unit drawn on the screen, or none if all were selected.
@@ -986,6 +1046,7 @@ impl Play {
             }
             Outcome::AttackGround { point, special } => {
                 let (flags, z) = sim.engine.local_attack_location(point.0, point.1, special);
+                println!("attack ground: {} unit(s) at {point:?}", selection.len());
                 sim.queue_local_attack_location(mandrake_sim::LocalAttackLocation {
                     flags,
                     point: (point.0, point.1, z),

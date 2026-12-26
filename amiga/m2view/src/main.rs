@@ -2242,6 +2242,9 @@ fn run(
                 p.voices.clear();
             }
             m2replay::step(&mut game.sim);
+            if let Some(p) = play.as_mut() {
+                p.drop_dead(&mut game.sim, bars.as_mut().map(|b| &mut b.hud));
+            }
             // A selected unit whose status changed asks for the status bar again (the
             // client's take_status_bar_flags).
             if let Some(p) = play.as_ref().filter(|p| !p.selected.is_empty()) {
@@ -2258,6 +2261,9 @@ fn run(
             }
             lap(&mut t, &mut tick_parts[0]);
             animator.observe(&game.sim);
+            if let Some(p) = play.as_mut() {
+                p.follow_renamed(animator.renamed());
+            }
             if let (Some(m), Some(seen)) = (
                 map.as_mut(),
                 animator.engine_idle().and_then(|e| e.visibility_buffers()),
