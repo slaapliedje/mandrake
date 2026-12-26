@@ -676,8 +676,11 @@ fn plane_point(
     plane: f32,
 ) -> Option<(f32, f32)> {
     let (nx, ny) = (sx / w * 2.0 - 1.0, 1.0 - sy / h * 2.0);
-    let a = inv.transform_point3([nx, ny, 0.0]);
-    let b = inv.transform_point3([nx, ny, 1.0]);
+    // Both points in memory before the first call: GCC lost `ny` when it was kept in a register
+    // over it (amiga/rust/bugs/caller-saves.md).
+    let ends = [[nx, ny, 0.0], [nx, ny, 1.0]];
+    let a = inv.transform_point3(ends[0]);
+    let b = inv.transform_point3(ends[1]);
     let d = b[1] - a[1];
     if d.abs() < 1e-6 {
         return None;

@@ -35,6 +35,16 @@ pub struct Landscape {
     pub texels: Vec<u8>,
     pub tex_w: u32,
     pub tex_h: u32,
+    /// The map without the shadows painted into `texels`, and where they are: the Maggie tiles
+    /// are kept on disk without them (`maggie::MaggieLandscape::with_cache`). None if nothing
+    /// says what was painted; can be dropped once the tiles are made.
+    pub bare: Option<Bare>,
+}
+
+/// See [`Landscape::bare`].
+pub struct Bare {
+    pub texels: mandrake_view::landscape::LandscapeTexels,
+    pub painted: Vec<mandrake_view::landscape::PixelRect>,
 }
 
 impl Landscape {
@@ -68,14 +78,16 @@ impl Landscape {
         let lt = mandrake_view::landscape::LandscapeTexels::new(&tex, &mesh.landscape_shading);
         ground(lt.shade(), tex.width);
         let texels = lt.rgba(shadows);
-        Ok(Self::new(
-            mesh,
-            lod.as_ref(),
-            0,
-            texels,
-            tex.width,
-            tex.height,
-        ))
+        let painted = shadows
+            .iter()
+            .filter_map(|s| s.pixel_rect(tex.width, tex.height))
+            .collect();
+        let mut land = Self::new(mesh, lod.as_ref(), 0, texels, tex.width, tex.height);
+        land.bare = Some(Bare {
+            texels: lt,
+            painted,
+        });
+        Ok(land)
     }
 
     /// `texels` as `LandscapeTexels::rgba` gives them; `mesh_flags` as the client's map media
@@ -98,6 +110,7 @@ impl Landscape {
             texels,
             tex_w,
             tex_h,
+            bare: None,
         }
     }
 }

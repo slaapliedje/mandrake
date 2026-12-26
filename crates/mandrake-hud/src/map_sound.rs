@@ -1230,11 +1230,12 @@ impl<D: AudioDevice> SoundChannelBackend for DeviceBackend<'_, D> {
             ds.set_volume(i32::from(volumes.attenuated));
             if self.sound_3d {
                 let source = self.sources.get(channel).copied().unwrap_or_default();
+                let place = device_place(&source);
                 self.audio.channel_set_space(
                     channel,
                     ChannelSpace {
                         gain: mandrake_audio::dsound::millibels_to_gain(ds.volume),
-                        place: device_place(&source),
+                        place,
                         send: source.location.is_some(),
                         unity_centre: true,
                     },
@@ -1248,11 +1249,12 @@ impl<D: AudioDevice> SoundChannelBackend for DeviceBackend<'_, D> {
         }
         if self.sound_3d {
             let source = self.sources.get(channel).copied().unwrap_or_default();
+            let place = device_place(&source);
             self.audio.channel_set_space(
                 channel,
                 ChannelSpace {
                     gain: device_gain(volumes.attenuated),
-                    place: device_place(&source),
+                    place,
                     send: source.location.is_some(),
                     unity_centre: false,
                 },

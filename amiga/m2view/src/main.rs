@@ -1446,7 +1446,7 @@ fn run(
     };
     let overlays: Vec<_> = shadows.iter().map(ObjectShadow::overlay).collect();
     println!("scenery shadows: {}", shadows.len());
-    let land =
+    let mut land =
         Landscape::from_tags_with_shade(&game.mesh_data, &game.mesh, &tex, &overlays, |g, w| {
             models::Animated::ground(&mut animated_models, g, w);
         })?;
@@ -1465,6 +1465,7 @@ fn run(
     let t1 = Instant::now();
     let mut mag_land =
         MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
+    land.bare = None;
     mag_land.mip = o.mip;
     let t_tiles = t1.elapsed().as_millis();
     trace("Maggie tiles ready");

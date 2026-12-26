@@ -77,6 +77,33 @@ struct Padded {
     /// nearest, it stands in for the bilinear sample at a fraction of the cost (within a
     /// quarter of a texel's step).
     up: Vec<u8>,
+    /// A large one's grid pieces (`grid`) that sample anything but zero, a bit each, by rows.
+    used: u16,
+}
+
+/// The pieces a `w` x `h` overlay is laid over the ground in, along each side.
+fn grid(w: i32, h: i32) -> (i32, i32) {
+    let n = |s: i32| ((s + PIECE - 1) / PIECE).clamp(1, MAX_PIECES);
+    (n(w), n(h))
+}
+
+/// `Padded::used` of an image: a piece counts with the texels around it that its bilinear
+/// samples reach.
+fn used_pieces(pixels: &[u8], w: i32, h: i32) -> u16 {
+    let (nx, ny) = grid(w, h);
+    let mut used = 0;
+    for j in 0..ny {
+        for i in 0..nx {
+            let (x0, x1) = ((w * i / nx - 1).max(0), (w * (i + 1) / nx + 2).min(w));
+            let (y0, y1) = ((h * j / ny - 1).max(0), (h * (j + 1) / ny + 2).min(h));
+            let any = (y0..y1).any(|y| {
+                let row = &pixels[(y * w + x0) as usize..(y * w + x1) as usize];
+                row.iter().any(|&p| p != 0)
+            });
+            used |= u16::from(any) << (j * MAX_PIECES + i);
+        }
+    }
+    used
 }
 
 /// A checksum of an image's bytes: of at most 64 words spread over it and its last bytes (an
@@ -251,7 +278,8 @@ impl GlowMask {
             } else {
                 Vec::new()
             };
-            padded.insert(key, Padded { sum, pad, up });
+            let used = used_pieces(source, w, h);
+            padded.insert(key, Padded { sum, pad, up, used });
         }
         let c2 = crate::cycle_count();
         self.parts[1] += u64::from(c2.wrapping_sub(c1));
@@ -308,8 +336,8 @@ impl GlowMask {
             }
         }
         self.walked[2] += 1;
-        let nx = ((w + PIECE - 1) / PIECE).clamp(1, MAX_PIECES);
-        let ny = ((h + PIECE - 1) / PIECE).clamp(1, MAX_PIECES);
+        let (nx, ny) = grid(w, h);
+        let used = entry.used;
         // The grid's corners on screen, with their overlay coordinates.
         let mut pts = [[None::<[f32; 4]>; MAX_PIECES as usize + 1]; MAX_PIECES as usize + 1];
         for (j, row) in pts.iter_mut().enumerate().take(ny as usize + 1) {
@@ -324,6 +352,9 @@ impl GlowMask {
         let mut touched = 0;
         for j in 0..ny as usize {
             for i in 0..nx as usize {
+                if used >> (j * MAX_PIECES as usize + i) & 1 == 0 {
+                    continue;
+                }
                 let (Some(a), Some(b), Some(c), Some(d)) =
                     (pts[j][i], pts[j][i + 1], pts[j + 1][i], pts[j + 1][i + 1])
                 else {
@@ -1403,6 +1434,18 @@ mod tests {
                 s += row_step;
             }
         }
+    }
+
+    #[test]
+    fn only_pieces_that_sample_something_are_used() {
+        // 64 x 32: four pieces of 16 along, two of 16 down.
+        let mut px = vec![0u8; 64 * 32];
+        assert_eq!(used_pieces(&px, 64, 32), 0);
+        px[64 * 4 + 24] = 9; // the middle of the second piece
+        assert_eq!(used_pieces(&px, 64, 32), 0b0010);
+        px[64 * 4 + 24] = 0;
+        px[64 * 15 + 15] = 9; // a corner that four pieces share
+        assert_eq!(used_pieces(&px, 64, 32), 0b0011_0011);
     }
 
     #[test]

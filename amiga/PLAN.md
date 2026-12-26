@@ -2287,3 +2287,28 @@ Open: one run (22da, 14 s, F8, F6 and the frame rate on) wrote its report and pi
 ended, with its memory still held. It was the build before the mask fix, started just after another
 program had used Maggie. After a reboot the fixed build ended normally 6 times of 6 with the same
 keys, singly and together (and once in the network game). Cause not known.
+
+### The Wall (22da): gate shadows, a GCC bug, and the tile cache (2026-12-26)
+
+- The "models" time in the report covers the shadows too: of its 18.7 ms the models are 5.2. The
+  two animated models' shadows (the gate's) took about 6.5 ms: maps of 107 x 30 texels, of which 369
+  and 93 are dark, all filtered. Each frame's map is now cut to its dark part, and the pieces of a
+  large overlay that hold nothing are skipped. Laying 10.6 -> 6.5 ms, 9.6 -> 10.2 fps.
+- Reeds on dry land had black dashes under them on the V4 only (every picture): GCC read a saved
+  float back from the wrong bytes (`rust/bugs/caller-saves.md`). The link script now scans for it.
+- The Maggie tiles were never found in the cache in solo games: the scenery, and so its painted
+  shadows, comes from the game's seed. Every start encoded the map again (17.5 s) and left another
+  2.4 MB file. The file now holds the map without those shadows, and only the blocks they touch are
+  encoded again: 2.6 s (20.7 s the first time). Byte-identical to a full encode on 22da. The
+  `m2tiles-*` files written before today are not read any more.
+- 23b1 and cr01 lose a little (23.3 -> 22.9 and 21.1 -> 20.8 fps, two runs each). 23b1's is in the
+  game step, whose source did not change, so probably code placement; `hot-order.txt` was not
+  made again.
+
+Open: one V4 picture of 22da had three dark strips on the grass, the water's colour, four texels
+high. The tile file of that run was right (48 single blocks rounded differently from the PC's), and
+the PC does not show them with the same seed. Six more runs with that seed: no strips, and no byte
+of the tiles changed in memory during play. Perhaps Maggie's texture cache; not known.
+
+Next on this map: game step 9.6 ms a tick (39 ms a frame at this rate), landscape 22 ms, the rest of
+the shadows (the two animated ones still about 2.5 ms, colouring 2.6).

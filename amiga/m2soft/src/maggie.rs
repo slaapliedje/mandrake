@@ -58,23 +58,132 @@ pub struct MaggieLandscape {
     pub mip: bool,
 }
 
-/// The cache file's key: FNV-1a over the texels (a word at a time) and the sizes, with the
-/// encoder's version, so a changed encoder or landscape never reads a stale file.
-fn cache_key(texels: &[u8], size: [i32; 4]) -> u64 {
-    const ENCODER_VERSION: u64 = 2;
+/// The cache file's key: FNV-1a over what makes the texels (a word at a time) and the sizes, with
+/// the encoder's version, so a changed encoder or landscape never reads a stale file.
+fn cache_key(sources: &[&[u8]], size: [i32; 4]) -> u64 {
+    const ENCODER_VERSION: u64 = 3;
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ENCODER_VERSION;
     let mut mix = |w: u64| h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
     for v in size {
         mix(v as u32 as u64);
     }
-    let (words, rest) = texels.as_chunks::<4>();
-    for &w in words {
-        mix(u64::from(u32::from_le_bytes(w)));
-    }
-    for &b in rest {
-        mix(u64::from(b));
+    for source in sources {
+        let (words, rest) = source.as_chunks::<4>();
+        for &w in words {
+            mix(u64::from(u32::from_le_bytes(w)));
+        }
+        for &b in rest {
+            mix(u64::from(b));
+        }
     }
     h
+}
+
+/// Texels a side of the cells tiles are encoded in: one block of the smallest level.
+const CELL: i32 = 4 << (LEVELS - 1);
+const CELLS: i32 = TILE / CELL;
+
+/// Encode the blocks of one cell of a tile (`texel` gives the tile's), in every level, that
+/// cover a block of `blocks` (a bit for each of the cell's first-level blocks, by rows).
+fn encode_cell(
+    tile: &mut [u8],
+    (cx, cy): (i32, i32),
+    blocks: u64,
+    texel: impl Fn(i32, i32) -> [u8; 3],
+) {
+    let mut level: Vec<[u8; 3]> = (0..CELL * CELL)
+        .map(|i| texel(cx * CELL + i % CELL, cy * CELL + i / CELL))
+        .collect();
+    let (mut off, mut size, mut blocks) = (0, CELL, blocks);
+    for l in 0..LEVELS {
+        if l > 0 {
+            level = box_half(&level, size);
+            size /= 2;
+            // A block here covers two by two of the level before.
+            let n = size / 4;
+            let any = |i: i32| {
+                let at = 4 * n * (i / n) + 2 * (i % n);
+                blocks >> at & 3 != 0 || blocks >> (at + 2 * n) & 3 != 0
+            };
+            blocks = (0..n * n).filter(|&i| any(i)).fold(0, |b, i| b | 1 << i);
+        }
+        let n = size / 4;
+        let row = (TILE >> l) / 4;
+        for i in (0..n * n).filter(|i| blocks >> i & 1 != 0) {
+            let (bx, by) = (i % n, i / n);
+            let px = core::array::from_fn(|k| {
+                let (x, y) = (4 * bx + (k as i32 & 3), 4 * by + (k as i32 >> 2));
+                level[(y * size + x) as usize]
+            });
+            let at = off + (((cy * n + by) * row + cx * n + bx) * 8) as usize;
+            tile[at..at + 8].copy_from_slice(&encode_block(&px));
+        }
+        off += level_bytes(l);
+    }
+}
+
+/// Encodes the cells with blocks in `masks` (as `painted_blocks` lays them out), from the RGBA
+/// `texels` of a `tw` x `th` landscape cut into `tiles_x` tiles a row, every `step` texels.
+fn encode_tiles(
+    tiles: &mut [u8],
+    texels: &[u8],
+    (tw, th): (i32, i32),
+    (tiles_x, step): (i32, i32),
+    masks: &mut dyn Iterator<Item = u64>,
+) {
+    for (i, blocks) in masks.enumerate().filter(|&(_, m)| m != 0) {
+        let (tile, cell) = (i as i32 / (CELLS * CELLS), i as i32 % (CELLS * CELLS));
+        let (ox, oy) = (
+            tile % tiles_x * step - BORDER,
+            tile / tiles_x * step - BORDER,
+        );
+        let out = &mut tiles[tile as usize * TILE_BYTES..][..TILE_BYTES];
+        encode_cell(out, (cell % CELLS, cell / CELLS), blocks, |x, y| {
+            let (x, y) = ((ox + x).clamp(0, tw - 1), (oy + y).clamp(0, th - 1));
+            let i = ((y * tw + x) * 4) as usize;
+            [texels[i], texels[i + 1], texels[i + 2]]
+        });
+    }
+}
+
+/// The cells (by tile, `CELLS * CELLS` each) and their first-level blocks that hold any texel of
+/// `rects` in a `tw` x `th` landscape cut into tiles every `step` texels. The texels past the
+/// landscape's edge repeat its last ones.
+fn painted_blocks(
+    rects: &[mandrake_view::landscape::PixelRect],
+    (tw, th): (i32, i32),
+    (tiles_x, tiles_y): (i32, i32),
+    step: i32,
+) -> Vec<u64> {
+    let mut masks = vec![0u64; (tiles_x * tiles_y * CELLS * CELLS) as usize];
+    let span = |at: u32, len: u32, end: i32| {
+        let (a, b) = (at as i32, (at + len) as i32);
+        (
+            if a == 0 { -BORDER } else { a },
+            if b >= end { b + TILE } else { b },
+        )
+    };
+    for r in rects {
+        let ((x0, x1), (y0, y1)) = (span(r.x, r.width, tw), span(r.y, r.height, th));
+        // The tiles whose TILE texels from `t * step - BORDER` meet it.
+        let first = |a: i32| ((a + BORDER - TILE).div_euclid(step) + 1).max(0);
+        let last = |b: i32, n: i32| ((b - 1 + BORDER).div_euclid(step) + 1).min(n);
+        for ty in first(y0)..last(y1, tiles_y) {
+            for tx in first(x0)..last(x1, tiles_x) {
+                let (ox, oy) = (tx * step - BORDER, ty * step - BORDER);
+                let blocks = |a: i32, b: i32| (a.max(0) / 4)..((b.min(TILE) + 3) / 4);
+                for by in blocks(y0 - oy, y1 - oy) {
+                    for bx in blocks(x0 - ox, x1 - ox) {
+                        let n = CELL / 4;
+                        let cell = (by / n) * CELLS + bx / n;
+                        let at = (ty * tiles_x + tx) * CELLS * CELLS + cell;
+                        masks[at as usize] |= 1 << ((by % n) * n + bx % n);
+                    }
+                }
+            }
+        }
+    }
+    masks
 }
 
 /// What a triangle's spans need: its tile, and the tile's origin to subtract from texture
@@ -123,47 +232,53 @@ impl MaggieLandscape {
         let mut store = vec![0u8; n * TILE_BYTES + 32];
         let base = store.as_ptr().align_offset(32);
         let tiles = base..base + n * TILE_BYTES;
+        // Kept without the scenery's shadows: a solo game's scenery is drawn by its seed, and
+        // each new game would encode the whole map again and leave another file.
+        let table;
+        let sources: Vec<&[u8]> = match &land.bare {
+            Some(b) => {
+                table = b.texels.table().as_flattened();
+                vec![b.texels.color_index(), b.texels.shade(), table]
+            }
+            None => vec![&land.texels],
+        };
         let cache = cache_dir.map(|d| {
             d.join(format!(
                 "m2tiles-{:016x}.bin",
-                cache_key(&land.texels, [tw, th, cell_cols as i32, cell_rows as i32])
+                cache_key(&sources, [tw, th, cell_cols as i32, cell_rows as i32])
             ))
         });
+        let step = cells_per_tile * texels_per_cell;
+        let size = (tw, th);
+        let encode = |store: &mut [u8], texels: &[u8], masks: &mut dyn Iterator<Item = u64>| {
+            encode_tiles(
+                &mut store[tiles.clone()],
+                texels,
+                size,
+                (tiles_x, step),
+                masks,
+            );
+        };
         let cached = cache
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() == tiles.len());
         if let Some(bytes) = cached {
-            store[tiles].copy_from_slice(&bytes);
+            store[tiles.clone()].copy_from_slice(&bytes);
         } else {
-            let step = cells_per_tile * texels_per_cell;
-            let texel = |x: i32, y: i32| {
-                let i = ((y.clamp(0, th - 1) * tw + x.clamp(0, tw - 1)) * 4) as usize;
-                [land.texels[i], land.texels[i + 1], land.texels[i + 2]]
-            };
-            for ty in 0..tiles_y {
-                for tx in 0..tiles_x {
-                    let (ox, oy) = (tx * step - BORDER, ty * step - BORDER);
-                    let at = base + ((ty * tiles_x + tx) as usize) * TILE_BYTES;
-                    let mut level: Vec<[u8; 3]> = (0..TILE * TILE)
-                        .map(|i| texel(ox + i % TILE, oy + i / TILE))
-                        .collect();
-                    let mut off = at;
-                    for l in 0..LEVELS {
-                        let size = TILE >> l;
-                        if l > 0 {
-                            level = box_half(&level, size * 2);
-                        }
-                        let out = &mut store[off..off + level_bytes(l)];
-                        encode_dxt1(out, size, |x, y| level[(y * size + x) as usize]);
-                        off += level_bytes(l);
-                    }
-                }
+            let whole = &mut core::iter::repeat_n(u64::MAX, n * (CELLS * CELLS) as usize);
+            match &land.bare {
+                Some(b) => encode(&mut store, &b.texels.rgba(&[]), whole),
+                None => encode(&mut store, &land.texels, whole),
             }
             if let Some(p) = &cache {
                 // A partial file would be rejected by its length next time.
-                let _ = std::fs::write(p, &store[tiles]);
+                let _ = std::fs::write(p, &store[tiles.clone()]);
             }
+        }
+        if let Some(b) = &land.bare {
+            let masks = painted_blocks(&b.painted, (tw, th), (tiles_x, tiles_y), step);
+            encode(&mut store, &land.texels, &mut masks.into_iter());
         }
         #[cfg(not(target_arch = "m68k"))]
         let decoded = (0..n)
@@ -249,47 +364,38 @@ fn box_half(src: &[[u8; 3]], size: i32) -> Vec<[u8; 3]> {
 /// Encode a `size` x `size` RGB texture as DXT1, four-colour blocks (no transparency): for each
 /// 4x4 block the corners of the colours' bounding box as end points, each texel the nearest of
 /// the four colours.
-fn encode_dxt1(out: &mut [u8], size: i32, texel: impl Fn(i32, i32) -> [u8; 3]) {
-    let blocks = size / 4;
-    for by in 0..blocks {
-        for bx in 0..blocks {
-            let px: [[u8; 3]; 16] =
-                core::array::from_fn(|i| texel(bx * 4 + (i as i32 & 3), by * 4 + (i as i32 >> 2)));
-            let mut lo = [255u8; 3];
-            let mut hi = [0u8; 3];
-            for p in &px {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-            }
-            let (mut c0, mut c1) = (to565(hi), to565(lo));
-            if c0 < c1 {
-                core::mem::swap(&mut c0, &mut c1);
-            }
-            let palette = dxt1_palette(c0, c1);
-            let mut bits = 0u32;
-            if c0 != c1 {
-                for (i, p) in px.iter().enumerate() {
-                    let best = (0..4)
-                        .min_by_key(|&k| {
-                            (0..3)
-                                .map(|c| {
-                                    let d = i32::from(palette[k][c]) - i32::from(p[c]);
-                                    d * d
-                                })
-                                .sum::<i32>()
-                        })
-                        .unwrap_or(0);
-                    bits |= (best as u32) << (2 * i);
-                }
-            }
-            let at = ((by * blocks + bx) * 8) as usize;
-            out[at..at + 2].copy_from_slice(&c0.to_le_bytes());
-            out[at + 2..at + 4].copy_from_slice(&c1.to_le_bytes());
-            out[at + 4..at + 8].copy_from_slice(&bits.to_le_bytes());
+fn encode_block(px: &[[u8; 3]; 16]) -> [u8; 8] {
+    let mut lo = [255u8; 3];
+    let mut hi = [0u8; 3];
+    for p in px {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
         }
     }
+    let (mut c0, mut c1) = (to565(hi), to565(lo));
+    if c0 < c1 {
+        core::mem::swap(&mut c0, &mut c1);
+    }
+    let palette = dxt1_palette(c0, c1);
+    let mut bits = 0u32;
+    if c0 != c1 {
+        for (i, p) in px.iter().enumerate() {
+            let best = (0..4)
+                .min_by_key(|&k| {
+                    (0..3)
+                        .map(|c| {
+                            let d = i32::from(palette[k][c]) - i32::from(p[c]);
+                            d * d
+                        })
+                        .sum::<i32>()
+                })
+                .unwrap_or(0);
+            bits |= (best as u32) << (2 * i);
+        }
+    }
+    let ([a, b], [c, d], [e, f, g, h]) = (c0.to_le_bytes(), c1.to_le_bytes(), bits.to_le_bytes());
+    [a, b, c, d, e, f, g, h]
 }
 
 fn to565(c: [u8; 3]) -> u16 {
@@ -566,10 +672,12 @@ mod tests {
 
     #[test]
     fn dxt1_round_trip_is_close() {
-        let mut out = vec![0u8; level_bytes(0)];
+        let mut out = vec![0u8; TILE_BYTES];
         let f = |x: i32, y: i32| [(x / 2) as u8, (y / 2) as u8, ((x + y) / 4) as u8];
-        encode_dxt1(&mut out, TILE, f);
-        let back = decode_dxt1(&out, TILE);
+        for i in 0..CELLS * CELLS {
+            encode_cell(&mut out, (i % CELLS, i / CELLS), u64::MAX, f);
+        }
+        let back = decode_dxt1(&out[..level_bytes(0)], TILE);
         let mut worst = 0;
         for y in 0..TILE {
             for x in 0..TILE {
@@ -582,6 +690,59 @@ mod tests {
         }
         // Smooth gradients: a block's colours lie close to its line between the end points.
         assert!(worst <= 24, "worst channel error {worst}");
+    }
+
+    #[test]
+    fn painting_a_few_blocks_gives_the_tiles_of_the_painted_landscape() {
+        use mandrake_view::landscape::PixelRect;
+        // Two by two tiles, the last ones partly past the landscape's edge.
+        let ((tw, th), step) = ((420, 390), CONTENT);
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(0x41c6_4e6d).wrapping_add(12345);
+            (seed >> 16) as u8
+        };
+        let bare: Vec<u8> = (0..tw * th * 4).map(|_| noise()).collect();
+        let rect = |x, y, width, height| PixelRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // At both edges, across the tiles' borders, and one texel.
+        let rects = [
+            rect(0, 100, 5, 9),
+            rect(225, 230, 30, 21),
+            rect(410, 380, 10, 10),
+            rect(77, 0, 1, 1),
+        ];
+        let mut painted = bare.clone();
+        for r in &rects {
+            for y in r.y..r.y + r.height {
+                for x in r.x..r.x + r.width {
+                    let i = ((y * tw as u32 + x) * 4) as usize;
+                    painted[i..i + 3].iter_mut().for_each(|c| *c ^= 0x55);
+                }
+            }
+        }
+        let whole = |texels: &[u8]| {
+            let mut out = vec![0u8; 4 * TILE_BYTES];
+            let mut all = core::iter::repeat_n(u64::MAX, (4 * CELLS * CELLS) as usize);
+            encode_tiles(&mut out, texels, (tw, th), (2, step), &mut all);
+            out
+        };
+        let mut patched = whole(&bare);
+        let masks = painted_blocks(&rects, (tw, th), (2, 2), step);
+        let used: u32 = masks.iter().map(|m| m.count_ones()).sum();
+        assert!(used < 1000, "{used} blocks");
+        encode_tiles(
+            &mut patched,
+            &painted,
+            (tw, th),
+            (2, step),
+            &mut masks.into_iter(),
+        );
+        assert!(patched == whole(&painted));
     }
 
     #[test]

@@ -47,9 +47,46 @@ struct AnimShadow {
     x: i32,
     y: i32,
     width: u16,
-    height: u16,
-    frames: Vec<Vec<u8>>,
+    frames: Vec<ShadowMap>,
     ready: bool,
+}
+
+/// One frame's map: `width` x `height` bytes at map pixel `(x, y)` of the whole one.
+struct ShadowMap {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl ShadowMap {
+    /// Cut down to the part that isn't zero (The Wall's gate uses a ninth of its map).
+    fn trim(&mut self) {
+        let w = self.width.max(1);
+        let used = |i: &usize| self.pixels[*i] != 0;
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, self.height, 0);
+        for i in (0..self.pixels.len()).filter(used) {
+            (x0, x1) = (x0.min(i % w), x1.max(i % w + 1));
+            (y0, y1) = (y0.min(i / w), y1.max(i / w + 1));
+        }
+        if x0 >= x1 {
+            (x0, x1, y0, y1) = (0, 0, 0, 0);
+        } else {
+            // A pixel of zeros around it, which its edges fade into.
+            (x0, y0) = (x0.saturating_sub(1), y0.saturating_sub(1));
+            (x1, y1) = ((x1 + 1).min(w), (y1 + 1).min(self.height));
+        }
+        self.pixels = self
+            .pixels
+            .chunks_exact(w)
+            .take(y1)
+            .skip(y0)
+            .flat_map(|r| r[x0..x1].iter().copied())
+            .collect();
+        (self.x, self.y) = (self.x + x0, self.y + y0);
+        (self.width, self.height) = (x1 - x0, y1 - y0);
+    }
 }
 
 impl AnimShadow {
@@ -62,19 +99,23 @@ impl AnimShadow {
         if w == 0 || h == 0 || w > usize::try_from(maps.row_bytes).ok()? {
             return None;
         }
-        let frames: Vec<Vec<u8>> = (0..)
+        let frames: Vec<ShadowMap> = (0..)
             .map_while(|f| maps.frame(f))
-            .map(|rows| {
-                rows.chunks_exact(maps.row_bytes as usize)
+            .map(|rows| ShadowMap {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                pixels: rows
+                    .chunks_exact(maps.row_bytes as usize)
                     .flat_map(|r| r[..w].iter().copied())
-                    .collect()
+                    .collect(),
             })
             .collect();
         (!frames.is_empty()).then(|| Self {
             x: at[0] + i32::from(maps.offset[0]),
             y: at[1] + i32::from(maps.offset[1]),
             width: w as u16,
-            height: h as u16,
             frames,
             ready: false,
         })
@@ -84,7 +125,7 @@ impl AnimShadow {
         let (px, py) = (self.x >> 6, self.y >> 6);
         let (w, tex_w) = (usize::from(self.width), tex_w as usize);
         for f in &mut self.frames {
-            for (i, v) in f.iter_mut().enumerate() {
+            for (i, v) in f.pixels.iter_mut().enumerate() {
                 let (c, r) = (px + (i % w) as i32, py + (i / w) as i32);
                 let g = usize::try_from(c)
                     .ok()
@@ -95,6 +136,7 @@ impl AnimShadow {
                     .unwrap_or(255);
                 *v = g.saturating_sub(*v);
             }
+            f.trim();
         }
         self.ready = true;
     }
@@ -142,7 +184,9 @@ impl Animated {
         all.iter().filter_map(|a| {
             let s = a.shadow.as_ref().filter(|s| s.ready)?;
             let f = s.frames.get(a.shown?)?;
-            Some((s.x, s.y, s.width, s.height, f.as_slice()))
+            let at = |origin: i32, offset: usize| origin + 64 * offset as i32;
+            let (w, h) = (f.width as u16, f.height as u16);
+            Some((at(s.x, f.x), at(s.y, f.y), w, h, f.pixels.as_slice()))
         })
     }
 }
@@ -348,7 +392,7 @@ pub fn load(
 
 #[cfg(test)]
 mod anim_shadow_tests {
-    use super::AnimShadow;
+    use super::{AnimShadow, ShadowMap};
 
     #[test]
     fn shadow_takes_off_only_what_is_darker_than_the_ground() {
@@ -358,8 +402,13 @@ mod anim_shadow_tests {
             x: 64,
             y: 64,
             width: 2,
-            height: 1,
-            frames: vec![vec![100, 250]],
+            frames: vec![ShadowMap {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+                pixels: vec![100, 250],
+            }],
             ready: false,
         };
         let mut ground = vec![255u8; 16];
@@ -367,6 +416,27 @@ mod anim_shadow_tests {
         ground[6] = 200;
         s.ground(&ground, 4);
         assert!(s.ready);
-        assert_eq!(s.frames[0], [80, 0]);
+        assert_eq!(s.frames[0].pixels, [80, 0]);
+    }
+
+    #[test]
+    fn a_shadow_map_is_cut_to_its_used_part_and_a_border() {
+        let mut pixels = vec![0u8; 6 * 4];
+        pixels[6 + 3] = 7;
+        pixels[6 + 4] = 8;
+        let mut m = ShadowMap {
+            x: 0,
+            y: 0,
+            width: 6,
+            height: 4,
+            pixels,
+        };
+        m.trim();
+        assert_eq!((m.x, m.y, m.width, m.height), (2, 0, 4, 3));
+        assert_eq!(m.pixels, [0, 0, 0, 0, 0, 7, 8, 0, 0, 0, 0, 0]);
+        // Nothing left: nothing to lay.
+        m.pixels.fill(0);
+        m.trim();
+        assert_eq!((m.width, m.height, m.pixels.len()), (0, 0, 0));
     }
 }

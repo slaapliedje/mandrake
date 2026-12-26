@@ -3749,6 +3749,7 @@ mod tests {
             texels: vec![0; (cols * 8 * rows * 8 * 4) as usize],
             tex_w: cols * 8,
             tex_h: rows * 8,
+            bare: None,
         }
     }
 

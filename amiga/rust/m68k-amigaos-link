@@ -71,6 +71,16 @@ sed 's/.*/*(&)/' "${AMIGA_TEXT_ORDER:-$HERE/hot-order.txt}" > "$tmp/hot.ld"
     --weaken-symbol=_floorf --weaken-symbol=_ceilf --weaken-symbol=_roundf --weaken-symbol=_truncf \
     "$tmp/rust.o"
 
+# GCC can read a saved float back wrongly (bugs/caller-saves.md): stop if this program has that.
+if [ "${AMIGA_XFSPILL:-}" != off ]; then
+    "$G/m68k-amigaos-objdump" -d --no-show-raw-insn "$tmp/rust.o" |
+        python3 "$HERE/../tools/xfspill.py" - >"$tmp/xfspill" || {
+        echo "amigalink: miscompiled float saves (amiga/rust/bugs/caller-saves.md):" >&2
+        cat "$tmp/xfspill" >&2
+        exit 1
+    }
+fi
+
 rt="$tmp/amiga_rt.o"
 "$G/m68k-amigaos-gcc" $CFLAGS_RT -c "$HERE/rt/amiga_rt.c" -o "$rt"
 # std::net's sockets (bsdsocket.library), in an archive so programs without sockets leave it out.
