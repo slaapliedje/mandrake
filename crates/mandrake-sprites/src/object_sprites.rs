@@ -117,12 +117,7 @@ impl ObjectSprites for SpriteManager {
     }
 
     fn placed(&self, o: &DrawnObject, base: usize) -> Option<(&dyn SpriteFrames, usize, u32)> {
-        let colour_row = o
-            .monster
-            .as_ref()
-            .and_then(|m| m.colour_row)
-            .or(o.colour_row);
-        Some(match self.team_sprite(colour_row, base) {
+        Some(match self.team_sprite(o.colour_row, base) {
             Some(TeamSprite::Cache(index)) => {
                 (self.team_cache_atlas.as_deref()?, index, TEAM_CACHE_FLAG)
             }

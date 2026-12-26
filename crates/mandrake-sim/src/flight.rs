@@ -649,7 +649,9 @@ impl Simulation {
                         permutation: fo.permutation,
                         shading_slot: fo.shading_slot,
                         core: fo.core,
-                        colour_row: w.monster_colour_row(first[&id]),
+                        // Read only for projectiles, corpses and fade copies: a monster is drawn
+                        // with its unit's own row, so it is not looked up here every tick.
+                        colour_row: fo.colour_row,
                         frame: fo.frame,
                         view: fo.view,
                     },

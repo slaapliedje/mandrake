@@ -850,7 +850,6 @@ pub fn unit_object(
         monster: Some(crate::drawn::MonsterDraw {
             id: unit.id,
             bob_height: drawn.bob_height,
-            colour_row: unit.colour_row,
             bounds,
             still: drawn.motion.map_or(unit.still, |m| m.velocity == [0; 3]),
             definition_199: unit.monster.map_or(0, |m| m.definition_199),

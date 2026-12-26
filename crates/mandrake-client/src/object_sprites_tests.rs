@@ -84,7 +84,6 @@ fn monster_object(
         monster: Some(MonsterDraw {
             id: 1,
             bob_height: 0,
-            colour_row: None,
             bounds: mandrake_view::selection::ObjectBounds {
                 half_width: 0,
                 bottom: 0,

@@ -37,7 +37,6 @@ pub struct DrawnObject {
 pub struct MonsterDraw {
     pub id: u32,
     pub bob_height: i32,
-    pub colour_row: Option<(FourCC, i16)>,
     pub bounds: mandrake_view::selection::ObjectBounds,
     pub still: bool,
     pub definition_199: u8,
