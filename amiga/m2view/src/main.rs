@@ -43,7 +43,7 @@
 //!              test it without a keyboard
 //!   --play-demo  with --play: drag a box around the units at 2 s and click the ground at 4 s
 //!   --key-at S:K[:H]  press the Amiga raw key K (hex) at S seconds, hold it H s (0.1)
-//!   --click-at S:X:Y  a left click at screen pixel X,Y at S seconds
+//!   --click-at S:X:Y[:R]  a left (R: right) click at screen pixel X,Y at S seconds
 //!   --wheel-at S:N  the mouse wheel turned N notches at S seconds (positive away from the user)
 //!   --hud      the interface: the bars, the console lines, the score table and the overhead
 //!              map (default on)
@@ -190,8 +190,8 @@ struct Opts {
     play_demo: bool,
     /// `--key-at SECONDS:RAWKEY[:HOLD]`: keys pressed at those times, held HOLD seconds (0.1).
     keys_at: Vec<(f32, u8, f32)>,
-    /// `--click-at SECONDS:X:Y`: left clicks at those times and screen pixels.
-    clicks_at: Vec<(f32, i16, i16)>,
+    /// `--click-at SECONDS:X:Y[:R]`: left (or right) clicks at those times and screen pixels.
+    clicks_at: Vec<(f32, i16, i16, u8)>,
     /// `--wheel-at SECONDS:NOTCHES`: the mouse wheel turned (positive away from the user).
     wheel_at: Vec<(f32, i8)>,
     log: Option<String>,
@@ -366,12 +366,17 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--click-at" => {
                 let v = val("--click-at")?;
-                let bad = "--click-at SECONDS:X:Y";
+                let bad = "--click-at SECONDS:X:Y[:R]";
                 let mut f = v.split(':');
                 let t = f.next().and_then(|t| t.parse().ok()).ok_or(bad)?;
                 let x = f.next().and_then(|t| t.parse().ok()).ok_or(bad)?;
                 let y = f.next().and_then(|t| t.parse().ok()).ok_or(bad)?;
-                o.clicks_at.push((t, x, y));
+                let button = match f.next() {
+                    None => 0,
+                    Some("R") => 1,
+                    Some(_) => return Err(bad.into()),
+                };
+                o.clicks_at.push((t, x, y, button));
             }
             "--no-sound" => o.sound = false,
             "--models" => {
@@ -1586,21 +1591,13 @@ fn run(
         demo_clicks.push(key(input::KEY_DOWN, t));
         demo_clicks.push(key(input::KEY_UP, t + hold));
     }
-    for &(t, x, y) in &o.clicks_at {
+    for &(t, x, y, code) in &o.clicks_at {
         for (dt, kind) in [
             (0.0, input::MOVED),
             (0.02, input::BUTTON_DOWN),
             (0.1, input::BUTTON_UP),
         ] {
-            demo_clicks.push((
-                t + dt,
-                input::Event {
-                    kind,
-                    code: 0,
-                    x,
-                    y,
-                },
-            ));
+            demo_clicks.push((t + dt, input::Event { kind, code, x, y }));
         }
     }
     for &(t, n) in &o.wheel_at {
@@ -1950,6 +1947,12 @@ fn run(
             sim_clock += (real - last_real) * speed.speed().max(0) as u32 / 256;
             last_real = real;
         }
+        let orders = clicks::Orders {
+            targeting: play
+                .as_ref()
+                .is_some_and(|p| p.targeting(bars.as_ref().map(|b| &b.hud))),
+            right_through_ui: inp.controls.options.right_click_through_ui,
+        };
         while let Some(e) = screen.event() {
             if overlay {
                 dialog_input.push(e);
@@ -1959,6 +1962,7 @@ fn run(
                 map.as_mut(),
                 &inp.keys,
                 inp.buttons,
+                orders,
             ) {
                 inp.handle(e);
             }
@@ -1976,6 +1980,7 @@ fn run(
                     map.as_mut(),
                     &inp.keys,
                     inp.buttons,
+                    orders,
                 )
             {
                 inp.handle(e);
@@ -2227,6 +2232,7 @@ fn run(
                     &mut game.sim,
                     &scene,
                     bars.as_mut().map(|b| &mut b.hud),
+                    clicks.order_at.take(),
                 );
                 if let Some(s) = sound.as_mut() {
                     for (units, kind) in p.voices.drain(..) {

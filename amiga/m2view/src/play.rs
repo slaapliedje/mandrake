@@ -8,7 +8,8 @@ use mandrake_hud::attack_click;
 use mandrake_hud::bar_action::{BarOutcome, bar_tail, run_bar_action};
 use mandrake_hud::command_bar::{
     self, BarAction, GENERAL_SCATTER, GENERAL_STOP, GENERAL_TAUNT, SELECTION_MODE_ALLY,
-    SELECTION_MODE_INVENTORY, SELECTION_MODE_NORMAL, SELECTION_MODE_PRESET, SelectionInventory,
+    SELECTION_MODE_ATTACK_GROUND, SELECTION_MODE_INVENTORY, SELECTION_MODE_NORMAL,
+    SELECTION_MODE_PRESET, SELECTION_MODE_SPECIAL, SelectionInventory,
 };
 use mandrake_hud::console_menu::{
     self as cm, ConsoleMenu, DETACH_PROMPTS, MENU_ALLIANCES, MENU_INVENTORY,
@@ -94,6 +95,16 @@ impl Play {
         }
     }
 
+    /// Whether a left click picks the target of an order for the selection (on the overhead map
+    /// too, instead of moving the view).
+    pub fn targeting(&self, hud: Option<&Hud>) -> bool {
+        matches!(
+            mode_of(hud),
+            SELECTION_MODE_ATTACK_GROUND | SELECTION_MODE_SPECIAL
+        ) && !self.selected.is_empty()
+            && !self.machine.looking()
+    }
+
     /// One tick of the pointer and the keys (the client's `update_selection` and
     /// `dispatch_press`).
     pub fn tick(
@@ -102,6 +113,7 @@ impl Play {
         sim: &mut Simulation,
         scene: &Scene,
         mut hud: Option<&mut Hud>,
+        map_order: Option<(i32, i32)>,
     ) {
         let mode = mode_of(hud.as_deref());
         let (top, width, rows) = scene.window;
@@ -125,7 +137,7 @@ impl Play {
         let mut selection = self.selected.clone();
         let before = self.machine.state();
         let outcome = {
-            let mut world = Myth2World::new(
+            let world = Myth2World::new(
                 &*sim,
                 scene.mesh,
                 scene.camera,
@@ -135,6 +147,10 @@ impl Play {
                 scene.sprites.set.scenery_objects.media.as_deref(),
                 ((0, 0), media::local_time(sim.current_tick)),
             );
+            let mut world = si::OverheadMapClick {
+                world,
+                point: map_order,
+            };
             let m = &mut self.machine;
             m.left_drag_bands = input.controls.options.left_click_doesnt_gesture;
             m.alternate_unit_selection = input.controls.options.alternate_unit_selection;

@@ -2201,3 +2201,26 @@ spans fill at 14-15 ns a pixel (43 on 12846).
 - Tried and dropped: one lookup of a unit's visual in place of four (sequence, flags, scale).
   cr01's units went 1.35 -> 1.41 ms, same fps. About 7,000 cycles a unit remain, spread thin over
   many small functions.
+
+### Upstream merge, v0.8.2 (2026-12-26)
+
+- 95 upstream commits. For the V4: the sim's explosion-scan and mesh-effect height fixes, team
+  colours on corpses and body parts, sprites of units spawned during a mission, the owner's name in
+  the status bar, orders on the overhead map. Film check (cr01, 23b1): same draws and end states.
+  The two films do not show the sim fixes doing anything; a network game against an unmerged build
+  could go out of sync where they do.
+- Orders on the overhead map: a right click, an Option click, or a left click while a target is
+  asked for gives the order at the map's point (`OverheadMapClick`, shared with the client).
+  `--click-at S:X:Y:R` right-clicks. A right click on a bar no longer reaches the ground behind it.
+- The merge first cost 23b1 1.3 fps (step 8.34 -> 10.02 ms a tick), for two reasons:
+  - The per-tick object history looked up each unit's team colour (a BTreeMap and the combat
+    record) though only projectiles and corpses read it: 10.02 -> 9.10.
+  - `move_object`, `FlightProjectile::update` and `height_with` had landed on the instruction-cache
+    lines of their caller, `update_projectile_flight`: the same code and the same number of calls,
+    twice the time. The five functions (32.6 KB) are now pinned side by side at the end of
+    `hot-order.txt`, and the rest of the list is redone from a new profile (its `m2view` closures
+    are numbered, so they go stale): 9.12 -> 8.55 -> 8.07.
+- V4, two pairs each, before and after the merge: 23b1 23.45 -> 23.6 fps; cr01 21.35 -> 20.9
+  (drawn_world 1.53 -> 1.99 ms, sprites 15.0 -> 15.8; the order list comes from 23b1's profile).
+- `mandrake-server`'s `bot_client` test fails now and then: 5 runs of 10 on plain upstream, 3 of 10
+  here.
