@@ -2348,10 +2348,9 @@ or four times a tick (lend, history, publish, vitality).
   past a multiple of 8, or not, from build to build; 64-bit AMMX loads from there are slower. It now
   starts at a multiple of 16. (Pinning the loop's own alignment made no difference.)
 - V4, two pairs each, old and new: 22da 11.0 -> 11.35 fps (models step with shadows 14.05 -> 12.3
-  ms), cr01 21.3 -> 21.8, 23b1 24.35 -> 24.2 (the game step again, same source,
-  probably code placement).
-- One start-up hang (23b1, nothing printed) in 17 runs of the new builds; the same map
-  then passed four times. Taken for the old intermittent hang, not proven.
+  ms), cr01 21.3 -> 21.8, 23b1 24.35 -> 24.2 (no step or drawing timer moved with it:
+  noise).
+- One run (23b1) taken for a start-up hang was neither: see below.
 
 ### 128-bit AMMX: which cores (2026-12-26)
 
@@ -2359,3 +2358,15 @@ This V4 is a Standalone (board 5); the newest core for it is STANDALONE_12900. T
 (12934 to 12981) are out only for the UniCorn (board 8). They drop 64-bit AMMX: `glow.rs`, `blend.rs`
 and `fog.rs` use LOAD, STORE, UNPACK1632, PACK3216 and 64-bit PMULA/PADD on D registers and must be
 rewritten for V registers first. `maggie.library`'s FPU code with BANK also gives wrong results there.
+
+### A hang that probably was not one, and `taskpeek` (2026-12-26)
+
+- A 23b1 run was reported as hung at start-up because its log on the PC was empty. `rsh` had only not
+  written it yet: ended with TERM, it wrote 3 KB, up to tick 289. By the clock the V4 was reset by
+  hand within about 30 s of that line, so the reset most likely ended a run that was fine. The
+  same binary (rebuilt, byte for byte) then played 23b1 for 40 s 21 times over without a fault.
+- Earlier "start-up hangs, nothing printed" may be misread the same way: the output says where a
+  run got to only after the PC's `rsh` has ended, and not by KILL.
+- `amiga/tools/probes/taskpeek.c` (run on the V4 while a program is stuck): its task's state,
+  signals, code segments and stack; `amiga/tools/taskpeek.py` names the addresses. Tried on a running
+  m2view. Next real hang: end the `rsh`, run `taskpeek m2view 4096`, then reboot.
