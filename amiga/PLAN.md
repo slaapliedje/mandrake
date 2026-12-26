@@ -2224,3 +2224,15 @@ spans fill at 14-15 ns a pixel (43 on 12846).
   (drawn_world 1.53 -> 1.99 ms, sprites 15.0 -> 15.8; the order list comes from 23b1's profile).
 - `mandrake-server`'s `bot_client` test fails now and then: 5 runs of 10 on plain upstream, 3 of 10
   here.
+
+### After the merge: function order and network games (2026-12-26)
+
+- `textorder.py` takes several profiles (`A.pcs,B.pcs`) and always adds the pinned projectile
+  functions. An order made from cr01 and 23b1 together was timed and not kept: cr01 20.9 -> 21.0
+  fps, 23b1 23.6 -> 23.15 (step 8.07 -> 8.46). The rest of cr01's 0.4 fps since the merge is about
+  5% on nearly every sprite timer (sort, rain, shadows, unit billboards), with no one cause.
+- V4 against the PC (`mandrake --net-host 3453 --net-map M --net-players 2 --headless`), both from
+  this merge, 0 out of sync in each: 23b1 co-op 3,801 ticks (23 SYNC checks sent by the host), 23b1
+  free for all 5,674 (34), 85gi 8,162 (48) with 27 units sent about by five overhead-map orders.
+  No battle in any of them, so explosions in a network game are still untested.
+- `--net-orders` needs a film of a network game: our two test films have one player's orders.

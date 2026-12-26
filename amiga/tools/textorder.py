@@ -5,9 +5,9 @@ The 68080's instruction cache is 32 KB with few ways, so functions that run toge
 other when the link happens to place them badly: identical code ran the game step 20% slower in one
 build than in another. A fixed order makes timings of two builds comparable.
 
-    textorder.py PROFILE.pcs BINARY RUST.O [--last SEC] [--cover PCT] > amiga/rust/hot-order.txt
+    textorder.py PROFILE.pcs[,MORE.pcs] BINARY RUST.O [--last SEC] [--cover PCT] > amiga/rust/hot-order.txt
 
-PROFILE.pcs, BINARY and RUST.O come from a frame-pointer build (AMIGA_FRAME_POINTER=1,
+Several profiles (of one binary, on different maps) count alike with the same --last. PROFILE.pcs, BINARY and RUST.O come from a frame-pointer build (AMIGA_FRAME_POINTER=1,
 AMIGA_LINK_KEEP=1), as for pcsamp.py. The output is one section-name pattern a line: crate hashes
 become '*', so the list survives rebuilds; a name that no longer exists is ignored by the linker.
 Each function is placed after its most frequent caller; the groups go by samples per byte.
@@ -16,6 +16,13 @@ import argparse, bisect, os, re, struct, subprocess, sys
 G16 = os.path.expanduser('~/dev/toolchains/amigaos-gcc16/bin/m68k-amigaos-')
 TC = os.path.expanduser('~/dev/toolchains/amigaos/bin/m68k-amigaos-')
 CACHE = 32 * 1024
+# The projectiles' step, 32.6 KB that runs as one loop: left to the link order it may overlap itself
+# in the cache and take twice the time (PLAN.md, "Upstream merge, v0.8.2").
+PINNED = """_RNvMs3_NtCs*_12mandrake_sim6flightNtB*_10Simulation24update_projectile_flight
+_RNvMs6_NtCs*_12mandrake_sim11projectilesNtB*_16FlightProjectile6update
+_RNvNtCs*_12mandrake_sim11projectiles11move_object
+_RNvMNtCs*_12mandrake_sim11projectilesNtB*_13FlightTerrain11height_with
+_RNvMNtCs*_12mandrake_sim11projectilesNtB*_13FlightTerrain20move_may_touch_media"""
 
 ap = argparse.ArgumentParser()
 ap.add_argument('samples'); ap.add_argument('binary'); ap.add_argument('rust_o')
@@ -23,14 +30,17 @@ ap.add_argument('--last', type=float, default=0.0)
 ap.add_argument('--cover', type=float, default=95.0)
 o = ap.parse_args()
 
-data = open(o.samples, 'rb').read()
-magic, rate, n, nsegs = struct.unpack('>4I', data[:16])
-if magic != 0x50435332: sys.exit('needs a pcstack profile (PCS2)')
-depth = struct.unpack('>I', data[16:20])[0]
-text0, size0 = struct.unpack('>2I', data[20:28])
-rec = 1 + depth
-words = struct.unpack('>%dI' % (n * rec), data[20 + 8 * nsegs: 20 + 8 * nsegs + 4 * n * rec])
-first = max(0, n - int(o.last * rate)) if o.last else 0
+def load(path):
+    data = open(path, 'rb').read()
+    magic, rate, n, nsegs = struct.unpack('>4I', data[:16])
+    if magic != 0x50435332: sys.exit('needs a pcstack profile (PCS2)')
+    rec = 1 + struct.unpack('>I', data[16:20])[0]
+    text0 = struct.unpack('>I', data[20:24])[0]
+    at = 20 + 8 * nsegs
+    words = struct.unpack('>%dI' % (n * rec), data[at: at + 4 * n * rec])
+    first = max(0, n - int(o.last * rate)) if o.last else 0
+    return text0, [words[k * rec: (k + 1) * rec] for k in range(first, n)]
+profiles = [load(p) for p in o.samples.split(',')]
 
 def nm(tool, path):
     out = []
@@ -46,26 +56,27 @@ addrs = [a for a, _ in rust]
 end = int(next(l.split()[2] for l in subprocess.run([G16 + 'objdump', '-h', o.rust_o],
           capture_output=True, text=True).stdout.splitlines() if ' .text ' in l), 16)
 
-def fn(pc):
+def fn(pc, text0):
     off = pc - text0 - shift
     if not 0 <= off < end: return None
     i = bisect.bisect_right(addrs, off) - 1
     return i if i >= 0 else None
 
 hits, calls = {}, {}
-for k in range(first, n):
-    f = fn(words[k * rec])
-    if f is None: continue
-    hits[f] = hits.get(f, 0) + 1
-    chain = [f]
-    for w in words[k * rec + 1: (k + 1) * rec]:
-        c = fn(w - 2) if w else None
-        if c is None: break
-        chain.append(c)
-    for callee, caller in set(zip(chain, chain[1:])):
-        if callee != caller:
-            by = calls.setdefault(callee, {})
-            by[caller] = by.get(caller, 0) + 1
+for text0, samples in profiles:
+    for sample in samples:
+        f = fn(sample[0], text0)
+        if f is None: continue
+        hits[f] = hits.get(f, 0) + 1
+        chain = [f]
+        for w in sample[1:]:
+            c = fn(w - 2, text0) if w else None
+            if c is None: break
+            chain.append(c)
+        for callee, caller in set(zip(chain, chain[1:])):
+            if callee != caller:
+                by = calls.setdefault(callee, {})
+                by[caller] = by.get(caller, 0) + 1
 
 size = lambda f: (addrs[f + 1] if f + 1 < len(addrs) else end) - addrs[f]
 total, kept, seen = sum(hits.values()), [], 0
@@ -102,3 +113,5 @@ for f in kept:
     if name not in done:
         done.add(name)
         print('.text.' + name)
+for name in PINNED.split():
+    print('.text.' + name)
