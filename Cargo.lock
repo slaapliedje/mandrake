@@ -1593,6 +1593,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "m2bot"
+version = "0.8.2"
+dependencies = [
+ "m2replay",
+ "mandrake-common",
+ "mandrake-hud",
+ "mandrake-rec",
+ "mandrake-sim",
+]
+
+[[package]]
 name = "m2replay"
 version = "0.8.2"
 dependencies = [

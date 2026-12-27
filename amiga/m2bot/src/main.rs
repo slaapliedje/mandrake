@@ -1,0 +1,280 @@
+//! Plays solo missions without a screen, through the commands a player gives, to find crashes,
+//! stops and games that never end; each game's film can then be replayed on the V4.
+//!
+//!     m2bot DATA_DIR [--map MESH[,MESH...]] [--seeds N] [--first-seed S] [--difficulty N]
+//!           [--ticks MAX] [--out DIR]
+//!
+//! Without `--map`, every map. Each game runs in a process of its own (`--one`), so a crash or a
+//! hang costs only that game. In DIR: `MESH-SEED.m2rec` (the film), `.end` (the state it must
+//! replay to, as `m2replay` prints it), `.log`, and `results.tsv` for all of them.
+
+mod player;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use mandrake_common::FourCC;
+use mandrake_rec::writer::{NewGameData, Recorder, SoloNewGame};
+use mandrake_sim::Simulation;
+
+/// A game that takes longer than this is reported as hung and ended.
+const TIMEOUT: Duration = Duration::from_secs(600);
+
+struct Opts {
+    data: PathBuf,
+    maps: Vec<String>,
+    seeds: u32,
+    first_seed: u32,
+    difficulty: i16,
+    ticks: u32,
+    out: PathBuf,
+    one: bool,
+}
+
+fn parse_args() -> Result<Opts, String> {
+    let mut o = Opts {
+        data: PathBuf::new(),
+        maps: Vec::new(),
+        seeds: 1,
+        first_seed: 1,
+        difficulty: 0,
+        // Twenty minutes.
+        ticks: 36_000,
+        out: "m2bot-out".into(),
+        one: false,
+    };
+    let mut args = std::env::args().skip(1);
+    let mut data = None;
+    while let Some(a) = args.next() {
+        let mut val = || args.next().ok_or(format!("{a} needs a value"));
+        let number = |v: String| v.parse::<u32>().map_err(|e| format!("{v}: {e}"));
+        match a.as_str() {
+            "--map" => o.maps = val()?.split(',').map(str::to_string).collect(),
+            "--seeds" => o.seeds = number(val()?)?,
+            "--first-seed" => o.first_seed = number(val()?)?,
+            "--difficulty" => o.difficulty = number(val()?)? as i16,
+            "--ticks" => o.ticks = number(val()?)?,
+            "--out" => o.out = val()?.into(),
+            "--one" => o.one = true,
+            _ if data.is_none() => data = Some(a),
+            _ => return Err(format!("unknown argument {a}")),
+        }
+    }
+    o.data = data
+        .ok_or("usage: m2bot DATA_DIR [--map MESH,...] [--seeds N] [--out DIR]")?
+        .into();
+    Ok(o)
+}
+
+fn mesh_id(name: &str) -> Result<FourCC, String> {
+    <[u8; 4]>::try_from(name.as_bytes())
+        .or_else(|_| {
+            let mut id = [b' '; 4];
+            let n = name.len();
+            (n < 4).then(|| id[..n].copy_from_slice(name.as_bytes()));
+            if n < 4 { Ok(id) } else { Err(()) }
+        })
+        .map(FourCC::new)
+        .map_err(|()| format!("not a map's id: {name}"))
+}
+
+/// What two runs of a game must agree on.
+fn state(sim: &Simulation) -> String {
+    format!(
+        "next_tick={} rng={} checksum={} end={:?} stop={:?}",
+        sim.current_tick,
+        sim.rng.state,
+        sim.state_checksum,
+        sim.game_end(),
+        sim.engine_stop.as_ref().map(ToString::to_string),
+    )
+}
+
+fn over(sim: &Simulation) -> bool {
+    sim.ticks_stopped() || sim.engine_stop.is_some() || sim.game_end().is_some()
+}
+
+/// Plays one game to its end (or `ticks`), writes its film, and replays that. The last line
+/// printed is the game's row of the results.
+fn play_one(o: &Opts) -> Result<(), String> {
+    let name = &o.maps[0];
+    let (mesh, seed) = (mesh_id(name)?, o.first_seed);
+    let game = m2replay::load_solo(&o.data, mesh, o.difficulty, seed, Default::default())?;
+    let mut sim = game.sim;
+    let recorder = Recorder::new(
+        NewGameData::solo(&SoloNewGame {
+            mesh,
+            difficulty: o.difficulty,
+            seed: sim.sync_snapshot.0,
+            options: sim.game_option_flags(),
+            plugins: Vec::new(),
+        }),
+        &sim.carried_initializers,
+    );
+    sim.recorded_commands = Some(Vec::new());
+    sim.recording_ended = false;
+    let mut bot = player::Player::new(seed);
+    let started = Instant::now();
+    let start = player::census(&sim);
+    let mut worst = (0, Duration::ZERO);
+    while !over(&sim) && sim.current_tick < o.ticks {
+        bot.think(&mut sim);
+        let t = Instant::now();
+        m2replay::step(&mut sim);
+        let t = t.elapsed();
+        if t > worst.1 {
+            worst = (sim.current_tick, t);
+        }
+        if sim.current_tick.is_multiple_of(1800) {
+            let (own, foes) = player::census(&sim);
+            println!(
+                "tick {}: {own} own, {foes} enemies, {} orders",
+                sim.current_tick, bot.orders
+            );
+        }
+    }
+    let played = state(&sim);
+    let (own, foes) = player::census(&sim);
+    let outcome = match (&sim.engine_stop, sim.game_end()) {
+        (Some(_), _) => "STOPPED".to_string(),
+        (None, Some(e)) => format!("ended:{}", e.code),
+        (None, None) if sim.current_tick >= o.ticks => "timeup".into(),
+        (None, None) => "halted".into(),
+    };
+    println!("{played}");
+
+    let mut recorder = recorder;
+    for c in sim.recorded_commands.as_deref().unwrap_or_default() {
+        recorder.record_packet(c);
+    }
+    let film = recorder.finish(sim.current_tick);
+    let stem = o
+        .out
+        .join(format!("{}-{seed}", name.replace(['\'', ' '], "_")));
+    let write = |ext: &str, data: &[u8]| {
+        let p = stem.with_extension(ext);
+        std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    write("m2rec", &film)?;
+    write("end", format!("{played}\n").as_bytes())?;
+    let ticks = sim.current_tick;
+    let ms = started.elapsed().as_millis();
+    drop(sim);
+
+    // The film must replay to the same state.
+    let mut replay = m2replay::load(&o.data, &film)?.sim;
+    while replay.current_tick < ticks && !replay.ticks_stopped() && replay.engine_stop.is_none() {
+        m2replay::step(&mut replay);
+    }
+    let again = state(&replay);
+    let (a, b) = (rng_part(&played), rng_part(&again));
+    let film = if a == b { "same" } else { "DIFFERS" };
+    if a != b {
+        println!("the film replays to {again}");
+    }
+    println!(
+        "ROW\t{name}\t{seed}\t{outcome}\t{ticks}\t{}/{}\t{}/{}\t{}\t{film}\t{ms}\t{}@{}",
+        own,
+        start.0,
+        foes,
+        start.1,
+        bot.orders,
+        worst.1.as_micros(),
+        worst.0,
+    );
+    Ok(())
+}
+
+/// The tick and the random generator: a film has no local player, so its end can be told
+/// differently.
+fn rng_part(state: &str) -> &str {
+    state.split(" end=").next().unwrap_or(state)
+}
+
+const HEADER: &str = "map\tseed\toutcome\tticks\town\tenemies\torders\tfilm\tms\tworst_us";
+
+/// Runs one game in its own process; its row.
+fn run_child(o: &Opts, name: &str, seed: u32) -> Result<String, String> {
+    let log = o
+        .out
+        .join(format!("{}-{seed}.log", name.replace(['\'', ' '], "_")));
+    let file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err = file.try_clone().map_err(|e| e.to_string())?;
+    let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .arg(&o.data)
+        .args(["--one", "--map", name, "--first-seed", &seed.to_string()])
+        .args([
+            "--difficulty",
+            &o.difficulty.to_string(),
+            "--ticks",
+            &o.ticks.to_string(),
+        ])
+        .arg("--out")
+        .arg(&o.out)
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::from(err))
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(s);
+        }
+        if started.elapsed() > TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    if let Some(row) = text.lines().rev().find_map(|l| l.strip_prefix("ROW\t")) {
+        return Ok(row.to_string());
+    }
+    let last = text.lines().last().unwrap_or("").replace('\t', " ");
+    let what = match status {
+        None => "HUNG",
+        Some(s) if s.code() == Some(1) => "ERROR",
+        Some(_) => "CRASHED",
+    };
+    Ok(format!("{name}\t{seed}\t{what}\t{last}"))
+}
+
+fn run_all(o: &Opts) -> Result<(), String> {
+    let maps = if o.maps.is_empty() {
+        m2replay::maps(Path::new(&o.data))
+            .into_iter()
+            .map(|(id, _)| id.to_string())
+            .collect()
+    } else {
+        o.maps.clone()
+    };
+    std::fs::create_dir_all(&o.out).map_err(|e| format!("{}: {e}", o.out.display()))?;
+    let path = o.out.join("results.tsv");
+    let mut results =
+        std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut line = |l: &str| {
+        println!("{l}");
+        writeln!(results, "{l}").map_err(|e| e.to_string())
+    };
+    line(HEADER)?;
+    for name in &maps {
+        for seed in o.first_seed..o.first_seed + o.seeds {
+            line(&run_child(o, name.trim(), seed)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let run = parse_args().and_then(|o| if o.one { play_one(&o) } else { run_all(&o) });
+    match run {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("m2bot: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

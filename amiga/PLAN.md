@@ -2408,3 +2408,27 @@ three float compares (about 15 cycles apiece).
   2.07 -> 1.78 ms, but 23b1 lost 0.5 fps to code placement.
 - So `hot-order.txt` is made again, from profiles of all three maps together: 22da 12.4 -> 12.65, cr01
   22.25 -> 22.5, 23b1 24.8 -> 25.3. An order from 23b1 alone was worse on all three, 23b1 included.
+
+### The landscape is near Maggie's limit; two attempts at the reflections (2026-12-26)
+
+- 23b1 paints 271,000 landscape pixels: 8.4 ms at Maggie's 31 ns each, and its triangles take 9.9 ms in
+  all. The Wall's 15.5 ms hold the models' reflections too (`between`), 82% of whose pixels the dry
+  land then covers.
+- Skipping reflected triangles that are seen over dry ground (a table of the wet cells, tested where
+  the lines of sight cross the water): exact pictures, but the triangles it skips there drew no spans,
+  and building the table took seconds. Dropped.
+- Drawing the reflections farthest first without depth: 0.4 ms off the phase, nothing on the fps.
+  Dropped.
+
+### A bot that plays the maps (2026-12-26)
+
+`amiga/m2bot` plays solo games without a screen, with the commands a player's clicks give: all it
+commands go for the nearest enemy, again every 3 s; when nothing dies for a minute, another target
+or a walk. Each game runs in its own process (a crash or a hang costs only that game), and its film
+is replayed and must reach the same state. `m2bot DATA --seeds 3 --out DIR`; `results.tsv` has a row
+a game, and the films are there for the V4 to replay (`m2replay`, `m2view`).
+
+First round, all 47 maps, three seeds, the easiest difficulty, at most 20 minutes of play each: 141
+games in 190 s, no crash, hang or engine stop, every film the same. Won (end code 1): 01, 02 and 11
+every time, 24 twice in three. Not judged yet: maps that go on with no enemy left (town gates, the
+multiplayer maps played solo), and 00, whose units the bot does not get to command.

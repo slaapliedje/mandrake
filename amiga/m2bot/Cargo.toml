@@ -1,0 +1,13 @@
+[package]
+name = "m2bot"
+description = "Plays the maps without a screen: finds crashes and stops, and records films for the Apollo V4 to replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+m2replay = { path = "../m2replay" }
+mandrake-common.workspace = true
+mandrake-hud.workspace = true
+mandrake-rec.workspace = true
+mandrake-sim.workspace = true

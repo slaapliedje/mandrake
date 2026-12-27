@@ -30,6 +30,7 @@ members = [
     "crates/mandrake-reports",
     "tools/m2-tag-dump",
     "tools/m2-rec-dump",
+    "amiga/m2bot",
     "amiga/m2replay",
     "amiga/m2soft",
     "amiga/m2view",
