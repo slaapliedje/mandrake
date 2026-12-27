@@ -113,11 +113,13 @@ pub fn new_path(
         };
         let PathScratch {
             nodes,
+            made,
             dirs,
             corners,
             out,
             ..
         } = scratch;
+        let nodes = &nodes[..*made];
         first_point_scratch(
             cells, fire, request, start_cell, nodes, end, radius, dirs, corners, out,
         )
@@ -140,7 +142,7 @@ struct SearchNode {
 
 /// The open list: nodes by total, the newest first among equals, chained through `next`.
 struct OpenList {
-    heads: Vec<u16>,
+    heads: Box<[u16; Self::TOTALS]>,
     used: [u32; Self::TOTALS / 32],
     /// The words of `used` that may hold a bit; none when `low > high`.
     low: usize,
@@ -152,7 +154,7 @@ impl OpenList {
 
     fn new() -> Self {
         Self {
-            heads: vec![SEARCH_NONE; Self::TOTALS],
+            heads: boxed(SEARCH_NONE),
             used: [0; Self::TOTALS / 32],
             low: Self::TOTALS / 32,
             high: 0,
@@ -167,11 +169,12 @@ impl OpenList {
         self.high = 0;
     }
 
-    /// `total` is 0 or more.
-    fn push(&mut self, nodes: &mut [SearchNode], total: i16, node: u16) {
-        let t = total as usize;
+    /// Adds a node with this `total` (0 or more) and returns its `next`.
+    #[must_use]
+    fn push(&mut self, total: i16, node: u16) -> u16 {
+        let t = total as usize & (Self::TOTALS - 1);
         let (word, bit) = (t >> 5, 0x8000_0000u32 >> (t & 31));
-        nodes[node as usize].next = if self.used[word] & bit != 0 {
+        let next = if self.used[word] & bit != 0 {
             self.heads[t]
         } else {
             self.used[word] |= bit;
@@ -180,6 +183,7 @@ impl OpenList {
         self.heads[t] = node;
         self.low = self.low.min(word);
         self.high = self.high.max(word);
+        next
     }
 
     fn pop(&mut self, nodes: &[SearchNode]) -> Option<u16> {
@@ -204,9 +208,31 @@ impl OpenList {
     }
 }
 
+fn boxed<T: Copy, const N: usize>(value: T) -> Box<[T; N]> {
+    match vec![value; N].into_boxed_slice().try_into() {
+        Ok(array) => array,
+        Err(_) => unreachable!("the vector has N items"),
+    }
+}
+
+/// One of `DIRECTIONS` as offsets into the map's cells and the `visited` bits.
+#[derive(Clone, Copy, Default)]
+struct Step {
+    cell: i32,
+    bit: i32,
+    x: i32,
+    y: i32,
+}
+
 struct PathScratch {
     visited: [u32; 128 * 4],
-    nodes: Vec<SearchNode>,
+    steps: [Step; 8],
+    nodes: Box<[SearchNode; Self::NODES]>,
+    /// How many of `nodes` this search has made.
+    made: usize,
+    /// The node nearest to the goal, and its estimate.
+    best: usize,
+    best_estimate: i32,
     open: OpenList,
     /// `closed` for each low byte of a cell's flags, for `closed_mask`.
     closed: [bool; 256],
@@ -217,10 +243,24 @@ struct PathScratch {
 }
 
 impl PathScratch {
+    const NODES: usize = NODE_LIMIT as usize + 1;
+
     fn new() -> Self {
         Self {
             visited: [0; 128 * 4],
-            nodes: Vec::with_capacity(NODE_LIMIT as usize + 1),
+            steps: [Step::default(); 8],
+            nodes: boxed(SearchNode {
+                next: SEARCH_NONE,
+                parent: SEARCH_NONE,
+                cost: 0,
+                total: 0,
+                x: 0,
+                y: 0,
+                direction: -1,
+            }),
+            made: 0,
+            best: 0,
+            best_estimate: 0,
             open: OpenList::new(),
             closed: [false; 256],
             closed_mask: None,
@@ -272,6 +312,72 @@ fn visited_around(visited: &[u32; 128 * 4], x: i32, y: i32) -> u8 {
     AROUND[(rows[0] & 7 | (rows[1] & 7) << 3 | (rows[2] & 7) << 6) as usize]
 }
 
+fn on_border(x: i32, y: i32) -> bool {
+    x == 0 || y == 0 || x == 0x7f || y == 0x7f
+}
+
+/// The plain part of a step of `search_scratch`: visits the unvisited neighbours `todo` of node
+/// `cur`, which lies inside the window and the map, up to the first that needs more care (fire, the
+/// goal, the window's border, the last nodes, a total the open list cannot hold). Returns those left.
+///
+/// Apart from the rest because it is most of a search, and small enough for a 68k's registers.
+#[inline(never)]
+fn expand(
+    scratch: &mut PathScratch,
+    flags: &[u16],
+    goal: (i32, i32),
+    cur: usize,
+    cell: i32,
+    mut todo: u32,
+) -> u32 {
+    let cur = cur & (PathScratch::NODES - 1);
+    let n = scratch.nodes[cur];
+    let (lx, ly) = (i32::from(n.x), i32::from(n.y));
+    let cost = i32::from(n.cost) + if n.direction <= 3 { 0x16 } else { 0x10 };
+    let bit0 = ly * 128 + lx;
+    while todo != 0 {
+        let dir = todo.leading_zeros() as usize & 7;
+        let step = scratch.steps[dir];
+        let Some(&nf) = flags.get((cell + step.cell) as usize) else {
+            break;
+        };
+        let bit = (bit0 + step.bit) as usize;
+        let (word, bit) = (bit >> 5 & (128 * 4 - 1), 1u32 << (bit & 31));
+        if !scratch.closed[usize::from(nf as u8)] {
+            let (x, y) = (lx + step.x, ly + step.y);
+            let est = estimate(x - goal.0, y - goal.1) as i32;
+            let total = est + cost;
+            let k = scratch.made;
+            if nf & 0x200 != 0
+                || est == 0
+                || k >= NODE_LIMIT as usize
+                || total as u32 > i16::MAX as u32
+                || on_border(x, y)
+            {
+                break;
+            }
+            let next = scratch.open.push(total as i16, k as u16);
+            scratch.nodes[k & (PathScratch::NODES - 1)] = SearchNode {
+                next,
+                parent: cur as u16,
+                x: x as u8,
+                y: y as u8,
+                direction: dir as i8,
+                cost: cost as i16,
+                total: total as i16,
+            };
+            scratch.made = k + 1;
+            if est < scratch.best_estimate {
+                scratch.best_estimate = est;
+                scratch.best = k;
+            }
+        }
+        scratch.visited[word] |= bit;
+        todo &= !(0x8000_0000 >> dir);
+    }
+    todo
+}
+
 fn search_scratch(
     cells: &MeshCells,
     fire: &dyn FireCells,
@@ -294,7 +400,6 @@ fn search_scratch(
     let (ox, oy) = (origin(start.0, w), origin(start.1, h));
     let mut fire_cost: Option<i32> = None;
     scratch.visited.fill(0);
-    scratch.nodes.clear();
     scratch.open.clear();
     if scratch.closed_mask != Some(mask) {
         scratch.closed_mask = Some(mask);
@@ -302,12 +407,8 @@ fn search_scratch(
             *c = closed(mask, f as u16);
         }
     }
-    let is_closed = &scratch.closed;
-    let visited = &mut scratch.visited;
-    let nodes = &mut scratch.nodes;
-    let open = &mut scratch.open;
     let h0 = estimate(start.0 - goal.0, start.1 - goal.1);
-    nodes.push(SearchNode {
+    scratch.nodes[0] = SearchNode {
         next: SEARCH_NONE,
         parent: SEARCH_NONE,
         x: (start.0 - ox) as u8,
@@ -315,20 +416,25 @@ fn search_scratch(
         direction: -1,
         cost: 0,
         total: h0 as i16,
-    });
-    let mut best = 0usize;
-    let mut best_estimate = i32::from(h0 as i16);
-    let mut count: u32 = 1;
+    };
+    scratch.made = 1;
+    scratch.best = 0;
+    scratch.best_estimate = i32::from(h0 as i16);
+    for (step, &(x, y)) in scratch.steps.iter_mut().zip(&DIRECTIONS) {
+        *step = Step {
+            cell: y * w + x,
+            bit: y * 128 + x,
+            x,
+            y,
+        };
+    }
     let mut walk = false;
-    let on_border = |x: i32, y: i32| x == 0 || y == 0 || x == 0x7f || y == 0x7f;
     let mut border = on_border(start.0 - ox, start.1 - oy);
-    let cell_step = DIRECTIONS.map(|(dx, dy)| dy * w + dx);
-    let bit_step = DIRECTIONS.map(|(dx, dy)| dy * 128 + dx);
     let mut head: u16 = SEARCH_NONE;
     let mut cur = 0usize;
     let flags = request.flags;
     loop {
-        let n = nodes[cur];
+        let n = scratch.nodes[cur];
         let (lx, ly) = (i32::from(n.x), i32::from(n.y));
         let (cx, cy) = (ox + lx, oy + ly);
         let cell = cy * w + cx;
@@ -355,13 +461,23 @@ fn search_scratch(
         // Direction 0 in the top bit.
         let mut todo = dirs.reverse_bits();
         if inside {
-            todo &= !(u32::from(visited_around(visited, lx, ly)) << 24);
+            todo &= !(u32::from(visited_around(&scratch.visited, lx, ly)) << 24);
+            if !walk {
+                todo = expand(
+                    scratch,
+                    &cells.flags,
+                    (goal.0 - ox, goal.1 - oy),
+                    cur,
+                    cell,
+                    todo,
+                );
+            }
         }
         while todo != 0 {
             let dir = todo.leading_zeros() as usize;
             todo &= !(0x8000_0000 >> dir);
-            let (dx, dy) = DIRECTIONS[dir & 7];
-            let (nlx, nly) = (lx + dx, ly + dy);
+            let step = scratch.steps[dir];
+            let (nlx, nly) = (lx + step.x, ly + step.y);
             let (nx, ny) = (nlx + ox, nly + oy);
             if !inside {
                 if (w as u32) <= nx as u32 || (h as u32) <= ny as u32 {
@@ -375,15 +491,15 @@ fn search_scratch(
                     return Ok(Some(cur));
                 }
             }
-            let bit = (bit0 + bit_step[dir]) as usize;
+            let bit = (bit0 + step.bit) as usize;
             let (word, bit) = (bit >> 5, 1u32 << (bit & 31));
-            let seen = visited[word];
+            let seen = scratch.visited[word];
             if seen & bit != 0 {
                 continue;
             }
-            visited[word] = seen | bit;
-            let nf = cells.flags[(cell + cell_step[dir]) as usize];
-            if is_closed[usize::from(nf as u8)] {
+            scratch.visited[word] = seen | bit;
+            let nf = cells.flags[(cell + step.cell) as usize];
+            if scratch.closed[usize::from(nf as u8)] {
                 continue;
             }
             let mut step: i32 = if n.direction <= 3 { 0x16 } else { 0x10 };
@@ -399,14 +515,14 @@ fn search_scratch(
                 step += (k * step) >> 8;
             }
             let est = estimate(nx - goal.0, ny - goal.1) as i32;
-            if count > NODE_LIMIT {
+            let k = scratch.made;
+            if k > NODE_LIMIT as usize {
                 continue;
             }
-            count += 1;
+            scratch.made = k + 1;
             let cost = step + i32::from(n.cost);
             let total = est.wrapping_add(cost);
-            let k = nodes.len();
-            nodes.push(SearchNode {
+            scratch.nodes[k] = SearchNode {
                 next: SEARCH_NONE,
                 parent: cur as u16,
                 x: nlx as u8,
@@ -414,76 +530,78 @@ fn search_scratch(
                 direction: dir as i8,
                 cost: cost as i16,
                 total: total as i16,
-            });
-            let new_best = if est < best_estimate {
-                best = k;
-                est
-            } else {
-                best_estimate
             };
+            if est < scratch.best_estimate {
+                scratch.best = k;
+                scratch.best_estimate = est;
+            }
             if (nx, ny) == goal {
                 request.flags = flags;
                 return Ok(Some(k));
             }
             border |= on_border(nlx, nly);
-            if count > NODE_LIMIT && !border && (fire_cost.is_some() || !fire.any()) {
+            if scratch.made > NODE_LIMIT as usize && !border && (fire_cost.is_some() || !fire.any())
+            {
                 // The list only empties from here on: nothing can leave the window or fail.
+                let best = scratch.best;
                 request.flags = flags | u16::from(best != 0);
                 return Ok((best != 0).then_some(best));
             }
             match i16::try_from(total) {
-                Ok(t) if !walk && t >= 0 => open.push(nodes, t, k as u16),
+                Ok(t) if !walk && t >= 0 => {
+                    scratch.nodes[k].next = scratch.open.push(t, k as u16);
+                }
                 _ => {
                     if !walk {
                         walk = true;
                         let mut tail = SEARCH_NONE;
-                        while let Some(a) = open.pop(nodes) {
+                        while let Some(a) = scratch.open.pop(&scratch.nodes[..]) {
                             if tail == SEARCH_NONE {
                                 head = a;
                             } else {
-                                nodes[tail as usize].next = a;
+                                scratch.nodes[tail as usize].next = a;
                             }
                             tail = a;
                         }
                         if tail != SEARCH_NONE {
-                            nodes[tail as usize].next = SEARCH_NONE;
+                            scratch.nodes[tail as usize].next = SEARCH_NONE;
                         }
                     }
                     let mut prev = SEARCH_NONE;
                     let mut at = head;
                     while at != SEARCH_NONE {
-                        if total <= i32::from(nodes[at as usize].total) {
+                        if total <= i32::from(scratch.nodes[at as usize].total) {
                             break;
                         }
                         prev = at;
-                        at = nodes[at as usize].next;
+                        at = scratch.nodes[at as usize].next;
                     }
-                    nodes[k].next = at;
+                    scratch.nodes[k].next = at;
                     if prev == SEARCH_NONE {
                         head = k as u16;
                     } else {
-                        nodes[prev as usize].next = k as u16;
+                        scratch.nodes[prev as usize].next = k as u16;
                     }
                 }
             }
-            best_estimate = new_best;
         }
         let next = if walk {
             let n = head;
             if n != SEARCH_NONE {
-                head = nodes[n as usize].next;
+                head = scratch.nodes[n as usize].next;
                 Some(n as usize)
             } else {
                 None
             }
         } else {
-            open.pop(nodes).map(usize::from)
+            scratch.open.pop(&scratch.nodes[..]).map(usize::from)
         };
         match next {
             Some(next) => {
                 cur = next;
             }
             None => {
+                let best = scratch.best;
                 if best == 0 {
                     request.flags = flags;
                     return Ok(None);
@@ -1875,9 +1993,10 @@ mod tests {
             let side = [40, 100, 128, 200, 256][dice(5) as usize];
             let (w, h) = (side, [side, 128][dice(2) as usize]);
             let walls = [0, 5, 25, 45][dice(4) as usize];
+            let fires_in = [4, 100_000][dice(2) as usize];
             let mut flags: Vec<u16> = (0..w * h)
                 .map(|_| {
-                    let burning = if dice(4) == 0 { 0x200 } else { 0 };
+                    let burning = if dice(fires_in) == 0 { 0x200 } else { 0 };
                     burning
                         | if dice(100) < walls {
                             0x33
@@ -1921,7 +2040,7 @@ mod tests {
             let end = search_scratch(&cells, fire, &mut b, start, goal, &mut scratch).unwrap();
             assert_eq!(a.flags, b.flags, "round {round}");
             assert_eq!(plain.as_ref().map(|p| p.1), end, "round {round}");
-            capped += u32::from(scratch.nodes.len() > NODE_LIMIT as usize);
+            capped += u32::from(scratch.made > NODE_LIMIT as usize);
             ends[usize::from(end.is_some()) * 2 + usize::from(b.flags != 0)] += 1;
             if let (Some((nodes, _)), Some(end)) = (plain, end) {
                 let mut n = end;

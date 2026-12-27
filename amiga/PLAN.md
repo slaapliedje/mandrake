@@ -2517,3 +2517,21 @@ garbage. Checks at every step placed the write in the last `flush_tails`, and it
 - The sequence that hit 7 of 8 times (the old build on 22da, then a 23b1 film) is clean 3 of 3 with
   the fixed build, and its sink is a block of its own.
 - An empty output or a program that stays in `Status` may be a crash: look at the Workbench first.
+
+### Path search, code placement and the wheel tool's deadlock (2026-12-27)
+
+- The plain part of a search step is a function of its own (`expand`), so a 68k keeps it in registers;
+  fire, the window's border, the goal and the last nodes stay in `search_scratch`. 86mf's ticks with
+  mass orders are 6% shorter on the V4 (3511: 536 -> 500 ms). Films, draws and the plain search agree.
+- **22da lost 0.4 fps (12.6 -> 12.2) from code that had not changed.** The samples sat on the first
+  instruction after calls and returns: instruction cache misses. `tick_artifact_timer` had landed on
+  the lines of its caller `update_monster` (0.08 -> 0.33 ms a tick). `hot-order.txt` left the sim out,
+  so its layout was chance. `amiga/tools/simblock.py` now picks the sim's hottest functions that fit
+  30 KB, for the top of that file. Step, ms: 22da 8.17 -> 7.77, 23b1 6.39 -> 6.18, cr01 3.51 -> 3.28;
+  fps 12.15 the same (its landscape drawing took 0.5 ms more), 28.1 -> 28.35, 21.55 -> 21.8.
+  A block with `update_monster` (9 KB) in it gained less.
+- **A start that hangs for good can be a deadlock with ApolloWheelUSB 0.1i** (CoffinOS starts
+  `C:ApolloWheel.driver`). `taskpeek` had m2view waiting in OpenScreen for rtg.library's lock with
+  Forbid nested, and the lock's one shared holder was the wheel tool, asleep. Intuition stays locked,
+  so nothing that lists windows works either. `C:ApolloWheel.driver STOP` ends it until a reboot;
+  m2view reads the wheel itself.
