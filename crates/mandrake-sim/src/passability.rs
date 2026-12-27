@@ -11,7 +11,7 @@ pub fn cell_terrain_types(flags: u16) -> (usize, usize) {
     (usize::from((flags >> 4) & 0xf), usize::from(flags & 0xf))
 }
 
-const NEIGHBOURS_ODD: [(i32, i32, u8); 8] = [
+static NEIGHBOURS_ODD: [(i32, i32, u8); 8] = [
     (0, 0, 0),
     (0, 0, 1),
     (0, 0, 0),
@@ -21,7 +21,7 @@ const NEIGHBOURS_ODD: [(i32, i32, u8); 8] = [
     (0, 1, 2),
     (1, 0, 2),
 ];
-const NEIGHBOURS_EVEN: [(i32, i32, u8); 8] = [
+static NEIGHBOURS_EVEN: [(i32, i32, u8); 8] = [
     (0, 0, 2),
     (0, 0, 3),
     (0, 0, 0),
@@ -31,7 +31,7 @@ const NEIGHBOURS_EVEN: [(i32, i32, u8); 8] = [
     (0, 1, 1),
     (1, 0, 0),
 ];
-const NEIGHBOUR_BITS: [(usize, u8); 6] = [
+static NEIGHBOUR_BITS: [(usize, u8); 6] = [
     (0, 0x01),
     (1, 0x02),
     (4, 0x10),

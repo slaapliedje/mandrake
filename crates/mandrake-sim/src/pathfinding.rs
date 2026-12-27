@@ -6,7 +6,7 @@ use crate::engine_rng::{Unmodelled, angular_difference};
 use crate::passability::{MeshCells, clip_line_to_box, world_distance2d_less_than};
 use crate::projectiles::isqrt;
 
-pub const DIRECTIONS: [(i32, i32); 8] = [
+pub static DIRECTIONS: [(i32, i32); 8] = [
     (1, 1),
     (1, -1),
     (-1, -1),
@@ -238,7 +238,7 @@ thread_local! {
 
 /// For three rows of three bits (x - 1, x, x + 1 from bit 0; the row above first), the directions
 /// whose bit is set, direction 0 in the top bit.
-const AROUND: [u8; 512] = {
+static AROUND: [u8; 512] = {
     let mut table = [0u8; 512];
     let mut bits = 0;
     while bits < 512 {

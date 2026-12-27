@@ -2487,3 +2487,12 @@ On the V4 (`m2replay`, nothing drawn, all seven end in the PC's state), before -
 
 The explosions gained most. Mass orders (86mf 3511) gained far less than the PC's instruction count
 says, so something other than instructions costs the time there: to be profiled on the V4.
+
+**Tables copied to the stack.** A profile of 86mf 3511 on the V4 alone (`pcstack`, the 0.8 s around it)
+had 25% in `memcpy`: rustc's GCC backend copies a `const` array to the stack at each look-up with a
+variable index, 512 bytes (`AROUND`) for each cell of a path search and 64 (`DIRECTIONS`) for each
+neighbour. LLVM does not, so callgrind on the PC cannot show it. The sine, cosine and tangent tables
+(2-4 KB) had it too, in the sound and the map view. They are `static` now; `amiga/tools/constcopy.py`
+lists such copies in a binary. After it, on the V4: 86mf 17.2 -> 16.3 ms a tick, longest 808 -> 536;
+24b2 24.5 -> 23.9, 368 -> 347; 22da 28.7 -> 27.5, 264 the same; 84tf 7.6 -> 7.5, 475 -> 472.
+The 141 bot films and both reference films are the same.

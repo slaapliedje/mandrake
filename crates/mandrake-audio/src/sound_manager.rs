@@ -99,14 +99,14 @@ impl DistanceFalloff {
     }
 }
 
-pub const DISTANCE_FALLOFF: [DistanceFalloff; 4] = [
+pub static DISTANCE_FALLOFF: [DistanceFalloff; 4] = [
     DistanceFalloff::new(0x100, 0, 0x1000, 0x3000),
     DistanceFalloff::new(0x100, 0, 0x1800, 0x4800),
     DistanceFalloff::new(0x100, 0x1c, 0x2000, 0x6000),
     DistanceFalloff::new(0x100, 0, 0x1800, 0x4800),
 ];
 
-pub const UNDERWATER_DISTANCE_FALLOFF: [DistanceFalloff; 4] = [
+pub static UNDERWATER_DISTANCE_FALLOFF: [DistanceFalloff; 4] = [
     DistanceFalloff::new(0, 0, 0, 0),
     DistanceFalloff::new(0x80, 0, 0, 0x1c00),
     DistanceFalloff::new(0xc0, 0, 0, 0x2800),

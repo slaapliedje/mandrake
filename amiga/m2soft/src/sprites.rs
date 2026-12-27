@@ -632,7 +632,7 @@ struct Rect {
 }
 
 /// A reflection row's sideways shift, in pixels, by (row / 2 + phase) & 7.
-const RIPPLE: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
+static RIPPLE: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
 
 impl Rect {
     /// For row `py`: `None` to leave it out, otherwise its shift in pixels.

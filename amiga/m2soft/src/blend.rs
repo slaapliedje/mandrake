@@ -103,7 +103,7 @@ pub enum Method {
     Checker,
 }
 
-const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+static BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
 /// Draws `img` scaled by `scale` with its top left at (x, y), its alpha times `opacity` (in
 /// 32nds), nearest texel. Returns the pixels visited.

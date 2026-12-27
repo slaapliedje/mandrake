@@ -4,7 +4,8 @@ use crate::fixed::isqrt64_round;
 
 /// The sine table: `trunc(sin(i * TAU / 1024) * 16384 + 0.5)` with the four axes exact.
 /// Baked so it needs no float maths or `libm`.
-pub const SINE: [i16; 1024] = [
+// Tables are `static`: the 68k compiler copies a `const` array to the stack at each look-up.
+pub static SINE: [i16; 1024] = [
     0, 101, 201, 302, 402, 503, 603, 704, 804, 904, 1005, 1105, 1205, 1306, 1406, 1506, 1606, 1706,
     1806, 1906, 2006, 2105, 2205, 2305, 2404, 2503, 2603, 2702, 2801, 2900, 2999, 3098, 3196, 3295,
     3393, 3492, 3590, 3688, 3786, 3883, 3981, 4078, 4176, 4273, 4370, 4467, 4563, 4660, 4756, 4852,
@@ -86,7 +87,7 @@ pub const SINE: [i16; 1024] = [
 ];
 
 /// The cosine table; entry `i` equals `SINE[(i + 256) % 1024]`.
-pub const COSINE: [i16; 1024] = {
+pub static COSINE: [i16; 1024] = {
     let mut t = [0i16; 1024];
     let mut i = 0;
     while i < 1024 {
@@ -97,7 +98,7 @@ pub const COSINE: [i16; 1024] = {
 };
 
 /// The tangent table: `(sine << 14) / cosine`, `i32::MIN` where cosine is 0, and 0 at `0x200`.
-pub const TANGENT: [i32; 1024] = {
+pub static TANGENT: [i32; 1024] = {
     let mut t = [0i32; 1024];
     let mut i = 0;
     while i < 1024 {

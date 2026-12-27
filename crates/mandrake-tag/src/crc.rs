@@ -20,7 +20,7 @@ const fn build_crc32_table() -> [u32; 256] {
     table
 }
 
-const CRC32_TABLE: [u32; 256] = build_crc32_table();
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
 
 pub fn myth_crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {

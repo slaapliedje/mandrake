@@ -8,11 +8,11 @@ use crate::pathfinding::FireCells;
 const FIRE_CELLS: usize = 0x80;
 const MIRROR_GROUPS: usize = 0x100;
 const SPREAD_LIST: usize = 0x80;
-const STARTING_CHANCE: [u16; 16] = [
+static STARTING_CHANCE: [u16; 16] = [
     0, 0, 0, 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0, 0xffff, 0xffff, 0xffff, 0xffff,
     0xffff,
 ];
-const SPREADING_CHANCE: [u16; 16] = [
+static SPREADING_CHANCE: [u16; 16] = [
     0, 0, 0, 0, 0x8000, 0, 0x8000, 0, 0, 0x8000, 0, 0x8000, 0, 0, 0x8000, 0x8000,
 ];
 const FIRE_DAMAGE: mandrake_tag::projectile::DamageDefinition =
