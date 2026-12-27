@@ -90,3 +90,10 @@ rm -f "$tmp/libamiga_net.a"
 
 # Never -s here: gcc16's amiga ld crashes when stripping at link time; strip separately.
 "$G/m68k-amigaos-gcc" -m68060 -mhard-float -o "$out" "$tmp/rust.o" "$rt" "$tmp/libamiga_net.a" $extra -lm
+
+# A C function declared in Rust as returning a pointer gives garbage (d0 against a0): stop if so.
+python3 "$HERE/../tools/ptrreturn.py" "$out" "$G" >"$tmp/ptrreturn" || {
+    echo "amigalink: pointer results from C read from the wrong register (declare them usize):" >&2
+    cat "$tmp/ptrreturn" >&2
+    exit 1
+}

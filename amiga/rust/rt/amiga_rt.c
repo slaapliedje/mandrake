@@ -35,6 +35,10 @@
 #define RT_STACK (2UL * 1024 * 1024)
 int __amiga_rust_main(int argc, char **argv);
 static struct StackSwapStruct rt_stack;
+/* What the swap saved, kept a second time past the top of our stack. On the V4 a stray write once
+ * replaced rt_stack's saved pointer during a run (PLAN.md, "The exit crash"), and the swap back
+ * jumped into nowhere: so the copy is what counts, and a difference is reported. */
+static struct StackSwapStruct *rt_stack_copy;
 static void *rt_stack_mem;
 static int rt_argc, rt_ret;
 static char **rt_argv;
@@ -45,6 +49,21 @@ static void __attribute__((noinline)) rt_run_main(void)
     rt_ret = __amiga_rust_main(rt_argc, rt_argv);
 }
 
+static void __attribute__((noinline)) rt_stack_check(void)
+{
+    ULONG *now = (ULONG *)&rt_stack, *was = (ULONG *)rt_stack_copy, *at;
+    if (now[0] == was[0] && now[1] == was[1] && now[2] == was[2])
+        return;
+    printf("STRAY WRITE: the stack record at %08lx is %08lx %08lx %08lx, was %08lx %08lx %08lx; around it:",
+           (unsigned long)now, (unsigned long)now[0], (unsigned long)now[1], (unsigned long)now[2],
+           (unsigned long)was[0], (unsigned long)was[1], (unsigned long)was[2]);
+    for (at = (ULONG *)((ULONG)now & ~15UL) - 8; at < now + 12; at++)
+        printf(" %08lx", (unsigned long)*at);
+    printf("\n");
+    fflush(stdout);
+    rt_stack = *rt_stack_copy;
+}
+
 /* Back onto the process's own stack (before exit, or when main returns) and free ours. A macro:
  * StackSwap returns with the stack pointer main had when it swapped, so the code after it must
  * not return through a frame of its own (exit never returns; main returns from its own). */
@@ -52,6 +71,7 @@ static void __attribute__((noinline)) rt_run_main(void)
     do {                                                                                       \
         if (rt_on_own_stack) {                                                                 \
             rt_on_own_stack = 0;                                                               \
+            rt_stack_check();                                                                  \
             StackSwap(&rt_stack);                                                              \
             FreeVec(rt_stack_mem);                                                             \
             rt_stack_mem = 0;                                                                  \
@@ -62,13 +82,15 @@ int main(int argc, char **argv)
 {
     rt_argc = argc;
     rt_argv = argv;
-    rt_stack_mem = AllocVec(RT_STACK, MEMF_ANY);
+    rt_stack_mem = AllocVec(RT_STACK + sizeof rt_stack, MEMF_ANY);
     if (!rt_stack_mem)
         return __amiga_rust_main(argc, argv);
     rt_stack.stk_Lower = rt_stack_mem;
     rt_stack.stk_Upper = (ULONG)rt_stack_mem + RT_STACK;
     rt_stack.stk_Pointer = (APTR)rt_stack.stk_Upper;
+    rt_stack_copy = (struct StackSwapStruct *)rt_stack.stk_Upper;
     StackSwap(&rt_stack);
+    *rt_stack_copy = rt_stack;
     rt_on_own_stack = 1;
     rt_run_main();
     rt_stack_leave();

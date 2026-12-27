@@ -448,14 +448,15 @@ pub(crate) fn sink(slot: SinkSlot) -> *mut u32 {
     #[cfg(target_arch = "m68k")]
     {
         unsafe extern "C" {
-            fn __amiga_rt_maggie_sink(flush: Option<extern "C" fn()>) -> *mut u32;
+            // An address as a number: a `*mut` result would be read from a0, and gcc returns it in d0.
+            fn __amiga_rt_maggie_sink(flush: Option<extern "C" fn()>) -> usize;
         }
         extern "C" fn at_exit() {
             flush_tails();
         }
         // SAFETY: returns the same never-freed block every time (or null if exec had no memory);
         // the first call also has `flush_tails` run at exit.
-        let s = unsafe { __amiga_rt_maggie_sink(Some(at_exit)) };
+        let s = unsafe { __amiga_rt_maggie_sink(Some(at_exit)) } as *mut u32;
         if !s.is_null() {
             // SAFETY: inside the 256-byte block: 64 bytes a slot.
             return unsafe { s.add(16 * slot as usize + 1) };
@@ -479,9 +480,7 @@ pub fn sink_info() -> (usize, u32) {
     (s as usize, 0)
 }
 
-/// Which part of the sink a user's tails go to: each its own. One sink shared by the landscape and
-/// the sprites hung the V4 in the first frame's sprites, every run (2026-12-20); separate slots
-/// run, whatever their alignment. Why sharing hangs Maggie is not known.
+/// Which part of the sink a user's tails go to: each its own.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
 pub(crate) enum SinkSlot {

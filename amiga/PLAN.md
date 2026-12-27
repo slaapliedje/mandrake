@@ -2496,3 +2496,24 @@ neighbour. LLVM does not, so callgrind on the PC cannot show it. The sine, cosin
 lists such copies in a binary. After it, on the V4: 86mf 17.2 -> 16.3 ms a tick, longest 808 -> 536;
 24b2 24.5 -> 23.9, 368 -> 347; 22da 28.7 -> 27.5, 264 the same; 84tf 7.6 -> 7.5, 475 -> 472.
 The 141 bot films and both reference films are the same.
+
+### The exit crash, and Maggie's sink (2026-12-27)
+
+A run of 22da that never exited turned out to have crashed on its way out: a "Software Failure"
+window (8000000B) was open on the Workbench, waiting for a click. `main` had swapped back to the
+shell's stack with a saved pointer whose upper half had become 0, so its last `movem`/`rts` read
+garbage. Checks at every step placed the write in the last `flush_tails`, and its address was the
+*previous* run's sink + $A4.
+
+- **Cause:** `__amiga_rt_maggie_sink` was declared in Rust as returning `*mut u32`. gcc returns
+  pointers in d0, Rust reads them from a0 (the rule at the top of `amiga_rt.c`), so since
+  2026-12-20 the "sink" was whatever a0 held: a place in the program's own variables. Every frame's
+  tails went there, and the last one was delivered by the next Maggie program into its memory.
+  It returns `usize` now. The earlier note that a sink shared by the landscape and the sprites hangs
+  Maggie came from the same mistake and says nothing about Maggie.
+- `amiga/tools/ptrreturn.py` finds such calls in a binary, and the link stops on one.
+- The runtime keeps a second copy of the saved stack pointers, uses it on a difference, and prints
+  "STRAY WRITE" with the memory around it.
+- The sequence that hit 7 of 8 times (the old build on 22da, then a 23b1 film) is clean 3 of 3 with
+  the fixed build, and its sink is a block of its own.
+- An empty output or a program that stays in `Status` may be a crash: look at the Workbench first.
