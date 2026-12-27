@@ -1884,6 +1884,10 @@ fn run(
             ..Default::default()
         }))
     });
+    let ground_models = model_scene.as_ref().is_some_and(|m| m.has_ground());
+    if ground_models {
+        println!("models with surfaces in the ground: drawn with the landscape");
+    }
     if !mirrored.is_empty() {
         println!(
             "model reflections: {} models, tint {mirror_shade:06x}",
@@ -2648,9 +2652,17 @@ fn run(
         if let (Some(f), Some(p)) = (&fog, &mut fog_pass) {
             p.begin_view(f, frame, &vp.cols);
         }
-        // The models' reflections, drawn between the landscape's water and its dry land.
+        // The models' surfaces in the ground, then their reflections, drawn between the landscape's
+        // water and its dry land.
         let mut reflect = |frame: &mut Frame16| {
             if let Some(m) = model_scene.as_mut() {
+                if ground_models {
+                    let ms = m.draw_ground(frame, &vp, cam.eye_position());
+                    model_tris += u64::from(ms.triangles);
+                }
+                if mirrored.is_empty() {
+                    return;
+                }
                 let ms =
                     m.draw_reflections(frame, &vp, cam.eye_position(), &mirrored, mirror_shade);
                 model_tris += u64::from(ms.triangles);
@@ -2664,7 +2676,8 @@ fn run(
             &mut scratch,
             frame,
             Some(&mag),
-            (!mirrored.is_empty()).then_some(&mut reflect as m2soft::fast::Between<'_>),
+            (ground_models || !mirrored.is_empty())
+                .then_some(&mut reflect as m2soft::fast::Between<'_>),
         );
         if o.cover_check {
             // Maggie's last span tail first, or its last pixels read as undrawn.

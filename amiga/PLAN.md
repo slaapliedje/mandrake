@@ -2432,3 +2432,15 @@ First round, all 47 maps, three seeds, the easiest difficulty, at most 20 minute
 games in 190 s, no crash, hang or engine stop, every film the same. Won (end code 1): 01, 02 and 11
 every time, 24 twice in three. Not judged yet: maps that go on with no enemy left (town gates, the
 multiplayer maps played solo), and 00, whose units the bot does not get to command.
+
+### Model surfaces that lie in the ground (2026-12-26)
+
+Landing (10la) had a black strip beside each ship. The landscape has holes there, filled by the ship
+models' own surfaces of the original's category 2, which `build_mesh` skipped. They are now kept apart
+(`Mesh::ground`) and drawn between the landscape's water and its dry land, before the reflections
+(`ModelScene::draw_ground`). Same picture as the PC client; seen on the V4. 22da 12.6 -> 12.5 fps, cr01
+the same, 23b1 25.4 -> 24.9 (no such surfaces there: code placement).
+
+The first build with it did not link: `xfspill.py` caught a float (`eg` in `draw_items`) read back wrong
+after a call, now kept as bits. Still different from the PC: a model's reflection is cut off near the
+shore (22da's house), where a triangle has a dry corner.

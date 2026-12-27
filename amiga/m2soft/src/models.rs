@@ -53,6 +53,9 @@ struct Mesh {
     pos: Vec<[f32; 3]>,
     uv: Vec<[f32; 2]>,
     tris: Vec<Tri>,
+    /// The surfaces that lie in the ground (the original's category 2: the water round a dock,
+    /// where the landscape has a hole), drawn by `draw_ground`.
+    ground: Vec<Tri>,
     surfaces: Vec<Surface>,
     origin: [f32; 3],
     centre: [f32; 3],
@@ -282,7 +285,32 @@ impl ModelScene {
         let items: Vec<(usize, Option<f32>)> =
             (0..self.instances.len()).map(|i| (i, None)).collect();
         let shade = self.shade;
-        self.draw_items(frame, vp, eye, &items, shade)
+        self.draw_items(frame, vp, eye, &items, shade, false)
+    }
+
+    /// Whether any instance has surfaces for `draw_ground`.
+    pub fn has_ground(&self) -> bool {
+        (self.instances.iter())
+            .any(|i| (self.meshes.get(i.mesh as usize)).is_some_and(|m| !m.ground.is_empty()))
+    }
+
+    /// Draw the models' surfaces that lie in the ground. With the reflections, between the
+    /// landscape's water and its dry land, and before them: the hills in front cover them, and
+    /// `draw` clears their depth.
+    pub fn draw_ground(&mut self, frame: &mut Frame16, vp: &Mat4, eye: [f32; 3]) -> ModelStats {
+        let has = |i: &usize| {
+            let mesh = self.instances[*i].mesh as usize;
+            self.meshes.get(mesh).is_some_and(|m| !m.ground.is_empty())
+        };
+        let items: Vec<(usize, Option<f32>)> = (0..self.instances.len())
+            .filter(has)
+            .map(|i| (i, None))
+            .collect();
+        if items.is_empty() {
+            return ModelStats::default();
+        }
+        let shade = self.shade;
+        self.draw_items(frame, vp, eye, &items, shade, true)
     }
 
     /// Draw the reflections of instances in the water, before the models: each of `mirrored`
@@ -300,7 +328,7 @@ impl ModelScene {
     ) -> ModelStats {
         let items: Vec<(usize, Option<f32>)> =
             mirrored.iter().map(|&(i, h)| (i, Some(h))).collect();
-        self.draw_items(frame, vp, eye, &items, shade)
+        self.draw_items(frame, vp, eye, &items, shade, false)
     }
 
     fn draw_items(
@@ -310,6 +338,7 @@ impl ModelScene {
         eye: [f32; 3],
         items: &[(usize, Option<f32>)],
         shade: u32,
+        ground: bool,
     ) -> ModelStats {
         let mut stats = ModelStats::default();
         self.band = (0, 0);
@@ -387,13 +416,16 @@ impl ModelScene {
             let r = &inst.inv;
             let e: [f32; 3] =
                 core::array::from_fn(|k| r[k][0] * d[0] + r[k][1] * d[1] + r[k][2] * d[2]);
+            // As bits: GCC saves a float register round the calls below and reads it back wrong
+            // (amiga/rust/bugs/caller-saves.md).
             let eg = [
-                e[2] * 512.0 + mesh.origin[0],
-                e[0] * 512.0 + mesh.origin[1],
-                e[1] * 512.0 + mesh.origin[2],
+                (e[2] * 512.0 + mesh.origin[0]).to_bits(),
+                (e[0] * 512.0 + mesh.origin[1]).to_bits(),
+                (e[1] * 512.0 + mesh.origin[2]).to_bits(),
             ];
             stats.instances += 1;
-            let nt = mesh.tris.len();
+            let tris = if ground { &mesh.ground } else { &mesh.tris };
+            let nt = tris.len();
             self.screen.reserve(3 * nt);
             self.clip.reserve(3 * nt);
             front.reserve(nt);
@@ -401,11 +433,11 @@ impl ModelScene {
             debug_assert_eq!(ns, self.clip.len());
             let mut x = Xform {
                 mvp,
-                eg,
+                eg: eg.map(f32::from_bits),
                 sw,
                 sh,
                 fh: fh as f32,
-                tris: mesh.tris.as_ptr(),
+                tris: tris.as_ptr(),
                 ntris: nt as u32,
                 surfaces: mesh.surfaces.as_ptr(),
                 pos: mesh.pos.as_ptr(),
@@ -457,7 +489,11 @@ impl ModelScene {
             let (i, ti) = (i as usize, ti as usize);
             let inst = &self.instances[i];
             let mesh = &self.meshes[inst.mesh as usize];
-            let t = &mesh.tris[ti];
+            let t = if ground {
+                &mesh.ground[ti]
+            } else {
+                &mesh.tris[ti]
+            };
             let j = t.first as usize;
             let k0 = 3 * n;
             let (a, b, c) = (&self.screen[k0], &self.screen[k0 + 1], &self.screen[k0 + 2]);
@@ -536,10 +572,10 @@ fn build_mesh(m: &MeshInput<'_>) -> Mesh {
             *slot = si as u32;
         }
     }
-    let mut tris = Vec::new();
+    let (mut tris, mut ground) = (Vec::new(), Vec::new());
     for (g, &image) in m.groups.iter().zip(m.group_images) {
         let Some(image) = image else { continue };
-        if g.translucent || g.category2 {
+        if g.translucent {
             continue;
         }
         for k in (g.index_offset..g.index_offset + g.index_count).step_by(3) {
@@ -551,7 +587,8 @@ fn build_mesh(m: &MeshInput<'_>) -> Mesh {
             if surface == u32::MAX {
                 continue;
             }
-            tris.push(Tri {
+            let list = if g.category2 { &mut ground } else { &mut tris };
+            list.push(Tri {
                 first,
                 image,
                 surface,
@@ -591,6 +628,7 @@ fn build_mesh(m: &MeshInput<'_>) -> Mesh {
         pos,
         uv,
         tris,
+        ground,
         surfaces,
         origin: m.engine.origin.map(f32::from),
         centre,
