@@ -375,7 +375,8 @@ impl BillboardInstance {
         let [vx, vy, vz] = view.engine.view_coords(self.position);
         let up_y = view.up[1];
 
-        let units = |c: f32| (f64::from(c) * WORLD_UNITS + SCALED_WORD_TOLERANCE).floor();
+        let units =
+            |c: f32| crate::camera::floor_f64(f64::from(c) * WORLD_UNITS + SCALED_WORD_TOLERANCE);
         let ([x0, x1], [y0, y1]) = self.effective_quad_bounds();
         let [x0, x1] = [units(x0), units(x1)];
         let [y0, y1] = if self.flags & BILLBOARD_FLAG_MIRROR_Y != 0 {

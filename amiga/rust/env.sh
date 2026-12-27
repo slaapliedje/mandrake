@@ -10,11 +10,19 @@ export RUSTC=$T/rustc-m68k-gcc/bin/rustc
 export CG_GCCJIT_LIBRARY_PATH=$T/gccjit/install/lib/libgccjit.so
 export LD_LIBRARY_PATH=$T/gccjit/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export PATH=$T/gccjit/install/bin:$PATH
+# A copy of the GCC backend with our float-cast patch, if it has been built (cg-gcc/README.md): 3-4%
+# more frames a second. It goes with the rustup nightly's rustc, the same commit as ours.
+# AMIGA_STOCK_BACKEND=1 uses the unpatched one.
+AMIGA_BACKEND=gcc
+if [ -z "${AMIGA_STOCK_BACKEND:-}" ] && [ -e "$T/cg-gcc-fast/target/release/librustc_codegen_gcc.so" ]; then
+    AMIGA_BACKEND=$T/cg-gcc-fast/target/release/librustc_codegen_gcc.so
+    export RUSTC=$RUSTUP_HOME/toolchains/nightly-x86_64-unknown-linux-gnu/bin/rustc
+fi
 # RUSTFLAGS reach only target crates when --target is given (build scripts stay on LLVM/x86).
 # AMIGA_FRAME_POINTER=1 adds -fno-omit-frame-pointer (to GCC through -Cllvm-args; cg_gcc ignores
 # -Cforce-frame-pointers), which amiga/tools/probes/pcstack needs to walk the call stack. It is
 # off by default: that build miscompiles the units' sprites away on the V4 (bugs/frame-pointer.md).
-export RUSTFLAGS="-Zcodegen-backend=gcc ${AMIGA_FRAME_POINTER:+-Cllvm-args=-fno-omit-frame-pointer }${AMIGA_RUSTFLAGS:-}"
+export RUSTFLAGS="-Zcodegen-backend=$AMIGA_BACKEND ${AMIGA_FRAME_POINTER:+-Cllvm-args=-fno-omit-frame-pointer }${AMIGA_RUSTFLAGS:-}"
 # build-std reads std's sources from here: our patched copy (see std-patch/).
 export __CARGO_TESTS_ONLY_SRC_ROOT=$T/src-amiga/library
 export AMIGA_TARGET=$AMIGA_RUST_DIR/m68k-unknown-amigaos.json

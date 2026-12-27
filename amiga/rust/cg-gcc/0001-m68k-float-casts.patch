@@ -1,0 +1,124 @@
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -30,7 +30,7 @@
+ use rustc_span::def_id::DefId;
+ use rustc_span::{Span, bug};
+ use rustc_target::callconv::FnAbi;
+-use rustc_target::spec::{HasTargetSpec, HasX86AbiOpt, Target, X86Abi};
++use rustc_target::spec::{Arch, HasTargetSpec, HasX86AbiOpt, Target, X86Abi};
+ 
+ use crate::abi::FnAbiGccExt;
+ use crate::builder;
+@@ -1960,6 +1960,112 @@
+         &mut self,
+         signed: bool,
+         val: RValue<'gcc>,
++        dest_ty: Type<'gcc>,
++    ) -> RValue<'gcc> {
++        if self.cx.sess().target.arch == Arch::M68k
++            && self.cx.vector_length(dest_ty).is_none()
++            && self.cx.int_width(dest_ty).is_some_and(|w| w <= 32)
++            && matches!(
++                self.cx.float_type(self.cx.val_ty(val)),
++                Some(abi::Float::F32 | abi::Float::F64)
++            )
++        {
++            return self.m68k_fptoint_sat(signed, val, dest_ty);
++        }
++        self.fptoint_sat_by_compares(signed, val, dest_ty)
++    }
++
++    /// The 68k's `fmove.l` from an FPU register saturates by itself; only NaN comes out wrong, as
++    /// i32::MAX or i32::MIN. A float compare costs the 68080 about 15 cycles and an integer one 1,
++    /// so the converted integer is tested instead: unless it is one of those two, the value was
++    /// inside i32's range, and narrower or unsigned types need only an integer clamp. The rest
++    /// (NaN, out of range, a large u32) go the general way.
++    fn m68k_fptoint_sat(
++        &mut self,
++        signed: bool,
++        val: RValue<'gcc>,
++        dest_ty: Type<'gcc>,
++    ) -> RValue<'gcc> {
++        let func = self.current_func();
++        let int_width = self.cx.int_width(dest_ty).expect("dest must be an integer");
++        let i32_ty = self.cx.type_i32();
++        // Both are evaluated once, here.
++        let float = self.new_temp(func, self.location, self.cx.val_ty(val));
++        self.llbb().add_assignment(self.location, float, val);
++        let val = float.to_rvalue();
++        let raw_var = self.new_temp(func, self.location, i32_ty);
++        let converted = self.fptosi(val, i32_ty);
++        self.llbb().add_assignment(self.location, raw_var, converted);
++        // GCC takes a converted float for a number (anything else is undefined in C) and would drop
++        // the test for NaN below: an empty asm hides where the integer came from.
++        let hidden = self.new_temp(func, self.location, i32_ty);
++        let hide = self.llbb().add_extended_asm(self.location, "");
++        hide.add_output_operand(None, "=r", hidden);
++        hide.add_input_operand(None, "0", raw_var.to_rvalue());
++        let raw = hidden.to_rvalue();
++        let result = self.new_temp(func, self.location, dest_ty);
++
++        // raw + 0x8000_0001, wrapping, is 0 for MAX and 1 for MIN.
++        let bias = self.cx.const_uint(i32_ty, 0x8000_0001);
++        let shifted = self.add(raw, bias);
++        let one = self.cx.const_uint(i32_ty, 1);
++        let extreme = self.icmp(IntPredicate::IntULE, shifted, one);
++        let slow = func.new_block("fptoint_extreme");
++        let fast = func.new_block("fptoint_in_range");
++        let done = func.new_block("fptoint_done");
++        self.llbb().end_with_conditional(self.location, extreme, slow, fast);
++
++        self.switch_to_block(slow);
++        // Only NaN, the infinities and values at or past i32's ends come here. The usual test for
++        // NaN, val != val, is true for the infinities on the 68080 (its fcmp of two equal
++        // infinities says unordered), so zero is compared with instead.
++        let zero_f = self.cx.context.new_rvalue_zero(self.cx.val_ty(val));
++        let zero = self.cx.const_uint(dest_ty, 0);
++        let int_min = if signed { 1u64 << (int_width - 1) } else { 0 };
++        let int_min = self.cx.const_uint(dest_ty, int_min);
++        let int_max = u64::MAX >> (64 - int_width + u64::from(signed));
++        let int_max = self.cx.const_uint(dest_ty, int_max);
++        let above = if !signed && int_width == 32 {
++            let end = self.cx.context.new_rvalue_from_double(self.cx.val_ty(val), 4294967296.0);
++            let converted = self.fptoui(val, dest_ty);
++            let past = self.fcmp(RealPredicate::RealOGE, val, end);
++            self.select(past, int_max, converted)
++        } else {
++            int_max
++        };
++        let negative = self.fcmp(RealPredicate::RealOLT, val, zero_f);
++        let general = self.select(negative, int_min, zero);
++        let positive = self.fcmp(RealPredicate::RealOGT, val, zero_f);
++        let general = self.select(positive, above, general);
++        self.llbb().add_assignment(self.location, result, general);
++        self.llbb().end_with_jump(self.location, done);
++
++        self.switch_to_block(fast);
++        let mut clamped = raw;
++        if !signed || int_width < 32 {
++            let low = if signed { i32::MIN >> (32 - int_width) } else { 0 };
++            let low = self.cx.const_uint(i32_ty, low as u32 as u64);
++            let below = self.icmp(IntPredicate::IntSLT, clamped, low);
++            clamped = self.select(below, low, clamped);
++        }
++        if int_width < 32 {
++            let high = (1u64 << (int_width - u64::from(signed))) - 1;
++            let high = self.cx.const_uint(i32_ty, high);
++            let above = self.icmp(IntPredicate::IntSGT, clamped, high);
++            clamped = self.select(above, high, clamped);
++        }
++        let clamped = self.intcast(clamped, dest_ty, signed);
++        self.llbb().add_assignment(self.location, result, clamped);
++        self.llbb().end_with_jump(self.location, done);
++
++        self.switch_to_block(done);
++        result.to_rvalue()
++    }
++
++    fn fptoint_sat_by_compares(
++        &mut self,
++        signed: bool,
++        val: RValue<'gcc>,
+         dest_ty: Type<'gcc>,
+     ) -> RValue<'gcc> {
+         let src_ty = self.cx.val_ty(val);

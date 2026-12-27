@@ -2389,3 +2389,22 @@ Checked on the PC against an animator that observes every tick, three ticks a fr
 and 22da to tick 1800, 496,000 drawn units at three fractions and the sight buffers, no difference.
 Film check identical. V4, two pairs each: 22da 11.2 -> 12.0 fps (sim 31.7 -> 26.3 ms a frame), 23b1
 24.3 -> 24.5, cr01 21.75 -> 21.8.
+
+### Float to integer casts, in the compiler (2026-12-26)
+
+Looking at the 2.2 ms "sort" of The Wall's 99 sprites: two thirds of it was placing them, with library
+calls for `floor` and `round` and, as everywhere in the drawing code, casts to i32 that each cost
+three float compares (about 15 cycles apiece).
+
+- The 68080's `fmove.l` saturates by itself (`tools/probes/fpsat.c`): 8 cycles a cast against 52.
+  A patch to the GCC backend uses that: `rust/cg-gcc/README.md` (what, why, how to build).
+  `env.sh` picks the patched backend when it is built. `rust/casttest`: 401,344 casts, none wrong on
+  the V4; the stock backend had the infinities wrong.
+- **The 68080 says an infinity is not equal to itself** (`fcmp` gives unordered), so `is_nan` is
+  true for infinities on the V4. Not reported upstream yet.
+- V4, two pairs each: 22da 11.9 -> 12.4 fps, 23b1 24.2 -> 25.1, cr01 21.8 -> 22.35. Pictures alike, both
+  films reach the PC's end states.
+- `EngineView::view_coords` and the sprites' quad bounds round without library calls: the sort step
+  2.07 -> 1.78 ms, but 23b1 lost 0.5 fps to code placement.
+- So `hot-order.txt` is made again, from profiles of all three maps together: 22da 12.4 -> 12.65, cr01
+  22.25 -> 22.5, 23b1 24.8 -> 25.3. An order from 23b1 alone was worse on all three, 23b1 included.

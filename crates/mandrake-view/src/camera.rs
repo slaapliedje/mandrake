@@ -813,6 +813,31 @@ pub struct EngineView {
     forward: [i32; 3],
 }
 
+/// `x.round() as i32`, without the library call `round` is on the 68k.
+#[inline]
+pub(crate) fn round_i32(x: f64) -> i32 {
+    let whole = x as i32;
+    let rest = x - f64::from(whole);
+    if rest >= 0.5 {
+        whole.saturating_add(1)
+    } else if rest <= -0.5 {
+        whole.saturating_sub(1)
+    } else {
+        whole
+    }
+}
+
+/// `x.floor()`, without the library call for values an i32 holds.
+#[inline]
+pub(crate) fn floor_f64(x: f64) -> f64 {
+    let whole = x as i32;
+    if whole == i32::MAX || whole == i32::MIN {
+        return x.floor();
+    }
+    let whole = f64::from(whole);
+    if whole > x { whole - 1.0 } else { whole }
+}
+
 impl EngineView {
     const EYE_TOLERANCE: f64 = 0.02;
 
@@ -851,9 +876,8 @@ impl EngineView {
     }
 
     pub fn view_coords(&self, world: [f32; 3]) -> [i32; 3] {
-        let wu = |c: f32| {
-            (f64::from(c) * f64::from(crate::selection::WORLD_UNITS_PER_CELL)).round() as i32
-        };
+        let wu =
+            |c: f32| round_i32(f64::from(c) * f64::from(crate::selection::WORLD_UNITS_PER_CELL));
         let d = [
             -wu(world[0]) - self.eye[0],
             wu(world[2]) - self.eye[1],
@@ -1205,6 +1229,45 @@ impl Default for Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_numbers_without_the_library_match_it() {
+        let mut values = vec![
+            0.0,
+            0.499_999_999_999_999_94,
+            0.5,
+            1.5,
+            2.5,
+            2147483646.5,
+            2147483647.0,
+        ];
+        values.extend([
+            2147483647.5,
+            2147483648.0,
+            1e10,
+            1e300,
+            f64::INFINITY,
+            f64::NAN,
+        ]);
+        let mut x = 0x9e37_79b9u32;
+        for _ in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            values.push(f64::from(x) / 4096.0);
+            values.push(f64::from(x >> 12) / 2.0);
+        }
+        for v in values {
+            for v in [v, -v] {
+                assert_eq!(super::round_i32(v), v.round() as i32, "round {v}");
+                let (got, want) = (super::floor_f64(v), v.floor());
+                assert!(
+                    got == want || (got.is_nan() || v.is_nan()),
+                    "floor {v}: {got}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_view_axes_span_unforeshortened_screen_rect() {
