@@ -2535,3 +2535,15 @@ garbage. Checks at every step placed the write in the last `flush_tails`, and it
   Forbid nested, and the lock's one shared holder was the wheel tool, asleep. Intuition stays locked,
   so nothing that lists windows works either. `C:ApolloWheel.driver STOP` ends it until a reboot;
   m2view reads the wheel itself.
+
+### Pictures against the PC client's (2026-12-27)
+
+`m2view --shots T,T,..` runs a film on a clock of its own and saves a picture and its `camera:` line at
+each tick; the client draws the same with `--headless --ticks T --view-camera ... --fog engine
+--lighting off --water off --sampling software --screenshot`. On the PC (the port with its stand-in for
+Maggie), 47 bot films, ticks 60/900/1800/3600, about 5 minutes. Units, camera and scenery agree. Found:
+
+- **No ground marks at all**: blood, scorch marks, footprints in snow (`apply_stain` in the client).
+- The landscape's coarser levels of detail show near the camera: flattened hills and islands (87lb,
+  21md, i_do), and a torn edge in 13td's crevasse at tick 60.
+- To look at: fogged trees lighter than the client's (cr01), the foreground greener (cr01).

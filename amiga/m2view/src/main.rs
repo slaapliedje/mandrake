@@ -7,6 +7,8 @@
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
+//!   --shots T,.. a picture after each of these ticks (SHOT.T.ppm, with its `camera:` line), then
+//!              quit; the game runs on a clock of its own, as fast as it can
 //!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
 //!              --difficulty 0-4 (default 2)
 //!   --restore FILE  restore a saved game (one from the game's `saved games` folder) and play on
@@ -175,6 +177,8 @@ struct Opts {
     difficulty: i16,
     seconds: Option<f32>,
     size: (u32, u32),
+    /// `--shots`: the ticks to save a picture after.
+    shots: Vec<u32>,
     shot: String,
     team: Option<u8>,
     cache: Option<String>,
@@ -262,6 +266,7 @@ fn parse_args() -> Result<Opts, String> {
         difficulty: 2,
         seconds: None,
         size: (640, 480),
+        shots: Vec::new(),
         shot: "m2view.ppm".into(),
         team: None,
         cache: None,
@@ -318,6 +323,13 @@ fn parse_args() -> Result<Opts, String> {
                 );
             }
             "--shot" => o.shot = val("--shot")?,
+            "--shots" => {
+                o.shots = val("--shots")?
+                    .split(',')
+                    .map(|t| t.parse().map_err(|e| format!("--shots: {e}")))
+                    .collect::<Result<_, _>>()?;
+                o.shots.sort_unstable();
+            }
             "--cache" => o.cache = Some(val("--cache")?),
             "--cull" => {
                 o.cull = match val("--cull")?.as_str() {
@@ -1930,6 +1942,9 @@ fn run(
         mandrake_sim::game_speed::NORMAL_INDEX,
     );
     let (mut sim_clock, mut last_real) = (Duration::ZERO, Duration::ZERO);
+    // `--shots`: the ticks still to come, and the time as the game sees it.
+    let mut shots = o.shots.iter().copied().peekable();
+    let mut shot_clock = Duration::ZERO;
     let mut scores_toggled = false;
     // A network game whose host went away: since when, and the line that says so.
     let mut host_gone: Option<(Instant, Vec<u8>)> = None;
@@ -2013,7 +2028,14 @@ fn run(
             inp.clear_actions();
         }
         {
-            let real = start.elapsed();
+            let real = match shots.peek() {
+                Some(&t) => {
+                    let due = t.saturating_sub(game.sim.current_tick);
+                    shot_clock += TICK * due.clamp(1, MAX_CATCH_UP);
+                    shot_clock
+                }
+                None => start.elapsed(),
+            };
             sim_clock += (real - last_real) * speed.speed().max(0) as u32 / 256;
             last_real = real;
         }
@@ -2504,7 +2526,11 @@ fn run(
         sim_time += ts.elapsed();
 
         // The camera's steps that are due (independent of the film, which may have ended).
-        let now = start.elapsed();
+        let now = if o.shots.is_empty() {
+            start.elapsed()
+        } else {
+            shot_clock
+        };
         if cam_played + 4 * TICK < now {
             cam_played = now - TICK;
         }
@@ -2732,7 +2758,11 @@ fn run(
             sprites.team_cache_atlas = Some(Box::new(new_rows.frame_table()));
         }
         let ahead = (sim_clock.saturating_sub(played)).as_secs_f32() / TICK.as_secs_f32();
-        animator.set_fraction(frame_fraction(if ended { 1.0 } else { ahead }));
+        animator.set_fraction(frame_fraction(if ended || !o.shots.is_empty() {
+            1.0
+        } else {
+            ahead
+        }));
         let mut t = Instant::now();
         // Units and objects (projectiles, effects) that project well outside the screen are not
         // drawn: their sprites are not made. The margin at the sides and below is for sprites
@@ -3239,6 +3269,16 @@ fn run(
         if input & 2 != 0 {
             write_shot(&o.shot, frame)?;
         }
+        if shots
+            .next_if(|&t| ended || t <= game.sim.current_tick)
+            .is_some()
+        {
+            write_shot(&format!("{}.{}.ppm", o.shot, game.sim.current_tick), frame)?;
+            print_camera(game.sim.current_tick, &last_view);
+            if ended || shots.peek().is_none() {
+                break;
+            }
+        }
         back = (back + 1) % 3;
         if window.0.elapsed() >= Duration::from_secs(5) {
             let f = frames - window.1;
@@ -3431,23 +3471,24 @@ fn run(
             model_float_spans / u64::from(frames.max(1)),
         );
     }
-    // The last frame's camera and tick, as the client's --view-camera and --ticks take them.
-    println!(
-        "camera: --ticks {} --view-camera {},{},{},{},{},{}",
-        game.sim.current_tick,
-        last_view.target[0],
-        last_view.target[1],
-        last_view.target[2],
-        last_view.distance,
-        last_view.yaw,
-        last_view.pitch
-    );
+    print_camera(game.sim.current_tick, &last_view);
+    if !o.shots.is_empty() {
+        return Ok(Outcome::Quit);
+    }
     write_shot(&o.shot, &bufs[(back + 2) % 3])?;
     Ok(match level_end {
         Some(end) => Outcome::Ended(Box::new(end)),
         None if dropped => Outcome::Dropped,
         None => Outcome::Quit,
     })
+}
+
+/// A frame's camera and tick, as the client's --view-camera and --ticks take them.
+fn print_camera(tick: u32, view: &Camera) {
+    println!(
+        "camera: --ticks {tick} --view-camera {},{},{},{},{},{}",
+        view.target[0], view.target[1], view.target[2], view.distance, view.yaw, view.pitch
+    );
 }
 
 fn write_shot(path: &str, frame: &Frame16) -> Result<(), String> {
