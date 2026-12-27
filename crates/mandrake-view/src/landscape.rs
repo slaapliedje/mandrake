@@ -996,6 +996,16 @@ impl LandscapeTexels {
         self.blend.get_or_insert_with(|| build_blend_table(colors));
     }
 
+    /// The palette the blend table is made from.
+    pub fn palette(&self) -> &[[u16; 3]] {
+        &self.palette16[..self.color_count.min(256)]
+    }
+
+    /// The table `prepare_stains` makes, to keep for `set_blend_table`.
+    pub fn blend_table(&self) -> Option<&[u8]> {
+        self.blend.as_deref()
+    }
+
     pub fn set_blend_table(&mut self, table: Vec<u8>) {
         if table.len() == 1 << 16 {
             self.blend = Some(table);

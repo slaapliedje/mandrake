@@ -1,6 +1,5 @@
 use crate::app::frame_budget::{FrameClock, GpuTimer};
 use crate::corpse;
-use crate::landscape_edit::{apply_landscape_edit, apply_stain};
 use crate::map_load::build_terrain_mesh;
 use crate::media;
 use crate::model_instances::{
@@ -32,6 +31,7 @@ use mandrake_render::{
     TerrainMesh, TerrainRenderer, TranslucentBatch,
 };
 use mandrake_sim::Simulation;
+use mandrake_sprites::landscape_edit::{apply_landscape_edit, apply_stain};
 use mandrake_tag::collection::TerrainTexture;
 use mandrake_tag::{InterfaceColorTable, MeshConnectorList, MeshTag, TagArchive};
 use mandrake_view::billboard::BillboardInstance;

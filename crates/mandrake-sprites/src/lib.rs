@@ -13,6 +13,7 @@ pub mod fire_kind;
 pub mod frame;
 pub mod idmap;
 pub mod interface_state;
+pub mod landscape_edit;
 pub mod lightning_draw;
 pub mod media;
 pub mod mesh_effect_sprites;

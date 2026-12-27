@@ -148,6 +148,8 @@ pub struct Restore {
     queued: bool,
     /// The ticks stepped so far.
     pub ticks: u32,
+    /// Those ticks' events that mark the ground.
+    pub marks: Vec<mandrake_sprites::corpse::LandscapeEdit>,
 }
 
 impl Restore {
@@ -165,6 +167,7 @@ impl Restore {
             observer,
             queued: false,
             ticks: 0,
+            marks: Vec::new(),
         }
     }
 
@@ -194,7 +197,12 @@ impl Restore {
             if stepped > 0 && budget.is_some_and(|b| started.elapsed() >= b) {
                 return false;
             }
-            step(sim);
+            let events = step(sim);
+            self.marks.extend(
+                events
+                    .iter()
+                    .filter_map(|e| mandrake_sprites::drawn_world::landscape_edit(e, sim)),
+            );
             self.ticks += 1;
             stepped += 1;
         }
@@ -342,11 +350,12 @@ fn set_up(
     })
 }
 
-/// One tick as the client steps a replay: the step, then what the client takes from it.
-pub fn step(sim: &mut Simulation) {
+/// One tick as the client steps a replay: the step, then what the client takes from it. Returns the
+/// tick's events (their sounds and their marks on the ground are the caller's).
+pub fn step(sim: &mut Simulation) -> Vec<mandrake_sim::combat::CombatEvent> {
     sim.step();
     if let Some(actions) = &mut sim.engine.map_actions {
         actions.camera_actions.clear();
     }
-    sim.drain_combat_events();
+    sim.drain_combat_events()
 }

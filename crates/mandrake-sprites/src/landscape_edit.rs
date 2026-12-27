@@ -1,17 +1,20 @@
+//! The marks events leave on the ground (blood, scorch marks, footprints), painted into the
+//! landscape's texels.
+
 use crate::corpse;
-use crate::sprite_manager::ClientSpriteManager;
+use crate::sprite_manager::SpriteManager;
 use mandrake_common::FourCC;
 use mandrake_common::LocalRandom;
 use mandrake_view::landscape::LandscapeTexels;
 
-pub(crate) fn stain_mirror(random: &mut LocalRandom) -> (bool, bool) {
+pub fn stain_mirror(random: &mut LocalRandom) -> (bool, bool) {
     let x = random.next_u16() & 1 != 0;
     let y = random.next_u16() & 1 != 0;
     (x, y)
 }
 
-pub(crate) fn apply_landscape_edit(
-    sprite_mgr: &ClientSpriteManager,
+pub fn apply_landscape_edit(
+    sprite_mgr: &SpriteManager,
     texels: &mut LandscapeTexels,
     edit: &corpse::LandscapeEdit,
     random: &mut LocalRandom,
@@ -39,8 +42,8 @@ pub(crate) fn apply_landscape_edit(
     }
 }
 
-pub(crate) fn apply_stain(
-    sprite_mgr: &ClientSpriteManager,
+pub fn apply_stain(
+    sprite_mgr: &SpriteManager,
     texels: &mut LandscapeTexels,
     sequence: (FourCC, i16),
     point: (i32, i32),

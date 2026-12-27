@@ -77,11 +77,11 @@ impl Sound {
     pub fn after_tick(
         &mut self,
         game: &mut m2replay::Game,
+        events: &[mandrake_sim::combat::CombatEvent],
         plays: &[mandrake_sim::map_actions::SoundActionPlay],
         visible: Option<&[u32]>,
         camera: &Camera,
     ) {
-        let events = game.sim.drain_combat_events();
         let mut sequences = game.sim.drain_sequence_sounds();
         if let Some(visible) = visible {
             let world = &game.sim.engine;
@@ -101,7 +101,7 @@ impl Sound {
         }
         let listener = self.map.listener(camera);
         self.map
-            .play_sim_sounds(&events, &sequences, &listener, &self.device);
+            .play_sim_sounds(events, &sequences, &listener, &self.device);
         self.map.follow_objects(&game.sim, &self.device);
         self.map.read_fire(&game.sim);
         if !plays.is_empty() {

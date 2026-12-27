@@ -390,7 +390,7 @@ impl TflStains {
         let (bitmap, remap) = stain
             .as_ref()
             .and_then(|(st, remap)| Some((st.bitmap(s.random)?, remap)))?;
-        let mirror = crate::landscape_edit::stain_mirror(&mut self.random);
+        let mirror = mandrake_sprites::landscape_edit::stain_mirror(&mut self.random);
         self.texels
             .apply_stain_remapped(bitmap, remap, (s.world[0], s.world[1]), mirror, is_media)
     }

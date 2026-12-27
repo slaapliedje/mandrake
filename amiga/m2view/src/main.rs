@@ -7,6 +7,7 @@
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
+//!   --marks    blood, scorch marks and footprints on the ground (default on)
 //!   --shots T,.. a picture after each of these ticks (SHOT.T.ppm, with its `camera:` line), then
 //!              quit; the game runs on a clock of its own, as fast as it can
 //!   --play     a solo game of MAP (its mesh tag id, or part of its name) instead of a film;
@@ -90,6 +91,7 @@ mod arne;
 mod bars;
 mod clicks;
 mod cutscene;
+mod ground;
 mod input;
 mod map;
 mod menu;
@@ -144,6 +146,8 @@ const GLOW_FULL: u8 = 16;
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 /// Ticks stepped at most per drawn frame: past that the film runs slower than real time.
 const MAX_CATCH_UP: u32 = 4;
+/// Texels of ground marks encoded a frame (the rest wait for the next ones).
+const MARKS_A_FRAME: u32 = 2048;
 /// How far the CPU's rain reaches (world units) on a map whose weather does not fade with
 /// distance; a fading one stops at its own fade distance.
 const RAIN_REACH: i32 = 32 << 9;
@@ -177,6 +181,8 @@ struct Opts {
     difficulty: i16,
     seconds: Option<f32>,
     size: (u32, u32),
+    /// `--marks`: blood, scorch marks and footprints on the ground.
+    marks: bool,
     /// `--shots`: the ticks to save a picture after.
     shots: Vec<u32>,
     shot: String,
@@ -266,6 +272,7 @@ fn parse_args() -> Result<Opts, String> {
         difficulty: 2,
         seconds: None,
         size: (640, 480),
+        marks: true,
         shots: Vec::new(),
         shot: "m2view.ppm".into(),
         team: None,
@@ -321,6 +328,13 @@ fn parse_args() -> Result<Opts, String> {
                     w.parse().map_err(|_| "--size")?,
                     h.parse().map_err(|_| "--size")?,
                 );
+            }
+            "--marks" => {
+                o.marks = match val("--marks")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--marks on|off".into()),
+                }
             }
             "--shot" => o.shot = val("--shot")?,
             "--shots" => {
@@ -1245,6 +1259,8 @@ fn run(
     trace("game loaded");
     let mut net = joined.map(net::Net::new);
     let (mut net_over_told, mut net_done) = (false, false);
+    // What the replayed part of a restored game left on the ground.
+    let mut old_marks = Vec::new();
     if let Some((end, header)) = &restore {
         let t = Instant::now();
         let mut r = m2replay::Restore::new(*end, header.as_ref());
@@ -1271,6 +1287,7 @@ fn run(
             None => while !r.step(&mut game.sim, None) {},
         }
         let ticks = r.ticks;
+        old_marks = std::mem::take(&mut r.marks);
         println!(
             "restored to tick {}, seed {:#x} ({ticks} ticks replayed in {} ms)",
             game.sim.current_tick,
@@ -1477,11 +1494,26 @@ fn run(
     let t1 = Instant::now();
     let mut mag_land =
         MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
-    land.bare = None;
     mag_land.mip = o.mip;
+    // The marks a battle leaves on the ground (`--marks`).
+    let mut ground = land.bare.take().filter(|_| o.marks).map(|b| {
+        ground::Ground::new(
+            b.texels,
+            overlays,
+            (land.tex_w, land.tex_h),
+            cache.as_deref(),
+        )
+    });
+    if let Some(g) = ground.as_mut() {
+        for edit in &old_marks {
+            g.apply(edit, &sprites);
+        }
+        g.encode(&mut mag_land, u32::MAX);
+        println!("ground marks: ready in {} ms", g.ready_ms);
+    }
+    drop(old_marks);
     let t_tiles = t1.elapsed().as_millis();
     trace("Maggie tiles ready");
-    let mag = MaggieSpans { land: &mag_land };
     let mut team_store: Option<SpriteSource> = None;
     let mut animator = UnitAnimator::with_engine_idle(EngineIdleModel::new(&game.sim));
     animator.never_glide();
@@ -2394,7 +2426,15 @@ fn run(
                     .unwrap_or(limit - stepped)
             };
             game.sim.keep_object_history = left_to_run <= 1;
-            m2replay::step(&mut game.sim);
+            let events = m2replay::step(&mut game.sim);
+            if let Some(g) = ground.as_mut() {
+                for edit in events
+                    .iter()
+                    .filter_map(|e| mandrake_sprites::drawn_world::landscape_edit(e, &game.sim))
+                {
+                    g.apply(&edit, &sprites);
+                }
+            }
             if let Some(b) = bars.as_mut() {
                 console_lines(&mut game.sim, &mut b.hud, &names, chats, left);
             }
@@ -2489,7 +2529,7 @@ fn run(
             }
             if let Some(s) = sound.as_mut() {
                 let t = Instant::now();
-                s.after_tick(&mut game, &plays, visible, &last_view);
+                s.after_tick(&mut game, &events, &plays, visible, &last_view);
                 sound_time += t.elapsed();
             }
             played += TICK;
@@ -2655,6 +2695,17 @@ fn run(
         };
         ftrace("ticks stepped; drawing the landscape");
         let td = Instant::now();
+        if let Some(g) = ground.as_mut() {
+            g.encode(
+                &mut mag_land,
+                if o.shots.is_empty() {
+                    MARKS_A_FRAME
+                } else {
+                    u32::MAX
+                },
+            );
+        }
+        let mag = MaggieSpans { land: &mag_land };
         let frame = &mut bufs[back];
         let vp = cam.view_proj_matrix(aspect);
         if let Some(w) = wobble.as_mut() {
@@ -3470,6 +3521,9 @@ fn run(
             model_float_tris / u64::from(frames.max(1)),
             model_float_spans / u64::from(frames.max(1)),
         );
+    }
+    if let Some(g) = &ground {
+        println!("{}", g.report(frames));
     }
     print_camera(game.sim.current_tick, &last_view);
     if !o.shots.is_empty() {

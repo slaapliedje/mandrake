@@ -2547,3 +2547,18 @@ Maggie), 47 bot films, ticks 60/900/1800/3600, about 5 minutes. Units, camera an
 - The landscape's coarser levels of detail show near the camera: flattened hills and islands (87lb,
   21md, i_do), and a torn edge in 13td's crevasse at tick 60.
 - To look at: fogged trees lighter than the client's (cr01), the foreground greener (cr01).
+
+### Ground marks, and the battle events' sounds (2026-12-27)
+
+- Blood, scorch marks and footprints (`--marks on`, the default). The sim's events go through the
+  client's `landscape_edit`, now in mandrake-sprites, into the landscape's texels (kept: 2 bytes a texel);
+  `m2soft::marks` gathers what changed by 32x32 squares and `MaggieLandscape::patch` encodes those
+  blocks again, at most about 2,048 texels a frame. The colour blend table takes the V4 5.7 s to make
+  and is kept in the cache folder, one a palette. Pictures match the client's (87lb, 89sn, 23b1).
+- V4: 23b1 27.5 fps with and without. 87lb with the bot's battle, 16 marks a tick: 3.4 ms a frame to paint
+  and 5.9 to encode (8.9 before the shadows were looked up by square), 5.5 fps against 5.8; the game
+  step is what holds that film up (111 ms a frame).
+- With `--mip on` the smaller levels keep the unmarked ground. A restored game replays its marks (not
+  tried yet). The client's local projectiles, which leave stains too, are not in m2view.
+- **The events' own sounds never played on the V4**: `m2replay::step` threw the tick's events away and
+  `Sound::after_tick` then asked the sim for them. `step` returns them now.

@@ -39,6 +39,9 @@ pub struct MaggieLandscape {
     store: Vec<u8>,
     base: usize,
     tiles_x: i32,
+    tiles_y: i32,
+    /// The landscape's texels, across and down.
+    size: (i32, i32),
     /// Grid cells a tile holds along each axis, and the grid's columns plus one (vertex row).
     cells_per_tile: i32,
     vertex_cols: u32,
@@ -295,6 +298,8 @@ impl MaggieLandscape {
             store,
             base,
             tiles_x,
+            tiles_y,
+            size,
             cells_per_tile,
             vertex_cols: cell_cols + 1,
             texels_per_cell,
@@ -306,6 +311,81 @@ impl MaggieLandscape {
         };
         this.by_triangle = tris.iter().map(|&t| this.triangle(t)).collect();
         this
+    }
+
+    /// `rect` of the landscape now looks like `rgba`: its blocks encoded again in every tile that
+    /// shows them. `rect` is made of whole 4x4 blocks. Only the full-size level: with `mip` the
+    /// smaller ones keep the old ground.
+    pub fn patch(&mut self, rect: mandrake_view::landscape::PixelRect, rgba: &[u8]) {
+        let step = self.cells_per_tile * self.texels_per_cell;
+        let (w, h) = (rect.width as i32, rect.height as i32);
+        let (x0, y0) = (rect.x as i32, rect.y as i32);
+        debug_assert!((x0 | y0 | w | h | step | BORDER) & 3 == 0);
+        let (tw, th) = self.size;
+        // Past the landscape's edge the tiles repeat its last texels.
+        let span = |a: i32, len: i32, end: i32| {
+            (
+                if a == 0 { -BORDER } else { a },
+                if a + len >= end {
+                    a + len + TILE
+                } else {
+                    a + len
+                },
+            )
+        };
+        let ((l, r), (t, b)) = (span(x0, w, tw), span(y0, h, th));
+        let first = |a: i32| ((a + BORDER - TILE).div_euclid(step) + 1).max(0);
+        let last = |b: i32, n: i32| ((b - 1 + BORDER).div_euclid(step) + 1).min(n);
+        for ty in first(t)..last(b, self.tiles_y) {
+            for tx in first(l)..last(r, self.tiles_x) {
+                let (ox, oy) = (tx * step - BORDER, ty * step - BORDER);
+                let tile = (ty * self.tiles_x + tx) as usize;
+                let at = self.base + tile * TILE_BYTES;
+                for by in (t - oy).max(0) / 4..(b - oy).min(TILE) / 4 {
+                    for bx in (l - ox).max(0) / 4..(r - ox).min(TILE) / 4 {
+                        let (x, y) = (ox + 4 * bx - x0, oy + 4 * by - y0);
+                        let mut px = [[0u8; 3]; 16];
+                        if x >= 0 && y >= 0 && x + 4 <= w && y + 4 <= h {
+                            for (row, px) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                let i = (((y + row as i32) * w + x) * 4) as usize;
+                                let from = rgba[i..i + 16].as_chunks::<4>().0;
+                                for (p, &[r, g, b, _]) in px.iter_mut().zip(from) {
+                                    *p = [r, g, b];
+                                }
+                            }
+                        } else {
+                            for (k, p) in px.iter_mut().enumerate() {
+                                let k = k as i32;
+                                let x = (ox + 4 * bx + (k & 3)).clamp(0, tw - 1) - x0;
+                                let y = (oy + 4 * by + (k >> 2)).clamp(0, th - 1) - y0;
+                                let i = ((y * w + x) * 4) as usize;
+                                *p = [rgba[i], rgba[i + 1], rgba[i + 2]];
+                            }
+                        }
+                        let block = encode_block(&px);
+                        let o = at + ((by * (TILE / 4) + bx) * 8) as usize;
+                        self.store[o..o + 8].copy_from_slice(&block);
+                        #[cfg(not(target_arch = "m68k"))]
+                        for (k, c) in decode_dxt1(&block, 4).into_iter().enumerate() {
+                            let (x, y) = (4 * bx as usize + k % 4, 4 * by as usize + k / 4);
+                            self.decoded[tile][0][y * TILE as usize + x] = c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tile_count(&self) -> usize {
+        (self.tiles_x * self.tiles_y) as usize
+    }
+
+    /// A tile's full-size level, encoded and as the stand-in has it.
+    #[cfg(test)]
+    pub(crate) fn top_level(&self, tile: usize) -> (&[u8], &[u16]) {
+        let at = self.base + tile * TILE_BYTES;
+        (&self.store[at..at + level_bytes(0)], &self.decoded[tile][0])
     }
 
     /// The tile of triangle `ti` (an index into `FastLandscape::tris`).
@@ -365,33 +445,64 @@ fn box_half(src: &[[u8; 3]], size: i32) -> Vec<[u8; 3]> {
 /// 4x4 block the corners of the colours' bounding box as end points, each texel the nearest of
 /// the four colours.
 fn encode_block(px: &[[u8; 3]; 16]) -> [u8; 8] {
-    let mut lo = [255u8; 3];
-    let mut hi = [0u8; 3];
-    for p in px {
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
+    // Plain loops over words: rustc's GCC backend turns iterator chains here into thousands of
+    // cycles a block.
+    let (mut lo, mut hi) = ([255i32; 3], [0i32; 3]);
+    let mut c = [[0i32; 3]; 16];
+    let mut i = 0;
+    while i < 16 {
+        let mut k = 0;
+        while k < 3 {
+            let v = i32::from(px[i][k]);
+            c[i][k] = v;
+            if v < lo[k] {
+                lo[k] = v;
+            }
+            if v > hi[k] {
+                hi[k] = v;
+            }
+            k += 1;
         }
+        i += 1;
     }
-    let (mut c0, mut c1) = (to565(hi), to565(lo));
-    if c0 < c1 {
-        core::mem::swap(&mut c0, &mut c1);
-    }
-    let palette = dxt1_palette(c0, c1);
+    let bytes = |c: [i32; 3]| [c[0] as u8, c[1] as u8, c[2] as u8];
+    // Each channel of `hi` is at least `lo`'s, so c0 >= c1.
+    let (c0, c1) = (to565(bytes(hi)), to565(bytes(lo)));
     let mut bits = 0u32;
     if c0 != c1 {
-        for (i, p) in px.iter().enumerate() {
-            let best = (0..4)
-                .min_by_key(|&k| {
-                    (0..3)
-                        .map(|c| {
-                            let d = i32::from(palette[k][c]) - i32::from(p[c]);
-                            d * d
-                        })
-                        .sum::<i32>()
-                })
-                .unwrap_or(0);
-            bits |= (best as u32) << (2 * i);
+        let (a, b) = (from565(c0), from565(c1));
+        let mut palette = [[0i32; 3]; 4];
+        let mut k = 0;
+        while k < 3 {
+            let (a, b) = (i32::from(a[k]), i32::from(b[k]));
+            palette[0][k] = a;
+            palette[1][k] = b;
+            palette[2][k] = (2 * a + b) / 3;
+            palette[3][k] = (a + 2 * b) / 3;
+            k += 1;
+        }
+        let mut i = 16;
+        while i > 0 {
+            i -= 1;
+            let p = &c[i];
+            let far = |q: &[i32; 3]| {
+                let (r, g, b) = (q[0] - p[0], q[1] - p[1], q[2] - p[2]);
+                r * r + g * g + b * b
+            };
+            // The first of the nearest, in the order 0..4.
+            let (mut best, mut least) = (0, far(&palette[0]));
+            let d = far(&palette[1]);
+            if d < least {
+                (best, least) = (1, d);
+            }
+            let d = far(&palette[2]);
+            if d < least {
+                (best, least) = (2, d);
+            }
+            if far(&palette[3]) < least {
+                best = 3;
+            }
+            bits = bits << 2 | best;
         }
     }
     let ([a, b], [c, d], [e, f, g, h]) = (c0.to_le_bytes(), c1.to_le_bytes(), bits.to_le_bytes());
@@ -689,6 +800,57 @@ mod tests {
         }
         // Smooth gradients: a block's colours lie close to its line between the end points.
         assert!(worst <= 24, "worst channel error {worst}");
+    }
+
+    /// As `encode_block`, the long way.
+    fn encode_block_plainly(px: &[[u8; 3]; 16]) -> [u8; 8] {
+        let mut lo = [255u8; 3];
+        let mut hi = [0u8; 3];
+        for p in px {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let (mut c0, mut c1) = (to565(hi), to565(lo));
+        if c0 < c1 {
+            core::mem::swap(&mut c0, &mut c1);
+        }
+        let palette = dxt1_palette(c0, c1);
+        let mut bits = 0u32;
+        if c0 != c1 {
+            for (i, p) in px.iter().enumerate() {
+                let best = (0..4)
+                    .min_by_key(|&k| {
+                        (0..3)
+                            .map(|c| {
+                                let d = i32::from(palette[k][c]) - i32::from(p[c]);
+                                d * d
+                            })
+                            .sum::<i32>()
+                    })
+                    .unwrap_or(0);
+                bits |= (best as u32) << (2 * i);
+            }
+        }
+        let ([a, b], [c, d], [e, f, g, h]) =
+            (c0.to_le_bytes(), c1.to_le_bytes(), bits.to_le_bytes());
+        [a, b, c, d, e, f, g, h]
+    }
+
+    #[test]
+    fn blocks_are_encoded_as_the_plain_way() {
+        let mut seed = 9u32;
+        let mut dice = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for round in 0..20_000 {
+            let base = [dice(256), dice(256), dice(256)];
+            let spread = [1, 4, 20, 256][round % 4];
+            let px = core::array::from_fn(|_| base.map(|c| (c + dice(spread)).min(255) as u8));
+            assert_eq!(encode_block(&px), encode_block_plainly(&px), "{px:?}");
+        }
     }
 
     #[test]

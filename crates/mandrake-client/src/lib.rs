@@ -55,7 +55,6 @@ mod headless_video;
 mod interface_config;
 mod interface_setup;
 mod invite;
-mod landscape_edit;
 mod landscape_override;
 mod lighting;
 pub mod m3;
