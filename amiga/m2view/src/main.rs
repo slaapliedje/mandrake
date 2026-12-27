@@ -1508,7 +1508,7 @@ fn run(
         for edit in &old_marks {
             g.apply(edit, &sprites);
         }
-        g.encode(&mut mag_land, u32::MAX);
+        g.encode(&mut mag_land, u32::MAX, &|_| true);
         println!("ground marks: ready in {} ms", g.ready_ms);
     }
     drop(old_marks);
@@ -2695,19 +2695,37 @@ fn run(
         };
         ftrace("ticks stepped; drawing the landscape");
         let td = Instant::now();
+        let vp = cam.view_proj_matrix(aspect);
         if let Some(g) = ground.as_mut() {
-            g.encode(
-                &mut mag_land,
-                if o.shots.is_empty() {
-                    MARKS_A_FRAME
-                } else {
-                    u32::MAX
-                },
-            );
+            // A 32-texel square's middle on the ground, and a sphere around the square: half its
+            // diagonal, and as much again for the slope and what the camera moves in a frame.
+            let c = &vp.cols;
+            let row = |r: usize| (c[0][r].powi(2) + c[1][r].powi(2) + c[2][r].powi(2)).sqrt();
+            let radius = 6.0;
+            let (rx, ry, rw) = (radius * row(0), radius * row(1), radius * row(3));
+            let texels_a_cell = land.tex_w as f32 / cols as f32;
+            let in_view = |r: m2soft::marks::PixelRect| {
+                let (col, line) = (
+                    (r.x as f32 + r.width as f32 * 0.5) / texels_a_cell,
+                    (r.y as f32 + r.height as f32 * 0.5) / texels_a_cell,
+                );
+                let p = [
+                    half_w - col,
+                    game.mesh.terrain_height_at(col, line),
+                    line - half_d,
+                ];
+                let at = |k: usize| c[0][k] * p[0] + c[1][k] * p[1] + c[2][k] * p[2] + c[3][k];
+                let w = at(3) + rw;
+                w > 0.0 && at(0).abs() <= w + rx && at(1).abs() <= w + ry
+            };
+            if o.shots.is_empty() {
+                g.encode(&mut mag_land, MARKS_A_FRAME, &in_view);
+            } else {
+                g.encode(&mut mag_land, u32::MAX, &in_view);
+            }
         }
         let mag = MaggieSpans { land: &mag_land };
         let frame = &mut bufs[back];
-        let vp = cam.view_proj_matrix(aspect);
         if let Some(w) = wobble.as_mut() {
             let t = Instant::now();
             w.apply(

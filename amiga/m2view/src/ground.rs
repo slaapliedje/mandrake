@@ -7,7 +7,7 @@ use mandrake_common::LocalRandom;
 use mandrake_sprites::corpse::LandscapeEdit;
 use mandrake_sprites::landscape_edit::apply_landscape_edit;
 use mandrake_sprites::sprite_manager::SpriteManager;
-use mandrake_view::landscape::{LandscapeTexels, ShadeOverlay};
+use mandrake_view::landscape::{LandscapeTexels, PixelRect, ShadeOverlay};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -70,16 +70,18 @@ impl<'a> Ground<'a> {
         self.apply_time += t.elapsed();
     }
 
-    /// Up to `budget` texels of the changes into the tiles.
-    pub fn encode(&mut self, tiles: &mut MaggieLandscape, budget: u32) {
+    /// Up to `budget` texels of the changes in `view` into the tiles.
+    pub fn encode(
+        &mut self,
+        tiles: &mut MaggieLandscape,
+        budget: u32,
+        view: &dyn Fn(PixelRect) -> bool,
+    ) {
         let t = Instant::now();
-        let n = self.marks.encode(tiles, budget);
-        if n > 0 {
-            let t = t.elapsed();
-            self.texels += u64::from(n);
-            self.encode_time += t;
-            self.longest = self.longest.max(t);
-        }
+        self.texels += u64::from(self.marks.encode(tiles, budget, view));
+        let t = t.elapsed();
+        self.encode_time += t;
+        self.longest = self.longest.max(t);
     }
 
     pub fn report(&self, frames: u32) -> String {

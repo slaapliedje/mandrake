@@ -2578,3 +2578,8 @@ ever applied (counted on the PC over 2,300 ticks):
 V4, first 2,300 ticks, nothing drawn: 24b2 59.2 -> 49.7 -> 44.8 ms a tick, 87lb 24.4 -> 22.3 -> 21.9. 141 bot films,
 94 of them self-checking, and both reference films the same.
 Next: of the collision list's rebuilds, about 80% find nothing changed (87lb 3,271 of 4,131).
+
+**In the game** (m2view, V4, before -> after both): 24b2 3.5 -> 4.3 fps (step 51.6 -> 37.8 ms a tick), 87lb
+6.0 -> 6.6 (21.5 -> 18.0). The ground marks had cost 22da 4.5 ms a frame, footprints all over the map that
+nobody sees: a square out of view now waits until it is in view (`GroundMarks::encode`'s `view`), 11.2 ->
+12.5 fps. Pictures identical on 87lb and 89sn. In a battle in view they still take 5-6 ms.

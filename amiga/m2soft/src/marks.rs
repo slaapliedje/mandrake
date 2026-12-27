@@ -3,7 +3,8 @@
 //! a frame, so a battle's marks do not hold a frame up.
 
 use crate::maggie::MaggieLandscape;
-use mandrake_view::landscape::{LandscapeTexels, PixelRect, ShadeOverlay};
+pub use mandrake_view::landscape::PixelRect;
+use mandrake_view::landscape::{LandscapeTexels, ShadeOverlay};
 use std::collections::VecDeque;
 
 /// Texels a side of the squares changes are gathered in.
@@ -48,14 +49,24 @@ impl<'a> GroundMarks<'a> {
         gather(&mut self.pending, rect, self.size);
     }
 
-    /// Encodes changes into the tiles, the oldest first, until `budget` texels are done. Returns how
-    /// many were. Not while Maggie draws the landscape.
-    pub fn encode(&mut self, tiles: &mut MaggieLandscape, budget: u32) -> u32 {
+    /// Encodes changes into the tiles, the oldest first, until `budget` texels are done; those that
+    /// are not in `view` wait. Returns how many were. Not while Maggie draws the landscape.
+    pub fn encode(
+        &mut self,
+        tiles: &mut MaggieLandscape,
+        budget: u32,
+        view: &dyn Fn(PixelRect) -> bool,
+    ) -> u32 {
         let across = self.size.0.div_ceil(SQUARE);
-        let mut done = 0;
+        let (mut done, mut at) = (0, 0);
         while done < budget
-            && let Some(r) = self.pending.pop_front()
+            && let Some(&r) = self.pending.get(at)
         {
+            if !view(r) {
+                at += 1;
+                continue;
+            }
+            self.pending.remove(at);
             done += r.width * r.height;
             let square = r.y / SQUARE * across + r.x / SQUARE;
             self.batch.clear();
