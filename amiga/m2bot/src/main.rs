@@ -4,6 +4,9 @@
 //!     m2bot DATA_DIR [--map MESH[,MESH...]] [--seeds N] [--first-seed S] [--difficulty N]
 //!           [--ticks MAX] [--out DIR]
 //!
+//!     m2bot DATA_DIR --actions MESH
+//!
+//! The second form lists a map's script: each action with its parameters, to see what ends it.
 //! Without `--map`, every map. Each game runs in a process of its own (`--one`), so a crash or a
 //! hang costs only that game. In DIR: `MESH-SEED.m2rec` (the film), `.end` (the state it must
 //! replay to, as `m2replay` prints it), `.log`, and `results.tsv` for all of them.
@@ -31,6 +34,7 @@ struct Opts {
     ticks: u32,
     out: PathBuf,
     one: bool,
+    actions: Option<String>,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -44,6 +48,7 @@ fn parse_args() -> Result<Opts, String> {
         ticks: 36_000,
         out: "m2bot-out".into(),
         one: false,
+        actions: None,
     };
     let mut args = std::env::args().skip(1);
     let mut data = None;
@@ -58,6 +63,7 @@ fn parse_args() -> Result<Opts, String> {
             "--ticks" => o.ticks = number(val()?)?,
             "--out" => o.out = val()?.into(),
             "--one" => o.one = true,
+            "--actions" => o.actions = Some(val()?),
             _ if data.is_none() => data = Some(a),
             _ => return Err(format!("unknown argument {a}")),
         }
@@ -90,6 +96,22 @@ fn state(sim: &Simulation) -> String {
         sim.game_end(),
         sim.engine_stop.as_ref().map(ToString::to_string),
     )
+}
+
+/// Lists the script of the map `name`.
+fn list_actions(o: &Opts, name: &str) -> Result<(), String> {
+    let sim =
+        m2replay::load_solo(&o.data, mesh_id(name)?, o.difficulty, 1, Default::default())?.sim;
+    let actions = sim.engine.map_actions.as_ref().ok_or("no actions")?;
+    for a in &actions.actions {
+        let mut line = format!("{} {} time {}", a.identifier, a.tag_name(), a.time);
+        for p in &a.parameters {
+            let values: Vec<String> = p.values.iter().take(12).map(i32::to_string).collect();
+            line += &format!(" {}={}", p.name, values.join(","));
+        }
+        println!("{line}");
+    }
+    Ok(())
 }
 
 fn over(sim: &Simulation) -> bool {
@@ -269,7 +291,11 @@ fn run_all(o: &Opts) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let run = parse_args().and_then(|o| if o.one { play_one(&o) } else { run_all(&o) });
+    let run = parse_args().and_then(|o| match &o.actions {
+        Some(map) => list_actions(&o, map),
+        None if o.one => play_one(&o),
+        None => run_all(&o),
+    });
     match run {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -2430,8 +2430,10 @@ a game, and the films are there for the V4 to replay (`m2replay`, `m2view`).
 
 First round, all 47 maps, three seeds, the easiest difficulty, at most 20 minutes of play each: 141
 games in 190 s, no crash, hang or engine stop, every film the same. Won (end code 1): 01, 02 and 11
-every time, 24 twice in three. Not judged yet: maps that go on with no enemy left (town gates, the
-multiplayer maps played solo), and 00, whose units the bot does not get to command.
+every time, 24 twice in three. The multiplayer maps do not end when played solo; in 00 the bot gets no
+units to command. `m2bot DATA --actions MESH` lists a map's script: town gates (`le3e`) goes on with no
+enemy left because its endings wait for the kidnapped villagers to be brought back through the gates
+(actions 35601, 35607, 36924), so the bot needs a plan for it.
 
 ### Model surfaces that lie in the ground (2026-12-26)
 
