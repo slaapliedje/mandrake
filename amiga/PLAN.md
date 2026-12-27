@@ -2472,3 +2472,18 @@ Causes, and the instructions of the ticks concerned on the PC:
 
 All 141 bot films and both reference films (draws and end) are the same as before; 94 of the bot's also
 in a build with `identity-checks`, which compares each shortcut with the long way.
+
+On the V4 (`m2replay`, nothing drawn, all seven end in the PC's state), before -> after:
+
+| Map | ms a tick | Longest tick, ms |
+|---|---|---|
+| 24b2 | 27.6 -> 24.5 | 725 -> 368 |
+| 22da | 31.1 -> 28.7 | 554 -> 264 |
+| 10la | 24.5 -> 21.9 | 496 -> 224 |
+| 80tr | 11.6 -> 10.4 | 507 -> 447 |
+| 84tf | 8.1 -> 7.6 | 531 -> 475 |
+| 83ta | 21.5 -> 19.5 | 1300 -> 1164 (tick 0) |
+| 86mf | (17.2 after; the run before went out of sync) | 929 -> 808 |
+
+The explosions gained most. Mass orders (86mf 3511) gained far less than the PC's instruction count
+says, so something other than instructions costs the time there: to be profiled on the V4.
