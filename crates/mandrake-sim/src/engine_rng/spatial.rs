@@ -1193,6 +1193,12 @@ impl EngineWorld {
         let scan_flights = !self.monster_index.active || self.monster_index.flights_has_solid;
         let scan_dormant = !self.monster_index.active || self.monster_index.dormant_has_solid;
         let scan_markers = !self.monster_index.active || self.monster_index.markers_has_solid;
+        #[cfg(any(test, feature = "identity-checks"))]
+        assert!(
+            scan_flights
+                || !(self.projectile_records.iter()).any(|p| p.shape.as_ref().is_some_and(solid)),
+            "a solid record in flight that nothing told of"
+        );
         if scan_flights {
             for p in &self.projectile_records {
                 if let Some(o) = p.shape.as_ref()

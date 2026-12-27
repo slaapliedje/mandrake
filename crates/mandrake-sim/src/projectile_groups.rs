@@ -1810,10 +1810,12 @@ impl ProjectileWorld for EngineSpawn<'_, '_> {
         index
     }
     fn projectile_mut(&mut self, index: i32) -> Option<&mut FlightProjectile> {
-        self.world.monster_index.flights_has_solid = true;
+        // What asks changes no record into a solid one (`fill_objects_in_box` checks). The record
+        // is mostly the newest: from the end.
         self.world
             .projectile_records
             .iter_mut()
+            .rev()
             .find(|p| p.index == index)
             .map(|p| &mut **p)
     }
@@ -2292,6 +2294,7 @@ impl ProjectileWorld for SimSpawn<'_> {
             .flight
             .flights
             .iter_mut()
+            .rev()
             .find(|p| p.index == index)
             .map(|p| &mut **p)
     }

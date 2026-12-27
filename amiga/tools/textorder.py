@@ -22,7 +22,7 @@ PINNED = """_RNvMs3_NtCs*_12mandrake_sim6flightNtB*_10Simulation24update_project
 _RNvMs6_NtCs*_12mandrake_sim11projectilesNtB*_16FlightProjectile6update
 _RNvNtCs*_12mandrake_sim11projectiles11move_object
 _RNvMNtCs*_12mandrake_sim11projectilesNtB*_13FlightTerrain11height_with
-_RNvMNtCs*_12mandrake_sim11projectilesNtB*_13FlightTerrain20move_may_touch_media"""
+_RNvMNtCs*_12mandrake_sim11projectilesNtB*_13FlightTerrain18move_crosses_media"""
 
 ap = argparse.ArgumentParser()
 ap.add_argument('samples'); ap.add_argument('binary'); ap.add_argument('rust_o')

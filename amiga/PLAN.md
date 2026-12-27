@@ -2562,3 +2562,19 @@ Maggie), 47 bot films, ticks 60/900/1800/3600, about 5 minutes. Units, camera an
   tried yet). The client's local projectiles, which leave stains too, are not in m2view.
 - **The events' own sounds never played on the V4**: `m2replay::step` threw the tick's events away and
   `Sound::after_tick` then asked the sim for them. `step` returns them now.
+
+### Big battles: the game step (2026-12-27)
+
+87lb runs at 5-6 fps in the bot's battle because the step takes 25 ms a tick. Two shortcuts that hardly
+ever applied (counted on the PC over 2,300 ticks):
+
+- 66% (87lb) to 99% (24b2, 303 records a tick) of the flying records took the slow path, taken out of
+  the list and put back, because their cell had media or they lay in it. A move needs the world only
+  when it goes into or out of media: `FlightTerrain::move_crosses_media` tells, as `move_object`'s first
+  part (checked against it on every move in `identity-checks` builds and by a test).
+- `EngineSpawn::projectile_mut` set `flights_has_solid`, so after any new projectile each unit's box search
+  walked all records for solid ones for the rest of the tick. Nothing that asks makes a record solid.
+
+V4, first 2,300 ticks, nothing drawn: 24b2 59.2 -> 49.7 -> 44.8 ms a tick, 87lb 24.4 -> 22.3 -> 21.9. 141 bot films,
+94 of them self-checking, and both reference films the same.
+Next: of the collision list's rebuilds, about 80% find nothing changed (87lb 3,271 of 4,131).

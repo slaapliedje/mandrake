@@ -140,18 +140,52 @@ impl FlightTerrain {
         i32::from(self.corner(cx, cy).1)
     }
 
-    pub fn move_may_touch_media(&self, x: i32, y: i32, vx: i16, vy: i16) -> bool {
+    /// Whether `move_object` will report `obj` going into or out of media (`moved::MEDIA`), the only
+    /// time a move needs the world. As its first part, or true where that would take more to tell.
+    pub(crate) fn move_crosses_media(&self, obj: &FlightObject, physics: &ObjectPhysics) -> bool {
         if self.width <= 0 || self.height <= 0 {
-            return false;
+            return true;
         }
-        let max_x = self.width * 512 - MAP_EDGE;
-        let max_y = self.height * 512 - MAP_EDGE;
+        let was_in = obj.shape_flags & 0x40 != 0;
+        let (max_x, max_y) = (self.width * 512 - MAP_EDGE, self.height * 512 - MAP_EDGE);
         if max_x <= MAP_EDGE || max_y <= MAP_EDGE {
             return true;
         }
-        let nx = (x + i32::from(vx)).clamp(MAP_EDGE, max_x - 1);
-        let ny = (y + i32::from(vy)).clamp(MAP_EDGE, max_y - 1);
-        self.cell_flags(nx, ny) & 0x1800 != 0
+        let nx = (obj.x + i32::from(obj.vx)).clamp(MAP_EDGE, max_x - 1);
+        let ny = (obj.y + i32::from(obj.vy)).clamp(MAP_EDGE, max_y - 1);
+        if self.cell_flags(nx, ny) & 0x1800 == 0 {
+            return was_in;
+        }
+        let Some(m) = self.media.as_ref() else {
+            return true;
+        };
+        if !m.pixel_is_media(nx >> 6, ny >> 6) {
+            return was_in;
+        }
+        if physics.flags & OBJECT_FLAG_FOLLOWS_GROUND != 0 {
+            return true;
+        }
+        let h = if obj.flag_1000 {
+            self.height_with(nx, ny, MeshHeightMode::Media)
+        } else {
+            self.height(nx, ny)
+        };
+        if h as i16 == -0x1000 {
+            return true;
+        }
+        let falls = physics.terminal_velocity == 0 || physics.terminal_velocity < obj.vz;
+        let vz = if falls {
+            obj.vz.wrapping_add(physics.gravity)
+        } else {
+            obj.vz
+        };
+        let nz = i32::from(vz) + obj.z;
+        let nz = if h > nz {
+            h
+        } else {
+            self.ceiling.map_or(nz, |c| nz.min(i32::from(c)))
+        };
+        (self.cell_media_height(nx, ny) > nz) != was_in
     }
 
     pub fn flat(width: i32, height: i32, h: i16) -> Self {
@@ -1364,7 +1398,14 @@ impl FlightProjectile {
             reads_objects || !tests_objects(&self.object, &def.physics, f),
             "update_reads_objects: a move"
         );
+        #[cfg(any(test, feature = "identity-checks"))]
+        let crosses = terrain.move_crosses_media(&self.object, &def.physics);
         let r = move_object(&mut self.object, &def.physics, f, terrain, objects)?;
+        #[cfg(any(test, feature = "identity-checks"))]
+        assert!(
+            crosses || r.flags & moved::MEDIA == 0,
+            "a move into or out of media that was not foreseen"
+        );
         if let Some(s) = self.shape.as_mut() {
             s.flags = (s.flags & !0x1f0) | u32::from(self.object.shape_flags & 0x1f0);
         }
@@ -2547,19 +2588,66 @@ mod tests {
     }
 
     #[test]
-    fn move_may_touch_media_matches_cell_flags() {
-        let mut cells = vec![(0i16, 0i16, 0u16); 16 * 16];
-        cells[5 * 16 + 4].2 = 0x0800;
-        cells[7 * 16 + 9].2 = 0x1000;
-        cells[16 + 1].2 = 0x0800;
-        let terrain = FlightTerrain::new(16, 16, cells);
-
-        assert!(!terrain.move_may_touch_media(2 * 512 + 100, 2 * 512 + 100, 50, -30));
-        assert!(terrain.move_may_touch_media(4 * 512 + 10, 5 * 512 + 10, 20, 20));
-        assert!(terrain.move_may_touch_media(3 * 512 + 450, 5 * 512 + 100, 100, 0));
-        assert!(terrain.move_may_touch_media(9 * 512 + 100, 7 * 512 + 100, 0, 0));
-        assert!(terrain.move_may_touch_media(200, 200, -500, -500));
-        assert!(!FlightTerrain::default().move_may_touch_media(100, 100, 10, 10));
+    fn a_move_across_the_media_line_is_foreseen() {
+        let mut seed = 3u32;
+        let mut dice = |n: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) % n as u32) as i32
+        };
+        // Ground of 0..64, a pond of height 40 under the middle, its texels by rows.
+        let cells = (0..16 * 16)
+            .map(|i| {
+                let pond = (4..12).contains(&(i % 16)) && (4..12).contains(&(i / 16));
+                (dice(64) as i16, 40i16, if pond { 0x0800 } else { 0 })
+            })
+            .collect();
+        let rows = (0..128i16)
+            .map(|y| {
+                if (34..94).contains(&y) {
+                    vec![30 + y % 7, 60, 64, 95 - y % 5]
+                } else {
+                    vec![]
+                }
+            })
+            .collect();
+        let terrain = FlightTerrain::new(16, 16, cells)
+            .with_media(mandrake_tag::mesh::MediaCoverage {
+                width: 128,
+                height: 128,
+                rows,
+            })
+            .with_ceiling(Some(300));
+        let physics = ObjectPhysics {
+            gravity: -5,
+            ..Default::default()
+        };
+        let (mut crossed, mut foreseen) = (0, 0);
+        for _ in 0..20_000 {
+            let mut o = FlightObject {
+                x: dice(16 * 512),
+                y: dice(16 * 512),
+                z: dice(120) - 20,
+                vx: (dice(400) - 200) as i16,
+                vy: (dice(400) - 200) as i16,
+                vz: (dice(80) - 40) as i16,
+                above_ground: 0,
+                hover: 0,
+                shape_flags: if dice(2) == 0 { 0x40 } else { 0 },
+                flag_8000: false,
+                flag_1000: dice(4) == 0,
+                flag_2000: false,
+                ignore_object: -1,
+                radius: 8,
+                bottom: 0,
+                top: 16,
+            };
+            let told = terrain.move_crosses_media(&o, &physics);
+            let r = move_object(&mut o, &physics, 0, &terrain, CollisionObjects::NONE).unwrap();
+            assert_eq!(told, r.flags & moved::MEDIA != 0);
+            crossed += u32::from(told);
+            foreseen += 1;
+        }
+        assert!(crossed > 2000 && crossed < foreseen - 2000, "{crossed}");
     }
 
     struct LightningWorld(LightningView);

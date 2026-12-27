@@ -1331,14 +1331,8 @@ impl Simulation {
                         && !at_rest
                         && def.flags & 2 != 0
                         && (p_ref.target_monster != -1 || p_ref.target.is_some());
-                    let may_media = !at_rest
-                        && (p_ref.object.shape_flags & 0x40 != 0
-                            || terrain.0.move_may_touch_media(
-                                p_ref.object.x,
-                                p_ref.object.y,
-                                p_ref.object.vx,
-                                p_ref.object.vy,
-                            ));
+                    let may_media =
+                        !at_rest && terrain.0.move_crosses_media(&p_ref.object, &def.physics);
                     let may_stain_pending = def.stain_sequence != -1 && list.pending;
                     p_ref.lightning.is_none()
                         && !may_trail
