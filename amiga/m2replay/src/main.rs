@@ -3,11 +3,13 @@
 //! scenery.rs `client_game_on`, film_report.rs) and prints the same end-of-film state line, so
 //! the output can be compared with the client's `.end` file or with this tool's PC build.
 //!
-//! m2replay DATA_DIR FILM [--draws FILE] [--every N] [--ticks N]
+//! m2replay DATA_DIR FILM [--draws FILE] [--every N] [--ticks N] [--slow US] [--mark T,..]
 //!   DATA_DIR  the Myth II 1.8.5 folder (holding tags/ and plugins/); on AmigaOS a directory,
 //!             not a bare volume ("Work:myth2", not "Work:")
 //!   --draws   write the random-draw log (`tick site seed` per draw), as --film-report does
 //!   --every   print `tick checksum rng` every N ticks, to find where two builds part
+//!   --slow    print each tick that took at least US microseconds
+//!   --mark    run these ticks through `marked_step`, for a profiler that can watch one function
 //!   --ticks   stop after N ticks even if the film has not ended
 
 use std::fs::File;
@@ -25,12 +27,15 @@ struct Opts {
     draws: Option<String>,
     every: u32,
     ticks: Option<u32>,
+    slow: Option<u128>,
+    mark: Vec<u32>,
 }
 
 fn parse_args() -> Result<Opts, String> {
     let mut args = std::env::args().skip(1);
     let mut pos = Vec::new();
-    let (mut draws, mut every, mut ticks) = (None, 0, None);
+    let (mut draws, mut every, mut ticks, mut slow) = (None, 0, None, None);
+    let mut mark = Vec::new();
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
@@ -39,6 +44,13 @@ fn parse_args() -> Result<Opts, String> {
                 every = val("--every")?
                     .parse()
                     .map_err(|e| format!("--every: {e}"))?
+            }
+            "--slow" => slow = Some(val("--slow")?.parse().map_err(|e| format!("--slow: {e}"))?),
+            "--mark" => {
+                mark = val("--mark")?
+                    .split(',')
+                    .map(|t| t.parse().map_err(|e| format!("--mark: {e}")))
+                    .collect::<Result<_, _>>()?
             }
             "--ticks" => {
                 ticks = Some(
@@ -50,15 +62,17 @@ fn parse_args() -> Result<Opts, String> {
             _ => pos.push(a),
         }
     }
-    let [data, film]: [String; 2] = pos
-        .try_into()
-        .map_err(|_| "usage: m2replay DATA_DIR FILM [--draws FILE] [--every N] [--ticks N]")?;
+    let [data, film]: [String; 2] = pos.try_into().map_err(
+        |_| "usage: m2replay DATA_DIR FILM [--draws FILE] [--every N] [--ticks N] [--slow US] [--mark T,..]",
+    )?;
     Ok(Opts {
         data,
         film,
         draws,
         every,
         ticks,
+        slow,
+        mark,
     })
 }
 
@@ -101,6 +115,11 @@ impl DrawLog {
     }
 }
 
+#[inline(never)]
+fn marked_step(sim: &mut Simulation) {
+    m2replay::step(sim);
+}
+
 fn run(o: Opts) -> Result<(), String> {
     let film = std::fs::read(&o.film).map_err(|e| format!("{}: {e}", o.film))?;
     let mut log = DrawLog {
@@ -129,10 +148,17 @@ fn run(o: Opts) -> Result<(), String> {
         log.flush(-1).map_err(|e| e.to_string())?;
         let t = sim.current_tick;
         let ts = Instant::now();
-        m2replay::step(&mut sim);
+        if o.mark.contains(&t) {
+            marked_step(&mut sim);
+        } else {
+            m2replay::step(&mut sim);
+        }
         let us = ts.elapsed().as_micros();
         if us > worst.1 {
             worst = (t, us);
+        }
+        if o.slow.is_some_and(|n| us >= n) {
+            println!("slow tick {t}: {us} us");
         }
         if us > 33_333 {
             over_budget += 1;

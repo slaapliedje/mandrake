@@ -2446,3 +2446,29 @@ the same, 23b1 25.4 -> 24.9 (no such surfaces there: code placement).
 The first build with it did not link: `xfspill.py` caught a float (`eg` in `draw_items`) read back wrong
 after a call, now kept as bits. Still different from the PC: a model's reflection is cut off near the
 shore (22da's house), where a triangle has a dry corner.
+
+### Long ticks in the bot's games (2026-12-27)
+
+The V4 replayed the bot's 47 films of seed 1 (`m2replay`): 46 the same as the PC. 86mf ended out of
+sync once and was the same in the next 5 runs, so something on the V4 goes wrong now and then; not
+found yet. Averages 4-17 ms a tick, but 10la 24.5, 24b2 27.6 and 22da 31.1, and single ticks of up to
+0.9 s in the middle of a game (83kg and 83ta: 1.3 s, tick 0). `m2replay --slow US` lists the long
+ticks and `--mark T,..` runs chosen ticks through one function, for callgrind's `--toggle-collect`.
+
+Causes, and the instructions of the ticks concerned on the PC:
+
+- Mass orders: the path searches of all the units fall in one tick (86mf 3511). The open list is now
+  a stack per total with a bitmap (the same order as the heap: lowest total, newest first), the eight
+  neighbours are tested against the visited map at once, and a search that has reached its 1,023 nodes
+  stops when the rest cannot change its end. 60.6 -> 35.4 M. A test compares it with the plain `search`.
+- Hundreds of flying pieces (24b2 1711-1718: 103 -> 48 M; 22da 5426-5428: 49 -> 17 M). A splash
+  rebuilt the collision list just before marking it stale; the walk to the next record listed all
+  records again whenever one had been replaced; "is any of them solid" looked at every record after each
+  burst, and now only at the new ones (`RecordList::pushed_since`).
+- Each explosion looked up each victim again among all the records, also when nothing had changed since
+  it listed them (24b2 2033: 15.8 -> 7.8 M).
+- A unit shown by a script copied its whole `.256` tag to read headers the world already has (24b2 3936:
+  38.6 -> 3.0 M; 22da 5472: 9.3 -> 2.0 M). The same at map load.
+
+All 141 bot films and both reference films (draws and end) are the same as before; 94 of the bot's also
+in a build with `identity-checks`, which compares each shortcut with the long way.

@@ -60,6 +60,24 @@ impl UsedIndexes {
         }
     }
 
+    /// The lowest index above `last` (-1 or more); `None` when some index is out of range, so that
+    /// only the records themselves can tell.
+    pub fn next_after(&self, last: i32) -> Option<Option<i32>> {
+        if self.others != 0 {
+            return None;
+        }
+        let from = (last + 1) as usize;
+        let mut mask = u32::MAX << (from & 31);
+        for i in from / 32..WORDS * 2 {
+            let half = (self.bits[i / 2] >> (i % 2 * 32)) as u32 & mask;
+            if half != 0 {
+                return Some(Some((i * 32) as i32 + half.trailing_zeros() as i32));
+            }
+            mask = u32::MAX;
+        }
+        Some(None)
+    }
+
     fn clear(&mut self) {
         self.counts.iter_mut().for_each(|c| *c = 0);
         self.bits = [0; WORDS];
@@ -109,17 +127,27 @@ impl UsedSet {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RecordList<T> {
     items: Vec<T>,
     used: UsedIndexes,
+    pushes: u32,
 }
+
+impl<T: PartialEq> PartialEq for RecordList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+
+impl<T: Eq> Eq for RecordList<T> {}
 
 impl<T> Default for RecordList<T> {
     fn default() -> Self {
         Self {
             items: Vec::new(),
             used: UsedIndexes::default(),
+            pushes: 0,
         }
     }
 }
@@ -149,7 +177,11 @@ impl<T: RecordIndex> From<Vec<T>> for RecordList<T> {
         for t in &items {
             used.add(t.record_index());
         }
-        Self { items, used }
+        Self {
+            items,
+            used,
+            pushes: 0,
+        }
     }
 }
 
@@ -211,6 +243,18 @@ impl<T: RecordIndex> RecordList<T> {
     pub fn push(&mut self, t: T) {
         self.used.add(t.record_index());
         self.items.push(t);
+        self.pushes = self.pushes.wrapping_add(1);
+    }
+
+    /// Counts the pushes, for `pushed_since`.
+    pub fn pushes(&self) -> u32 {
+        self.pushes
+    }
+
+    /// The end of the list, with at least every record pushed since `pushes` returned `then`.
+    pub fn pushed_since(&self, then: u32) -> &[T] {
+        let n = self.pushes.wrapping_sub(then) as usize;
+        &self.items[self.items.len().saturating_sub(n)..]
     }
 
     pub fn pop(&mut self) -> Option<T> {
@@ -346,5 +390,23 @@ mod tests {
         let s = UsedSet::of([full.used()], []).unwrap();
         assert_eq!((s.count(), s.lowest_free()), (1024, 1024));
         assert!(full.used() == &full.counted());
+    }
+
+    #[test]
+    fn next_after_finds_each_index_in_order() {
+        let mut l: RecordList<i32> = [70, 3, 0, 31, 32, 64, 1023].into_iter().collect();
+        let walk = |l: &RecordList<i32>| {
+            let (mut last, mut out) = (-1, Vec::new());
+            while let Some(i) = l.used().next_after(last).unwrap() {
+                out.push(i);
+                last = i;
+            }
+            out
+        };
+        assert_eq!(walk(&l), [0, 3, 31, 32, 64, 70, 1023]);
+        l.remove(0);
+        assert_eq!(walk(&l), [0, 3, 31, 32, 64, 1023]);
+        l.push(-1);
+        assert_eq!(l.used().next_after(-1), None);
     }
 }

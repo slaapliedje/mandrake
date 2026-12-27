@@ -371,7 +371,13 @@ impl Simulation {
             if !self.units.contains_key(&id) {
                 continue;
             }
-            match Self::movement_definition(mesh, m, tags, postprocess.gameplay_version) {
+            match Self::movement_definition(
+                mesh,
+                m,
+                tags,
+                Some(&self.engine),
+                postprocess.gameplay_version,
+            ) {
                 Ok(def) => {
                     let em = self
                         .engine
@@ -589,6 +595,7 @@ impl Simulation {
                 &creation.mesh,
                 marker,
                 creation.as_ref(),
+                Some(world),
                 world.formation_globals.gameplay_version,
             ) {
                 Ok(def) => {
@@ -980,25 +987,29 @@ impl Simulation {
         (be16(0x0e)? <= 0).then_some(base)
     }
 
+    /// `world`, when given, has the collections' headers loaded, which saves a copy of the whole
+    /// collection.
     pub(crate) fn movement_definition(
         mesh: &MeshTag,
         marker: &mandrake_tag::MarkerEntry,
         tags: &dyn engine_rng::TagSource,
+        world: Option<&engine_rng::EngineWorld>,
         gameplay_version: i32,
     ) -> Result<engine_move::MovementDefinition, String> {
         let unit_tag = mesh
             .palette_tag_for_marker(marker)
             .ok_or_else(|| "no palette entry".to_string())?;
-        Self::unit_movement_definition(mesh, unit_tag, tags, gameplay_version)
-    }
-
-    fn unit_movement_definition(
-        mesh: &MeshTag,
-        unit_tag: FourCC,
-        tags: &dyn engine_rng::TagSource,
-        gameplay_version: i32,
-    ) -> Result<engine_move::MovementDefinition, String> {
-        Self::unit_movement_definition_with_world(mesh, unit_tag, tags, None, gameplay_version)
+        let find = |world| {
+            Self::unit_movement_definition_with_world(mesh, unit_tag, tags, world, gameplay_version)
+        };
+        let definition = find(world);
+        #[cfg(feature = "identity-checks")]
+        assert_eq!(
+            definition,
+            find(None),
+            "unit {unit_tag}: the loaded headers differ"
+        );
+        definition
     }
 
     pub(crate) fn unit_movement_definition_with_world(

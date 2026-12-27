@@ -91,6 +91,19 @@ impl ScanScope {
         }
     }
 
+    /// The first and last x, and the first and last y, that `cell` accepts.
+    fn bounds(self) -> ((i32, i32), (i32, i32)) {
+        let span = |a: i32, b: i32| (a << 9, (b << 9) + 0x1ff);
+        match self {
+            Self::Cells {
+                x: (x0, x1),
+                y: (y0, y1),
+            } => (span(x0, x1 - 1), span(y0, y1)),
+            Self::Cell(cx, cy) => (span(cx, cx), span(cy, cy)),
+            Self::One(_) | Self::All => ((i32::MIN, i32::MAX), (i32::MIN, i32::MAX)),
+        }
+    }
+
     fn keeps(self, object: VictimObject, position: [i32; 3]) -> bool {
         self.kind(object) && self.cell(position[0], position[1])
     }
@@ -753,6 +766,7 @@ impl Simulation {
         let flights = &self.combat.flight.flights;
         let held = held
             .iter()
+            .filter(|s| scope.keeps(VictimObject::Flight(s.id), s.position))
             .filter(|s| flights.iter().all(|p| p.id != s.id))
             .copied();
         for s in source.into_iter().chain(held) {
@@ -998,13 +1012,16 @@ impl Simulation {
             } else {
                 &[]
             };
+        let ((x0, x1), (y0, y1)) = scope.bounds();
         for p in flights {
+            // The position first: there can be hundreds of records, and few are near.
+            let (x, y) = (p.object.x, p.object.y);
+            if x < x0 || x > x1 || y < y0 || y > y1 || !scope.kind(VictimObject::Flight(p.id)) {
+                continue;
+            }
             let Some(o) = p.shape.as_ref() else {
                 continue;
             };
-            if !scope.keeps(VictimObject::Flight(p.id), [p.object.x, p.object.y, 0]) {
-                continue;
-            }
             out.push(ScanObject {
                 object: VictimObject::Flight(p.id),
                 index: o.index,
@@ -1174,10 +1191,20 @@ impl Simulation {
         while at < cell.len() {
             let o = cell[at];
             at += 1;
-            let now = self
-                .scan_objects(source, ScanScope::One(o.object))
-                .into_iter()
-                .find(|n| n.object == o.object);
+            let look_up = || {
+                self.scan_objects(source, ScanScope::One(o.object))
+                    .into_iter()
+                    .find(|n| n.object == o.object)
+            };
+            // Nothing has changed since `objects` was filled: the object is as it was. Records made
+            // this tick share the id 0 until the next one, and the first of them counts.
+            let now = if objects.built && o.object != VictimObject::Flight(0) {
+                #[cfg(feature = "identity-checks")]
+                assert_eq!(look_up(), Some(o));
+                Some(o)
+            } else {
+                look_up()
+            };
             let Some(o) = now else {
                 continue;
             };

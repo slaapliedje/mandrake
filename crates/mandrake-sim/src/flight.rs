@@ -1156,6 +1156,19 @@ impl Simulation {
     }
 
     pub fn update_projectile_flight(&mut self, tick: u32) {
+        /// How far from the end to look for a new record before listing them all again.
+        const NEW_RECORDS: usize = 64;
+        /// How many records the update of record `index` (at `at`) took out of the list, whatever
+        /// it added at the end.
+        fn taken_out(
+            flights: &[Box<crate::projectiles::FlightProjectile>],
+            before: usize,
+            at: usize,
+            index: i32,
+        ) -> usize {
+            let kept = flights.get(at).is_some_and(|p| p.index == index);
+            before.saturating_sub(flights.len()).max(usize::from(!kept))
+        }
         let mut terrain = match self.combat.flight.terrain.take() {
             Some(t) => (t, true),
             None => match self.combat.flight.ground.take() {
@@ -1181,19 +1194,30 @@ impl Simulation {
         if !idle && any_solid {
             self.sync_solid_objects();
         }
+        // The records made before this were looked at for solid ones. A record's object is solid
+        // from its making or never, and a sleeping one is looked at when it falls asleep.
+        let mut seen = self.combat.flight.flights.pushes();
         loop {
             let flights = &self.combat.flight.flights;
-            let adjacent = usize::try_from(last + 1)
-                .ok()
-                .and_then(|i| at_of.get(i))
-                .and_then(|&k| {
-                    let k = k as usize;
-                    (k.saturating_sub(shift)..=k)
-                        .rev()
-                        .find(|&k| flights.get(k).is_some_and(|p| p.index == last + 1))
-                })
-                .map(|k| (k, last + 1));
-            let next = adjacent.or_else(|| {
+            let next_index = flights.used().next_after(last);
+            let wanted = next_index.unwrap_or(Some(last + 1));
+            let known = wanted.and_then(|i| {
+                let is_it = |&k: &usize| flights.get(k).is_some_and(|p| p.index == i);
+                let old = (at_of.get(usize::try_from(i).ok()?))
+                    .map(|&k| k as usize)
+                    .and_then(|k| (k.saturating_sub(shift)..=k).find(is_it));
+                // Records made since `at_of` was filled are at the end.
+                let new = || {
+                    let n = flights.len();
+                    (n.saturating_sub(NEW_RECORDS)..n).rev().find(is_it)
+                };
+                old.or_else(new).map(|k| (k, i))
+            });
+            let adjacent = known.filter(|&(_, i)| i == last + 1);
+            let next = known.or_else(|| {
+                if next_index == Some(None) {
+                    return None;
+                }
                 at_of.clear();
                 shift = 0;
                 let mut next: Option<(usize, i32)> = None;
@@ -1235,10 +1259,7 @@ impl Simulation {
                     match self.update_fade_turn(r, tick) {
                         Ok(changed) => {
                             if !any_solid && changed {
-                                let f = &self.combat.flight;
-                                any_solid = (f.flights.iter())
-                                    .any(|q| q.shape.as_ref().is_some_and(solid))
-                                    || f.dormant.iter().any(|d| solid(&d.object));
+                                any_solid = self.new_solid_flight(&mut seen);
                             }
                             let solid_now = Some(self.engine.solid_copies().count());
                             if changed || solid_now != Some(solid_copies) {
@@ -1465,10 +1486,7 @@ impl Simulation {
                         }
                         any_solid |= slept_solid;
                         if !any_solid && refresh {
-                            let f = &self.combat.flight;
-                            any_solid = (f.flights.iter())
-                                .any(|q| q.shape.as_ref().is_some_and(solid))
-                                || f.dormant.iter().any(|d| solid(&d.object));
+                            any_solid = self.new_solid_flight(&mut seen);
                         }
                         if refresh || became_solid || slept_solid {
                             list.pending = true;
@@ -1477,7 +1495,7 @@ impl Simulation {
                             }
                         }
                         self.take_cells_change(Some(&mut terrain.0));
-                        shift += records_before.saturating_sub(self.combat.flight.flights.len());
+                        shift += taken_out(&self.combat.flight.flights, records_before, at, last);
                         continue;
                     }
                 }
@@ -1509,13 +1527,12 @@ impl Simulation {
             if reads && std::mem::take(&mut list.pending) {
                 self.refresh_collision_objects_with(&mut list, any_solid);
             }
-            let (objects, pending) = if reads || !list.pending {
-                (
-                    crate::projectiles::CollisionObjects::with_cells(&list.sorted, &list.cells),
-                    None,
-                )
+            // Nothing reads the list before the next record that refreshes it, so what this record
+            // spawns leaves it pending.
+            let objects = if reads || !list.pending {
+                crate::projectiles::CollisionObjects::with_cells(&list.sorted, &list.cells)
             } else {
-                (crate::projectiles::CollisionObjects::NONE, Some(&mut list))
+                crate::projectiles::CollisionObjects::NONE
             };
             let died_start = {
                 let w = &mut self.engine;
@@ -1525,8 +1542,6 @@ impl Simulation {
             let mut sim_update = SimUpdate {
                 sim: self,
                 tick,
-                pending,
-                any_solid,
                 mutated_world: false,
             };
             let step = p.update(&def, &headers, &terrain.0, objects, tick, &mut sim_update);
@@ -1622,9 +1637,7 @@ impl Simulation {
             }
             any_solid |= slept_solid;
             if !any_solid && (refresh || mutated_world) {
-                let f = &self.combat.flight;
-                any_solid = (f.flights.iter()).any(|q| q.shape.as_ref().is_some_and(solid))
-                    || f.dormant.iter().any(|d| solid(&d.object));
+                any_solid = self.new_solid_flight(&mut seen);
             }
             if was_solid || became_solid || slept_solid || refresh || mutated_world {
                 list.pending = true;
@@ -1633,7 +1646,7 @@ impl Simulation {
                 }
             }
             self.take_cells_change(Some(&mut terrain.0));
-            shift += records_before.saturating_sub(self.combat.flight.flights.len());
+            shift += taken_out(&self.combat.flight.flights, records_before, at, last);
         }
         list.at_of = at_of;
         self.collision_cache = list;
@@ -1642,6 +1655,23 @@ impl Simulation {
         } else {
             self.combat.flight.ground = Some(terrain.0);
         }
+    }
+
+    /// Whether a record pushed since `seen` has a solid object.
+    fn new_solid_flight(&self, seen: &mut u32) -> bool {
+        let f = &self.combat.flight;
+        let solid = |o: &crate::engine_rng::EngineObject| !o.no_shape && o.flags & 0x600 == 0x400;
+        let found =
+            (f.flights.pushed_since(*seen).iter()).any(|p| p.shape.as_ref().is_some_and(solid));
+        *seen = f.flights.pushes();
+        #[cfg(any(test, feature = "identity-checks"))]
+        assert_eq!(
+            found,
+            (f.flights.iter()).any(|p| p.shape.as_ref().is_some_and(solid))
+                || f.dormant.iter().any(|d| solid(&d.object)),
+            "a solid object that no new record brought"
+        );
+        found
     }
 
     fn resolve_detonation_hit(
@@ -2874,8 +2904,6 @@ impl crate::projectiles::UpdateWorld for FastSimUpdate<'_> {
 struct SimUpdate<'a> {
     sim: &'a mut Simulation,
     tick: u32,
-    pending: Option<&'a mut CollisionList>,
-    any_solid: bool,
     mutated_world: bool,
 }
 
@@ -2892,14 +2920,6 @@ impl SimUpdate<'_> {
         self.sim.engine.reserved_records.pop();
         r
     }
-
-    fn force(&mut self) {
-        if let Some(list) = self.pending.take() {
-            list.pending = false;
-            self.sim
-                .refresh_collision_objects_with(list, self.any_solid);
-        }
-    }
 }
 
 impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
@@ -2914,7 +2934,6 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         self.sim.rng.next_u16()
     }
     fn stain(&mut self, collection: FourCC, sequence: i16, point: [i32; 3]) {
-        self.force();
         self.sim.stain_mesh(self.tick, collection, sequence, point);
     }
     fn trail(
@@ -2922,7 +2941,6 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         p: &crate::projectiles::FlightProjectile,
         desc: &crate::projectile_groups::ProjectileDescriptor,
     ) -> Result<(), Unmodelled> {
-        self.force();
         let tick = self.tick;
         let adds_only_itself = (self.sim.engine.catalog.projectiles)
             .get(&desc.definition)
@@ -2948,7 +2966,6 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         p: &crate::projectiles::FlightProjectile,
         t: usize,
     ) -> Result<(), Unmodelled> {
-        self.force();
         self.mutated_world = true;
         let tick = self.tick;
         self.with_reserved_record(p.index, |sim| {
@@ -2984,7 +3001,6 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         })
     }
     fn lightning_ground_hit(&mut self, index: i16) {
-        self.force();
         self.mutated_world = true;
         {
             let w = &mut self.sim.engine;
@@ -2992,7 +3008,6 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         }
     }
     fn lightning_object_hit(&mut self, index: i16, object: i32) {
-        self.force();
         self.mutated_world = true;
         {
             let w = &mut self.sim.engine;
@@ -3333,8 +3348,6 @@ mod history_map_tests {
         let u = SimUpdate {
             sim: &mut sim,
             tick: 0,
-            pending: None,
-            any_solid: false,
             mutated_world: false,
         };
         assert_eq!(u.target_monster_position(42), Some((5_000, 6_000)));
@@ -3356,8 +3369,6 @@ mod history_map_tests {
             let u = SimUpdate {
                 sim: &mut sim,
                 tick: 0,
-                pending: None,
-                any_solid: false,
                 mutated_world: false,
             };
             assert_eq!(u.target_monster_index_position(0), Some((5_000, 6_000)));
@@ -3368,8 +3379,6 @@ mod history_map_tests {
         let u = SimUpdate {
             sim: &mut sim,
             tick: 0,
-            pending: None,
-            any_solid: false,
             mutated_world: false,
         };
         assert_eq!(u.target_monster_index_position(0), None);

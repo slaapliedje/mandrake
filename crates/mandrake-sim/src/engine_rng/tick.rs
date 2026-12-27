@@ -401,6 +401,7 @@ impl EngineWorld {
                 &creation.mesh,
                 marker,
                 creation.as_ref(),
+                Some(self),
                 self.formation_globals.gameplay_version,
             )
             .map_err(|e| {

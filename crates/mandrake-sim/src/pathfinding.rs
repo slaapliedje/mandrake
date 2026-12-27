@@ -138,10 +138,79 @@ struct SearchNode {
     direction: i8,
 }
 
+/// The open list: nodes by total, the newest first among equals, chained through `next`.
+struct OpenList {
+    heads: Vec<u16>,
+    used: [u32; Self::TOTALS / 32],
+    /// The words of `used` that may hold a bit; none when `low > high`.
+    low: usize,
+    high: usize,
+}
+
+impl OpenList {
+    const TOTALS: usize = 1 << 15;
+
+    fn new() -> Self {
+        Self {
+            heads: vec![SEARCH_NONE; Self::TOTALS],
+            used: [0; Self::TOTALS / 32],
+            low: Self::TOTALS / 32,
+            high: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.low <= self.high {
+            self.used[self.low..=self.high].fill(0);
+        }
+        self.low = Self::TOTALS / 32;
+        self.high = 0;
+    }
+
+    /// `total` is 0 or more.
+    fn push(&mut self, nodes: &mut [SearchNode], total: i16, node: u16) {
+        let t = total as usize;
+        let (word, bit) = (t >> 5, 0x8000_0000u32 >> (t & 31));
+        nodes[node as usize].next = if self.used[word] & bit != 0 {
+            self.heads[t]
+        } else {
+            self.used[word] |= bit;
+            SEARCH_NONE
+        };
+        self.heads[t] = node;
+        self.low = self.low.min(word);
+        self.high = self.high.max(word);
+    }
+
+    fn pop(&mut self, nodes: &[SearchNode]) -> Option<u16> {
+        while self.low <= self.high {
+            let bits = self.used[self.low];
+            if bits == 0 {
+                self.low += 1;
+                continue;
+            }
+            let lead = bits.leading_zeros();
+            let t = self.low * 32 + lead as usize;
+            let node = self.heads[t];
+            let next = nodes[node as usize].next;
+            if next == SEARCH_NONE {
+                self.used[self.low] = bits & !(0x8000_0000 >> lead);
+            } else {
+                self.heads[t] = next;
+            }
+            return Some(node);
+        }
+        None
+    }
+}
+
 struct PathScratch {
     visited: [u32; 128 * 4],
     nodes: Vec<SearchNode>,
-    heap: std::collections::BinaryHeap<(std::cmp::Reverse<i16>, u16)>,
+    open: OpenList,
+    /// `closed` for each low byte of a cell's flags, for `closed_mask`.
+    closed: [bool; 256],
+    closed_mask: Option<u16>,
     dirs: Vec<i8>,
     corners: Vec<(i32, i32)>,
     out: Vec<(i32, i32)>,
@@ -152,7 +221,9 @@ impl PathScratch {
         Self {
             visited: [0; 128 * 4],
             nodes: Vec::with_capacity(NODE_LIMIT as usize + 1),
-            heap: std::collections::BinaryHeap::with_capacity(NODE_LIMIT as usize + 1),
+            open: OpenList::new(),
+            closed: [false; 256],
+            closed_mask: None,
             dirs: Vec::with_capacity(64),
             corners: Vec::with_capacity(CORNER_LIMIT as usize + 1),
             out: Vec::with_capacity(CORNER_LIMIT as usize + 2),
@@ -163,6 +234,42 @@ impl PathScratch {
 thread_local! {
     static PATH_SCRATCH: std::cell::RefCell<PathScratch> =
         std::cell::RefCell::new(PathScratch::new());
+}
+
+/// For three rows of three bits (x - 1, x, x + 1 from bit 0; the row above first), the directions
+/// whose bit is set, direction 0 in the top bit.
+const AROUND: [u8; 512] = {
+    let mut table = [0u8; 512];
+    let mut bits = 0;
+    while bits < 512 {
+        let mut dir = 0;
+        while dir < 8 {
+            let (dx, dy) = DIRECTIONS[dir];
+            if bits >> ((dy + 1) * 3 + dx + 1) & 1 != 0 {
+                table[bits] |= 0x80 >> dir;
+            }
+            dir += 1;
+        }
+        bits += 1;
+    }
+    table
+};
+
+/// The directions already visited around a cell that is not on the window's edge.
+fn visited_around(visited: &[u32; 128 * 4], x: i32, y: i32) -> u8 {
+    let word = ((y - 1) * 4 + ((x - 1) >> 5)) as usize;
+    let shift = (x - 1) as u32 & 31;
+    let mut rows = [
+        visited[word] >> shift,
+        visited[word + 4] >> shift,
+        visited[word + 8] >> shift,
+    ];
+    if shift > 29 {
+        for (i, row) in rows.iter_mut().enumerate() {
+            *row |= visited[word + i * 4 + 1] << (32 - shift);
+        }
+    }
+    AROUND[(rows[0] & 7 | (rows[1] & 7) << 3 | (rows[2] & 7) << 6) as usize]
 }
 
 fn search_scratch(
@@ -188,10 +295,17 @@ fn search_scratch(
     let mut fire_cost: Option<i32> = None;
     scratch.visited.fill(0);
     scratch.nodes.clear();
-    scratch.heap.clear();
+    scratch.open.clear();
+    if scratch.closed_mask != Some(mask) {
+        scratch.closed_mask = Some(mask);
+        for (f, c) in scratch.closed.iter_mut().enumerate() {
+            *c = closed(mask, f as u16);
+        }
+    }
+    let is_closed = &scratch.closed;
     let visited = &mut scratch.visited;
     let nodes = &mut scratch.nodes;
-    let heap = &mut scratch.heap;
+    let open = &mut scratch.open;
     let h0 = estimate(start.0 - goal.0, start.1 - goal.1);
     nodes.push(SearchNode {
         next: SEARCH_NONE,
@@ -206,6 +320,10 @@ fn search_scratch(
     let mut best_estimate = i32::from(h0 as i16);
     let mut count: u32 = 1;
     let mut walk = false;
+    let on_border = |x: i32, y: i32| x == 0 || y == 0 || x == 0x7f || y == 0x7f;
+    let mut border = on_border(start.0 - ox, start.1 - oy);
+    let cell_step = DIRECTIONS.map(|(dx, dy)| dy * w + dx);
+    let bit_step = DIRECTIONS.map(|(dx, dy)| dy * 128 + dx);
     let mut head: u16 = SEARCH_NONE;
     let mut cur = 0usize;
     let flags = request.flags;
@@ -213,7 +331,10 @@ fn search_scratch(
         let n = nodes[cur];
         let (lx, ly) = (i32::from(n.x), i32::from(n.y));
         let (cx, cy) = (ox + lx, oy + ly);
-        let f = flags_at(cells, cx, cy);
+        let cell = cy * w + cx;
+        let bit0 = ly * 128 + lx;
+        let inside = !on_border(lx, ly) && cx > 0 && cy > 0 && cx < w - 1 && cy < h - 1;
+        let f = cells.flags[cell as usize];
         let hi_open = u32::from(mask) & (1 << (f >> 4 & 0xf)) == 0;
         let lo_open = u32::from(mask) & (1 << (f & 0xf)) == 0;
         let dirs: u32 = if (cy ^ cx) & 1 != 0 {
@@ -231,36 +352,40 @@ fn search_scratch(
                 (false, false) => 0x05,
             }
         };
-        for (dir, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
-            if dirs >> dir & 1 == 0 {
-                continue;
-            }
-            let nlx = lx + dx;
-            let nx = nlx + ox;
-            if (w as u32) <= nx as u32 {
-                continue;
-            }
-            let nly = ly + dy;
-            let ny = nly + oy;
-            if (h as u32) <= ny as u32 {
-                continue;
-            }
-            if (nlx | nly) as u32 > 0x7f {
-                if closed(mask, flags_at(cells, nx, ny)) {
+        // Direction 0 in the top bit.
+        let mut todo = dirs.reverse_bits();
+        if inside {
+            todo &= !(u32::from(visited_around(visited, lx, ly)) << 24);
+        }
+        while todo != 0 {
+            let dir = todo.leading_zeros() as usize;
+            todo &= !(0x8000_0000 >> dir);
+            let (dx, dy) = DIRECTIONS[dir & 7];
+            let (nlx, nly) = (lx + dx, ly + dy);
+            let (nx, ny) = (nlx + ox, nly + oy);
+            if !inside {
+                if (w as u32) <= nx as u32 || (h as u32) <= ny as u32 {
                     continue;
                 }
-                request.flags = flags | 1;
-                return Ok(Some(cur));
+                if (nlx | nly) as u32 > 0x7f {
+                    if closed(mask, flags_at(cells, nx, ny)) {
+                        continue;
+                    }
+                    request.flags = flags | 1;
+                    return Ok(Some(cur));
+                }
             }
-            let bit = (nly * 128 + nlx) as usize;
-            if visited[bit >> 5] >> (bit & 31) & 1 != 0 {
+            let bit = (bit0 + bit_step[dir]) as usize;
+            let (word, bit) = (bit >> 5, 1u32 << (bit & 31));
+            let seen = visited[word];
+            if seen & bit != 0 {
                 continue;
             }
-            let nf = flags_at(cells, nx, ny);
-            if closed(mask, nf) {
+            visited[word] = seen | bit;
+            let nf = cells.flags[(cell + cell_step[dir]) as usize];
+            if is_closed[usize::from(nf as u8)] {
                 continue;
             }
-            visited[bit >> 5] |= 1 << (bit & 31);
             let mut step: i32 = if n.direction <= 3 { 0x16 } else { 0x10 };
             if nf & 0x200 != 0 && fire.on_fire(nx, ny) {
                 let k = match fire_cost {
@@ -300,15 +425,28 @@ fn search_scratch(
                 request.flags = flags;
                 return Ok(Some(k));
             }
+            border |= on_border(nlx, nly);
+            if count > NODE_LIMIT && !border && (fire_cost.is_some() || !fire.any()) {
+                // The list only empties from here on: nothing can leave the window or fail.
+                request.flags = flags | u16::from(best != 0);
+                return Ok((best != 0).then_some(best));
+            }
             match i16::try_from(total) {
-                Ok(t) if !walk => heap.push((std::cmp::Reverse(t), k as u16)),
+                Ok(t) if !walk && t >= 0 => open.push(nodes, t, k as u16),
                 _ => {
                     if !walk {
                         walk = true;
-                        let drained = std::mem::take(heap).into_sorted_vec();
-                        for (_, a) in drained {
-                            nodes[a as usize].next = head;
-                            head = a;
+                        let mut tail = SEARCH_NONE;
+                        while let Some(a) = open.pop(nodes) {
+                            if tail == SEARCH_NONE {
+                                head = a;
+                            } else {
+                                nodes[tail as usize].next = a;
+                            }
+                            tail = a;
+                        }
+                        if tail != SEARCH_NONE {
+                            nodes[tail as usize].next = SEARCH_NONE;
                         }
                     }
                     let mut prev = SEARCH_NONE;
@@ -339,7 +477,7 @@ fn search_scratch(
                 None
             }
         } else {
-            heap.pop().map(|(_, n)| n as usize)
+            open.pop(nodes).map(usize::from)
         };
         match next {
             Some(next) => {
@@ -1701,5 +1839,104 @@ impl Tangents<'_> {
         };
         self.walk(next, side, avoid, depth + 1)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fires(u16);
+
+    impl FireCells for Fires {
+        fn any(&self) -> bool {
+            true
+        }
+        fn on_fire(&self, x: i32, y: i32) -> bool {
+            (x ^ y) & 2 == 0
+        }
+        fn fire_modifier(&self) -> Result<u16, Unmodelled> {
+            Ok(self.0)
+        }
+    }
+
+    /// The search against the plain one (`search`): the same end, flags and way back.
+    #[test]
+    fn search_matches_the_plain_one() {
+        let mut seed = 1u32;
+        let mut dice = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut scratch = PathScratch::new();
+        let mut ends = [0u32; 4];
+        let mut capped = 0;
+        for round in 0..3000u32 {
+            let side = [40, 100, 128, 200, 256][dice(5) as usize];
+            let (w, h) = (side, [side, 128][dice(2) as usize]);
+            let walls = [0, 5, 25, 45][dice(4) as usize];
+            let mut flags: Vec<u16> = (0..w * h)
+                .map(|_| {
+                    let burning = if dice(4) == 0 { 0x200 } else { 0 };
+                    burning
+                        | if dice(100) < walls {
+                            0x33
+                        } else {
+                            dice(3) as u16 * 0x11
+                        }
+                })
+                .collect();
+            if dice(3) == 0 {
+                let x = dice(w as u32) as i32;
+                (0..h).for_each(|y| flags[(y * w + x) as usize] = 0x33);
+            }
+            let models = vec![-1; flags.len()];
+            let cells = MeshCells {
+                width: w,
+                height: h,
+                flags,
+                models,
+            };
+            let mut cell = || (dice(w as u32) as i32, dice(h as u32) as i32);
+            let (start, goal) = (cell(), cell());
+            if start == goal {
+                continue;
+            }
+            let request = || PathRequest {
+                start,
+                goal,
+                object: -1,
+                impassable: if round % 2 == 0 {
+                    1 << 3
+                } else {
+                    1 << 3 | 1 << 1
+                },
+                flags: 0,
+            };
+            // 0x1fff makes totals overflow; 0xf000 makes them negative.
+            let fires = Fires([0x40, 0x1fff, 0xf000][dice(3) as usize]);
+            let fire: &dyn FireCells = if round % 3 == 0 { &fires } else { &NoFire };
+            let (mut a, mut b) = (request(), request());
+            let plain = search(&cells, fire, &mut a, start, goal).unwrap();
+            let end = search_scratch(&cells, fire, &mut b, start, goal, &mut scratch).unwrap();
+            assert_eq!(a.flags, b.flags, "round {round}");
+            assert_eq!(plain.as_ref().map(|p| p.1), end, "round {round}");
+            capped += u32::from(scratch.nodes.len() > NODE_LIMIT as usize);
+            ends[usize::from(end.is_some()) * 2 + usize::from(b.flags != 0)] += 1;
+            if let (Some((nodes, _)), Some(end)) = (plain, end) {
+                let mut n = end;
+                while let Some(up) = nodes[n].parent {
+                    let node = scratch.nodes[n];
+                    assert_eq!(usize::from(node.parent), up, "round {round}");
+                    assert_eq!(node.direction, nodes[n].direction, "round {round}");
+                    n = up;
+                }
+                assert_eq!(scratch.nodes[n].parent, SEARCH_NONE);
+            }
+        }
+        assert!(
+            ends[0] > 0 && ends[2] > 100 && ends[3] > 100 && capped > 100,
+            "{ends:?} {capped}"
+        );
     }
 }

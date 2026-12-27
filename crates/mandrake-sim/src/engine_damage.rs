@@ -1554,6 +1554,16 @@ impl EngineWorld {
     }
 
     pub(crate) fn new_fade_record_index(&self) -> i32 {
+        let lists = [
+            self.projectile_records.used(),
+            self.fade_records.used(),
+            self.reserved_records.used(),
+        ];
+        if let Some(used) = crate::record_list::UsedSet::of(lists, [])
+            && used.count() < crate::projectile_groups::MAXIMUM_PROJECTILES
+        {
+            return used.lowest_free();
+        }
         let mut index = 0;
         while self.projectile_records.iter().any(|p| p.index == index)
             || self.fade_records.iter().any(|r| r.index == index)
