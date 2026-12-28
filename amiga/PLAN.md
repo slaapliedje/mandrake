@@ -2670,3 +2670,16 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   rocky ground), as the game's own path search does not find a way round a river.
 - Easiest difficulty, won at least once, of 26 maps: l1, cr01, le3e, thkm, ink3, neme, 10la, 11an,
   14tr, 17dm, 24b2. 03hp (deer in four waves): the bot gets out of the gates and kills half.
+
+### The campaign by mouse and keys (2026-12-28)
+
+- `m2view --menu --bot [--bot-wins N] [--fast]`: the bot starts a new game on the easiest difficulty
+  and plays on from level to level, again after a loss (it stops at the eighth in a row). `m2bot`'s
+  player decides (`m2bot` is a library too now; `Order`); `hands.rs` does it as raw screen events: the
+  view through the overhead map, or the camera's keys where the map is unexplored; units by click,
+  Shift+click, a box round those behind something, or Return; then a click on the enemy or the
+  ground, Control held or T first for explosives. `--play MAP --bot` plays one map.
+- An enemy the player cannot see is walked toward, not attacked.
+- PC, twice from New Game: l1, cr01 and le3e won without a loss, with briefings, cutscenes, reports,
+  progress and veterans. ink3 3 of 3. thkm (winch destroyed by mouse, then lost; 0 of 7) and neme (1 of
+  6, five of them before the last fixes) are harder this way: selecting takes time.

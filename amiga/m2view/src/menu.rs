@@ -180,6 +180,81 @@ fn show_canvas(canvas: &mandrake_tag::font::Bitmap32, frame: &mut Frame16) {
 /// keyboard.
 /// What lives across levels: the dialogs, the session (the campaign's place) and the tags the film
 /// and save lists read.
+/// `--bot` in the menus: a new game on the easiest difficulty, then on from level to level.
+#[derive(Default)]
+pub struct BotRun {
+    started: bool,
+    /// The New Game list that had the keyboard did not change the difficulty: Tab to the next.
+    difficulty: Option<i16>,
+    /// The postgame page on the screen has been counted.
+    counted: bool,
+    losses: u32,
+    wins: u32,
+    /// The campaign ends after this many wins (0: goes on).
+    until: u32,
+}
+
+/// Losses of one level in a row before the bot ends its campaign.
+const BOT_LOSSES: u32 = 8;
+
+impl BotRun {
+    pub fn new(until: u32) -> Self {
+        Self {
+            until,
+            ..Self::default()
+        }
+    }
+
+    /// The next thing to do on `screen`: a click, or a key. None: the campaign is over.
+    fn step(&mut self, screen: &Screen, new_game: (i16, i16)) -> Option<BotStep> {
+        match screen {
+            Screen::MainMenu(_) if self.started => {
+                println!("bot: back at the main menu after {} levels won", self.wins);
+                return None;
+            }
+            Screen::MainMenu(_) => return Some(BotStep::Click(new_game)),
+            Screen::NewGame(n) if n.difficulty > 0 => {
+                let same = self.difficulty == Some(n.difficulty);
+                self.difficulty = if same { None } else { Some(n.difficulty) };
+                return Some(BotStep::Key(if same { UiKey::Tab } else { UiKey::Up }));
+            }
+            Screen::NewGame(_) => self.started = true,
+            Screen::Postgame(p) if !self.counted => {
+                self.counted = true;
+                let end = p.report.end_tick;
+                if p.exits.next {
+                    self.wins += 1;
+                    println!(
+                        "bot: level {} WON at tick {end}, after {} losses",
+                        self.wins, self.losses
+                    );
+                    self.losses = 0;
+                    if self.wins == self.until {
+                        return None;
+                    }
+                } else {
+                    self.losses += 1;
+                    println!(
+                        "bot: level {} lost at tick {end}, loss {}",
+                        self.wins + 1,
+                        self.losses
+                    );
+                    if self.losses >= BOT_LOSSES {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some(BotStep::Key(UiKey::Return))
+    }
+}
+
+enum BotStep {
+    Click((i16, i16)),
+    Key(UiKey),
+}
+
 pub struct Menus {
     pub front: EngineDialogs,
     session: Session,
@@ -207,6 +282,8 @@ pub struct Menus {
     pub net_demo_host: Option<u16>,
     /// The hosting demo's game length (Body Count), set through the Options screen.
     pub net_demo_minutes: Option<u16>,
+    /// `--bot`: how its campaign goes.
+    pub bot: Option<BotRun>,
     /// The network demo's games so far (it plays two, with the host's Restart between them).
     net_demo_games: u32,
 }
@@ -373,6 +450,7 @@ impl Menus {
             net_demo_host: None,
             net_demo_minutes: None,
             net_demo_games: 0,
+            bot: None,
         })
     }
 
@@ -642,6 +720,10 @@ pub fn run(
     // The game length is set once, before the first game.
     let mut net_demo_minutes = menus.net_demo_minutes.take();
     let net_demo_games = &mut menus.net_demo_games;
+    let bot = &mut menus.bot;
+    if let Some(b) = bot.as_mut() {
+        b.counted = false;
+    }
     let mut net_demo_lobby: Option<Instant> = None;
     // The screen the demo was on last, so each lobby and postgame gets its own wait.
     let mut net_demo_on = 0u8;
@@ -696,10 +778,18 @@ pub fn run(
         }
         if let Some(first_click) = demo.filter(|_| now.as_secs_f32() >= next_demo) {
             // First New Game (the main menu has no default button), then each screen's default.
-            if next_demo == 2.0 {
+            let step = match bot.as_mut() {
+                Some(b) => match b.step(&session.screen(), first_click) {
+                    Some(step) => step,
+                    None => break Exit::Quit,
+                },
+                None if next_demo == 2.0 => BotStep::Click(first_click),
+                None => BotStep::Key(UiKey::Return),
+            };
+            if let BotStep::Click((x, y)) = step {
                 events.push(UiEvent::PointerMoved {
-                    x: first_click.0.into(),
-                    y: first_click.1.into(),
+                    x: x.into(),
+                    y: y.into(),
                 });
                 events.push(UiEvent::Button {
                     left: true,
@@ -709,10 +799,10 @@ pub fn run(
                     left: true,
                     pressed: false,
                 });
-            } else {
+            } else if let BotStep::Key(key) = step {
                 for pressed in [true, false] {
                     events.push(UiEvent::Key {
-                        key: UiKey::Return,
+                        key,
                         pressed,
                         repeat: false,
                         shift: false,

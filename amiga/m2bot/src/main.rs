@@ -11,14 +11,12 @@
 //! hang costs only that game. In DIR: `MESH-SEED.m2rec` (the film), `.end` (the state it must
 //! replay to, as `m2replay` prints it), `.log`, and `results.tsv` for all of them.
 
-mod plan;
-mod player;
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use m2bot::{plan, player};
 use mandrake_common::FourCC;
 use mandrake_rec::writer::{NewGameData, Recorder, SoloNewGame};
 use mandrake_sim::Simulation;
@@ -188,7 +186,9 @@ fn play_one(o: &Opts) -> Result<(), String> {
     let start = player::census(&sim);
     let mut worst = (0, Duration::ZERO);
     while !over(&sim) && sim.current_tick < o.ticks {
-        bot.think(&mut sim);
+        for order in bot.think(&sim) {
+            order.give(&mut sim);
+        }
         let t = Instant::now();
         m2replay::step(&mut sim);
         let t = t.elapsed();

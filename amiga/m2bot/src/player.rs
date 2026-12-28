@@ -40,8 +40,64 @@ pub struct Player {
     fights: BTreeMap<u32, (u32, u32)>,
     /// The units commanded (`only`; none: all).
     only: Units,
+    /// The tick of the last decision: a frame of `m2view` may run several ticks between two.
+    thought: Option<u32>,
     /// When each enemy was first fought.
     tried: BTreeMap<u32, u32>,
+}
+
+/// What the bot wants done: `m2bot` gives it to the game at once, `m2view --bot` with the mouse and
+/// the keys.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Order {
+    Attack {
+        units: Vec<u32>,
+        foe: u32,
+    },
+    Walk {
+        units: Vec<u32>,
+        to: (i32, i32),
+    },
+    /// Attack the ground, with the special attack or the ordinary one.
+    Blast {
+        units: Vec<u32>,
+        at: (i32, i32),
+        special: bool,
+    },
+}
+
+impl Order {
+    pub fn units(&self) -> &[u32] {
+        match self {
+            Self::Attack { units, .. } | Self::Walk { units, .. } | Self::Blast { units, .. } => {
+                units
+            }
+        }
+    }
+
+    /// Gives the order as the game's own click would.
+    pub fn give(self, sim: &mut Simulation) {
+        match self {
+            Self::Attack { units, foe } => {
+                sim.order_attack(&units, AttackTarget::Units(vec![foe]));
+            }
+            Self::Walk { units, to } => {
+                let _ = sim.local_move_click(&units, MoveClick::Ground(to.0, to.1), None, false);
+            }
+            Self::Blast {
+                units,
+                at: (x, y),
+                special,
+            } => {
+                let (flags, z) = sim.engine.local_attack_location(x, y, special);
+                sim.queue_local_attack_location(LocalAttackLocation {
+                    flags,
+                    point: (x, y, z),
+                    unit_ids: units,
+                });
+            }
+        }
+    }
 }
 
 /// A unit's id and place.
@@ -71,7 +127,7 @@ fn sides(sim: &Simulation) -> (Vec<u32>, Vec<Foe>) {
 }
 
 /// Where a unit is.
-fn place(sim: &Simulation, id: u32) -> (i32, i32) {
+pub fn place(sim: &Simulation, id: u32) -> (i32, i32) {
     let i = sim.engine.monster_index_by_identifier(id as u16);
     i.map_or((0, 0), |i| sim.engine.monsters[i].position)
 }
@@ -126,6 +182,7 @@ impl Player {
             walk: None,
             fights: BTreeMap::new(),
             only: [0; 12],
+            thought: None,
             tried: BTreeMap::new(),
             random: seed.wrapping_mul(2_654_435_761) | 1,
             skip: 0,
@@ -133,6 +190,15 @@ impl Player {
             since: 0,
             orders: 0,
         }
+    }
+
+    /// Whether a multiple of `every` ticks has been reached since the last call that said so.
+    fn due(&mut self, tick: u32, every: u32) -> bool {
+        let due = self.thought.is_none_or(|t| t / every != tick / every);
+        if due {
+            self.thought = Some(tick);
+        }
+        due
     }
 
     /// The bot's own dice: never the sim's.
@@ -144,9 +210,9 @@ impl Player {
     }
 
     /// The plan's orders. False when there is no plan (left).
-    fn follow_plan(&mut self, sim: &mut Simulation) -> bool {
+    fn follow_plan(&mut self, sim: &Simulation, orders: &mut Vec<Order>) -> bool {
         let Some(step) = self.step else { return false };
-        if !sim.current_tick.is_multiple_of(PLAN_THINK) {
+        if !self.due(sim.current_tick, PLAN_THINK) {
             return true;
         }
         let (mut own, foes) = sides(sim);
@@ -224,11 +290,10 @@ impl Player {
             let special = since < 300;
             if since < PLAN_THINK || !special && since % 90 < PLAN_THINK {
                 self.orders += 1;
-                let (flags, z) = sim.engine.local_attack_location(x, y, special);
-                sim.queue_local_attack_location(LocalAttackLocation {
-                    flags,
-                    point: (x, y, z),
-                    unit_ids: own.iter().map(|o| o.0).collect(),
+                orders.push(Order::Blast {
+                    units: own.iter().map(|o| o.0).collect(),
+                    at: (x, y),
+                    special,
                 });
             }
             return true;
@@ -266,7 +331,7 @@ impl Player {
             }
             for (foe, units) in teams {
                 self.orders += 1;
-                sim.order_attack(&units, AttackTarget::Units(vec![foe]));
+                orders.push(Order::Attack { units, foe });
             }
             self.walk = None;
             return true;
@@ -280,21 +345,24 @@ impl Player {
                 .is_none_or(|(w, since)| apart(w, to) > 1024 || now >= since + REPEAT)
         {
             self.orders += 1;
-            let ids: Vec<u32> = own.iter().map(|o| o.0).collect();
-            let _ = sim.local_move_click(&ids, MoveClick::Ground(to.0, to.1), None, false);
+            let units = own.iter().map(|o| o.0).collect();
+            orders.push(Order::Walk { units, to });
             self.walk = Some((to, now));
         }
         true
     }
 
-    /// Before each tick.
-    pub fn think(&mut self, sim: &mut Simulation) {
-        if self.follow_plan(sim) {
-            return;
+    /// The orders to give before this tick.
+    pub fn think(&mut self, sim: &Simulation) -> Vec<Order> {
+        let mut orders = Vec::new();
+        if !self.follow_plan(sim, &mut orders) && self.due(sim.current_tick, THINK) {
+            self.improvise(sim, &mut orders);
         }
-        if !sim.current_tick.is_multiple_of(THINK) {
-            return;
-        }
+        orders
+    }
+
+    /// Without a plan: all at the nearest enemy.
+    fn improvise(&mut self, sim: &Simulation, orders: &mut Vec<Order>) {
         let (own, mut foes) = sides(sim);
         if own.is_empty() {
             return;
@@ -327,11 +395,14 @@ impl Player {
             );
             // One walk a while, not a new place each time.
             if sim.current_tick == self.since || self.dice(8) == 0 {
-                let _ = sim.local_move_click(&own, MoveClick::Ground(to.0, to.1), None, false);
+                orders.push(Order::Walk { units: own, to });
             }
             return;
         }
         let target = foes[self.skip.min(foes.len() - 1)].0;
-        sim.order_attack(&own, AttackTarget::Units(vec![target]));
+        orders.push(Order::Attack {
+            units: own,
+            foe: target,
+        });
     }
 }

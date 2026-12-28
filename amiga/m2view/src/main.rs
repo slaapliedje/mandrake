@@ -32,6 +32,10 @@
 //!   --pause-click X,Y  then click X,Y of it two seconds later (Esc opens it when playing)
 //!   --win-after S  testing: the level is won after S seconds (as the map's own victory action),
 //!              so a campaign's debriefing and next level can be reached unattended
+//!   --bot      the bot plays (`m2bot`): the menus as --menu-demo, New Game on the easiest
+//!              difficulty, then level after level with the mouse and the keys, again after a
+//!              loss, until --bot-wins N levels are won; --fast runs a tick a frame, not in
+//!              real time
 //!   --cutscene NAME --menu-headless  decode it without a screen and print a checksum of every
 //!              frame's pixels and palette (to compare the 68k decoder with the PC's)
 //!   --cutscene NAME  play one cutscene (DATA_DIR/cutscenes/NAME.smk, from the Windows CD) and
@@ -94,6 +98,7 @@ mod bars;
 mod clicks;
 mod cutscene;
 mod ground;
+mod hands;
 mod input;
 mod map;
 mod menu;
@@ -185,6 +190,12 @@ struct Opts {
     size: (u32, u32),
     /// `--marks`: blood, scorch marks and footprints on the ground.
     marks: bool,
+    /// `--bot`: the bot plays, with the mouse and the keys.
+    bot: bool,
+    /// `--bot-wins N`: the bot's campaign ends after N levels won (0: goes on).
+    bot_wins: u32,
+    /// `--fast`: a tick a frame, as fast as the frames come.
+    fast: bool,
     /// `--shots`: the ticks to save a picture after.
     shots: Vec<u32>,
     shot: String,
@@ -276,6 +287,9 @@ fn parse_args() -> Result<Opts, String> {
         seconds: None,
         size: (640, 480),
         marks: true,
+        bot: false,
+        bot_wins: 0,
+        fast: false,
         shots: Vec::new(),
         shot: "m2view.ppm".into(),
         team: None,
@@ -541,6 +555,14 @@ fn parse_args() -> Result<Opts, String> {
                 o.menu_demo = true;
                 o.menu_headless = true;
             }
+            "--bot" => {
+                o.bot = true;
+                o.menu_demo = true;
+            }
+            "--bot-wins" => {
+                o.bot_wins = val("--bot-wins")?.parse().map_err(|_| "--bot-wins N")?;
+            }
+            "--fast" => o.fast = true,
             "--menu-demo" => {
                 o.menu = true;
                 o.menu_demo = true;
@@ -2014,6 +2036,14 @@ fn run(
             game.sim.local_player()
         );
     }
+    let mut hands = match (&o.play, o.bot) {
+        (Some(level), true) => {
+            let plan = m2bot::plan::parse(m2bot::plan::of(level))?;
+            let seed = game.sim.sync_snapshot.0;
+            Some(hands::Hands::new(m2bot::player::Player::new(seed, plan)))
+        }
+        _ => None,
+    };
     loop {
         // `--win-after`: what a map's end-game action does for the player's victory (winner, a
         // 10-second end, then the victory code), so the campaign flow can be tested unattended.
@@ -2075,6 +2105,10 @@ fn run(
                     shot_clock += TICK * due.clamp(1, MAX_CATCH_UP);
                     shot_clock
                 }
+                None if o.fast => {
+                    shot_clock += TICK;
+                    shot_clock
+                }
                 None => start.elapsed(),
             };
             sim_clock += (real - last_real) * speed.speed().max(0) as u32 / 256;
@@ -2102,6 +2136,34 @@ fn run(
             }) {
                 inp.handle(e);
             }
+        }
+        // `--bot`: its clicks and keys, as if they came from the screen.
+        if let (Some(b), Some(p)) = (hands.as_mut(), play.as_mut())
+            && !overlay
+            && !paused
+            && !ended
+        {
+            let (frame, targeting) = bars.as_ref().map_or_else(
+                || (mandrake_tag::Rect::new(0, 0, h as i32, w as i32), false),
+                |b| (b.hud.view_frame(), p.targeting(Some(&b.hud))),
+            );
+            let made = b.act(&hands::Eyes {
+                sim: &game.sim,
+                scene: play::Scene {
+                    mesh: &game.mesh,
+                    camera: &last_view,
+                    window: (view_top, w, view_h),
+                    sprites: &sprites,
+                    animator: &animator,
+                },
+                selected: &p.selected,
+                targeting,
+                frame,
+                map: map.as_ref().map(|m| &m.mm.map),
+                controls: &inp.controls,
+            });
+            let t = start.elapsed().as_secs_f32();
+            demo_clicks.extend(made.into_iter().rev().map(|e| (t, e)));
         }
         // The scripted events (`--play-demo`, `--key-at`, `--click-at`, `--wheel-at`), as if
         // they came from the screen.
@@ -2575,7 +2637,7 @@ fn run(
         sim_time += ts.elapsed();
 
         // The camera's steps that are due (independent of the film, which may have ended).
-        let now = if o.shots.is_empty() {
+        let now = if o.shots.is_empty() && !o.fast {
             start.elapsed()
         } else {
             shot_clock
@@ -3555,6 +3617,9 @@ fn run(
     if let Some(g) = &ground {
         println!("{}", g.report(frames));
     }
+    if let Some(b) = &hands {
+        println!("bot: {} orders given, {} dropped", b.given, b.dropped);
+    }
     print_camera(game.sim.current_tick, &last_view);
     if !o.shots.is_empty() {
         return Ok(Outcome::Quit);
@@ -3686,6 +3751,7 @@ fn main() -> ExitCode {
         menus.net_demo = o.menu_net_join.clone();
         menus.net_demo_host = o.menu_net_host;
         menus.net_demo_minutes = o.menu_net_minutes;
+        menus.bot = o.bot.then(|| menu::BotRun::new(o.bot_wins));
         // Carried from level to level of a campaign, as the client's `carried_rankings`.
         let mut rankings = Vec::new();
         let mut pause_tested = false;

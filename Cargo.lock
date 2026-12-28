@@ -1629,6 +1629,7 @@ dependencies = [
 name = "m2view"
 version = "0.8.2"
 dependencies = [
+ "m2bot",
  "m2replay",
  "m2soft",
  "mandrake-audio",

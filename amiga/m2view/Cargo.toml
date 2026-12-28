@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 m2replay = { path = "../m2replay" }
+m2bot = { path = "../m2bot" }
 m2soft = { path = "../m2soft" }
 mandrake-view.workspace = true
 mandrake-sprites.workspace = true

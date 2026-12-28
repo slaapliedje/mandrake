@@ -740,7 +740,8 @@ impl OverheadMap {
         )
     }
 
-    fn frame_point(&self, p: (i32, i32)) -> (i32, i32) {
+    /// The pixel for a place, where `order_point` takes it back to one.
+    pub fn frame_point(&self, p: (i32, i32)) -> (i32, i32) {
         let (x, y) = self.map_point(p);
         (
             (x + self.rect[1]) as i16 as i32,

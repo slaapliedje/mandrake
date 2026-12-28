@@ -2,19 +2,21 @@
 //! units are 512 a cell, as in the map's script (`m2bot DATA --actions MESH` lists it, with the
 //! units' numbers and places).
 //!
-//!     go X Y [R]         walk there, fighting what comes near, until within R (2048)
-//!     march X Y [R]      as `go`, fighting nothing
-//!     clear X Y R        as `go`, then until no enemy is left within R of it
-//!     guard ID [X Y R]   stay with a unit and fight what comes near, until it is within R of X, Y
-//!                        (without a place: to the end)
-//!     hunt               go for the nearest enemy until none is left on the map
-//!     kill ID...         go for the nearest of these units, and nothing else, until all are
-//!                        dead (12 at most)
-//!     only ID...         from here on command only these units (12 at most); `only`: all again
-//!     join ID            wait for the unit to come under command, fighting as `hunt` does
-//!     blast X Y TICKS    attack the ground there: first with the special attack (a dwarf lays his
-//!                        satchel), then the ordinary one, for so long
-//!     hold TICKS         stay and fight for so long
+//! ```text
+//! go X Y [R]         walk there, fighting what comes near, until within R (2048)
+//! march X Y [R]      as `go`, fighting nothing
+//! clear X Y R        as `go`, then until no enemy is left within R of it
+//! guard ID [X Y R]   stay with a unit and fight what comes near, until it is within R of X, Y
+//!                    (without a place: to the end)
+//! hunt               go for the nearest enemy until none is left on the map
+//! kill ID...         go for the nearest of these units, and nothing else, until all are
+//!                    dead (12 at most)
+//! only ID...         from here on command only these units (12 at most); `only`: all again
+//! join ID            wait for the unit to come under command, fighting as `hunt` does
+//! blast X Y TICKS    attack the ground there: first with the special attack (a dwarf lays his
+//!                    satchel), then the ordinary one, for so long
+//! hold TICKS         stay and fight for so long
+//! ```
 
 /// Units, then zeros.
 pub type Units = [u32; 12];
