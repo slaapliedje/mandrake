@@ -10,7 +10,14 @@
 //!     hunt               go for the nearest enemy until none is left on the map
 //!     kill ID...         go for the nearest of these units, and nothing else, until all are
 //!                        dead (12 at most)
+//!     only ID...         from here on command only these units (12 at most); `only`: all again
+//!     join ID            wait for the unit to come under command, fighting as `hunt` does
+//!     blast X Y TICKS    attack the ground there: first with the special attack (a dwarf lays his
+//!                        satchel), then the ordinary one, for so long
 //!     hold TICKS         stay and fight for so long
+
+/// Units, then zeros.
+pub type Units = [u32; 12];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
@@ -19,8 +26,10 @@ pub enum Step {
     Clear((i32, i32), i32),
     Guard(u32, Option<((i32, i32), i32)>),
     Hunt,
-    /// The units, then zeros.
-    Kill([u32; 12]),
+    Kill(Units),
+    Only(Units),
+    Join(u32),
+    Blast((i32, i32), u32),
     Hold(u32),
 }
 
@@ -29,11 +38,17 @@ pub fn of(name: &str) -> &'static str {
     match name {
         "03hp" => include_str!("../plans/03hp.txt"),
         "ink3" => include_str!("../plans/ink3.txt"),
+        "neme" => include_str!("../plans/neme.txt"),
+        "thkm" => include_str!("../plans/thkm.txt"),
         "le3e" => include_str!("../plans/le3e.txt"),
         // Each unit against its nearest enemy wins these more often than all against one.
         "10la" | "14tr" | "17dm" | "24b2" => "hunt",
         _ => "",
     }
+}
+
+fn units(ids: &[i32]) -> Units {
+    core::array::from_fn(|i| ids.get(i).map_or(0, |&id| id as u32))
 }
 
 pub fn parse(text: &str) -> Result<Vec<Step>, String> {
@@ -54,13 +69,10 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             ("guard", &[id]) => Step::Guard(id as u32, None),
             ("guard", &[id, x, y, r]) => Step::Guard(id as u32, Some(((x, y), r))),
             ("hunt", &[]) => Step::Hunt,
-            ("kill", ids @ [_, ..]) if ids.len() <= 12 => {
-                let mut units = [0; 12];
-                for (u, &id) in units.iter_mut().zip(ids) {
-                    *u = id as u32;
-                }
-                Step::Kill(units)
-            }
+            ("kill", ids @ [_, ..]) if ids.len() <= 12 => Step::Kill(units(ids)),
+            ("only", ids) if ids.len() <= 12 => Step::Only(units(ids)),
+            ("join", &[id]) => Step::Join(id as u32),
+            ("blast", &[x, y, ticks]) => Step::Blast((x, y), ticks as u32),
             ("hold", &[ticks]) => Step::Hold(ticks as u32),
             _ => return Err(format!("line {}: {line}", i + 1)),
         });
@@ -75,7 +87,7 @@ mod tests {
     #[test]
     fn plans_parse() {
         let plan = parse(
-            "# a note\ngo 1 2\nmarch 1 2 3\nclear 3 4 5 # and\n\nguard 6\nguard 6 7 8 9\nhunt\nkill 1 2\nhold 10",
+            "# a note\ngo 1 2\nmarch 1 2 3\nclear 3 4 5 # and\n\nguard 6\nguard 6 7 8 9\nhunt\nkill 1 2\nonly 3\njoin 4\nblast 5 6 7\nhold 10",
         );
         let expected = [
             Step::Go((1, 2), 2048),
@@ -85,11 +97,14 @@ mod tests {
             Step::Guard(6, Some(((7, 8), 9))),
             Step::Hunt,
             Step::Kill([1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Step::Only([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Step::Join(4),
+            Step::Blast((5, 6), 7),
             Step::Hold(10),
         ];
         assert_eq!(plan.unwrap(), expected);
         assert!(parse("go 1").is_err() && parse("dance").is_err());
-        for map in ["03hp", "ink3", "le3e"] {
+        for map in ["03hp", "ink3", "le3e", "neme", "thkm"] {
             assert!(!parse(of(map)).unwrap().is_empty());
         }
     }

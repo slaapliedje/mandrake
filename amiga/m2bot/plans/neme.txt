@@ -1,0 +1,20 @@
+# A run round the rivers (route.py) with the enemy behind, over the bridge to the dwarves waiting
+# there; they blow it up with Garrick safely across.
+march 37120 28928
+march 27392 32512
+march 33024 37632
+march 48896 37632
+march 57600 30464
+march 61696 28928
+march 58624 15616
+march 85248 17152
+march 91904 24832
+march 85760 30976
+march 93952 49408
+march 106752 49920
+march 113920 49920
+march 117500 50000 3000
+only 10000 10001
+blast 111544 50016 1500
+only
+hold 6000

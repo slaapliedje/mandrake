@@ -2660,7 +2660,13 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   unit numbers are the game's.
 - le3e (Town Gates): `guard 10190`, Rurick, who leads the way home: 9 of 10 won. ink3: `kill 10102`,
   the Baron, ignoring his guards: 10 of 10.
-- Easiest difficulty, won in at least one game of three, 26 maps: l1, cr01, le3e, ink3, 10la, 11an,
-  14tr, 17dm, 24b2. Next: thkm (the pathfinder dwarf destroys the drawbridge's winch, 10259, then
-  all through the gate), neme (dwarf 10008 blows the bridge, Garrick crosses first), 03hp (deer
-  in four waves; the bot now gets out of the gates and kills half).
+- thkm: the pathfinder dwarf joins across the river and alone slips past the patrols to the
+  drawbridge's winch (`only`, `kill 10259`); then all through the castle by waypoints. 5 of 10; lost
+  when a patrol gets him.
+- neme: a run past some 180 enemies, round the rivers and over the bridge; the dwarves waiting there
+  blow it up (`blast`: a satchel, then throws) with Garrick across. 5 of 10.
+- `route.py` finds a plan's waypoints: `m2bot --actions` prints the ground by cell, `#` where a
+  unit of the player's cannot walk (its own terrain table; trees, fences and in neme also
+  rocky ground), as the game's own path search does not find a way round a river.
+- Easiest difficulty, won at least once, of 26 maps: l1, cr01, le3e, thkm, ink3, neme, 10la, 11an,
+  14tr, 17dm, 24b2. 03hp (deer in four waves): the bot gets out of the gates and kills half.

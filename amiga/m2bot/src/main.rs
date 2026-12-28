@@ -107,6 +107,26 @@ fn list_actions(o: &Opts, name: &str) -> Result<(), String> {
     let sim =
         m2replay::load_solo(&o.data, mesh_id(name)?, o.difficulty, 1, Default::default())?.sim;
     let own = player::own_units(&sim);
+    // The terrain types some unit of the player's cannot walk on.
+    let blocked = own.iter().fold(0u16, |mask, &id| {
+        let mover = sim.units.get(&id).and_then(|u| u.engine.as_ref());
+        mask | mover.map_or(0, |m| m.definition.impassable)
+    });
+    println!("blocked terrain {blocked:#06x}");
+    // The ground, a character a cell: its terrain type (0-f), or `#` where they cannot walk.
+    let cells = &sim.engine.cells;
+    for y in 0..cells.height {
+        let row: String = (0..cells.width)
+            .map(|x| {
+                let (a, b) = mandrake_sim::passability::cell_terrain_types(cells.cell_flags(x, y));
+                if (blocked >> a | blocked >> b) & 1 != 0 {
+                    return '#';
+                }
+                char::from_digit(b as u32, 16).unwrap_or('#')
+            })
+            .collect();
+        println!("ground {:6} {row}", y << 9);
+    }
     for m in &sim.engine.monsters {
         let Some(id) = m.unit_key() else { continue };
         let kind = &sim.engine.monster_definitions[m.definition];
@@ -175,15 +195,20 @@ fn play_one(o: &Opts) -> Result<(), String> {
         if t > worst.1 {
             worst = (sim.current_tick, t);
         }
-        if sim.current_tick.is_multiple_of(1800) {
+        if sim.current_tick.is_multiple_of(900) {
             let (own, foes) = player::census(&sim);
             println!(
-                "tick {}: {own} own, {foes} enemies, {} orders",
-                sim.current_tick, bot.orders
+                "tick {}: {own} own around {:?}, {foes} enemies, {} orders",
+                sim.current_tick,
+                player::middle(&sim),
+                bot.orders
             );
         }
     }
     let played = state(&sim);
+    for id in player::own_units(&sim) {
+        println!("left: {}", player::describe(&sim, id));
+    }
     let (own, foes) = player::census(&sim);
     let outcome = match (&sim.engine_stop, sim.game_end()) {
         (Some(_), _) => "STOPPED".to_string(),

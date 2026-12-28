@@ -1,0 +1,15 @@
+# The pathfinder joins across the river; he alone can slip past the patrols to the drawbridge winch
+# (about every second try). Then all over the bridge and round through the castle: its last gate
+# opens when they come up to it.
+join 10281
+only 10281
+kill 10259
+only
+march 35600 43500 3000
+march 34800 34900 3000
+march 43000 30300 3000
+march 52000 27500 3000
+go 53700 22000 3000
+go 54200 15500
+march 54250 12500
+hunt
