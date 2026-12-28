@@ -49,6 +49,8 @@ pub struct Hands {
     looks: u32,
     tried_all: bool,
     last_tick: Option<u32>,
+    /// Ticks to wait before the first order.
+    idle: u32,
     map_key: u32,
     /// Orders given, and those that came to nothing (the enemy died first, say).
     pub given: u32,
@@ -148,7 +150,10 @@ impl Eyes<'_> {
 
 impl Hands {
     pub fn new(bot: Player) -> Self {
+        // A saved game played again goes the same way, unless the bot starts at another moment.
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         Self {
+            idle: clock.map_or(0, |t| t.subsec_millis() % 90),
             bot,
             orders: VecDeque::new(),
             order: None,
@@ -243,6 +248,10 @@ impl Hands {
             return Vec::new();
         }
         self.last_tick = Some(tick);
+        if self.idle > 0 {
+            self.idle -= 1;
+            return Vec::new();
+        }
         for new in self.bot.think(eyes.sim) {
             // An order not yet given to the same units is out of date.
             self.orders

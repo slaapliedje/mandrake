@@ -2036,13 +2036,15 @@ fn run(
             game.sim.local_player()
         );
     }
-    let mut hands = match (&o.play, o.bot) {
-        (Some(level), true) => {
-            let plan = m2bot::plan::parse(m2bot::plan::of(level))?;
+    // A new level, or its saved game after a loss.
+    let mut hands = match o.bot && (o.play.is_some() || o.restore.is_some()) {
+        true => {
+            let level = game.mesh.mesh_id.to_string();
+            let plan = m2bot::plan::parse(m2bot::plan::of(level.trim()))?;
             let seed = game.sim.sync_snapshot.0;
             Some(hands::Hands::new(m2bot::player::Player::new(seed, plan)))
         }
-        _ => None,
+        false => None,
     };
     loop {
         // `--win-after`: what a map's end-game action does for the player's victory (winner, a

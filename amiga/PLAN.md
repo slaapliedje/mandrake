@@ -2688,3 +2688,5 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   landscape 21.0; 260 sprites and 88 shadows drawn), cr01 6.5, le3e 12.5. cr01's parts add up to
   78 ms of its 154: the rest is mostly the bot finding where to click (`Hands::act` picks as the
   mouse does), so time maps with a film, not with `--bot`. In l1 that is about 11 ms a frame.
+- After a loss the menus load the level's autosave (Last Saved Game is the default button); the bot
+  plays restored games too, from a slightly different moment each time. thkm by mouse: 0 of 11 so far.
