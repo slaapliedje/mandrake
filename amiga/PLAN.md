@@ -2599,3 +2599,13 @@ nobody sees: a square out of view now waits until it is in view (`GroundMarks::e
 - Replays on the V4, 1,500 ticks, ms a tick (before / the two changes / with the phases): 24b2 40.2 / 42.9 / 37.0,
   87lb 18.4 / 19.4 / 17.1, 22da 16.7 / 17.7 / 15.1. In the game: 24b2's step 37.9 -> 35.95, 23b1's 6.15 -> 5.8.
 - Before believing a timing of a changed sim, compare the builds by function: a change elsewhere is placement.
+
+**Third round.** 10% of 24b2's step makes the splashes of units that fight in shallow water. The record lists
+now keep how many indexes are in use (`UsedIndexes::distinct`; each particle counted 3 x 1,024 bits twice), and
+a splash asks its source for its monster instead of searching the list twice. The functions concerned
+take 0.9 ms a tick less in 24b2, but the whole only 0.1 (36.9; 87lb 17.3, 22da 14.9): the rest went to
+instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87lb 6.6, 22da 12.6, 23b1 28.6.
+- Dropped: ordering the sim by simulated annealing so that sampled 64-byte lines overlap less. Its own
+  measure halved (11.4% -> 6.0%), the V4 ran 10-20% slower. Perhaps because PC samples show the lines that stall,
+  not all that run.
+- What is left in a battle is many functions of 1-3% each, and 150 KB of code for a 32 KB cache.

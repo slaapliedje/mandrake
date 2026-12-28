@@ -1656,6 +1656,24 @@ impl EngineSpawn<'_, '_> {
     }
 }
 
+impl EngineSpawn<'_, '_> {
+    /// The first monster whose object is `index`. It is mostly the source, which names its monster.
+    fn monster_of_object(&self, index: i32) -> Option<&crate::engine_rng::EngineMonster> {
+        let monsters = &self.world.monsters;
+        let first = || monsters.iter().find(|m| m.object.index == index);
+        let source = (self.source.as_ref())
+            .filter(|s| s.kind == 2 && s.index == index)
+            .and_then(|s| monsters.get(usize::try_from(s.owner).ok()?))
+            .filter(|m| m.identifier != 0 && m.object.index == index);
+        #[cfg(any(test, feature = "identity-checks"))]
+        assert!(
+            source.is_none_or(|m| first().is_some_and(|f| std::ptr::eq(f, m))),
+            "two monsters with object {index}"
+        );
+        source.or_else(first)
+    }
+}
+
 impl ProjectileWorld for EngineSpawn<'_, '_> {
     fn collection_table0_core(&self, collection: FourCC) -> Option<FourCC> {
         self.world.collection_core(collection)
@@ -1827,10 +1845,8 @@ impl ProjectileWorld for EngineSpawn<'_, '_> {
     }
     fn object_request_flags(&self, index: i32) -> u16 {
         let w = &*self.world;
-        let flags = w
-            .monsters
-            .iter()
-            .find(|m| m.object.index == index)
+        let flags = self
+            .monster_of_object(index)
             .map(|m| m.object.flags)
             .or_else(|| {
                 w.projectile_records
@@ -1843,9 +1859,7 @@ impl ProjectileWorld for EngineSpawn<'_, '_> {
     }
     fn object_identifier(&self, index: i32) -> i16 {
         let w = &*self.world;
-        w.monsters
-            .iter()
-            .find(|m| m.object.index == index)
+        self.monster_of_object(index)
             .map(|m| m.object.identifier)
             .or_else(|| {
                 w.projectile_records

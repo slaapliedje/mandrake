@@ -25,6 +25,8 @@ const WORDS: usize = MAXIMUM_PROJECTILES / 64;
 pub struct UsedIndexes {
     counts: Vec<u32>,
     bits: [u64; WORDS],
+    /// How many bits are set.
+    distinct: usize,
     others: usize,
 }
 
@@ -39,7 +41,10 @@ impl UsedIndexes {
                     self.counts = vec![0; MAXIMUM_PROJECTILES];
                 }
                 self.counts[i] += 1;
-                self.bits[i / 64] |= 1 << (i % 64);
+                if self.counts[i] == 1 {
+                    self.bits[i / 64] |= 1 << (i % 64);
+                    self.distinct += 1;
+                }
             }
             None => self.others += 1,
         }
@@ -54,6 +59,7 @@ impl UsedIndexes {
                 self.counts[i] -= 1;
                 if self.counts[i] == 0 {
                     self.bits[i / 64] &= !(1 << (i % 64));
+                    self.distinct -= 1;
                 }
             }
             None => self.others -= 1,
@@ -81,6 +87,7 @@ impl UsedIndexes {
     fn clear(&mut self) {
         self.counts.iter_mut().for_each(|c| *c = 0);
         self.bits = [0; WORDS];
+        self.distinct = 0;
         self.others = 0;
     }
 }
@@ -88,6 +95,7 @@ impl UsedIndexes {
 #[derive(Clone, Copy)]
 pub struct UsedSet {
     bits: [u64; WORDS],
+    count: usize,
 }
 
 impl UsedSet {
@@ -96,25 +104,39 @@ impl UsedSet {
         extra: impl IntoIterator<Item = i32>,
     ) -> Option<Self> {
         let mut bits = [0u64; WORDS];
+        let mut count = 0;
         for l in lists {
             if l.others != 0 {
                 return None;
             }
-            for (b, w) in bits.iter_mut().zip(l.bits) {
-                *b |= w;
+            if l.distinct == 0 {
+                continue;
+            }
+            if count == 0 {
+                (bits, count) = (l.bits, l.distinct);
+                continue;
+            }
+            for (b, w) in bits.iter_mut().zip(&l.bits) {
+                let new = w & !*b;
+                if new != 0 {
+                    *b |= new;
+                    count += new.count_ones() as usize;
+                }
             }
         }
         for i in extra {
             let i = usize::try_from(i)
                 .ok()
                 .filter(|&i| i < MAXIMUM_PROJECTILES)?;
-            bits[i / 64] |= 1 << (i % 64);
+            let bit = 1 << (i % 64);
+            count += usize::from(bits[i / 64] & bit == 0);
+            bits[i / 64] |= bit;
         }
-        Some(Self { bits })
+        Some(Self { bits, count })
     }
 
     pub fn count(&self) -> usize {
-        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+        self.count
     }
 
     pub fn lowest_free(&self) -> i32 {
@@ -368,6 +390,22 @@ impl<T: RecordIndex> RecordList<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_set_counts_each_index_once() {
+        let list = |v: &[i32]| RecordList::from(v.to_vec());
+        let (a, b, c) = (list(&[0, 1, 1, 70]), list(&[1, 2, 70, 500]), list(&[]));
+        assert_eq!(a.used().distinct, 3);
+        let set = UsedSet::of([c.used(), a.used(), b.used()], [2, 3]).unwrap();
+        assert_eq!((set.count(), set.lowest_free()), (6, 4));
+        let mut d = a.clone();
+        d.remove(1);
+        assert_eq!(d.used().distinct, 3);
+        d.retain(|&i| i != 1);
+        assert_eq!(UsedSet::of([d.used()], []).unwrap().count(), 2);
+        d.clear();
+        assert_eq!(UsedSet::of([d.used()], [7]).unwrap().count(), 1);
+    }
 
     #[test]
     fn counts_follow_the_list() {
