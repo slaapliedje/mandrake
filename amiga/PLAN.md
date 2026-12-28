@@ -2683,3 +2683,8 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
 - PC, twice from New Game: l1, cr01 and le3e won without a loss, with briefings, cutscenes, reports,
   progress and veterans. ink3 3 of 3. thkm (winch destroyed by mouse, then lost; 0 of 7) and neme (1 of
   6, five of them before the last fixes) are harder this way: selecting takes time.
+- V4, real time, no sound: l1, cr01 and le3e won in one run from New Game, no loss, no fault, clean
+  exit. Frame rates over whole missions: l1 6.5 (a frame: rules 54.6 ms at 14.3 a tick, sprites 63.9,
+  landscape 21.0; 260 sprites and 88 shadows drawn), cr01 6.5, le3e 12.5. cr01's parts add up to
+  78 ms of its 154: the rest is mostly the bot finding where to click (`Hands::act` picks as the
+  mouse does), so time maps with a film, not with `--bot`. In l1 that is about 11 ms a frame.
