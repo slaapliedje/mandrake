@@ -25,6 +25,47 @@ fn flight_definition<'a>(
         .or_else(|| definitions.flights.get(&tag))
 }
 
+/// The definitions of the records met in one tick's flight loop: hundreds of records share a few.
+struct FlightDefinitions {
+    met: Vec<(FourCC, std::sync::Arc<FlightDefinition>)>,
+    last: usize,
+}
+
+impl FlightDefinitions {
+    fn new() -> Self {
+        Self {
+            met: Vec::with_capacity(32),
+            last: 0,
+        }
+    }
+
+    fn of(
+        &mut self,
+        engine: &crate::engine_rng::EngineWorld,
+        definitions: &crate::combat::CombatDefinitions,
+        tag: FourCC,
+    ) -> Option<&FlightDefinition> {
+        if self.met.get(self.last).is_none_or(|(t, _)| *t != tag) {
+            self.last = match self.met.iter().position(|(t, _)| *t == tag) {
+                Some(k) => k,
+                None => {
+                    let def = flight_definition(engine, definitions, tag)?;
+                    self.met.push((tag, std::sync::Arc::clone(def)));
+                    self.met.len() - 1
+                }
+            };
+        }
+        let def = &self.met[self.last].1;
+        #[cfg(any(test, feature = "identity-checks"))]
+        assert!(
+            flight_definition(engine, definitions, tag)
+                .is_some_and(|d| std::sync::Arc::ptr_eq(d, def)),
+            "a flight definition changed within a tick"
+        );
+        Some(def)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DetonateProjectile {
     flags: u32,
@@ -1197,6 +1238,7 @@ impl Simulation {
         // The records made before this were looked at for solid ones. A record's object is solid
         // from its making or never, and a sleeping one is looked at when it falls asleep.
         let mut seen = self.combat.flight.flights.pushes();
+        let mut definitions = FlightDefinitions::new();
         loop {
             let flights = &self.combat.flight.flights;
             let next_index = flights.used().next_after(last);
@@ -1294,9 +1336,7 @@ impl Simulation {
                 list.pending = true;
             }
             let def_tag = p_ref.definition;
-            let has_def =
-                flight_definition(&self.engine, &self.combat.definitions, def_tag).is_some();
-            if !has_def {
+            let Some(def) = definitions.of(&self.engine, &self.combat.definitions, def_tag) else {
                 let p = self.combat.flight.flights.remove(at);
                 if let Some(s) = p.shape.as_ref() {
                     self.engine.free_objects.insert(s.index);
@@ -1308,15 +1348,11 @@ impl Simulation {
                 continue;
             };
             let can_fast_path = !was_solid && {
-                let def =
-                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 let reads = p_ref.update_reads_objects(def);
                 if reads && std::mem::take(&mut list.pending) {
                     self.refresh_collision_objects_with(&mut list, any_solid);
                 }
                 let p_ref = &self.combat.flight.flights[at];
-                let def =
-                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 if p_ref.countdown != 0 {
                     true
                 } else {
@@ -1346,8 +1382,6 @@ impl Simulation {
                 let cell = (p_ref.object.x >> 9, p_ref.object.y >> 9);
                 let before = [p_ref.object.x, p_ref.object.y, p_ref.object.z];
                 let velocity_before = [p_ref.object.vx, p_ref.object.vy, p_ref.object.vz];
-                let def =
-                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 let headers: &[SequenceHeader] = p_ref
                     .shape
                     .as_ref()

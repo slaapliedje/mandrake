@@ -2,10 +2,10 @@ use mandrake_tag::MeshHeightMode;
 
 use crate::draw_site;
 use crate::engine_move::{EngineMover, angle_index, arctangent, distance2d, trig_tables};
-use crate::engine_rng::{EngineRng, EngineWorld, Unmodelled, set_object_shape};
+use crate::engine_rng::{EngineMonster, EngineRng, EngineWorld, Unmodelled, set_object_shape};
 use crate::passability::{MeshCells, ObjectHits, move_monster_with};
 use crate::pathfinding::{
-    MonsterView, ObjectView, ObstacleWorld, closest_point_on_segment,
+    DefinitionView, MonsterView, ObjectView, ObstacleWorld, closest_point_on_segment,
     use_monster_pathfinding_radius,
 };
 
@@ -160,6 +160,34 @@ impl EngineWorld {
             .map_or(0, |(link, _)| link)
     }
 
+    /// Whether `object_hits` passes over the monster object `o` whichever radius it takes: too far
+    /// from the step's end `c` to block it, and from its start `p` to overlap.
+    #[allow(clippy::too_many_arguments)]
+    fn monster_out_of_reach(
+        &self,
+        em: &EngineMonster,
+        m: &MonsterView,
+        sd: &DefinitionView,
+        o: &ObjectView,
+        p: (i32, i32),
+        c: (i32, i32),
+        r: i32,
+    ) -> bool {
+        let Some(od) = (self.monsters.get(o.owner as usize))
+            .and_then(|om| self.monster_definitions.get(om.definition))
+        else {
+            return false;
+        };
+        let sum = i32::from(sd.radius) + i32::from(od.pathfinding_radius);
+        let reach = r.max(sum);
+        if (c.0 - o.position.0).abs() < reach && (c.1 - o.position.1).abs() < reach {
+            return false;
+        }
+        em.flags_8 & MONSTER_OVERLAP == 0
+            || m.flags & 9 != 0
+            || distance2d(p.0 - o.position.0, p.1 - o.position.1) > sum
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn object_hits(
         &self,
@@ -170,11 +198,12 @@ impl EngineWorld {
         c: (i32, i32),
         cz: i32,
     ) -> Result<(ObjectHits, Option<(i32, bool)>), Unmodelled> {
+        /// Looks at the monsters out of reach all the same, to prove that they change nothing.
+        const CHECKED: bool = cfg!(any(test, feature = "identity-checks"));
         let em = &self.monsters[i];
         let def = &self.monster_definitions[em.definition];
         let sd = self.definition(em.definition as i16)?;
         let options = self.game_options;
-        let alliances = self.alliance_view();
         let tab = trig_tables();
         let (cx, cy) = (c.0 >> 9, c.1 >> 9);
         let dx = if c.0 & 0x1ff > 0xff { 1 } else { -1 };
@@ -193,8 +222,14 @@ impl EngineWorld {
                         continue;
                     }
                     let mut r = i32::from(me.radius) + i32::from(o.radius) + 0x55;
+                    let mut far = false;
                     match o.kind {
                         2 => {
+                            far = self.monster_out_of_reach(em, m, &sd, &o, p, c, r);
+                            if far && !CHECKED {
+                                continue;
+                            }
+                            let alliances = self.alliance_view();
                             let om = self.monster(o.owner)?;
                             let od = self.definition(om.definition)?;
                             let (a, b) = (sd.field_82, od.field_82);
@@ -203,6 +238,7 @@ impl EngineWorld {
                                 em.flags_8 & MONSTER_OVERLAP != 0 && m.flags & 9 == 0;
                             if (a > 0 && b == 0) || (a == 0 && b > 0) {
                                 if overlap_rule && near(o.position) <= sum {
+                                    assert!(!far, "an overlap out of reach");
                                     hits.overlap = true;
                                 }
                                 continue;
@@ -212,6 +248,7 @@ impl EngineWorld {
                                 r = sum;
                             }
                             if overlap_rule && near(o.position) <= sum {
+                                assert!(!far, "an overlap out of reach");
                                 hits.overlap = true;
                                 continue;
                             }
@@ -253,6 +290,7 @@ impl EngineWorld {
                     if r <= ex.abs() || r <= ey.abs() {
                         continue;
                     }
+                    assert!(!far, "a monster out of reach in the way");
                     let dz = o.z - cz;
                     if dz <= i32::from(me.bounds_low) - i32::from(o.bounds_high)
                         || dz >= i32::from(me.bounds_high) - i32::from(o.bounds_low)

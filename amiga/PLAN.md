@@ -2583,3 +2583,19 @@ Next: of the collision list's rebuilds, about 80% find nothing changed (87lb 3,2
 6.0 -> 6.6 (21.5 -> 18.0). The ground marks had cost 22da 4.5 ms a frame, footprints all over the map that
 nobody sees: a square out of view now waits until it is in view (`GroundMarks::encode`'s `view`), 11.2 ->
 12.5 fps. Pictures identical on 87lb and 89sn. In a battle in view they still take 5-6 ms.
+
+### Big battles, second round: definitions, reach and phases (2026-12-27)
+
+- The flight loop looked a record's definition up in a hash table four times a tick.
+  `FlightDefinitions` keeps the few kinds a tick meets.
+- `object_hits` copied a monster's and its definition's views before it looked how far away it was.
+  `monster_out_of_reach` passes over those that neither radius nor the overlap rule could reach
+  (`identity-checks` builds and tests look at them all the same and assert it).
+- **Those two made the step 5% slower on the V4**, all of it in functions that had not changed
+  (`animate_object`, `FlightProjectile::update`, `height_with` up to twice their time): instruction cache
+  misses again. `amiga/tools/phaseorder.py` replaces `simblock.py`: it takes stack profiles of replays
+  (24b2, 87lb, 22da) and puts the functions of each phase of a tick (units, flight, the rest) together,
+  most samples per byte first. Run it after `textorder.py`.
+- Replays on the V4, 1,500 ticks, ms a tick (before / the two changes / with the phases): 24b2 40.2 / 42.9 / 37.0,
+  87lb 18.4 / 19.4 / 17.1, 22da 16.7 / 17.7 / 15.1. In the game: 24b2's step 37.9 -> 35.95, 23b1's 6.15 -> 5.8.
+- Before believing a timing of a changed sim, compare the builds by function: a change elsewhere is placement.

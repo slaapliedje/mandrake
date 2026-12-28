@@ -10,6 +10,7 @@ build than in another. A fixed order makes timings of two builds comparable.
 Several profiles (of one binary, on different maps) count alike with the same --last. PROFILE.pcs, BINARY and RUST.O come from a frame-pointer build (AMIGA_FRAME_POINTER=1,
 AMIGA_LINK_KEEP=1), as for pcsamp.py. The output is one section-name pattern a line: crate hashes
 become '*', so the list survives rebuilds; a name that no longer exists is ignored by the linker.
+The sim's functions are left out: phaseorder.py orders those, and goes last.
 Each function is placed after its most frequent caller; the groups go by samples per byte.
 """
 import argparse, bisect, os, re, struct, subprocess, sys
