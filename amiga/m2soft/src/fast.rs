@@ -177,9 +177,6 @@ pub struct FastLandscape {
     tile_verts: Vec<u32>,
     /// The grid points' texture positions, packed (8 bytes each) for `m2soft_draw_run`.
     uv: Vec<[f32; 2]>,
-    /// Tiles whose centre lies deeper than this (clip w, in cells) draw their fan instead of
-    /// their triangles (`with_lod`). Infinite: always the full triangles.
-    pub lod_depth: f32,
     /// Per triangle (of `tris`): under the water (every corner a submerged point;
     /// [`Self::set_water`]). Empty: no water.
     water: Vec<bool>,
@@ -197,14 +194,247 @@ const GUARD: f32 = 4096.0;
 /// Texture gradients (texels a pixel) beyond which a triangle takes the float path.
 const MAX_GRAD: f32 = 1024.0;
 
+/// How to simplify a landscape's mesh ([`FastLandscape::simplified`]).
+pub struct Simple<'a> {
+    /// The Maggie texture tiles' size in cells: a triangle must lie inside one.
+    pub texture_cells: u32,
+    /// How far the ground may move from the map's mesh (cells of height).
+    pub error: f32,
+    /// The grid points under water (empty: none). The points of triangles across the shore stay.
+    pub submerged: &'a [bool],
+    /// Where the triangles are kept between runs (making them takes seconds on the V4).
+    pub cache: Option<&'a std::path::Path>,
+}
+
+/// As `simplify_tiles`, from the cache when it has them.
+fn simplify_cached(
+    land: &Landscape,
+    vw: u32,
+    tile: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    simple: &Simple<'_>,
+    buckets: &mut [Vec<[u32; 3]>],
+) {
+    // Raised when the simplifier's results change.
+    const VERSION: i32 = 2;
+    let Some(dir) = simple.cache else {
+        simplify_tiles(land, vw, tile, tiles_x, tiles_y, simple, buckets);
+        return;
+    };
+    let bytes = |words: &mut dyn Iterator<Item = u32>| -> Vec<u8> {
+        words.flat_map(u32::to_le_bytes).collect()
+    };
+    let heights = bytes(&mut land.points.iter().map(|p| p.position[1].to_bits()));
+    let before = bytes(&mut land.triangles.iter().flatten().copied());
+    let under: Vec<u8> = simple.submerged.iter().map(|&u| u8::from(u)).collect();
+    let texture_cells = simple.texture_cells.to_le_bytes();
+    let key = crate::maggie::cache_key(
+        &[&heights, &before, &under, &texture_cells],
+        [
+            vw as i32,
+            tile as i32,
+            simple.error.to_bits() as i32,
+            VERSION,
+        ],
+    );
+    let path = dir.join(format!("m2ground-{key:016x}.bin"));
+    let points = land.points.len() as u32;
+    if let Ok(file) = std::fs::read(&path)
+        && let Some(tiles) = read_tiles(&file, buckets.len(), points)
+    {
+        buckets.clone_from_slice(&tiles);
+        return;
+    }
+    simplify_tiles(land, vw, tile, tiles_x, tiles_y, simple, buckets);
+    let _ = std::fs::write(path, write_tiles(buckets));
+}
+
+/// Each tile's number of triangles, then all their corners, then a checksum (little-endian).
+fn write_tiles(tiles: &[Vec<[u32; 3]>]) -> Vec<u8> {
+    let mut out: Vec<u8> = tiles
+        .iter()
+        .map(|t| t.len() as u32)
+        .chain(tiles.iter().flatten().flatten().copied())
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let sum = crate::maggie::cache_key(&[&out], [0; 4]);
+    out.extend(sum.to_le_bytes());
+    out
+}
+
+/// What `write_tiles` wrote for `count` tiles of a grid of `points`; `None` for anything else.
+fn read_tiles(file: &[u8], count: usize, points: u32) -> Option<Vec<Vec<[u32; 3]>>> {
+    let (body, sum) = file.split_last_chunk::<8>()?;
+    if crate::maggie::cache_key(&[body], [0; 4]) != u64::from_le_bytes(*sum) {
+        return None;
+    }
+    let (words, _) = body.as_chunks::<4>();
+    let mut words = words.iter().map(|&w| u32::from_le_bytes(w));
+    let lens: Vec<u32> = words.by_ref().take(count).collect();
+    let mut corner = || words.next().filter(|&v| v < points);
+    let tiles = lens
+        .iter()
+        .map(|&n| {
+            (0..n)
+                .map(|_| Some([corner()?, corner()?, corner()?]))
+                .collect()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (tiles.len() == count && words.next().is_none()).then_some(tiles)
+}
+
+/// Simplifies the triangles of each tile (`buckets`, row-major) that they cover completely.
+fn simplify_tiles(
+    land: &Landscape,
+    vw: u32,
+    tile: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    simple: &Simple<'_>,
+    buckets: &mut [Vec<[u32; 3]>],
+) {
+    use crate::simplify;
+    let n = tile as i32;
+    let height = |v: u32| land.points[v as usize].position[1];
+    let under = |v: u32| simple.submerged.get(v as usize).copied().unwrap_or(false);
+    let mut keep = vec![false; land.points.len()];
+    for t in buckets.iter().flatten() {
+        if t.iter().any(|&v| under(v)) && !t.iter().all(|&v| under(v)) {
+            t.iter().for_each(|&v| keep[v as usize] = true);
+        }
+    }
+    let corner = |i: usize| {
+        (
+            (i as u32 % tiles_x * tile) as i32,
+            (i as u32 / tiles_x * tile) as i32,
+        )
+    };
+    let local = |i: usize, v: u32| {
+        let (x0, y0) = corner(i);
+        [(v % vw) as i32 - x0, (v / vw) as i32 - y0]
+    };
+    let area2 = |p: [[i32; 2]; 3]| {
+        (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0])
+    };
+    // Per tile it can be done for, its points: those whose triangles lie inside the tile and
+    // cover it, all in one texture tile.
+    let points: Vec<Option<Vec<[i32; 2]>>> = buckets
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let (x0, y0) = corner(i);
+            let tc = simple.texture_cells as i32;
+            let mut ps: Vec<[i32; 2]> = b.iter().flatten().map(|&v| local(i, v)).collect();
+            ps.sort_unstable();
+            ps.dedup();
+            let covered: i32 = b.iter().map(|t| area2(t.map(|v| local(i, v))).abs()).sum();
+            (x0 / tc == (x0 + n - 1) / tc
+                && y0 / tc == (y0 + n - 1) / tc
+                && ps.iter().flatten().all(|c| (0..=n).contains(c))
+                && covered == 2 * n * n)
+                .then_some(ps)
+        })
+        .collect();
+    // Per tile, the points along its sides (left, right, top, bottom), by their place on them.
+    let sides: Vec<Option<[Vec<i32>; 4]>> = points
+        .iter()
+        .map(|ps| {
+            let ps = ps.as_ref()?;
+            // Sorted by column, then row: each side comes out in order.
+            let side = |axis: usize, at: i32| {
+                ps.iter()
+                    .filter(|p| p[axis] == at)
+                    .map(|p| p[1 - axis])
+                    .collect()
+            };
+            Some([side(0, 0), side(0, n), side(1, 0), side(1, n)])
+        })
+        .collect();
+    let mut heights = vec![0.0; ((n + 1) * (n + 1)) as usize];
+    for i in 0..buckets.len() {
+        let (Some(ps), Some(own)) = (&points[i], &sides[i]) else {
+            continue;
+        };
+        let (x0, y0) = corner(i);
+        let global = |p: [i32; 2]| (p[1] + y0) as u32 * vw + (p[0] + x0) as u32;
+        let (tx, ty) = (i as u32 % tiles_x, i as u32 / tiles_x);
+        let mut ring = Vec::new();
+        for (k, (axis, at, beside)) in [
+            (0, 0, (tx > 0).then(|| i - 1)),
+            (0, n, (tx + 1 < tiles_x).then(|| i + 1)),
+            (1, 0, (ty > 0).then(|| i - tiles_x as usize)),
+            (1, n, (ty + 1 < tiles_y).then(|| i + tiles_x as usize)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let side = &own[k];
+            let point = |k: i32| if axis == 0 { [at, k] } else { [k, at] };
+            // The neighbour simplifies the same points the same way, or keeps all of them.
+            let shared = beside
+                .filter(|&j| !buckets[j].is_empty())
+                .is_none_or(|j| sides[j].as_ref().is_some_and(|o| o[k ^ 1] == *side));
+            if shared {
+                let side: Vec<_> = side
+                    .iter()
+                    .map(|&k| {
+                        let v = global(point(k));
+                        (k, height(v), keep[v as usize])
+                    })
+                    .collect();
+                ring.extend(simplify::edge(&side, simple.error).into_iter().map(point));
+            } else {
+                ring.extend(side.iter().copied().map(point));
+            }
+        }
+        // The mesh's height at every grid point of the tile.
+        for t in &buckets[i] {
+            let p = t.map(|v| local(i, v));
+            let whole = area2(p);
+            let lo = [0, 1].map(|k| p.iter().map(|c| c[k]).min().unwrap_or(0));
+            let hi = [0, 1].map(|k| p.iter().map(|c| c[k]).max().unwrap_or(0));
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    let q = [x, y];
+                    let w = [
+                        area2([p[1], p[2], q]),
+                        area2([p[2], p[0], q]),
+                        area2([p[0], p[1], q]),
+                    ];
+                    if whole != 0 && w.iter().all(|&w| w * whole.signum() >= 0) {
+                        heights[(y * (n + 1) + x) as usize] =
+                            (0..3).map(|k| w[k] as f32 * height(t[k])).sum::<f32>() / whole as f32;
+                    }
+                }
+            }
+        }
+        let kept: Vec<_> = ps
+            .iter()
+            .copied()
+            .filter(|&p| keep[global(p) as usize])
+            .filter(|p| p.iter().all(|&c| c > 0 && c < n))
+            .collect();
+        let ground = simplify::Ground {
+            size: n,
+            heights: &heights,
+        };
+        let new = simplify::tile(ground, &ring, &kept, ps, simple.error);
+        let flip = area2(buckets[i][0].map(|v| local(i, v))) < 0;
+        buckets[i] = new
+            .into_iter()
+            .map(|t| {
+                let [a, b, c] = t.map(global);
+                if flip { [a, c, b] } else { [a, b, c] }
+            })
+            .collect();
+    }
+}
+
 struct Tile {
     tris: Range<u32>,
     /// The tile's grid vertices, each once (in `FastLandscape::tile_verts`).
     verts: Range<u32>,
-    /// The tile drawn simply (`with_lod`; empty otherwise): triangles from a middle vertex to
-    /// every vertex on the tile's edge, in `tris`, and those vertices, in `tile_verts`.
-    fan: Range<u32>,
-    fan_verts: Range<u32>,
     min: [f32; 3],
     max: [f32; 3],
 }
@@ -843,19 +1073,22 @@ impl FastLandscape {
         }
     }
 
-    /// As `new`, with a fan for each complete tile: the far landscape's option (`lod_depth`).
-    /// `texture_cells` is the Maggie texture tiles' size in cells: a fan must lie inside one.
-    /// The tiles are the largest even divisor of it up to 10 cells (even: the map's mesh is made
-    /// of 2x2-cell blocks), or 8 cells if it has none, when tiles crossing a texture tile keep
-    /// their triangles. A fan keeps the edge vertices its tile's triangles use, the same as its
-    /// neighbours' along that edge, so it meets a full neighbour without cracks.
-    pub fn with_lod(land: &Landscape, cell_cols: u32, cell_rows: u32, texture_cells: u32) -> Self {
+    /// As `new`, with fewer triangles (`simplify`): the ground stays within `simple.error` of the
+    /// map's. The tiles are the largest even divisor of the texture tiles up to 10 cells (even:
+    /// the map's mesh is made of 2x2-cell blocks), or 8 cells if it has none, when tiles
+    /// crossing a texture tile keep the map's triangles.
+    pub fn simplified(
+        land: &Landscape,
+        cell_cols: u32,
+        cell_rows: u32,
+        simple: &Simple<'_>,
+    ) -> Self {
         let tile = (2..=10)
             .rev()
             .step_by(2)
-            .find(|b| texture_cells.is_multiple_of(*b))
+            .find(|b| simple.texture_cells.is_multiple_of(*b))
             .unwrap_or(8);
-        Self::build(land, cell_cols, cell_rows, tile, Some(texture_cells))
+        Self::build(land, cell_cols, cell_rows, tile, Some(simple))
     }
 
     fn build(
@@ -863,7 +1096,7 @@ impl FastLandscape {
         cell_cols: u32,
         cell_rows: u32,
         tile: u32,
-        fans: Option<u32>,
+        simple: Option<&Simple<'_>>,
     ) -> Self {
         let vw = cell_cols + 1;
         let tiles_x = cell_cols.div_ceil(tile);
@@ -871,9 +1104,9 @@ impl FastLandscape {
         let mut buckets: Vec<Vec<[u32; 3]>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
         for t in &land.triangles {
             // The triangle's first corner decides its tile (all corners are in one 2x2 block);
-            // with fans its lowest column and row, as the Maggie tiles' (a first corner on the
+            // simplified, its lowest column and row, as the Maggie tiles' (a first corner on the
             // block's far edge would put it in the next tile, sticking out of it).
-            let (c, r) = if fans.is_some() {
+            let (c, r) = if simple.is_some() {
                 (
                     t.map(|v| v % vw).into_iter().min().unwrap_or(0),
                     t.map(|v| v / vw).into_iter().min().unwrap_or(0),
@@ -949,14 +1182,18 @@ impl FastLandscape {
             }
             low
         };
+        let error = simple.map_or(0.0, |s| s.error.max(0.0));
+        let block_low = block_low.into_iter().map(|l| l - error).collect();
+        if let Some(s) = simple {
+            simplify_cached(land, vw, tile, tiles_x, tiles_y, s, &mut buckets);
+        }
         let mut tris = Vec::with_capacity(land.triangles.len());
         let mut tile_verts = Vec::new();
         let mut tiles = Vec::with_capacity(buckets.len());
-        for (bi, b) in buckets.into_iter().enumerate() {
+        for b in buckets {
             if b.is_empty() {
                 continue;
             }
-            let (x0, y0) = ((bi as u32 % tiles_x) * tile, (bi as u32 / tiles_x) * tile);
             let mut min = [f32::INFINITY; 3];
             let mut max = [f32::NEG_INFINITY; 3];
             for v in b.iter().flatten() {
@@ -975,85 +1212,9 @@ impl FastLandscape {
             tile_verts.extend_from_slice(&vs);
             let verts = vstart..tile_verts.len() as u32;
             let tris_range = start..tris.len() as u32;
-            // Complete: the tile's triangles lie inside it and cover it (twice the area in
-            // cells, by the grid coordinates). The map's mesh is already simplified where flat
-            // (MeshLod), so the count says nothing.
-            let rc = |v: u32| ((v % vw) as i64, (v / vw) as i64);
-            let (bx0, by0, bx1, by1) =
-                (x0 as i64, y0 as i64, (x0 + tile) as i64, (y0 + tile) as i64);
-            let inside = b.iter().flatten().all(|&v| {
-                let (c, r) = rc(v);
-                (bx0..=bx1).contains(&c) && (by0..=by1).contains(&r)
-            });
-            let area2: i64 = b
-                .iter()
-                .map(|t| {
-                    let [(ac, ar), (bc, br), (cc, cr)] = t.map(rc);
-                    ((bc - ac) * (cr - ar) - (cc - ac) * (br - ar)).abs()
-                })
-                .sum();
-            let one_texture = fans.is_some_and(|tc| {
-                x0 / tc == (x0 + tile - 1) / tc && y0 / tc == (y0 + tile - 1) / tc
-            });
-            let complete = x0 + tile <= cell_cols
-                && y0 + tile <= cell_rows
-                && one_texture
-                && inside
-                && area2 == 2 * (tile as i64) * (tile as i64);
-            let (fan, fan_verts) = if complete {
-                let at = |c: u32, r: u32| r * vw + c;
-                // The edge vertices the tile's triangles use (the same as its neighbours' along
-                // each edge), in order round the edge; the middle grid vertex.
-                let along = |v: u32| {
-                    let (c, r) = rc(v);
-                    let t = tile as i64;
-                    if r == by0 {
-                        Some(c - bx0)
-                    } else if c == bx1 {
-                        Some(t + r - by0)
-                    } else if r == by1 {
-                        Some(2 * t + bx1 - c)
-                    } else if c == bx0 {
-                        Some(3 * t + by1 - r)
-                    } else {
-                        None
-                    }
-                };
-                let mut edge: Vec<(i64, u32)> = vs
-                    .iter()
-                    .filter_map(|&v| along(v).map(|t| (t, v)))
-                    .collect();
-                edge.sort_unstable();
-                let ring: Vec<u32> = edge.into_iter().map(|(_, v)| v).collect();
-                let mid = at(x0 + tile / 2, y0 + tile / 2);
-                // The triangles' winding (seen from above, x and z) as the mesh's.
-                let side = |t: [u32; 3]| {
-                    let p = t.map(|v| land.points[v as usize].position);
-                    let a = (p[1][0] - p[0][0]) * (p[2][2] - p[0][2])
-                        - (p[2][0] - p[0][0]) * (p[1][2] - p[0][2]);
-                    a > 0.0
-                };
-                let flip = side([mid, ring[0], ring[1]]) != side(b[0]);
-                let fstart = tris.len() as u32;
-                for i in 0..ring.len() {
-                    let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
-                    tris.push(if flip { [mid, q, p] } else { [mid, p, q] });
-                }
-                let fan = fstart..tris.len() as u32;
-                let fvstart = tile_verts.len() as u32;
-                let mut fv = ring;
-                fv.push(mid);
-                fv.sort_unstable();
-                tile_verts.extend_from_slice(&fv);
-                (fan, fvstart..tile_verts.len() as u32)
-            } else {
-                (0..0, 0..0)
-            };
             tiles.push(Tile {
                 verts,
                 tris: tris_range,
-                fan,
-                fan_verts,
                 min,
                 max,
             });
@@ -1089,12 +1250,13 @@ impl FastLandscape {
                 .all(|&v| (v as usize) < land.points.len())
         );
         let pad_neighbour = neighbour.map(|(dx, dy)| dy * pad_stride + dx);
-        let grid = Grid {
+        let mut grid = Grid {
             block_low,
             tiles_x,
             tile,
             ..Grid::new(land, vw, cell_rows + 1)
         };
+        grid.min_y -= error;
         let groups = (0..tiles.len())
             .step_by(GROUP)
             .map(|a| {
@@ -1118,7 +1280,6 @@ impl FastLandscape {
             pad_neighbour,
             pos: land.points.iter().map(|p| p.position).collect(),
             tile_verts,
-            lod_depth: f32::INFINITY,
             water: Vec::new(),
             uv: land.points.iter().map(|p| p.uv).collect(),
             tiles,
@@ -1335,16 +1496,7 @@ pub fn draw_landscape_split(
         if cull.outside(tile.min, tile.max) {
             continue;
         }
-        // Deep enough, and it has one: the tile's fan (`FastLandscape::with_lod`).
-        let simple = !tile.fan.is_empty() && {
-            let c: [f32; 3] = core::array::from_fn(|k| 0.5 * (tile.min[k] + tile.max[k]));
-            m[0][3] * c[0] + m[1][3] * c[1] + m[2][3] * c[2] + m[3][3] > fast.lod_depth
-        };
-        let (tris, verts) = if simple {
-            (tile.fan.clone(), &tile.fan_verts)
-        } else {
-            (tile.tris.clone(), &tile.verts)
-        };
+        let (tris, verts) = (tile.tris.clone(), &tile.verts);
         stats.triangles_tested += tris.len() as u32;
         // The tile's vertices in one call (a vertex on a border of two visible tiles is
         // transformed twice, to the same values).
@@ -3786,33 +3938,76 @@ mod tests {
     }
 
     #[test]
-    fn fans_cover_their_tiles_with_the_mesh_winding() {
-        // Texture tiles of 30 cells: tiles of 10 cells, the 36 x 24 grid's last columns partial.
-        let land = grid(36, 24, (13, 4));
-        let f = super::FastLandscape::with_lod(&land, 36, 24, 30);
+    fn saved_tiles_read_back_and_damaged_ones_do_not() {
+        let tiles = vec![vec![[0, 1, 2], [2, 1, 3]], vec![], vec![[4, 5, 6]]];
+        let file = super::write_tiles(&tiles);
+        assert_eq!(super::read_tiles(&file, 3, 7), Some(tiles));
+        assert_eq!(super::read_tiles(&file, 2, 7), None);
+        assert_eq!(super::read_tiles(&file, 3, 6), None);
+        assert_eq!(super::read_tiles(&file[..file.len() - 4], 3, 7), None);
+        let mut damaged = file;
+        damaged[13] ^= 1;
+        assert_eq!(super::read_tiles(&damaged, 3, 7), None);
+    }
+
+    #[test]
+    fn a_simplified_landscape_has_no_cracks() {
+        // Texture tiles of 30 cells: tiles of 10 cells, the 36 x 24 grid's last ones partial.
+        let mut land = grid(36, 24, (13, 4));
+        for (i, p) in land.points.iter_mut().enumerate() {
+            p.position[1] = ((i * 7) % 13) as f32 * 0.05;
+        }
         let vw = 37;
-        let rc = |v: u32| ((v % vw) as i64, (v / vw) as i64);
-        let side = |t: [u32; 3]| {
+        let submerged: Vec<bool> = (0..land.points.len()).map(|v| v % vw < 5).collect();
+        let build = |error| {
+            let simple = super::Simple {
+                texture_cells: 30,
+                error,
+                submerged: &submerged,
+                cache: None,
+            };
+            super::FastLandscape::simplified(&land, 36, 24, &simple)
+        };
+        let rc = |v: u32| ((v as usize % vw) as i64, (v as usize / vw) as i64);
+        let area = |t: [u32; 3]| {
             let [(ac, ar), (bc, br), (cc, cr)] = t.map(rc);
             (bc - ac) * (cr - ar) - (cc - ac) * (br - ar)
         };
-        let mesh_side = side(land.triangles[0]).signum();
-        let mut fans = 0;
-        for t in &f.tiles {
-            if t.fan.is_empty() {
-                continue;
+        let whole = |tris: &[[u32; 3]]| tris.iter().map(|&t| area(t)).sum::<i64>();
+        // An edge used once, less its reverse: what is left is the outline.
+        let outline = |tris: &[[u32; 3]]| {
+            let mut edges = std::collections::BTreeMap::new();
+            for t in tris {
+                for k in 0..3 {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    *edges.entry((a.min(b), a.max(b))).or_insert(0) += if a < b { 1 } else { -1 };
+                }
             }
-            fans += 1;
-            let fan = &f.tris[t.fan.start as usize..t.fan.end as usize];
-            // Each fan triangle wound as the mesh, together covering the 10 x 10 tile once.
-            assert!(fan.iter().all(|&tri| side(tri).signum() == mesh_side));
-            assert_eq!(fan.iter().map(|&tri| side(tri).abs()).sum::<i64>(), 2 * 100);
-            // Its vertices are listed for the vertex kernel.
-            let verts = &f.tile_verts[t.fan_verts.start as usize..t.fan_verts.end as usize];
-            assert!(fan.iter().flatten().all(|v| verts.contains(v)));
+            edges.retain(|_, n| *n != 0);
+            // The tiles' own borders only, not the map's or the hole's.
+            edges
+                .into_keys()
+                .filter(|&(a, b)| {
+                    let ((ac, ar), (bc, br)) = (rc(a), rc(b));
+                    (ac == bc && matches!(ac, 10 | 20 | 30)) || (ar == br && matches!(ar, 10 | 20))
+                })
+                .count()
+        };
+        for error in [0.0, 0.2, 0.7] {
+            let f = build(error);
+            assert!(
+                f.tris
+                    .iter()
+                    .all(|&t| area(t).signum() == area(land.triangles[0]).signum())
+            );
+            assert_eq!(whole(&f.tris), whole(&land.triangles));
+            assert_eq!(outline(&f.tris), 0);
+            // The shore's points stay (columns 4 and 5).
+            for v in (0..land.points.len() as u32).filter(|&v| matches!(rc(v).0, 4 | 5)) {
+                assert!(f.tris.iter().flatten().any(|&u| u == v));
+            }
         }
-        // 3 x 2 complete tiles inside the first texture tile's columns, less the one with the
-        // hole; the tiles past column 30 cross into the next texture tile or are partial.
-        assert_eq!(fans, 5);
+        assert!(build(0.7).tris.len() < build(0.2).tris.len());
+        assert!(build(0.2).tris.len() < land.triangles.len());
     }
 }

@@ -21,6 +21,7 @@ pub mod marks;
 pub mod models;
 pub mod rain;
 pub mod shade;
+pub mod simplify;
 pub mod sprites;
 
 use mandrake_tag::MeshTag;

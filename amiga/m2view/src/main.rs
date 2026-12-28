@@ -3,7 +3,7 @@
 //! from mandrake-sprites), with the camera following the recording player's units. Elsewhere than
 //! the 68k there is no screen: it draws the same frames off screen and writes the last one.
 //!
-//! m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --net-join HOST:PORT | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--models on|off] [--hud on|off] [--scores on|off] [--log FILE]
+//! m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --net-join HOST:PORT | --menu) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|HEIGHT] [--cover-check] [--camera-demo] [--cull on|off] [--models on|off] [--hud on|off] [--scores on|off] [--log FILE]
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
@@ -55,8 +55,10 @@
 //!   --sprite-layout  how Maggie holds the sprite images: `pages` (default), packed into
 //!              1024x1024 textures; `own`, a small texture each (its rows stay in Maggie's
 //!              texture cache); `mixed`, own textures up to 64x64 and pages for the rest
-//!   --cache    where the encoded Maggie tiles are kept between runs (default DATA_DIR/m2cache,
-//!              made if missing)
+//!   --cache    where the encoded Maggie tiles and the simplified ground are kept between
+//!              runs (default DATA_DIR/m2cache, made if missing)
+//!   --lod      how far the simplified ground may lie from the map's, in cells (default 0.25), or
+//!              `off` for the map's own triangles
 //!   --models   the map's 3D models (houses, walls), drawn by Maggie with a depth buffer that the
 //!              sprites are tested against (default on)
 //!   --scenery  the map's scenery sprites (trees, stumps, fence posts) and the strips between them
@@ -194,7 +196,8 @@ struct Opts {
     sprite_layout: m2soft::sprites::Layout,
     /// Landscape mip levels (Maggie's texSize | $10); off (the default) samples the full-size tiles.
     mip: bool,
-    /// Tiles deeper than this many cells drawn simply (`--lod`); None: all in full.
+    /// Fewer landscape triangles, keeping the ground within this height of the map's (`--lod`,
+    /// in cells); None: the map's own triangles.
     lod: Option<f32>,
     /// Count the view's pixels the landscape leaves undrawn (`--cover-check`): the frame is
     /// cleared to magenta and read back.
@@ -280,9 +283,7 @@ fn parse_args() -> Result<Opts, String> {
         cpu_sprites: false,
         sprite_layout: m2soft::sprites::Layout::Pages,
         mip: false,
-        // Tiles past 12 cells draw simplified (`FastLandscape::with_lod`): 1.1 ms less than 18
-        // on cr01 for a picture that differs from it by under 1 level on average.
-        lod: Some(12.0),
+        lod: Some(0.25),
         sound: true,
         menu: false,
         menu_demo: false,
@@ -548,7 +549,7 @@ fn parse_args() -> Result<Opts, String> {
                 let v = val("--lod")?;
                 o.lod = match v.as_str() {
                     "off" => None,
-                    _ => Some(v.parse().map_err(|_| "--lod off|CELLS")?),
+                    _ => Some(v.parse().map_err(|_| "--lod off|HEIGHT")?),
                 }
             }
             "--mip" => {
@@ -620,7 +621,7 @@ fn parse_args() -> Result<Opts, String> {
             _ => pos.push(a),
         }
     }
-    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --restore SAVE | --net-join HOST:PORT [--net-name NAME] | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|CELLS] [--cover-check] [--camera-demo] [--cull on|off] [--weather on|off] [--hud on|off] [--scores on|off] [--log FILE]";
+    let usage = "usage: m2view DATA_DIR (FILM | --play MAP [--difficulty N] | --restore SAVE | --net-join HOST:PORT [--net-name NAME] | --menu | --cutscene NAME) [--seconds N] [--size WxH] [--shot OUT.ppm] [--team N] [--cache DIR|off] [--sprites maggie|cpu] [--mip on|off] [--lod off|HEIGHT] [--cover-check] [--camera-demo] [--cull on|off] [--weather on|off] [--hud on|off] [--scores on|off] [--log FILE]";
     let want = if o.play.is_some()
         || o.restore.is_some()
         || o.net_join.is_some()
@@ -1480,12 +1481,31 @@ fn run(
             models::Animated::ground(&mut animated_models, g, w);
         })?;
     let (cols, rows) = (game.mesh.cell_width.into(), game.mesh.cell_height.into());
+    // The grid points under water.
+    let submerged: Vec<bool> = {
+        let mesh_flags = game
+            .mesh_data
+            .get(0x4c..0x50)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        (0..=usize::from(game.mesh.cell_height))
+            .flat_map(|row| (0..=usize::from(game.mesh.cell_width)).map(move |col| (col, row)))
+            .map(|(col, row)| {
+                game.mesh.cell_at(col, row).is_some_and(|c| {
+                    mandrake_view::media::is_media_vertex(c.flags, c.model_index, mesh_flags)
+                })
+            })
+            .collect()
+    };
     let mut fast = match o.lod {
-        Some(depth) => {
+        Some(error) => {
             let texture_cells = m2soft::maggie::cells_per_tile(&land, cols);
-            let mut f = FastLandscape::with_lod(&land, cols, rows, texture_cells);
-            f.lod_depth = depth;
-            f
+            let simple = m2soft::fast::Simple {
+                texture_cells,
+                error,
+                submerged: &submerged,
+                cache: cache.as_deref(),
+            };
+            FastLandscape::simplified(&land, cols, rows, &simple)
         }
         None => FastLandscape::new(&land, cols, rows),
     };
@@ -1938,21 +1958,7 @@ fn run(
             mirrored.len()
         );
         // The reflections go between the landscape's water and its dry land.
-        if let Some(m) = water_media.as_deref() {
-            let mesh_flags = m.surface.mesh_flags;
-            let vw = usize::from(game.mesh.cell_width) + 1;
-            let mut submerged = vec![false; vw * (usize::from(game.mesh.cell_height) + 1)];
-            for row in 0..usize::from(game.mesh.cell_height) {
-                for col in 0..usize::from(game.mesh.cell_width) {
-                    if let Some(cell) = game.mesh.cell_at(col, row) {
-                        submerged[row * vw + col] = mandrake_view::media::is_media_vertex(
-                            cell.flags,
-                            cell.model_index,
-                            mesh_flags,
-                        );
-                    }
-                }
-            }
+        if water_media.is_some() {
             fast.set_water(&submerged);
         }
     }

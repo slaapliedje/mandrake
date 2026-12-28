@@ -63,7 +63,7 @@ pub struct MaggieLandscape {
 
 /// The cache file's key: FNV-1a over what makes the texels (a word at a time) and the sizes, with
 /// the encoder's version, so a changed encoder or landscape never reads a stale file.
-fn cache_key(sources: &[&[u8]], size: [i32; 4]) -> u64 {
+pub(crate) fn cache_key(sources: &[&[u8]], size: [i32; 4]) -> u64 {
     const ENCODER_VERSION: u64 = 3;
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ENCODER_VERSION;
     let mut mix = |w: u64| h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);

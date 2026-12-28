@@ -49,7 +49,7 @@ fn run() -> Result<(), String> {
                 lod = Some(
                     args.next()
                         .and_then(|v| v.parse().ok())
-                        .ok_or("--lod needs a depth in cells")?,
+                        .ok_or("--lod needs a height in cells")?,
                 )
             }
             "--fast" => fast = true,
@@ -139,11 +139,15 @@ fn run() -> Result<(), String> {
     let fl = fast.then(|| {
         let (c, r) = (mesh.cell_width.into(), mesh.cell_height.into());
         match lod {
-            Some(depth) => {
+            Some(error) => {
                 let texture_cells = m2soft::maggie::cells_per_tile(&land, c);
-                let mut f = m2soft::fast::FastLandscape::with_lod(&land, c, r, texture_cells);
-                f.lod_depth = depth;
-                f
+                let simple = m2soft::fast::Simple {
+                    texture_cells,
+                    error,
+                    submerged: &[],
+                    cache: None,
+                };
+                m2soft::fast::FastLandscape::simplified(&land, c, r, &simple)
             }
             None => m2soft::fast::FastLandscape::new(&land, c, r),
         }

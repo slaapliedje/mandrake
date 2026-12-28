@@ -2609,3 +2609,26 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   measure halved (11.4% -> 6.0%), the V4 ran 10-20% slower. Perhaps because PC samples show the lines that stall,
   not all that run.
 - What is left in a battle is many functions of 1-3% each, and 150 KB of code for a 32 KB cache.
+
+### The ground's shape (2026-12-27)
+
+- The far landscape's fans (`--lod 12`: 10-cell tiles drawn as one fan past 12 cells) covered nearly
+  the whole view, as the camera sits about 24 cells back: flattened hills, 13td's torn crevasse.
+- Now one mesh, simplified when the map loads (`m2soft::simplify`, `FastLandscape::simplified`),
+  whatever the distance: each tile keeps the points that hold its ground within `--lod` cells of
+  height (default 0.25) of the map's. Points along a shared edge are chosen the same way from both
+  sides (no cracks), and the shore's points all stay. No side is longer than 4 cells where the
+  mesh allows: without that limit flat ground near the camera smeared (Maggie's textures have no
+  perspective within a triangle).
+- Kept in the cache folder (`m2ground-*.bin`): making it takes 4 to 13 s on the V4, once a map.
+  Raise `VERSION` in `simplify_cached` when the simplifier changes.
+- Against the client's pictures (47 bot films, 186 pictures, pixels far off): 2.86% before, 1.72%
+  now; 98 pictures better by over 0.5 points, 3 worse (`code` and `80tr` at tick 60, `ink3` 900).
+
+| V4, m2view | fps before | now | triangles sorted a frame |
+|---|---|---|---|
+| cr01 | 21.7 | 20.4 | 391 to 589 |
+| 23b1 | 28.6 | 29.5 | 304 to 279 |
+| 22da | 12.5 | 12.4 | 558 to 594 |
+
+  A height of 0.1 looks no better by eye and costs cr01 4.6 fps; 0.35 bends footprints in snow.
