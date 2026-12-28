@@ -524,6 +524,11 @@ impl SpritePages {
         &self.decoded[usize::from(n)]
     }
 
+    /// A page's blocks, and whatever is stored after them.
+    fn page(&self, page: u16) -> &[u8] {
+        &self.store[self.base + self.texs[usize::from(page)].0..]
+    }
+
     #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
     pub(crate) fn page_ptr(&self, page: u16) -> *const u8 {
         self.store[self.base + self.texs[usize::from(page)].0..].as_ptr()
@@ -1001,6 +1006,7 @@ pub fn draw_sprites(
             Sprites::Maggie(p) => {
                 let n = p.frames[layer as usize] as usize;
                 maggie_rect(frame, &r, p, p.places[n], depth.as_mut());
+                cover_fog(&r, p, p.places[n], depth.as_mut());
                 maggie_used = Some(p);
             }
         }
@@ -1854,6 +1860,47 @@ fn maggie_rect(
         }
         v = v.wrapping_add(r.dv);
     }
+}
+
+/// The fog's map takes the sprite's own depth where its pixels are (`fog::cover`): a tree's crown
+/// would else have the fog of the hill far behind it.
+fn cover_fog(r: &Rect, p: &SpritePages, pl: Place, mut depth: Option<&mut DepthBand<'_>>) {
+    if !crate::fog::on() {
+        return;
+    }
+    let z = depth.as_ref().map_or(0, |d| (d.depth_of(r.w) >> 16) as u16);
+    let (iw, ih) = (i32::from(pl.w), i32::from(pl.h));
+    let (u_start, du) = if r.flip {
+        ((iw << 16) - 1 - r.u0, -r.du)
+    } else {
+        (r.u0, r.du)
+    };
+    let page = p.page(pl.page);
+    // Bytes a row of the page's blocks.
+    let stride = 2usize << pl.log2;
+    crate::fog::cover((r.px0, r.px1), (r.py0, r.py1), |x, y| {
+        let u = (u_start + du * (x - r.px0)) >> 16;
+        let v = ((r.v0 + r.dv * (y - r.py0)) >> 16).clamp(0, ih - 1);
+        let v = if r.mirror { ih - 1 - v } else { v };
+        let (tx, ty) = (
+            (i32::from(pl.x) + u.clamp(0, iw - 1)) as usize,
+            (i32::from(pl.y) + v) as usize,
+        );
+        let at = (ty >> 2) * stride + (tx >> 2) * 8;
+        let Some(&[a, b, c, d, ref rows @ ..]) =
+            page.get(at..at + 8).and_then(|b| b.as_array::<8>())
+        else {
+            return false;
+        };
+        // DXT1: with colour 0 not above colour 1, index 3 is clear.
+        let clear = u16::from_le_bytes([a, b]) <= u16::from_le_bytes([c, d])
+            && rows[ty & 3] >> (2 * (tx & 3)) & 3 == 3;
+        !clear
+            && depth
+                .as_deref_mut()
+                .filter(|d| d.rows.contains(&(y as u32)))
+                .is_none_or(|d| z <= d.row(y as u32)[x as usize])
+    });
 }
 
 /// The interface rectangles among `billboards` (selection frames, health and mana bars, the

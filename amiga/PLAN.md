@@ -2643,3 +2643,11 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   again in the frame; with fog the fog's added colour makes up for it). Their ground tiles are now
   encoded a little brighter (`maggie::LIFT`): within 1.4 levels a channel on 23b1, 84tf and 22da
   (one, 22da at tick 900, 1.9 in red), at no cost a frame. New `m2tiles-*.bin` files, once a map.
+- **Sprites' own fog**: the fog's colour is added from a map with one entry a 4x4 pixels, the
+  ground's, so a tree's crown took the fog of the hill far behind it and went pale. A sprite now
+  writes its own entry into the cells whose middle pixel it covers (`fog::cover`, reading the
+  page's DXT1 bits), where it is enough nearer than the ground to see; `apply` puts the ground's
+  back. V4, cr01: 20.4 -> 20.2 fps (copying the whole map instead: 19.8). Smoke and arrows
+  still take the ground's.
+- All 186 pictures against the client's, mean difference in levels: 9.7 (with the old ground), 8.8
+  (the simplified mesh), 7.6 now.

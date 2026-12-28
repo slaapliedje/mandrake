@@ -166,6 +166,8 @@ pub struct FogState {
     /// 56: `m2soft_mag_rows`'s rows left in its map row; (unused).
     pub y: i32,
     pub ystep: i32,
+    /// 64: where `cover` notes what it replaces, while the sprites are drawn.
+    pub covered: *mut Vec<(u32, u32)>,
 }
 
 #[cfg(target_arch = "m68k")]
@@ -174,7 +176,7 @@ const _: () = {
     assert!(offset_of!(FogState, light) == 4 && offset_of!(FogState, table) == 8);
     assert!(offset_of!(FogState, base) == 28 && offset_of!(FogState, map) == 36);
     assert!(offset_of!(FogState, cur) == 44 && offset_of!(FogState, y) == 56);
-    assert!(size_of::<FogState>() == 64);
+    assert!(size_of::<FogState>() == 68);
 };
 
 #[cfg(target_arch = "m68k")]
@@ -183,7 +185,7 @@ core::arch::global_asm!(
     ".balign 4",
     ".globl m2soft_fog",
     "m2soft_fog:",
-    "    .space 64",
+    "    .space 68",
     // Statistics: rows and cells the raster walked.
     ".globl m2soft_fog_count",
     "m2soft_fog_count:",
@@ -227,6 +229,7 @@ const OFF: FogState = FogState {
     reuse: 0,
     y: 0,
     ystep: 0,
+    covered: core::ptr::null_mut(),
 };
 
 #[cfg(all(not(target_arch = "m68k"), not(test)))]
@@ -270,6 +273,9 @@ pub struct FogPass {
     /// The last frame's view, fog, frame size and cells (see `begin_view`).
     last: Option<ViewKey>,
     keep: bool,
+    /// The map's cells the sprites have written over: place and the ground's entry
+    /// (`start_sprites`).
+    covered: Vec<(u32, u32)>,
 }
 
 impl FogPass {
@@ -283,6 +289,7 @@ impl FogPass {
             cell8: false,
             last: None,
             keep: true,
+            covered: Vec::new(),
         }
     }
 
@@ -377,6 +384,16 @@ impl FogPass {
         clear_entry();
     }
 
+    /// Before the sprites are drawn: they write their own fog over the ground's behind them
+    /// ([`cover`]). `apply` puts the ground's back, for the next frame may keep it.
+    pub fn start_sprites(&mut self) {
+        if on() {
+            self.covered.clear();
+            // SAFETY: one thread draws; `apply` takes the pointer back.
+            unsafe { (*state()).covered = &raw mut self.covered };
+        }
+    }
+
     /// Once the landscape, the models and the sprites are drawn (and Maggie has finished):
     /// add each cell's colour to its pixels.
     pub fn apply(&mut self, frame: &mut Frame16) {
@@ -400,6 +417,45 @@ impl FogPass {
                 expand(add, &self.map[(y >> 2) * self.w4..][..self.w4]);
             }
             add_row(row, &add[..w]);
+        }
+        // SAFETY: one thread draws.
+        unsafe { (*state()).covered = core::ptr::null_mut() };
+        // Backwards: a cell may have been covered twice.
+        for (at, e) in self.covered.drain(..).rev() {
+            self.map[at as usize] = e;
+        }
+    }
+}
+
+/// The cells whose middle pixel lies in `x0..x1`, `y0..y1` and satisfies `opaque(x, y)` get the
+/// fog of what is being drawn (a sprite, at one depth) in place of the ground's behind it, if
+/// that differs enough to see.
+#[inline(always)]
+pub fn cover((x0, x1): (i32, i32), (y0, y1): (i32, i32), mut opaque: impl FnMut(i32, i32) -> bool) {
+    let s = state();
+    // SAFETY: one thread draws; with fog on, the map holds `map_rows` rows of `map_row` bytes, and
+    // the cells are clipped to it; `covered` is the pass's, between its two calls.
+    unsafe {
+        if (*s).on == 0 {
+            return;
+        }
+        let Some(covered) = (*s).covered.as_mut() else {
+            return;
+        };
+        let cols = (*s).map_row / 4;
+        let own = u32::from((*s).light) << 16 | u32::from((*s).add);
+        let light = i32::from((*s).light);
+        let (c0, c1) = ((x0.max(0) + 1) >> 2, ((x1 + 1) >> 2).min(cols));
+        for cy in (y0.max(0) + 1) >> 2..((y1 + 1) >> 2).min((*s).map_rows) {
+            for cx in c0..c1 {
+                let at = cy * cols + cx;
+                let cell = (*s).map.add(at as usize);
+                // Nearer than the ground by less than about a level of RGB565: leave it.
+                if light - (*cell >> 16) as i32 > 0x600 && opaque(4 * cx + 2, 4 * cy + 2) {
+                    covered.push((at as u32, *cell));
+                    *cell = own;
+                }
+            }
         }
     }
 }
@@ -1299,6 +1355,29 @@ mod tests {
         assert_eq!(px[127], add);
         assert!(!on());
         assert_eq!(super::light(), 0xffff);
+    }
+
+    #[test]
+    fn a_sprite_covers_the_ground_s_fog_for_one_frame() {
+        let fog = Fog::new([0x8000; 3], 1.0 / 20_000.0).unwrap();
+        let mut frame = Frame16::new(32, 16);
+        let mut pass = FogPass::new(32, 16);
+        pass.begin(&fog, &mut frame);
+        let (far, near) = (fog.at_w(60.0), fog.at_w(10.0));
+        pass.map.fill(far);
+        pass.start_sprites();
+        set_w(10.0);
+        // Pixels 5..19 by 4..12: the middles of columns 1 to 3 (6, 10, 14) and 4 (18), rows 1, 2.
+        cover((5, 19), (4, 12), |x, _| x != 10);
+        let covered: Vec<usize> = (0..32).filter(|&i| pass.map[i] == near).collect();
+        assert_eq!(covered, [9, 11, 12, 17, 19, 20]);
+        // Hardly nearer than what is there: left alone.
+        set_w(9.9);
+        cover((0, 32), (4, 8), |_, _| true);
+        assert_eq!(pass.map[9], near);
+        pass.apply(&mut frame);
+        assert!(pass.map.iter().all(|&e| e == far));
+        end();
     }
 
     #[test]

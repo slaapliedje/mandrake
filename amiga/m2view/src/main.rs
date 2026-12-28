@@ -3141,6 +3141,9 @@ fn run(
             is_water: &is_water,
             time: mandrake_sprites::media::local_time(game.sim.current_tick),
         };
+        if let Some(p) = &mut fog_pass {
+            p.start_sprites();
+        }
         let stats = draw_sprites(
             frame,
             &vp,
