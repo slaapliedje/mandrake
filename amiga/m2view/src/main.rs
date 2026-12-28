@@ -1512,8 +1512,11 @@ fn run(
     let t_land = t0.elapsed().as_millis();
     trace("landscape built");
     let t1 = Instant::now();
+    // The fog's added colour makes up for the rounding too.
+    let fogged = !o.fog_off && game.mesh.landscape_shading.fog.density() > 0.0;
+    let lift = if fogged { [0; 3] } else { m2soft::maggie::LIFT };
     let mut mag_land =
-        MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), cache.as_deref());
+        MaggieLandscape::with_cache(&land, cols, rows, fast.tris(), lift, cache.as_deref());
     mag_land.mip = o.mip;
     // The marks a battle leaves on the ground (`--marks`).
     let mut ground = land.bare.take().filter(|_| o.marks).map(|b| {

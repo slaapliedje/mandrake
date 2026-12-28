@@ -2632,3 +2632,14 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
 | 22da | 12.5 | 12.4 | 558 to 594 |
 
   A height of 0.1 looks no better by eye and costs cr01 4.6 fps; 0.35 bends footprints in snow.
+
+### The ground's colours (2026-12-27)
+
+- First comparison of the V4's own frames with the client's and the PC stand-in's (m2view `--shots`
+  over rsh, the same films and ticks): 0.0% of pixels far off the stand-in's.
+- cr01's green tint was the stand-in's only: it rounded down to RGB565 twice more than Maggie does.
+  It now filters and lights at 8 bits and rounds once (`maggie::sample`, fitted to V4 frames).
+- Maps without fog were 3 to 6 levels too dark on the V4 (rounding down in the DXT1 colours and
+  again in the frame; with fog the fog's added colour makes up for it). Their ground tiles are now
+  encoded a little brighter (`maggie::LIFT`): within 1.4 levels a channel on 23b1, 84tf and 22da
+  (one, 22da at tick 900, 1.9 in red), at no cost a frame. New `m2tiles-*.bin` files, once a map.

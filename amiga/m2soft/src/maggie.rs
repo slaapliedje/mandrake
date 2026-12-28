@@ -33,6 +33,14 @@ const fn level_bytes(level: usize) -> usize {
 pub(crate) const TILE_BYTES: usize =
     level_bytes(0) + level_bytes(1) + level_bytes(2) + level_bytes(3);
 
+/// The `lift` of a landscape drawn without fog: what rounding down to RGB565, in the texture and
+/// again in the frame, takes from each channel on average.
+pub const LIFT: [u8; 3] = [5, 4, 6];
+
+fn lifted(px: [u8; 3], lift: [u8; 3]) -> [u8; 3] {
+    core::array::from_fn(|k| px[k].saturating_add(lift[k]))
+}
+
 /// The landscape texture as Maggie tiles.
 pub struct MaggieLandscape {
     /// All tiles, each `TILE_BYTES`, the first at `base` (32-byte aligned within `store`).
@@ -53,9 +61,11 @@ pub struct MaggieLandscape {
     #[cfg_attr(not(target_arch = "m68k"), allow(dead_code))]
     sink: *mut u32,
     by_triangle: Vec<MagTri>,
+    /// Added to every texel's channels (`with_cache`).
+    lift: [u8; 3],
     /// Each tile's levels, decoded for the software stand-in.
     #[cfg(not(target_arch = "m68k"))]
-    decoded: Vec<[Vec<u16>; LEVELS]>,
+    decoded: Vec<[Vec<[u8; 3]>; LEVELS]>,
     /// Whether Maggie samples the mip chain (`texSize | $10`). Off by default: on the V4 it
     /// changed no frame time at any of the three test cameras, and it softens the far landscape.
     pub mip: bool,
@@ -132,6 +142,7 @@ fn encode_tiles(
     texels: &[u8],
     (tw, th): (i32, i32),
     (tiles_x, step): (i32, i32),
+    lift: [u8; 3],
     masks: &mut dyn Iterator<Item = u64>,
 ) {
     for (i, blocks) in masks.enumerate().filter(|&(_, m)| m != 0) {
@@ -144,7 +155,7 @@ fn encode_tiles(
         encode_cell(out, (cell % CELLS, cell / CELLS), blocks, |x, y| {
             let (x, y) = ((ox + x).clamp(0, tw - 1), (oy + y).clamp(0, th - 1));
             let i = ((y * tw + x) * 4) as usize;
-            [texels[i], texels[i + 1], texels[i + 2]]
+            lifted([texels[i], texels[i + 1], texels[i + 2]], lift)
         });
     }
 }
@@ -203,17 +214,18 @@ impl MaggieLandscape {
     /// `tris` in the fast path's order (`FastLandscape::tris`): each one's tile is found once
     /// here, not per frame.
     pub fn new(land: &Landscape, cell_cols: u32, cell_rows: u32, tris: &[[u32; 3]]) -> Self {
-        Self::with_cache(land, cell_cols, cell_rows, tris, None)
+        Self::with_cache(land, cell_cols, cell_rows, tris, [0; 3], None)
     }
 
     /// As `new`, keeping the encoded tiles in `cache_dir` (one file per landscape, named by a
     /// hash of its texels and size): encoding them takes seconds on the V4, reading them back
-    /// a fraction of that. A missing or unwritable directory only costs the encoding.
+    /// a fraction of that. `lift` is added to every texel's channels. A missing or unwritable directory only costs the encoding.
     pub fn with_cache(
         land: &Landscape,
         cell_cols: u32,
         cell_rows: u32,
         tris: &[[u32; 3]],
+        lift: [u8; 3],
         cache_dir: Option<&std::path::Path>,
     ) -> Self {
         let (tw, th) = (land.tex_w as i32, land.tex_h as i32);
@@ -245,6 +257,10 @@ impl MaggieLandscape {
             }
             None => vec![&land.texels],
         };
+        let sources: Vec<&[u8]> = sources
+            .into_iter()
+            .chain((lift != [0; 3]).then_some(&lift[..]))
+            .collect();
         let cache = cache_dir.map(|d| {
             d.join(format!(
                 "m2tiles-{:016x}.bin",
@@ -259,6 +275,7 @@ impl MaggieLandscape {
                 texels,
                 size,
                 (tiles_x, step),
+                lift,
                 masks,
             );
         };
@@ -308,6 +325,7 @@ impl MaggieLandscape {
             #[cfg(not(target_arch = "m68k"))]
             decoded,
             mip: false,
+            lift,
         };
         this.by_triangle = tris.iter().map(|&t| this.triangle(t)).collect();
         this
@@ -344,13 +362,14 @@ impl MaggieLandscape {
                 for by in (t - oy).max(0) / 4..(b - oy).min(TILE) / 4 {
                     for bx in (l - ox).max(0) / 4..(r - ox).min(TILE) / 4 {
                         let (x, y) = (ox + 4 * bx - x0, oy + 4 * by - y0);
+                        let lift = |p| lifted(p, self.lift);
                         let mut px = [[0u8; 3]; 16];
                         if x >= 0 && y >= 0 && x + 4 <= w && y + 4 <= h {
                             for (row, px) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                                 let i = (((y + row as i32) * w + x) * 4) as usize;
                                 let from = rgba[i..i + 16].as_chunks::<4>().0;
                                 for (p, &[r, g, b, _]) in px.iter_mut().zip(from) {
-                                    *p = [r, g, b];
+                                    *p = lift([r, g, b]);
                                 }
                             }
                         } else {
@@ -359,7 +378,7 @@ impl MaggieLandscape {
                                 let x = (ox + 4 * bx + (k & 3)).clamp(0, tw - 1) - x0;
                                 let y = (oy + 4 * by + (k >> 2)).clamp(0, th - 1) - y0;
                                 let i = ((y * w + x) * 4) as usize;
-                                *p = [rgba[i], rgba[i + 1], rgba[i + 2]];
+                                *p = lift([rgba[i], rgba[i + 1], rgba[i + 2]]);
                             }
                         }
                         let block = encode_block(&px);
@@ -383,7 +402,7 @@ impl MaggieLandscape {
 
     /// A tile's full-size level, encoded and as the stand-in has it.
     #[cfg(test)]
-    pub(crate) fn top_level(&self, tile: usize) -> (&[u8], &[u16]) {
+    pub(crate) fn top_level(&self, tile: usize) -> (&[u8], &[[u8; 3]]) {
         let at = self.base + tile * TILE_BYTES;
         (&self.store[at..at + level_bytes(0)], &self.decoded[tile][0])
     }
@@ -528,9 +547,9 @@ fn dxt1_palette(c0: u16, c1: u16) -> [[u8; 3]; 4] {
 }
 
 #[cfg(not(target_arch = "m68k"))]
-fn decode_dxt1(tile: &[u8], size: i32) -> Vec<u16> {
+fn decode_dxt1(tile: &[u8], size: i32) -> Vec<[u8; 3]> {
     let blocks = (size / 4) as usize;
-    let mut out = vec![0u16; (size * size) as usize];
+    let mut out = vec![[0; 3]; (size * size) as usize];
     for (b, blk) in tile.as_chunks::<8>().0.iter().enumerate() {
         let c0 = u16::from_le_bytes([blk[0], blk[1]]);
         let c1 = u16::from_le_bytes([blk[2], blk[3]]);
@@ -539,7 +558,7 @@ fn decode_dxt1(tile: &[u8], size: i32) -> Vec<u16> {
         let (bx, by) = (b % blocks, b / blocks);
         for i in 0..16 {
             let p = pal[(bits >> (2 * i) & 3) as usize];
-            out[(by * 4 + i / 4) * size as usize + bx * 4 + i % 4] = to565(p);
+            out[(by * 4 + i / 4) * size as usize + bx * 4 + i % 4] = p;
         }
     }
     out
@@ -735,12 +754,7 @@ impl MaggieSpans<'_> {
             let (mut u, mut v) = (u, v);
             for i in 0..len as usize {
                 // SAFETY: the caller's contract.
-                unsafe {
-                    *dest.add(i) = crate::fog::mul565(
-                        bilinear(tex, TILE >> level, u >> level, v >> level),
-                        light,
-                    )
-                };
+                unsafe { *dest.add(i) = sample(tex, TILE >> level, u >> level, v >> level, light) };
                 u = u.wrapping_add(_dudx);
                 v = v.wrapping_add(_dvdx);
             }
@@ -760,20 +774,31 @@ impl MaggieSpans<'_> {
     }
 }
 
-/// The stand-in's bilinear sample: texel corners at whole coordinates, wrapping as Maggie does.
+/// The stand-in's pixel: the bilinear sample (texel corners at whole coordinates, wrapping as
+/// Maggie does) times `light` / 65536, rounded down to RGB565 only then. Fitted to frames from
+/// the V4 (core 12900): at full light the texels act as if they had five bits a channel, the rest 0.
 #[cfg(not(target_arch = "m68k"))]
-fn bilinear(tex: &[u16], size: i32, u: i32, v: i32) -> u16 {
+fn sample(tex: &[[u8; 3]], size: i32, u: i32, v: i32, light: u16) -> u16 {
     let m = size - 1;
     let (x, y) = ((u >> 16) & m, (v >> 16) & m);
     let (fx, fy) = ((u >> 8) & 0xff, (v >> 8) & 0xff);
-    let at = |x: i32, y: i32| from565(tex[((y & m) * size + (x & m)) as usize]);
+    let full = light == 0xffff;
+    let at = |x: i32, y: i32| {
+        let [r, g, b] = tex[((y & m) * size + (x & m)) as usize];
+        if full {
+            [r & 0xf8, g & 0xf8, b & 0xf8]
+        } else {
+            [r, g, b]
+        }
+    };
     let (a, b, c, d) = (at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1));
-    let px: [u8; 3] = core::array::from_fn(|k| {
+    let l = u32::from(light) + u32::from(full);
+    to565(core::array::from_fn(|k| {
         let top = i32::from(a[k]) * (256 - fx) + i32::from(b[k]) * fx;
         let bot = i32::from(c[k]) * (256 - fx) + i32::from(d[k]) * fx;
-        ((top * (256 - fy) + bot * fy) >> 16) as u8
-    });
-    to565(px)
+        let px = (top * (256 - fy) + bot * fy) >> 16;
+        ((px as u32 * l) >> 16) as u8
+    }))
 }
 
 #[cfg(test)]
@@ -792,7 +817,7 @@ mod tests {
         for y in 0..TILE {
             for x in 0..TILE {
                 let a = f(x, y);
-                let b = from565(back[(y * TILE + x) as usize]);
+                let b = back[(y * TILE + x) as usize];
                 for k in 0..3 {
                     worst = worst.max((i32::from(a[k]) - i32::from(b[k])).abs());
                 }
@@ -889,7 +914,7 @@ mod tests {
         let whole = |texels: &[u8]| {
             let mut out = vec![0u8; 4 * TILE_BYTES];
             let mut all = core::iter::repeat_n(u64::MAX, (4 * CELLS * CELLS) as usize);
-            encode_tiles(&mut out, texels, (tw, th), (2, step), &mut all);
+            encode_tiles(&mut out, texels, (tw, th), (2, step), LIFT, &mut all);
             out
         };
         let mut patched = whole(&bare);
@@ -901,6 +926,7 @@ mod tests {
             &painted,
             (tw, th),
             (2, step),
+            LIFT,
             &mut masks.into_iter(),
         );
         assert!(patched == whole(&painted));

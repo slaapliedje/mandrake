@@ -158,6 +158,7 @@ fn run() -> Result<(), String> {
             mesh.cell_width.into(),
             mesh.cell_height.into(),
             fl.as_ref().map_or(&[][..], |f| f.tris()),
+            m2soft::maggie::LIFT,
             cache.as_deref().map(Path::new),
         );
         m.mip = mip;
