@@ -85,6 +85,30 @@ impl FlightTerrain {
         self
     }
 
+    /// `with_models`, `with_cell_flags` and `with_heights` in place.
+    pub(crate) fn take_cells(
+        &mut self,
+        models: &std::sync::Arc<crate::models::ModelGrid>,
+        flags: &[u16],
+        heights: &[(i16, i16)],
+    ) {
+        self.models = Some(models.clone());
+        if flags.len() == heights.len() {
+            let cells = flags.iter().zip(heights);
+            for (c, (&flag, &(physical, _))) in self.corners.iter_mut().zip(cells) {
+                c.0 = physical;
+                c.2 = flag;
+            }
+            return;
+        }
+        for (c, &f) in self.corners.iter_mut().zip(flags) {
+            c.2 = f;
+        }
+        for (c, &(physical, _)) in self.corners.iter_mut().zip(heights) {
+            c.0 = physical;
+        }
+    }
+
     pub fn with_cell_flags(mut self, flags: &[u16]) -> Self {
         for (c, &f) in self.corners.iter_mut().zip(flags) {
             c.2 = f;

@@ -721,16 +721,24 @@ impl Simulation {
         if !std::mem::take(&mut world.cells_changed) {
             return;
         }
-        self.engine_terrain = Some((*world.cells).clone());
-        let grid = |t: projectiles::FlightTerrain| {
-            t.with_models(models::ModelGrid::new(&world.cells, &world.models))
-                .with_cell_flags(&world.cells.flags)
-                .with_heights(&world.heights)
-        };
-        self.combat.flight.ground = self.combat.flight.ground.take().map(grid);
-        self.combat.flight.terrain = self.combat.flight.terrain.take().map(grid);
-        if let Some(t) = taken {
-            *t = grid(std::mem::take(t));
+        match self.engine_terrain.as_mut() {
+            // (The derived `clone_from` would make new vectors.)
+            Some(t) => {
+                (t.width, t.height) = (world.cells.width, world.cells.height);
+                t.flags.clone_from(&world.cells.flags);
+                t.models.clone_from(&world.cells.models);
+            }
+            None => self.engine_terrain = Some((*world.cells).clone()),
+        }
+        // A map with an animated model gets here nearly every tick: one grid for all, and each
+        // terrain's cells in one pass.
+        let models = std::sync::Arc::new(models::ModelGrid::new(&world.cells, &world.models));
+        let flight = &mut self.combat.flight;
+        for t in [flight.ground.as_mut(), flight.terrain.as_mut(), taken]
+            .into_iter()
+            .flatten()
+        {
+            t.take_cells(&models, &world.cells.flags, &world.heights);
         }
     }
 

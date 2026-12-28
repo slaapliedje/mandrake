@@ -76,7 +76,7 @@ pub struct SpriteSet {
     pub unit_media: std::cell::RefCell<crate::fasthash::FastMap<u32, media::MonsterMediaFlags>>,
     pub placed_monster_flags: BTreeMap<u32, (i16, u32)>,
     permuted_atlas: FastMap<(FourCC, usize, usize), usize>,
-    permuted_cores: HashSet<FourCC>,
+    permuted_cores: crate::fasthash::FastMap<FourCC, ()>,
     team_atlas: FastMap<(FourCC, i16, usize), usize>,
     team_rows: FastSet<(FourCC, i16)>,
     flag_atlas: FastMap<(usize, i16), usize>,
@@ -108,7 +108,7 @@ impl SpriteSet {
         if self.permuted_cores.is_empty() {
             return base;
         }
-        core.filter(|c| self.permuted_cores.contains(c))
+        core.filter(|c| self.permuted_cores.contains_key(c))
             .zip(usize::try_from(permutation).ok())
             .and_then(|(c, p)| self.permuted_atlas.get(&(*c, base, p)))
             .copied()
@@ -928,7 +928,7 @@ impl SpriteSet {
         });
         let velocity_aligned_unit_sequences =
             collect_velocity_aligned_unit_sequences(&unit_visuals);
-        let permuted_cores: HashSet<FourCC> = permuted_atlas.keys().map(|&(c, _, _)| c).collect();
+        let permuted_cores = permuted_atlas.keys().map(|&(c, _, _)| (c, ())).collect();
 
         let set = Self {
             scenery_visuals,
@@ -1014,7 +1014,7 @@ impl SpriteManager {
             unit_media: Default::default(),
             placed_monster_flags: BTreeMap::new(),
             permuted_atlas: FastMap::default(),
-            permuted_cores: HashSet::new(),
+            permuted_cores: Default::default(),
             team_atlas: FastMap::default(),
             team_rows: FastSet::default(),
             flag_atlas: FastMap::default(),
@@ -1050,6 +1050,6 @@ impl SpriteManager {
     ) {
         self.permuted_atlas
             .insert((core, base, permutation), target);
-        self.permuted_cores.insert(core);
+        self.permuted_cores.insert(core, ());
     }
 }

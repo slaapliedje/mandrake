@@ -138,7 +138,9 @@ use mandrake_sprites::scenery_billboards::{
 use mandrake_sprites::shadows::ObjectShadow;
 use mandrake_sprites::sprite_manager::{SpriteManager, SpriteSet};
 use mandrake_sprites::unit_anim::{EngineIdleModel, UnitAnimator, unit_motions};
-use mandrake_sprites::unit_billboards::{ShadowList, generate_unit_billboards_into};
+use mandrake_sprites::unit_billboards::{
+    ShadowList, UnitShadowCache, generate_unit_billboards_into,
+};
 use mandrake_view::billboard::{SpritePassOrder, SpritePassScratch};
 use mandrake_view::camera::Camera;
 
@@ -1259,7 +1261,7 @@ fn run(
             let wanted = map.to_lowercase();
             let found = maps
                 .iter()
-                .find(|(id, _)| id.to_string() == *map)
+                .find(|(id, _)| id.to_string().trim() == map.trim())
                 .or_else(|| {
                     maps.iter()
                         .find(|(_, name)| name.to_lowercase().contains(&wanted))
@@ -1989,6 +1991,7 @@ fn run(
     }
     let mut wobble_time = Duration::ZERO;
     let mut billboard_count = 0u64;
+    let mut unit_shadows = UnitShadowCache::default();
     let mut ended = false;
     let cull = o.cull;
     let mut played = Duration::ZERO;
@@ -2941,7 +2944,7 @@ fn run(
             false,
             None,
             None,
-            None,
+            Some(&mut unit_shadows),
             0,
             None,
             &mut billboards,

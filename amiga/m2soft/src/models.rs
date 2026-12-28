@@ -201,7 +201,10 @@ impl ModelScene {
         height: u32,
         cache_dir: Option<&std::path::Path>,
     ) -> Self {
-        let pages = SpritePages::build(images, (0..images.len() as u32).collect(), cache_dir);
+        // A texture an image: in a shared 1024 page every step to another row of the image is far
+        // away in memory, and Maggie waited for that at nearly every pixel of a house.
+        let layout = crate::sprites::Layout::Exact;
+        let pages = SpritePages::build_as(images, Vec::new(), cache_dir, layout);
         let meshes: Vec<Mesh> = meshes.iter().map(build_mesh).collect();
         let mut instances: Vec<Instance> = instances
             .iter()
@@ -920,6 +923,190 @@ core::arch::global_asm!(
     "    movem.l %d0-%d4,32(%a0)",
     "    move.l %a1,64(%a0)",
     "    move.l %a4,72(%a0)",
+    "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    rts",
+);
+
+/// The state of `Spans::p_rows`: a triangle half whose texture is exact at both ends of each span
+/// (offsets fixed for `m2soft_p_rows`). Over the screen, 1/w is `q` plus `q_x` a column, and
+/// u/w and v/w (u, v in texels times 16384: Maggie's 8:24 of a 1024 page) likewise.
+#[repr(C)]
+struct PRows {
+    /// The row's values at column 0's centre, and their steps down.
+    q: f64,
+    u: f64,
+    v: f64,
+    q_y: f64,
+    u_y: f64,
+    v_y: f64,
+    q_x: f32,
+    u_x: f32,
+    v_x: f32,
+    /// The edges (16.16), and depth at column 0 (14.16; the sums wrap exactly).
+    xl: i32,
+    xr: i32,
+    dxl: i32,
+    dxr: i32,
+    d: i32,
+    d_x: i32,
+    d_y: i32,
+    w: i32,
+    row_bytes: i32,
+    row: *mut u16,
+    row_end: *mut u16,
+    /// Used by the 68k kernel only (32-bit addresses there).
+    zoff: i32,
+    dirty: *mut u16,
+    spans: u32,
+}
+
+#[cfg(target_arch = "m68k")]
+unsafe extern "C" {
+    fn m2soft_p_rows(st: *mut PRows);
+}
+
+#[cfg(target_arch = "m68k")]
+const _: () = assert!(
+    core::mem::offset_of!(PRows, q_x) == 48
+        && core::mem::offset_of!(PRows, d) == 76
+        && core::mem::offset_of!(PRows, spans) == 112
+);
+
+// `Spans::p_rows` for the 68080. Registers as in `m2soft_z_rows`: a0 = state, a1 = row, a2 =
+// Maggie, a4 = dirty entry, a5 = depth offset, a6 = width; d0 xl, d1 xr (both plus 0x7fff), d4
+// depth at column 0; d2, d3, d5-d7, a3 scratch. fp5-fp7: q, u, v at the row's column 0. With u0
+// = us/qs at the first pixel, the step to the last is
+// (ue/qe - u0) / (len - 1) = (ue - u0 * qe) / (qe * (len - 1)): one division for u and v.
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".text",
+    ".globl m2soft_p_rows",
+    "m2soft_p_rows:",
+    "    movem.l %d2-%d7/%a2-%a6,-(%sp)",
+    "    fmovem.x %fp2-%fp7,-(%sp)",
+    "    move.l 120(%sp),%a0",
+    "    fmove.d (%a0),%fp5",
+    "    fmove.d 8(%a0),%fp6",
+    "    fmove.d 16(%a0),%fp7",
+    "    move.l 60(%a0),%d0",
+    "    move.l 64(%a0),%d1",
+    "    move.l 76(%a0),%d4",
+    "    move.l 88(%a0),%a6",
+    "    move.l 96(%a0),%a1",
+    "    move.l 104(%a0),%a5",
+    "    move.l 108(%a0),%a4",
+    "    lea 0xdff250,%a2",
+    "    move.l 80(%a0),%d2",
+    "    lsl.l #2,%d2",
+    "    move.l %d2,60(%a2)",
+    "    add.l #0x7fff,%d0",
+    "    add.l #0x7fff,%d1",
+    "1:",
+    "    move.l %d0,%d5",
+    "    move.l %d1,%d6",
+    "    swap %d5",
+    "    swap %d6",
+    "    ext.l %d6",
+    "    ext.l %d5",
+    "    bpl.s 2f",
+    "    moveq #0,%d5",
+    "2:",
+    "    cmp.l %a6,%d6",
+    "    ble.s 3f",
+    "    move.l %a6,%d6",
+    "3:",
+    "    move.l %d6,%d7",
+    "    sub.l %d5,%d7",
+    "    ble.w 4f",
+    // fp0, fp2, fp3: q, u, v at the span's first pixel
+    "    fmove.l %d5,%fp0",
+    "    move.l %d6,%d2",
+    "    fmove.x %fp0,%fp2",
+    "    subq.l #1,%d2",
+    "    fmove.x %fp0,%fp3",
+    "    cmp.w (%a4),%d5",
+    "    bcc.s 5f",
+    "    move.w %d5,(%a4)",
+    "5:",
+    "    fmul.s 48(%a0),%fp0",
+    "    fmul.s 52(%a0),%fp2",
+    "    fmul.s 56(%a0),%fp3",
+    "    cmp.w 2(%a4),%d6",
+    "    bls.s 6f",
+    "    move.w %d6,2(%a4)",
+    "6:",
+    "    fmove.l %d2,%fp1",
+    "    lea (%a1,%d5.l*2),%a3",
+    "    muls.l 80(%a0),%d5",
+    "    fadd.x %fp5,%fp0",
+    "    fadd.x %fp6,%fp2",
+    "    fadd.x %fp7,%fp3",
+    "    fmove.x %fp1,%fp4",
+    "    fmul.s 52(%a0),%fp1",
+    "    add.l %d4,%d5",
+    "    bpl.s 7f",
+    "    moveq #0,%d5",
+    "7:",
+    "    fdiv.x %fp0,%fp2",
+    "    lsl.l #2,%d5",
+    "    fdiv.x %fp0,%fp3",
+    // fp0, fp1, fp4: q, u, v at its last
+    "    fmove.l %d2,%fp0",
+    "    fmul.s 56(%a0),%fp4",
+    "    fmul.s 48(%a0),%fp0",
+    "    fadd.x %fp6,%fp1",
+    "    move.l %d7,%d6",
+    "    subq.l #1,%d6",
+    "    bne.s 8f",
+    "    moveq #1,%d6",
+    "8:",
+    "    fmove.l %fp2,%d2",
+    "    fmove.l %fp3,%d3",
+    "    fadd.x %fp7,%fp4",
+    "    fadd.x %fp5,%fp0",
+    "    move.l %d2,32(%a2)",
+    "    move.l %d3,36(%a2)",
+    "    move.l %a3,4(%a2)",
+    "    fmul.x %fp0,%fp2",
+    "    fmul.x %fp0,%fp3",
+    "    add.l %a5,%a3",
+    "    fmul.l %d6,%fp0",
+    "    move.l %a3,8(%a2)",
+    "    move.l %d5,56(%a2)",
+    "    fsub.x %fp2,%fp1",
+    "    fsub.x %fp3,%fp4",
+    "    fmove.s #0x3f800000,%fp2",
+    "    fdiv.x %fp0,%fp2",
+    "    fmul.x %fp2,%fp1",
+    "    fmul.x %fp2,%fp4",
+    "    addq.l #1,112(%a0)",
+    "    fmove.l %fp1,%d2",
+    "    fmove.l %fp4,%d3",
+    "    move.l %d2,40(%a2)",
+    "    move.l %d3,44(%a2)",
+    "    move.w %d7,14(%a2)",
+    "4:",
+    "    fadd.d 24(%a0),%fp5",
+    "    add.l 68(%a0),%d0",
+    "    add.l 72(%a0),%d1",
+    "    fadd.d 32(%a0),%fp6",
+    "    add.l 84(%a0),%d4",
+    "    addq.l #4,%a4",
+    "    fadd.d 40(%a0),%fp7",
+    "    add.l 92(%a0),%a1",
+    "    cmp.l 100(%a0),%a1",
+    "    bne.w 1b",
+    "    sub.l #0x7fff,%d0",
+    "    sub.l #0x7fff,%d1",
+    "    fmove.d %fp5,(%a0)",
+    "    fmove.d %fp6,8(%a0)",
+    "    fmove.d %fp7,16(%a0)",
+    "    move.l %d0,60(%a0)",
+    "    move.l %d1,64(%a0)",
+    "    move.l %d4,76(%a0)",
+    "    move.l %a1,96(%a0)",
+    "    move.l %a4,108(%a0)",
+    "    fmovem.x (%sp)+,%fp2-%fp7",
     "    movem.l (%sp)+,%d2-%d7/%a2-%a6",
     "    rts",
 );
@@ -1935,10 +2122,18 @@ impl<'a> Spans<'a> {
             let Some(pl) = self.pages.place(image) else {
                 return 0;
             };
-            let (iw, ih) = (f32::from(pl.w), f32::from(pl.h));
+            // The walkers count in texels of a 1024 page whatever the texture's size: `k` of them
+            // to a texel. The image's 0..1 runs from the middle of its first texel to the middle
+            // of its last but for the half unit the set-up keeps clear itself.
+            let k = f32::from(1u16 << (crate::sprites::PAGE_LOG2 - pl.log2));
+            let inset = 0.5 * (k - 1.0);
+            let (iw, ih) = (
+                f32::from(pl.w) * k - 2.0 * inset,
+                f32::from(pl.h) * k - 2.0 * inset,
+            );
             let s = &mut self.setup;
-            (s.ix, s.iy, s.iw, s.ih) = (f32::from(pl.x), f32::from(pl.y), iw, ih);
-            (s.iw_hi, s.ih_hi) = (iw - 0.5, ih - 0.5);
+            (s.ix, s.iy) = (f32::from(pl.x) * k + inset, f32::from(pl.y) * k + inset);
+            (s.iw, s.ih, s.iw_hi, s.ih_hi) = (iw, ih, iw - 0.5, ih - 0.5);
             self.image = image;
             self.place = pl;
         }
@@ -1947,7 +2142,7 @@ impl<'a> Spans<'a> {
         let pl = self.place;
         match self.setup.status {
             0 => {
-                self.set_texture(image, pl.page);
+                self.set_texture(image, pl);
                 self.rows(pl.page)
             }
             -1 => self.float_triangle(v, image, pl),
@@ -1976,16 +2171,17 @@ impl<'a> Spans<'a> {
         self.int_rows(&s, page)
     }
 
-    fn set_texture(&mut self, image: u32, page: u16) {
+    fn set_texture(&mut self, image: u32, pl: Place) {
         if self.texture != image {
             self.texture = image;
             #[cfg(target_arch = "m68k")]
             {
                 use crate::maggie::regs::*;
-                w32(TEXTURE, self.pages.page_ptr(page) as u32);
+                w32(TEXTURE, self.pages.page_ptr(pl.page) as u32);
+                w16(TEX_SIZE, pl.log2);
             }
             #[cfg(not(target_arch = "m68k"))]
-            let _ = page;
+            let _ = pl;
         }
     }
 
@@ -2057,8 +2253,7 @@ impl<'a> Spans<'a> {
     /// plane over the screen (affine, as Maggie steps) when it is small.
     fn float_triangle(&mut self, v: &[[f32; 5]; 3], image: u32, pl: Place) -> u32 {
         let (fw, fh) = (self.width, self.height);
-        let (ix, iy) = (f32::from(pl.x), f32::from(pl.y));
-        let (iw, ih) = (f32::from(pl.w), f32::from(pl.h));
+        let (ix, iy, iw, ih) = (self.setup.ix, self.setup.iy, self.setup.iw, self.setup.ih);
         // Per corner: x, y, 1/w, u, v (u, v in page texels).
         let lim = 1.0e6;
         let mut c = [[0.0f32; 5]; 3];
@@ -2127,13 +2322,90 @@ impl<'a> Spans<'a> {
         let (s_long, s_top, s_bot) = (slope(t, b), slope(t, m), slope(m, b));
         // The long edge is on the left when the middle corner lies right of it.
         let long_left = m[0] > t[0] + (m[1] - t[1]) * s_long;
-        self.set_texture(image, pl.page);
+        self.set_texture(image, pl);
+        self.float_triangles += 1;
+        // Near walls and roofs: the common case, with its own kernel.
+        let fits = |p: &[f32; 5]| within(p[0].abs(), 16000.0) && within(p[1].abs(), 16000.0);
+        let steep = (pq.1.abs() + pq.2.abs()) * self.setup.dscale_wn;
+        if perspective && within(steep, 1.0e9) && c.iter().all(fits) {
+            let fx = |a: f32| (a * 65536.0) as i32;
+            let clamped = |s: f32| s.clamp(-16000.0, 16000.0);
+            let (s_long, s_top, s_bot) = (clamped(s_long), clamped(s_top), clamped(s_bot));
+            let y0 = ya as f32 + 0.5;
+            let ym = ceil_i(m[1] - 0.5).clamp(ya, yb);
+            // The values at column 0's centre on the first row, from the top corner.
+            let (dx, dy) = (
+                f64::from(0.5f32) - f64::from(t[0]),
+                f64::from(y0) - f64::from(t[1]),
+            );
+            let at0 = |n: usize, p: (f32, f32, f32)| {
+                f64::from(t[n]) + f64::from(p.1) * dx + f64::from(p.2) * dy
+            };
+            // Depth on the first row at the top corner's column, then back to column 0.
+            let xt = t[0] as i32;
+            let q_top = pq.1 * (xt as f32 + 0.5 - t[0]) + pq.2 * (y0 - t[1]) + t[2];
+            let wn = self.setup.dscale_wn;
+            let d_x = (-wn * pq.1) as i32;
+            let d_top = (self.setup.dscale - wn * q_top) as i32;
+            const T: f64 = 16384.0;
+            let mut st = PRows {
+                q: at0(2, pq),
+                u: at0(3, pu) * T,
+                v: at0(4, pv) * T,
+                q_y: f64::from(pq.2),
+                u_y: f64::from(pu.2) * T,
+                v_y: f64::from(pv.2) * T,
+                q_x: pq.1,
+                u_x: pu.1 * T as f32,
+                v_x: pv.1 * T as f32,
+                xl: 0,
+                xr: 0,
+                dxl: 0,
+                dxr: 0,
+                d: d_top.wrapping_sub(d_x.wrapping_mul(xt)),
+                d_x,
+                d_y: (-wn * pq.2) as i32,
+                w: fw,
+                row_bytes: fw * 2,
+                // SAFETY: ya < yb <= height, so the row is inside the frame (and its dirty entry).
+                row: unsafe { self.pixels.as_mut_ptr().add((ya * fw) as usize) },
+                row_end: core::ptr::null_mut(),
+                zoff: self.zr.zoff,
+                // SAFETY: as above.
+                dirty: unsafe { self.dirty.as_mut_ptr().add(ya as usize) }.cast(),
+                spans: 0,
+            };
+            let mut x_long = fx(t[0] + (y0 - t[1]) * s_long);
+            for (y_from, y_to, x_short, d_short) in [
+                (ya, ym, t[0] + (y0 - t[1]) * s_top, s_top),
+                (ym, yb, m[0] + (ym as f32 + 0.5 - m[1]) * s_bot, s_bot),
+            ] {
+                if y_to <= y_from {
+                    continue;
+                }
+                let (long, short) = ((x_long, fx(s_long)), (fx(x_short), fx(d_short)));
+                let (l, r) = if long_left {
+                    (long, short)
+                } else {
+                    (short, long)
+                };
+                (st.xl, st.dxl, st.xr, st.dxr) = (l.0, l.1, r.0, r.1);
+                // SAFETY: y_to <= height; rows y_from..y_to of the frame, depth band and dirty
+                // list; the triangle's texture is set.
+                unsafe {
+                    st.row_end = st.row.add(((y_to - y_from) * fw) as usize);
+                    self.p_rows(&mut st, pl.page);
+                }
+                x_long = if long_left { st.xl } else { st.xr };
+            }
+            self.float_spans += st.spans;
+            return st.spans;
+        }
         let dscale = DEPTH_MAX * 65536.0;
         let ddx = trunc_i(-dscale * self.w_near * pq.1);
         let fx = |a: f32| trunc_i(a * 65536.0);
         let (du_aff, dv_aff) = (fx(pu.1), fx(pv.1));
         let mut spans = 0;
-        self.float_triangles += 1;
         let mut yc = ya as f32 + 0.5;
         let mut x_long = t[0] + (yc - t[1]) * s_long;
         for y in ya..yb {
@@ -2236,6 +2508,59 @@ impl<'a> Spans<'a> {
         unsafe { m2soft_z_rows(st) };
     }
 
+    /// As `z_rows`, with the texture exact at both ends of each span (`PRows`).
+    ///
+    /// # Safety
+    /// As `z_rows`'s.
+    #[cfg(not(target_arch = "m68k"))]
+    unsafe fn p_rows(&mut self, st: &mut PRows, page: u16) {
+        let base = self.pixels.as_ptr();
+        while st.row != st.row_end {
+            let x0 = (st.xl.wrapping_add(0x7fff) >> 16).max(0);
+            let x1 = (st.xr.wrapping_add(0x7fff) >> 16).min(st.w);
+            // SAFETY: the caller's contract.
+            let row = unsafe { st.row.offset_from(base) } as usize;
+            if x1 > x0 {
+                self.mark((row / st.w as usize) as i32, x0, x1);
+                let at = |v: f64, step: f32, x: i32| v + f64::from(step) * f64::from(x);
+                let (qs, qe) = (at(st.q, st.q_x, x0), at(st.q, st.q_x, x1 - 1));
+                let k = 1.0 / (qe * f64::from((x1 - x0 - 1).max(1)));
+                let texture = |v: f64, step: f32| {
+                    let v0 = at(v, step, x0) / qs;
+                    let dv = (at(v, step, x1 - 1) - v0 * qe) * k;
+                    // `span` takes 16.16 texels.
+                    ((v0 * 4.0) as i32, (dv * 4.0) as i32)
+                };
+                let ((u, du), (v, dv)) = (texture(st.u, st.u_x), texture(st.v, st.v_x));
+                let d = st.d.wrapping_add(st.d_x.wrapping_mul(x0)).max(0) as u32;
+                self.span(
+                    row + x0 as usize,
+                    (x1 - x0) as usize,
+                    (u, du, v, dv),
+                    (d << 2, st.d_x << 2),
+                    page,
+                );
+                st.spans += 1;
+            }
+            st.xl = st.xl.wrapping_add(st.dxl);
+            st.xr = st.xr.wrapping_add(st.dxr);
+            st.q += st.q_y;
+            st.u += st.u_y;
+            st.v += st.v_y;
+            st.d = st.d.wrapping_add(st.d_y);
+            // SAFETY: the caller's contract.
+            st.row = unsafe { st.row.byte_add(st.row_bytes as usize) };
+            st.dirty = unsafe { st.dirty.add(2) };
+        }
+    }
+
+    #[cfg(target_arch = "m68k")]
+    #[inline(always)]
+    unsafe fn p_rows(&mut self, st: &mut PRows, _page: u16) {
+        // SAFETY: the caller's contract.
+        unsafe { m2soft_p_rows(st) };
+    }
+
     /// Widen row `y`'s written depth to cover `x0..x1`, for the next frame's clear.
     #[inline(always)]
     fn mark(&mut self, y: i32, x0: i32, x1: i32) {
@@ -2272,13 +2597,14 @@ impl<'a> Spans<'a> {
         #[cfg(not(target_arch = "m68k"))]
         {
             let tex = self.pages.decoded_page(page);
-            let p = crate::sprites::PAGE as i32;
+            let log2 = u32::from(self.place.log2);
+            let (p, down) = (1i32 << log2, 26 - log2);
             let light = crate::fog::light();
             let (mut u, mut v, mut d) = (u0, v0, d0);
             for (px, z) in dest.iter_mut().zip(zdest.iter_mut()) {
                 let zd = (d >> 16) as u16;
                 if zd <= *z {
-                    let t = tex[(((v >> 16) & (p - 1)) * p + ((u >> 16) & (p - 1))) as usize];
+                    let t = tex[(((v >> down) & (p - 1)) * p + ((u >> down) & (p - 1))) as usize];
                     if t != crate::sprites::TRANSPARENT {
                         *px = crate::shade::mul565(crate::fog::mul565(t, light), self.shade);
                         *z = zd;

@@ -127,6 +127,9 @@ pub enum Layout {
     /// One texture an image, the smallest square that holds it (32 at least): Maggie's texture
     /// cache then holds a small image whole, where a page's rows are 2 KB apart.
     Own,
+    /// As `Own` without a transparent edge, so a power-of-two image fills its texture: for the
+    /// models, whose texture coordinates never leave the image.
+    Exact,
     /// Images up to 64x64 in textures of their own, bigger ones packed into pages (a square of
     /// their own wastes most memory on them).
     Mixed,
@@ -144,13 +147,13 @@ pub(crate) fn mag(c: i32, log2: u16) -> u32 {
 }
 
 /// Each image whose cell fits `max` in a texture of its own, the smallest power-of-two square
-/// (32..max) holding it; the rest are left unplaced.
-fn own_textures(sizes: &[(u32, u32)], max: u32) -> (Vec<Place>, usize) {
+/// (32..max) holding it, with a transparent `edge` if asked; the rest are left unplaced.
+fn own_textures(sizes: &[(u32, u32)], max: u32, edge: bool) -> (Vec<Place>, usize) {
     let mut n = 0u16;
     let places = sizes
         .iter()
         .map(|&(w, h)| {
-            let side = cell(w).max(cell(h));
+            let side = if edge { cell(w).max(cell(h)) } else { w.max(h) };
             if w == 0 || h == 0 || side > max {
                 return UNPLACED;
             }
@@ -378,9 +381,10 @@ impl SpritePages {
         let sizes: Vec<(u32, u32)> = images.iter().map(|&(w, h, _)| (w, h)).collect();
         let (places, pages) = match layout {
             Layout::Pages => pack(&sizes),
-            Layout::Own => own_textures(&sizes, PAGE),
+            Layout::Own => own_textures(&sizes, PAGE, true),
+            Layout::Exact => own_textures(&sizes, PAGE, false),
             Layout::Mixed => {
-                let (mut places, own) = own_textures(&sizes, 64);
+                let (mut places, own) = own_textures(&sizes, 64, true);
                 // The rest packed into pages after the small textures.
                 let rest: Vec<(u32, u32)> = sizes
                     .iter()
@@ -418,6 +422,7 @@ impl SpritePages {
             let prefix = match layout {
                 Layout::Pages => "m2sprites",
                 Layout::Own => "m2spriteo",
+                Layout::Exact => "m2spritex",
                 Layout::Mixed => "m2spritem",
             };
             d.join(format!(

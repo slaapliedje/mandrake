@@ -2690,3 +2690,26 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   mouse does), so time maps with a film, not with `--bot`. In l1 that is about 11 ms a frame.
 - After a loss the menus load the level's autosave (Last Saved Game is the default button); the bot
   plays restored games too, from a slightly different moment each time. thkm by mouse: 0 of 11 so far.
+
+### l1's battle (2026-12-28)
+
+- Test scene: a saved game at tick 10084 of l1 in the village's fight (`--restore`), 182 sprites, 82
+  shadows, a house filling a third of the view: 6.3 fps. A frame: rules 58 ms (4 ticks), sprites 74,
+  landscape 20. The opening and empty views of l1 run at 10-14 fps; `--play l1` finds the map now.
+- Model triangles with a large depth range (near walls and roofs) have their own kernel,
+  `m2soft_p_rows` (`PRows`: q, u/w, v/w by planes, two divisions for u and v, one for both steps);
+  the Rust loop took about 870 cycles a span. Village view: 28.2 -> 25.2 ms of triangles. Same
+  picture but for a few pixels.
+- Models' textures: one an image (`Layout::Exact`), not a shared 1024 page: 25.1 -> 24.5 ms. The page
+  was not the cost I took it for. What is left is some 5,400 spans a frame at about 1 us each, and
+  Maggie's fill. Joining a wall's two triangles into one quad would save a span on many rows.
+- `UnitShadowCache` (the client's) was never passed by m2view: resting debris had its shadow made
+  again every frame. With it, and `permuted_cores` in a `FastMap` (SipHash took 2 ms a frame): the
+  battle's unit billboards 16.8 -> 13.0 ms.
+- `take_cells_change` runs nearly every tick on a map with an animated model: one shared `ModelGrid`,
+  the cells in one pass, no new vectors: about 0.3 ms a tick. Reference films and 141 bot films the
+  same.
+- Together, the battle 6.3 -> 6.7 fps, 22da 12.4 -> 12.6, 23b1 and cr01 unchanged.
+- Seen once: 22da failed at start on the V4 with the old build ("tris.iter()... < land.points.len()",
+  fast.rs), on numbers that had passed a bounds check just before; the next six starts were fine.
+  Memory overwritten by something, as perhaps in the 86mf mismatch and the dark strips.
