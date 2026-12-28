@@ -70,18 +70,20 @@ impl<'a> Ground<'a> {
         self.apply_time += t.elapsed();
     }
 
-    /// Up to `budget` texels of the changes in `view` into the tiles.
+    /// Up to `budget` texels of the changes in `view` into the tiles; how many there were.
     pub fn encode(
         &mut self,
         tiles: &mut MaggieLandscape,
         budget: u32,
         view: &dyn Fn(PixelRect) -> bool,
-    ) {
+    ) -> u32 {
         let t = Instant::now();
-        self.texels += u64::from(self.marks.encode(tiles, budget, view));
+        let texels = self.marks.encode(tiles, budget, view);
+        self.texels += u64::from(texels);
         let t = t.elapsed();
         self.encode_time += t;
         self.longest = self.longest.max(t);
+        texels
     }
 
     pub fn report(&self, frames: u32) -> String {

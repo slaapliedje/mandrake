@@ -108,6 +108,21 @@ impl Frame16 {
         unsafe { core::slice::from_raw_parts_mut(pairs.as_mut_ptr().cast(), pairs.len() * 2) }
     }
 
+    /// The view window's pixel pairs, to copy whole.
+    pub(crate) fn pairs(&self) -> &[u32] {
+        &self.pairs[self.view()]
+    }
+
+    pub(crate) fn pairs_mut(&mut self) -> &mut [u32] {
+        let v = self.view();
+        &mut self.pairs[v]
+    }
+
+    /// Pixel pairs as pixels.
+    pub(crate) fn halves(pairs: &[u32]) -> &[u16] {
+        Self::as_u16(pairs)
+    }
+
     /// The view window's pixels.
     pub fn pixels(&self) -> &[u16] {
         Self::as_u16(&self.pairs[self.view()])

@@ -23,6 +23,7 @@ pub mod rain;
 pub mod shade;
 pub mod simplify;
 pub mod sprites;
+pub mod still;
 
 use mandrake_tag::MeshTag;
 use mandrake_tag::mesh::MeshLod;

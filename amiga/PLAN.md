@@ -2713,3 +2713,25 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
 - Seen once: 22da failed at start on the V4 with the old build ("tris.iter()... < land.points.len()",
   fast.rs), on numbers that had passed a bounds check just before; the next six starts were fine.
   Memory overwritten by something, as perhaps in the 86mf mismatch and the dark strips.
+
+### The still camera (2026-12-28)
+
+- While the camera stands, the landscape and the models look the same from frame to frame, but were
+  drawn again each time (47 of 143 ms in l1's battle). `m2soft::still` keeps their picture: a frame
+  is a copy of it (2.9 ms), the shadows and glows over that, the models' pixels put back where the
+  shadows ran over them (by the models' depths, which stay), then the sprites.
+- Plans: `Draw` (the camera moved, or a model changes every frame), `Keep` (draw and save),
+  `Ground` (only the ground changed: draw it, paste the kept models over it), `Restore`.
+- What changes the ground under a still camera: marks (nearly every tick of a fight), drawn every
+  0.5 s then (they are still encoded into the tiles every frame); the water, moved every twentieth
+  of its shortest wave (6 ticks on most maps). With `--shots` neither waits.
+- Reflections and the models' ground surfaces have their own depth buffer (600 KB, made when first
+  needed), so that the models' own depths last.
+- Fog needs nothing: its map was kept already for a view that stands.
+- Pictures with `--still on` and `off`: the same to the pixel, 138 of them on 34 maps (22 used
+  the kept picture): water, fog, reflections, l1's saved battle.
+- V4, the camera standing, off -> on: l1's battle 6.9 -> 11.6 fps, 22da 12.9 -> 19.2, 87lb 17.4 ->
+  22.9, cr01 19.4 -> 28.5, 23b1's film 27.9 -> 47.9. Nothing changes while the camera moves, or in
+  l1's opening, where it follows the action until the player takes it.
+- Ideas left: the overhead map every other frame, resting debris's sprites kept, water only where
+  it is seen.

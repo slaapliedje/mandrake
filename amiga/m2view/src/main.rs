@@ -7,6 +7,7 @@
 //!   --seconds  stop after N seconds (default: at the film's end, or Esc / F10 / RAM:m2quit)
 //!   --shot     where a screenshot goes (RAM:m2shot asks for one; one is always written at
 //!              the end); default m2view.ppm
+//!   --still    keep the ground's and the models' picture while the camera stands (default on)
 //!   --marks    blood, scorch marks and footprints on the ground (default on)
 //!   --shots T,.. a picture after each of these ticks (SHOT.T.ppm, with its `camera:` line), then
 //!              quit; the game runs on a clock of its own, as fast as it can
@@ -119,7 +120,9 @@ use std::time::{Duration, Instant};
 use m2soft::Landscape;
 use m2soft::fast::{FastLandscape, Frame16, Scratch, draw_landscape_split};
 use m2soft::maggie::{MaggieLandscape, MaggieSpans};
+use m2soft::models::ModelScene;
 use m2soft::sprites::{SpritePages, SpriteStore, Sprites, draw_sprites};
+use m2soft::still::Plan;
 use mandrake_hud::net_lines;
 use mandrake_sim::Simulation;
 use mandrake_sim::net_game::SystemEvent;
@@ -157,6 +160,9 @@ const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const MAX_CATCH_UP: u32 = 4;
 /// Texels of ground marks encoded a frame (the rest wait for the next ones).
 const MARKS_A_FRAME: u32 = 2048;
+
+/// How long new marks wait to be drawn while the camera stands (`m2soft::still`).
+const MARKS_WAIT: Duration = Duration::from_millis(500);
 /// How far the CPU's rain reaches (world units) on a map whose weather does not fade with
 /// distance; a fading one stops at its own fade distance.
 const RAIN_REACH: i32 = 32 << 9;
@@ -192,6 +198,8 @@ struct Opts {
     size: (u32, u32),
     /// `--marks`: blood, scorch marks and footprints on the ground.
     marks: bool,
+    /// `--still`: the ground and the models are drawn once while the camera stands.
+    still: bool,
     /// `--bot`: the bot plays, with the mouse and the keys.
     bot: bool,
     /// `--bot-wins N`: the bot's campaign ends after N levels won (0: goes on).
@@ -289,6 +297,7 @@ fn parse_args() -> Result<Opts, String> {
         seconds: None,
         size: (640, 480),
         marks: true,
+        still: true,
         bot: false,
         bot_wins: 0,
         fast: false,
@@ -345,6 +354,13 @@ fn parse_args() -> Result<Opts, String> {
                     w.parse().map_err(|_| "--size")?,
                     h.parse().map_err(|_| "--size")?,
                 );
+            }
+            "--still" => {
+                o.still = match val("--still")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--still on|off".into()),
+                }
             }
             "--marks" => {
                 o.marks = match val("--marks")?.as_str() {
@@ -1687,6 +1703,17 @@ fn run(
     // Frames whose clear was skipped (`covers_view`), and of those (--cover-check) how many had
     // undrawn pixels.
     let mut covered_frames = 0u32;
+    // The ground and the models, kept while the camera stands (with fog, its map is kept too:
+    // `FogPass::set_keep`).
+    let mut still = (o.still && (fog.is_none() || o.fog_keep) && !o.cover_check)
+        .then(m2soft::still::StillView::default);
+    // When new marks were last drawn, and whether any are in the tiles since.
+    let mut marks_at = Instant::now();
+    let mut marks_new = false;
+    // The tick the water in view last moved, if any was.
+    let mut water_at: Option<u32> = None;
+    // Statistics: frames in which marks, water and models changed the view.
+    let mut change_count = [0u32; 3];
     let mut covered_but_undrawn = 0u32;
     let mut scratch = Scratch::default();
     let mut follow = Follow { team, target: None };
@@ -1942,7 +1969,7 @@ fn run(
         .as_deref()
         .and_then(|m| wobble::Wobble::new(&game.mesh, m, &mut fast));
     if let Some(w) = &wobble {
-        println!("water wobble: {} points", w.len());
+        println!("water wobble: {} points; {}", w.len(), w.pace());
     }
     // The models over reflective water, and the water's height under each (the client's
     // claim_model_cells: any reflective cell under the model's bounds), with the reflections'
@@ -2772,6 +2799,18 @@ fn run(
         ftrace("ticks stepped; drawing the landscape");
         let td = Instant::now();
         let vp = cam.view_proj_matrix(aspect);
+        let eye = cam.eye_position();
+        let view_size = (bufs[back].width, bufs[back].height);
+        // Whether anything of the ground, or of the models, in view changes.
+        let mut changed = (false, false);
+        // Under a camera that stands, marks wait a little and the water moves in steps: each
+        // time, the ground is drawn again.
+        let stands =
+            o.shots.is_empty() && (still.as_ref()).is_some_and(|s| s.stands(&vp, eye, view_size));
+        let water_wait = stands
+            && (wobble.as_ref().zip(water_at))
+                .is_some_and(|(w, at)| game.sim.current_tick.wrapping_sub(at) < w.step());
+        let water_moves = water_at.is_some() && !water_wait;
         if let Some(g) = ground.as_mut() {
             // A 32-texel square's middle on the ground, and a sphere around the square: half its
             // diagonal, and as much again for the slope and what the camera moves in a frame.
@@ -2794,25 +2833,47 @@ fn run(
                 let w = at(3) + rw;
                 w > 0.0 && at(0).abs() <= w + rx && at(1).abs() <= w + ry
             };
-            if o.shots.is_empty() {
-                g.encode(&mut mag_land, MARKS_A_FRAME, &in_view);
+            let budget = if o.shots.is_empty() {
+                MARKS_A_FRAME
             } else {
-                g.encode(&mut mag_land, u32::MAX, &in_view);
+                u32::MAX
+            };
+            marks_new |= g.encode(&mut mag_land, budget, &in_view) > 0;
+            if marks_new && (!stands || water_moves || marks_at.elapsed() >= MARKS_WAIT) {
+                marks_new = false;
+                changed.0 = true;
+                change_count[0] += 1;
+                marks_at = Instant::now();
             }
         }
         let mag = MaggieSpans { land: &mag_land };
         let frame = &mut bufs[back];
-        if let Some(w) = wobble.as_mut() {
+        if let Some(w) = wobble.as_mut().filter(|_| !water_wait) {
             let t = Instant::now();
-            w.apply(
+            let moved = w.apply(
                 &mut fast,
                 &vp,
                 mandrake_sprites::media::local_time(game.sim.current_tick),
             );
+            changed.0 |= moved;
+            if moved {
+                water_at = Some(game.sim.current_tick);
+            } else if !stands {
+                water_at = None;
+            }
+            change_count[1] += u32::from(moved);
             wobble_time += t.elapsed();
         }
+        if let Some(m) = &mut model_scene {
+            let moved = m.changed_in_view(&vp);
+            changed.1 = moved;
+            change_count[2] += u32::from(moved);
+        }
+        let plan = still
+            .as_mut()
+            .map_or(Plan::Draw, |s| s.plan(&vp, eye, view_size, changed));
         let cc = m2soft::cycle_count();
-        let covered = fast.covers_view(&vp, cam.eye_position());
+        let covered = plan == Plan::Restore || fast.covers_view(&vp, eye);
         if o.cover_check {
             frame.pixels_mut().fill(MAGENTA);
         } else if !covered {
@@ -2840,16 +2901,21 @@ fn run(
                 model_reflection_tris += u64::from(ms.triangles);
             }
         };
-        let ls = draw_landscape_split(
-            &land,
-            &fast,
-            &vp,
-            &mut scratch,
-            frame,
-            Some(&mag),
-            (ground_models || !mirrored.is_empty())
-                .then_some(&mut reflect as m2soft::fast::Between<'_>),
-        );
+        let ls = if let (Plan::Restore, Some(s)) = (plan, &still) {
+            s.restore(frame);
+            Default::default()
+        } else {
+            draw_landscape_split(
+                &land,
+                &fast,
+                &vp,
+                &mut scratch,
+                frame,
+                Some(&mag),
+                (ground_models || !mirrored.is_empty())
+                    .then_some(&mut reflect as m2soft::fast::Between<'_>),
+            )
+        };
         if o.cover_check {
             // Maggie's last span tail first, or its last pixels read as undrawn.
             mag.finish();
@@ -3173,12 +3239,49 @@ fn run(
             *any = true;
         }
         glow_cycles[0] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
+        // A picture to keep has the models but not the shadows: they come first.
+        let mut draw_models = |scene: &mut Option<ModelScene>, frame: &mut Frame16| {
+            let Some(m) = scene else {
+                return;
+            };
+            let ms = m.draw(frame, &vp, eye);
+            model_tris += u64::from(ms.triangles);
+            model_spans += u64::from(ms.spans);
+            model_float_tris += u64::from(ms.float_triangles);
+            model_float_spans += u64::from(ms.float_spans);
+            for (t, c) in model_cycles.iter_mut().zip(ms.cycles) {
+                *t += u64::from(c);
+            }
+        };
+        if matches!(plan, Plan::Keep | Plan::Ground)
+            && let Some(s) = &mut still
+        {
+            mag.finish();
+            if plan == Plan::Ground {
+                s.models_over(frame, model_scene.as_ref());
+            } else {
+                draw_models(&mut model_scene, frame);
+                mag.finish();
+            }
+            s.save(frame);
+        }
         if any_glow || any_shadow {
             // Maggie's last landscape span lands before the CPU changes the frame.
             let cc = m2soft::cycle_count();
             mag.finish();
             glow_cycles[1] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
             let cc = m2soft::cycle_count();
+            if plan != Plan::Draw
+                && let Some(s) = &mut still
+            {
+                let masks = [
+                    any_shadow.then_some(&shadow_mask),
+                    any_glow.then_some(&glow_mask),
+                ];
+                for mask in masks.into_iter().flatten().flatten() {
+                    s.note(mask, frame);
+                }
+            }
             if any_shadow && let Some(mask) = &mut shadow_mask {
                 mask.apply(frame, &shadow_light);
             }
@@ -3187,15 +3290,10 @@ fn run(
             }
             glow_cycles[2] += u64::from(m2soft::cycle_count().wrapping_sub(cc));
         }
-        if let Some(m) = &mut model_scene {
-            let ms = m.draw(frame, &vp, cam.eye_position());
-            model_tris += u64::from(ms.triangles);
-            model_spans += u64::from(ms.spans);
-            model_float_tris += u64::from(ms.float_triangles);
-            model_float_spans += u64::from(ms.float_spans);
-            for (t, c) in model_cycles.iter_mut().zip(ms.cycles) {
-                *t += u64::from(c);
-            }
+        if plan == Plan::Draw {
+            draw_models(&mut model_scene, frame);
+        } else if let Some(s) = &mut still {
+            s.uncover(frame, model_scene.as_ref());
         }
         lap(&mut t, &mut frame_parts[4]);
         let is_water = |x: f32, z: f32| {
@@ -3483,6 +3581,14 @@ fn run(
         reflection_count as f64 / f64::from(frames.max(1)),
         model_reflection_tris as f64 / f64::from(frames.max(1))
     );
+    if let Some(s) = &still {
+        let [drawn, kept, ground, restored] = s.count;
+        println!(
+            "still view: {drawn} frames drawn, {kept} kept, {ground} with new ground, {restored} copied back; changed by marks \
+             {}, water {}, models {}",
+            change_count[0], change_count[1], change_count[2]
+        );
+    }
     println!(
         "glows and shadows: {:.1} a frame, {:.1} of them on screen, {:.0} mask pixels a frame; ms a frame: \
          {:.2} laying them, {:.2} waiting for Maggie, {:.2} colouring",

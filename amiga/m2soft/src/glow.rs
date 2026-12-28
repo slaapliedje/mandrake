@@ -174,6 +174,25 @@ impl GlowMask {
         (&self.levels, &self.rows)
     }
 
+    /// The frame's runs that `apply` will change, in a frame of `width` x `height`: row, first
+    /// column, end column.
+    pub(crate) fn touched(&self, width: u32, height: u32, mut run: impl FnMut(u32, u32, u32)) {
+        for (my, &row) in (0u32..).zip(&self.rows) {
+            let mut bits = row;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                let n = (bits >> b).trailing_ones();
+                bits &= !((u32::MAX >> (32 - n)) << b);
+                let (x0, x1) = (2 * b * self.block, (2 * (b + n) * self.block).min(width));
+                for y in 2 * my..(2 * my + 2).min(height) {
+                    if x0 < x1 {
+                        run(y, x0, x1);
+                    }
+                }
+            }
+        }
+    }
+
     /// Marks columns `[first, end)` of row `y` as touched.
     #[inline]
     fn mark(&mut self, y: usize, first: u32, end: u32) {

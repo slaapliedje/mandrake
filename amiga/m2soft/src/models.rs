@@ -93,21 +93,48 @@ pub struct ModelScene {
     meshes: Vec<Mesh>,
     instances: Vec<Instance>,
     pages: SpritePages,
-    depth: Vec<u16>,
-    depth_base: usize,
+    /// The models' depths, which the sprites test, and those of the reflections and the surfaces
+    /// in the ground (made when first needed): apart, so that the models' last while the camera
+    /// stands ([`crate::still`]).
+    depths: Depths,
+    ground_depths: Option<Depths>,
     width: u32,
-    /// This frame: the rows whose depth is cleared (`start..end`), and the depth scale.
-    band: (u32, u32),
-    w_near: f32,
     // Scratch: the visible instances' clip-space vertices, and their screen x, y and 1/w (w 0
     // when behind the near plane).
     clip: Vec<[f32; 4]>,
     screen: Vec<[f32; 3]>,
-    /// Per row, the columns whose depth was written last frame (start, end): only those are
-    /// cleared again; the rest stays 0xFFFF.
-    dirty: Vec<(u16, u16)>,
     /// The map's tint as a colour multiply ([`crate::shade`]).
     shade: u32,
+    /// Where instances changed their mesh since `changed_in_view`: the spheres of what was
+    /// there and what is.
+    changes: Vec<([f32; 3], f32)>,
+}
+
+/// A depth buffer.
+struct Depths {
+    depth: Vec<u16>,
+    depth_base: usize,
+    /// The last drawing: the rows whose depth is cleared (`start..end`), and the depth scale.
+    band: (u32, u32),
+    w_near: f32,
+    /// Per row, the columns whose depth was written last time (start, end): only those are
+    /// cleared again; the rest stays 0xFFFF.
+    dirty: Vec<(u16, u16)>,
+}
+
+impl Depths {
+    fn new(width: u32, height: u32) -> Self {
+        let mut depth = vec![0xffffu16; (width * height) as usize + 32];
+        let depth_base = depth.as_ptr().align_offset(64).min(31);
+        depth.truncate((width * height) as usize + depth_base);
+        Self {
+            depth,
+            depth_base,
+            band: (0, 0),
+            w_near: MIN_W,
+            dirty: vec![(u16::MAX, 0); height as usize],
+        }
+    }
 }
 
 /// Nearer than this (in clip w) nothing is drawn.
@@ -220,22 +247,17 @@ impl ModelScene {
         for inst in &mut instances {
             place(inst, &meshes, Some(inst.mesh));
         }
-        let mut depth = vec![0xffffu16; (width * height) as usize + 32];
-        let depth_base = depth.as_ptr().align_offset(64).min(31);
-        depth.truncate((width * height) as usize + depth_base);
         Self {
             meshes,
             instances,
             pages,
-            depth,
-            depth_base,
+            depths: Depths::new(width, height),
+            ground_depths: None,
             width,
-            band: (0, 0),
-            w_near: MIN_W,
             clip: Vec::new(),
             screen: Vec::new(),
-            dirty: vec![(u16::MAX, 0); height as usize],
             shade: crate::shade::WHITE,
+            changes: Vec::new(),
         }
     }
 
@@ -254,8 +276,48 @@ impl ModelScene {
         if let Some(inst) = self.instances.get_mut(i)
             && (inst.shown != mesh.is_some() || mesh.is_some_and(|m| m != inst.mesh))
         {
+            if inst.shown {
+                self.changes.push((inst.centre, inst.radius));
+            }
             place(inst, &self.meshes, mesh);
+            if inst.shown {
+                self.changes.push((inst.centre, inst.radius));
+            }
         }
+    }
+
+    /// Whether any model in view changed (`set_mesh`) since the last call.
+    pub fn changed_in_view(&mut self, vp: &Mat4) -> bool {
+        if self.changes.is_empty() {
+            return false;
+        }
+        let pl = planes(vp);
+        self.changes.drain(..).fold(false, |any, (c, radius)| {
+            any || (pl.iter()).all(|q| q[0] * c[0] + q[1] * c[1] + q[2] * c[2] + q[3] >= -radius)
+        })
+    }
+
+    /// Row `y`'s depths where the last `draw` wrote any, in pairs, and their first pair's place.
+    pub(crate) fn drawn_pairs(&self, y: u32) -> Option<(usize, &[[u16; 2]])> {
+        if !(self.depths.band.0..self.depths.band.1).contains(&y) {
+            return None;
+        }
+        let &(a, b) = self.depths.dirty.get(y as usize)?;
+        let (a, b) = (usize::from(a / 2), usize::from(b).div_ceil(2));
+        let row = self.depths.depth_base + (y * self.width) as usize;
+        (a < b).then(|| (a, self.depths.depth[row + 2 * a..row + 2 * b].as_chunks().0))
+    }
+
+    /// Row `y`'s depths where the last `draw` wrote any inside `x0..x1`, and their first column
+    /// (0xffff where it drew nothing).
+    pub(crate) fn drawn(&self, y: u32, x0: u32, x1: u32) -> Option<(u32, &[u16])> {
+        if !(self.depths.band.0..self.depths.band.1).contains(&y) {
+            return None;
+        }
+        let &(a, b) = self.depths.dirty.get(y as usize)?;
+        let (a, b) = (x0.max(u32::from(a)), x1.min(u32::from(b)));
+        let row = self.depths.depth_base + (y * self.width) as usize;
+        (a < b).then(|| (a, &self.depths.depth[row + a as usize..row + b as usize]))
     }
 
     pub fn page_count(&self) -> usize {
@@ -269,12 +331,13 @@ impl ModelScene {
     /// The rows the depth buffer was cleared over this frame, and how to turn a clip w into a
     /// depth value there: what the sprites test against.
     pub fn depth_band(&mut self) -> Option<DepthBand<'_>> {
-        let (start, end) = self.band;
+        let d = &mut self.depths;
+        let (start, end) = d.band;
         (start < end).then(|| DepthBand {
             rows: start..end,
-            w_near: self.w_near,
+            w_near: d.w_near,
             width: self.width,
-            depth: &mut self.depth[self.depth_base..],
+            depth: &mut d.depth[d.depth_base..],
         })
     }
 
@@ -299,7 +362,7 @@ impl ModelScene {
 
     /// Draw the models' surfaces that lie in the ground. With the reflections, between the
     /// landscape's water and its dry land, and before them: the hills in front cover them, and
-    /// `draw` clears their depth.
+    /// their depths are not the models'.
     pub fn draw_ground(&mut self, frame: &mut Frame16, vp: &Mat4, eye: [f32; 3]) -> ModelStats {
         let has = |i: &usize| {
             let mesh = self.instances[*i].mesh as usize;
@@ -313,13 +376,15 @@ impl ModelScene {
             return ModelStats::default();
         }
         let shade = self.shade;
-        self.draw_items(frame, vp, eye, &items, shade, true)
+        self.with_ground_depths(frame, |s, frame| {
+            s.draw_items(frame, vp, eye, &items, shade, true)
+        })
     }
 
     /// Draw the reflections of instances in the water, before the models: each of `mirrored`
     /// (an instance and the height of the water's plane under it) upside down about the plane,
     /// times `shade` (the map's tint and the water's reflection tint). They are depth tested
-    /// among themselves; `draw` then clears that depth. Drawn between the landscape's water and
+    /// among themselves only. Drawn between the landscape's water and
     /// its dry land (`fast::draw_landscape_split`), they show only in the water.
     pub fn draw_reflections(
         &mut self,
@@ -331,7 +396,23 @@ impl ModelScene {
     ) -> ModelStats {
         let items: Vec<(usize, Option<f32>)> =
             mirrored.iter().map(|&(i, h)| (i, Some(h))).collect();
-        self.draw_items(frame, vp, eye, &items, shade, false)
+        self.with_ground_depths(frame, |s, frame| {
+            s.draw_items(frame, vp, eye, &items, shade, false)
+        })
+    }
+
+    /// `draw` with the ground's depths in place of the models'.
+    fn with_ground_depths(
+        &mut self,
+        frame: &mut Frame16,
+        draw: impl FnOnce(&mut Self, &mut Frame16) -> ModelStats,
+    ) -> ModelStats {
+        let own = (self.ground_depths.take())
+            .unwrap_or_else(|| Depths::new(self.width, self.depths.dirty.len() as u32));
+        let models = core::mem::replace(&mut self.depths, own);
+        let stats = draw(self, frame);
+        self.ground_depths = Some(core::mem::replace(&mut self.depths, models));
+        stats
     }
 
     fn draw_items(
@@ -344,9 +425,10 @@ impl ModelScene {
         ground: bool,
     ) -> ModelStats {
         let mut stats = ModelStats::default();
-        self.band = (0, 0);
+        self.depths.band = (0, 0);
         let (fw, fh) = (frame.width, frame.height);
-        if fw != self.width || (fw * fh) as usize > self.depth.len() - self.depth_base {
+        if fw != self.width || (fw * fh) as usize > self.depths.depth.len() - self.depths.depth_base
+        {
             return stats;
         }
         let pl = planes(vp);
@@ -381,7 +463,7 @@ impl ModelScene {
             let d = fwd[0] * c[0] + fwd[1] * c[1] + fwd[2] * c[2] + fwd[3];
             w_near = w_near.min(d - inst.radius);
         }
-        self.w_near = w_near.max(MIN_W);
+        self.depths.w_near = w_near.max(MIN_W);
         // The triangles facing the eye (the original's surface planes, with the eye in each
         // model's geometry space), their corners transformed, and the rows they cover. Model
         // corners are not shared between triangles, so back faces cost nothing past their test.
@@ -470,10 +552,10 @@ impl ModelScene {
         if band.0 >= band.1 {
             return stats;
         }
-        self.band = band;
+        self.depths.band = band;
         let c1 = crate::cycle_count();
-        let depth = &mut self.depth[self.depth_base..];
-        for (y, r) in self.dirty.iter_mut().enumerate() {
+        let depth = &mut self.depths.depth[self.depths.depth_base..];
+        for (y, r) in self.depths.dirty.iter_mut().enumerate() {
             if r.1 > r.0 {
                 let at = y * fw as usize;
                 depth[at + usize::from(r.0)..at + usize::from(r.1)].fill(0xffff);
@@ -484,9 +566,9 @@ impl ModelScene {
         let mut sp = Spans::begin(
             frame,
             depth,
-            &mut self.dirty,
+            &mut self.depths.dirty,
             &self.pages,
-            (self.w_near, shade),
+            (self.depths.w_near, shade),
         );
         for (n, &[i, ti]) in front.iter().enumerate() {
             let (i, ti) = (i as usize, ti as usize);

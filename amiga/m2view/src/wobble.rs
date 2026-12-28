@@ -104,13 +104,37 @@ impl Wobble {
         })
     }
 
+    /// How many ticks the water may stay put before it is seen to step: a twentieth of its
+    /// shortest wave, a quarter of a second at most.
+    pub fn step(&self) -> u32 {
+        (0..3)
+            .filter(|&k| self.tables[k].is_some() && self.frequency[k] != 0)
+            .map(|k| 65536 / i32::from(self.frequency[k]).unsigned_abs() / 20)
+            .min()
+            .map_or(1, |t| t.clamp(1, 7))
+    }
+
+    /// How far the water moves on each axis (world units) and how long a wave takes (ticks).
+    pub fn pace(&self) -> String {
+        let axis = |k: usize| {
+            let f = self.frequency[k];
+            let reach = (self.tables[k].as_ref()).map_or(0.0, |t| {
+                t.iter().fold(0.0f32, |m, v| m.max(v.abs())) * 512.0
+            });
+            format!("{reach:.0} in {}", 65536 / i32::from(f).abs().max(1))
+        };
+        format!("x {}, y {}, height {} ticks", axis(0), axis(1), axis(2))
+    }
+
     pub fn len(&self) -> usize {
         self.points.len()
     }
 
     /// Moves the water's points in the tiles `view_proj` may show for `local_time` (each point
     /// once per local tick: the others keep where they were last moved to until they are seen).
-    pub fn apply(&mut self, fast: &mut FastLandscape, view_proj: &Mat4, local_time: i32) {
+    /// Whether it moved any.
+    pub fn apply(&mut self, fast: &mut FastLandscape, view_proj: &Mat4, local_time: i32) -> bool {
+        let mut any = false;
         let now = self
             .frequency
             .map(|f| local_time.wrapping_mul(i32::from(f)) as u16);
@@ -131,6 +155,7 @@ impl Wobble {
                     continue;
                 }
                 *moved = local_time;
+                any = true;
                 let (index, [x, y, z], own) = self.points[k as usize];
                 // Axis order of the tables: world x, world y, height.
                 pos[index as usize] = [
@@ -141,6 +166,7 @@ impl Wobble {
             }
         }
         self.visible = tiles;
+        any
     }
 }
 
