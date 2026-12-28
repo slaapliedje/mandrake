@@ -1,0 +1,2 @@
+# Town Gates: Rurick leads the way home as long as the party stays near.
+guard 10190

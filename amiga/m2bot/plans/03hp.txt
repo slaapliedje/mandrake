@@ -1,0 +1,5 @@
+# Poachers: every deer must die; they come in waves, outside the walls.
+# Not won yet: the later waves explode among the hunters.
+march 80100 78500
+march 80300 71500
+hunt

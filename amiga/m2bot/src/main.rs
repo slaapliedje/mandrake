@@ -2,15 +2,16 @@
 //! stops and games that never end; each game's film can then be replayed on the V4.
 //!
 //!     m2bot DATA_DIR [--map MESH[,MESH...]] [--seeds N] [--first-seed S] [--difficulty N]
-//!           [--ticks MAX] [--out DIR]
+//!           [--ticks MAX] [--out DIR] [--plan FILE]
 //!
 //!     m2bot DATA_DIR --actions MESH
 //!
 //! The second form lists a map's script: each action with its parameters, to see what ends it.
-//! Without `--map`, every map. Each game runs in a process of its own (`--one`), so a crash or a
+//! Some maps have a plan (`plan`); `--plan` tries another. Without `--map`, every map. Each game runs in a process of its own (`--one`), so a crash or a
 //! hang costs only that game. In DIR: `MESH-SEED.m2rec` (the film), `.end` (the state it must
 //! replay to, as `m2replay` prints it), `.log`, and `results.tsv` for all of them.
 
+mod plan;
 mod player;
 
 use std::io::Write;
@@ -35,6 +36,7 @@ struct Opts {
     out: PathBuf,
     one: bool,
     actions: Option<String>,
+    plan: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -49,6 +51,7 @@ fn parse_args() -> Result<Opts, String> {
         out: "m2bot-out".into(),
         one: false,
         actions: None,
+        plan: None,
     };
     let mut args = std::env::args().skip(1);
     let mut data = None;
@@ -63,6 +66,7 @@ fn parse_args() -> Result<Opts, String> {
             "--ticks" => o.ticks = number(val()?)?,
             "--out" => o.out = val()?.into(),
             "--one" => o.one = true,
+            "--plan" => o.plan = Some(val()?.into()),
             "--actions" => o.actions = Some(val()?),
             _ if data.is_none() => data = Some(a),
             _ => return Err(format!("unknown argument {a}")),
@@ -102,6 +106,24 @@ fn state(sim: &Simulation) -> String {
 fn list_actions(o: &Opts, name: &str) -> Result<(), String> {
     let sim =
         m2replay::load_solo(&o.data, mesh_id(name)?, o.difficulty, 1, Default::default())?.sim;
+    let own = player::own_units(&sim);
+    for m in &sim.engine.monsters {
+        let Some(id) = m.unit_key() else { continue };
+        let kind = &sim.engine.monster_definitions[m.definition];
+        println!(
+            "unit {id} {} team {} at {},{}{}{}",
+            kind.tag,
+            m.team,
+            m.position.0,
+            m.position.1,
+            if own.contains(&id) { " OWN" } else { "" },
+            if m.flags & 0x4000_0000 != 0 {
+                " away"
+            } else {
+                ""
+            },
+        );
+    }
     let actions = sim.engine.map_actions.as_ref().ok_or("no actions")?;
     for a in &actions.actions {
         let mut line = format!("{} {} time {}", a.identifier, a.tag_name(), a.time);
@@ -137,7 +159,11 @@ fn play_one(o: &Opts) -> Result<(), String> {
     );
     sim.recorded_commands = Some(Vec::new());
     sim.recording_ended = false;
-    let mut bot = player::Player::new(seed);
+    let steps = match &o.plan {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => plan::of(name).to_string(),
+    };
+    let mut bot = player::Player::new(seed, plan::parse(&steps)?);
     let started = Instant::now();
     let start = player::census(&sim);
     let mut worst = (0, Duration::ZERO);
@@ -235,6 +261,11 @@ fn run_child(o: &Opts, name: &str, seed: u32) -> Result<String, String> {
         ])
         .arg("--out")
         .arg(&o.out)
+        .args(
+            o.plan
+                .iter()
+                .flat_map(|p| ["--plan".as_ref(), p.as_os_str()]),
+        )
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(err))
         .spawn()

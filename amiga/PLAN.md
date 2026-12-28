@@ -2651,3 +2651,16 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   still take the ground's.
 - All 186 pictures against the client's, mean difference in levels: 9.7 (with the old ground), 8.8
   (the simplified mesh), 7.6 now.
+
+### Plans for the campaign (2026-12-28)
+
+- `m2bot` follows a plan a map (`amiga/m2bot/plans/MESH.txt`: go, march, clear, guard, hunt, kill,
+  hold; `--plan FILE` tries one). With a plan each unit fights the enemy nearest to it, and leaves one
+  it has not finished in 40 s (behind a wall). `--actions MESH` lists the units too: the script's
+  unit numbers are the game's.
+- le3e (Town Gates): `guard 10190`, Rurick, who leads the way home: 9 of 10 won. ink3: `kill 10102`,
+  the Baron, ignoring his guards: 10 of 10.
+- Easiest difficulty, won in at least one game of three, 26 maps: l1, cr01, le3e, ink3, 10la, 11an,
+  14tr, 17dm, 24b2. Next: thkm (the pathfinder dwarf destroys the drawbridge's winch, 10259, then
+  all through the gate), neme (dwarf 10008 blows the bridge, Garrick crosses first), 03hp (deer
+  in four waves; the bot now gets out of the gates and kills half).

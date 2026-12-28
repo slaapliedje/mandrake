@@ -1,9 +1,23 @@
-//! The bot: sends all it commands at the nearest enemy, again and again. It gives only the
-//! commands a player's clicks give, so its films are ordinary films.
+//! The bot: follows the map's plan (`plan`), and without one, or once it is done, sends all it
+//! commands at the nearest enemy, again and again. It gives only the commands a player's clicks
+//! give, so its films are ordinary films.
+
+use std::collections::BTreeMap;
 
 use mandrake_hud::selection_rules::select_all_eligible;
 use mandrake_sim::engine_rng::MoveClick;
 use mandrake_sim::{AttackTarget, Simulation};
+
+use crate::plan::Step;
+
+/// With a plan: ticks between orders, and how near an enemy must be to be fought (world units).
+const PLAN_THINK: u32 = 45;
+const NEAR: i32 = 7168;
+/// Ticks before a unit is given the same target again.
+const REPEAT: u32 = 450;
+/// An enemy fought for this many ticks is left alone, until so many have gone by since.
+const REACH: u32 = 1200;
+const FORGET: u32 = 3600;
 
 /// Ticks between orders.
 const THINK: u32 = 90;
@@ -17,6 +31,15 @@ pub struct Player {
     foes: usize,
     since: u32,
     pub orders: u32,
+    plan: std::vec::IntoIter<Step>,
+    step: Option<Step>,
+    step_since: u32,
+    /// Where the last walk went.
+    walk: Option<(i32, i32)>,
+    /// Each unit's last target and when it was given: the same order again stops a shot.
+    fights: BTreeMap<u32, (u32, u32)>,
+    /// When each enemy was first fought.
+    tried: BTreeMap<u32, u32>,
 }
 
 /// A unit's id and place.
@@ -45,15 +68,39 @@ fn sides(sim: &Simulation) -> (Vec<u32>, Vec<Foe>) {
     (own, foes)
 }
 
+/// Where a unit is.
+fn place(sim: &Simulation, id: u32) -> (i32, i32) {
+    let i = sim.engine.monster_index_by_identifier(id as u16);
+    i.map_or((0, 0), |i| sim.engine.monsters[i].position)
+}
+
+/// Far apart: the longer side plus half the shorter.
+fn apart(a: (i32, i32), b: (i32, i32)) -> i32 {
+    let (x, y) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
+    x.max(y) + x.min(y) / 2
+}
+
 /// How many units the bot commands, and how many enemies are on the map.
 pub fn census(sim: &Simulation) -> (usize, usize) {
     let (own, foes) = sides(sim);
     (own.len(), foes.len())
 }
 
+/// The units the bot commands.
+pub fn own_units(sim: &Simulation) -> Vec<u32> {
+    sides(sim).0
+}
+
 impl Player {
-    pub fn new(seed: u32) -> Self {
+    pub fn new(seed: u32, plan: Vec<Step>) -> Self {
+        let mut plan = plan.into_iter();
         Self {
+            step: plan.next(),
+            plan,
+            step_since: 0,
+            walk: None,
+            fights: BTreeMap::new(),
+            tried: BTreeMap::new(),
             random: seed.wrapping_mul(2_654_435_761) | 1,
             skip: 0,
             foes: usize::MAX,
@@ -70,8 +117,122 @@ impl Player {
         self.random as usize % n.max(1)
     }
 
+    /// The plan's orders. False when there is no plan (left).
+    fn follow_plan(&mut self, sim: &mut Simulation) -> bool {
+        let Some(step) = self.step else { return false };
+        if !sim.current_tick.is_multiple_of(PLAN_THINK) {
+            return true;
+        }
+        let (own, foes) = sides(sim);
+        let own: Vec<Foe> = own.into_iter().map(|id| (id, place(sim, id))).collect();
+        if own.is_empty() {
+            return true;
+        }
+        let n = own.len() as i64;
+        let sum = own.iter().fold((0, 0), |s, (_, p)| {
+            (s.0 + i64::from(p.0), s.1 + i64::from(p.1))
+        });
+        let centre = ((sum.0 / n) as i32, (sum.1 / n) as i32);
+        let alive = |id: u32| sim.units.get(&id).is_some_and(|u| u.is_alive());
+        // The units to kill that are left: enemies or not.
+        let marked: Vec<Foe> = match step {
+            Step::Kill(ids) => ids
+                .into_iter()
+                .filter(|&id| id != 0 && alive(id))
+                .map(|id| (id, place(sim, id)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (to, done) = match step {
+            Step::Go(at, r) | Step::March(at, r) => (at, apart(centre, at) <= r),
+            Step::Clear(at, r) => (
+                at,
+                apart(centre, at) <= r && !foes.iter().any(|&(_, p)| apart(p, at) <= r),
+            ),
+            Step::Guard(id, _) if !alive(id) => (centre, true),
+            Step::Guard(id, until) => {
+                let at = place(sim, id);
+                (at, until.is_some_and(|(to, r)| apart(at, to) <= r))
+            }
+            Step::Hunt => {
+                let nearest = foes
+                    .iter()
+                    .filter(|(id, _)| {
+                        let tried = self.tried.get(id);
+                        tried.is_none_or(|&since| sim.current_tick < since + REACH)
+                    })
+                    .min_by_key(|&&(id, p)| (apart(centre, p), id));
+                (nearest.map_or(centre, |f| f.1), foes.is_empty())
+            }
+            Step::Kill(_) => {
+                let nearest = marked.iter().min_by_key(|&&(id, p)| (apart(centre, p), id));
+                (nearest.map_or(centre, |f| f.1), marked.is_empty())
+            }
+            Step::Hold(ticks) => (centre, sim.current_tick >= self.step_since + ticks),
+        };
+        if done {
+            println!("tick {}: done {step:?}, at {centre:?}", sim.current_tick);
+            (self.step, self.step_since) = (self.plan.next(), sim.current_tick);
+            self.walk = None;
+            return true;
+        }
+        // Each unit against the enemy nearest to it, if any is near the party or its charge.
+        let now = sim.current_tick;
+        // Fought for long and still there: out of reach. Leave it for a while.
+        self.tried.retain(|_, &mut since| now < since + FORGET);
+        let mut close = match step {
+            Step::Kill(_) => marked,
+            Step::March(..) => Vec::new(),
+            _ => foes,
+        };
+        close.retain(|(id, _)| self.tried.get(id).is_none_or(|&since| now < since + REACH));
+        let close: Vec<Foe> = close
+            .into_iter()
+            .filter(|&(_, p)| {
+                own.iter().any(|&(_, o)| apart(o, p) <= NEAR)
+                    || matches!(step, Step::Guard(..)) && apart(to, p) <= NEAR
+            })
+            .collect();
+        if !close.is_empty() {
+            let mut teams = BTreeMap::<u32, Vec<u32>>::new();
+            for &(id, p) in &own {
+                if let Some(&(foe, _)) = close.iter().min_by_key(|&&(f, q)| (apart(p, q), f)) {
+                    if self
+                        .fights
+                        .get(&id)
+                        .is_some_and(|&(f, since)| f == foe && now < since + REPEAT)
+                    {
+                        continue;
+                    }
+                    self.fights.insert(id, (foe, now));
+                    self.tried.entry(foe).or_insert(now);
+                    teams.entry(foe).or_default().push(id);
+                }
+            }
+            for (foe, units) in teams {
+                self.orders += 1;
+                sim.order_attack(&units, AttackTarget::Units(vec![foe]));
+            }
+            self.walk = None;
+            return true;
+        }
+        self.fights.clear();
+        // Not the same walk again, and no fidgeting round a charge that stands still.
+        let far = own.iter().any(|&(_, p)| apart(p, to) > 2048);
+        if far && self.walk.is_none_or(|w| apart(w, to) > 1024) {
+            self.orders += 1;
+            let ids: Vec<u32> = own.iter().map(|o| o.0).collect();
+            let _ = sim.local_move_click(&ids, MoveClick::Ground(to.0, to.1), None, false);
+            self.walk = Some(to);
+        }
+        true
+    }
+
     /// Before each tick.
     pub fn think(&mut self, sim: &mut Simulation) {
+        if self.follow_plan(sim) {
+            return;
+        }
         if !sim.current_tick.is_multiple_of(THINK) {
             return;
         }
@@ -86,13 +247,9 @@ impl Player {
             self.since = sim.current_tick;
         }
         self.foes = foes.len();
-        let at = |id: u32| {
-            let i = sim.engine.monster_index_by_identifier(id as u16);
-            i.map_or((0, 0), |i| sim.engine.monsters[i].position)
-        };
         let (mut x, mut y) = (0i64, 0i64);
         for &id in &own {
-            let p = at(id);
+            let p = place(sim, id);
             (x, y) = (x + i64::from(p.0), y + i64::from(p.1));
         }
         let n = own.len() as i64;

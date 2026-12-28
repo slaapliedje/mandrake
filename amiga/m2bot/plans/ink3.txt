@@ -1,0 +1,2 @@
+# The Baron must die before he gets to one of his ways out; his guards do not matter.
+kill 10102
