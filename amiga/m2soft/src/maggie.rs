@@ -38,7 +38,8 @@ pub(crate) const TILE_BYTES: usize =
 pub const LIFT: [u8; 3] = [5, 4, 6];
 
 fn lifted(px: [u8; 3], lift: [u8; 3]) -> [u8; 3] {
-    core::array::from_fn(|k| px[k].saturating_add(lift[k]))
+    let up = |k: usize| px[k].saturating_add(lift[k]);
+    [up(0), up(1), up(2)]
 }
 
 /// The landscape texture as Maggie tiles.
@@ -75,21 +76,34 @@ pub struct MaggieLandscape {
 /// the encoder's version, so a changed encoder or landscape never reads a stale file.
 pub(crate) fn cache_key(sources: &[&[u8]], size: [i32; 4]) -> u64 {
     const ENCODER_VERSION: u64 = 3;
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ENCODER_VERSION;
-    let mut mix = |w: u64| h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    let start = 0xcbf2_9ce4_8422_2325u64 ^ ENCODER_VERSION;
+    // `h = (h ^ w) * 0x100_0000_01b3` in 32-bit halves: the 68k calls a function for a 64-bit
+    // product, and a map has millions of these.
+    let (mut hi, mut lo) = ((start >> 32) as u32, start as u32);
+    let mut mix = |w: u32| {
+        const K: u32 = 0x1b3;
+        let x = lo ^ w;
+        let low = (x & 0xffff) * K;
+        let mid = (x >> 16) * K + (low >> 16);
+        lo = mid << 16 | low & 0xffff;
+        hi = hi
+            .wrapping_mul(K)
+            .wrapping_add(mid >> 16)
+            .wrapping_add(x << 8);
+    };
     for v in size {
-        mix(v as u32 as u64);
+        mix(v as u32);
     }
     for source in sources {
         let (words, rest) = source.as_chunks::<4>();
         for &w in words {
-            mix(u64::from(u32::from_le_bytes(w)));
+            mix(u32::from_le_bytes(w));
         }
         for &b in rest {
-            mix(u64::from(b));
+            mix(b.into());
         }
     }
-    h
+    u64::from(hi) << 32 | u64::from(lo)
 }
 
 /// Texels a side of the cells tiles are encoded in: one block of the smallest level.
@@ -447,17 +461,21 @@ impl MaggieLandscape {
 
 /// Half a square RGB level's size (`size` its side): each texel the mean of four.
 fn box_half(src: &[[u8; 3]], size: i32) -> Vec<[u8; 3]> {
-    let half = size / 2;
-    (0..half * half)
-        .map(|i| {
-            let (x, y) = (2 * (i % half), 2 * (i / half));
-            let at = |dx: i32, dy: i32| src[((y + dy) * size + x + dx) as usize];
-            let q = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
-            core::array::from_fn(|k| {
-                ((q.iter().map(|c| u16::from(c[k])).sum::<u16>() + 2) / 4) as u8
-            })
-        })
-        .collect()
+    // Plain loops, as `encode_block`.
+    let size = size as usize;
+    let mut out = Vec::with_capacity(size * size / 4);
+    for rows in src.chunks_exact(2 * size) {
+        let (upper, lower) = rows.split_at(size);
+        for (a, b) in upper.as_chunks::<2>().0.iter().zip(lower.as_chunks().0) {
+            let [[p, q], [r, s]]: [&[[u8; 3]; 2]; 2] = [a, b];
+            let mean = |k: usize| {
+                let sum = u32::from(p[k]) + u32::from(q[k]) + u32::from(r[k]) + u32::from(s[k]);
+                ((sum + 2) >> 2) as u8
+            };
+            out.push([mean(0), mean(1), mean(2)]);
+        }
+    }
+    out
 }
 
 /// Encode a `size` x `size` RGB texture as DXT1, four-colour blocks (no transparency): for each
@@ -804,6 +822,28 @@ fn sample(tex: &[[u8; 3]], size: i32, u: i32, v: i32, light: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_key_in_halves_is_the_64_bit_one() {
+        let bytes: Vec<u8> = (0..4099u32).map(|i| ((i * i * 31) >> 5) as u8).collect();
+        let size = [-3, 7, 1 << 30, 512];
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ 3;
+        let words = size
+            .iter()
+            .map(|&v| v as u32)
+            .chain(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&w| u32::from_le_bytes(w)),
+            )
+            .chain(bytes.as_chunks::<4>().1.iter().map(|&b| b.into()));
+        for w in words {
+            h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(cache_key(&[&bytes], size), h);
+    }
 
     #[test]
     fn dxt1_round_trip_is_close() {

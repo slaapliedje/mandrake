@@ -1195,23 +1195,23 @@ impl FastLandscape {
         let block_low = {
             let mut hit = vec![false; (cell_cols * cell_rows) as usize];
             for t in &land.triangles {
-                let p = t.map(|v| (i64::from(v % vw), i64::from(v / vw)));
+                let p = t.map(|v| ((v % vw) as i32, (v / vw) as i32));
                 let lo = (p.iter().map(|q| q.0).min(), p.iter().map(|q| q.1).min());
                 let hi = (p.iter().map(|q| q.0).max(), p.iter().map(|q| q.1).max());
                 let (Some(c0), Some(r0), Some(c1), Some(r1)) = (lo.0, lo.1, hi.0, hi.1) else {
                     continue;
                 };
-                for r in r0..r1.min(i64::from(cell_rows)) {
-                    for c in c0..c1.min(i64::from(cell_cols)) {
+                for r in r0..r1.min(cell_rows as i32) {
+                    for c in c0..c1.min(cell_cols as i32) {
                         // Doubled coordinates: the centre (2c + 1, 2r + 1) exactly.
                         let (x, y) = (2 * c + 1, 2 * r + 1);
-                        let e = |a: (i64, i64), b: (i64, i64)| {
+                        let e = |a: (i32, i32), b: (i32, i32)| {
                             (2 * b.0 - 2 * a.0) * (y - 2 * a.1)
                                 - (2 * b.1 - 2 * a.1) * (x - 2 * a.0)
                         };
                         let d = [e(p[0], p[1]), e(p[1], p[2]), e(p[2], p[0])];
                         if d.iter().all(|&v| v >= 0) || d.iter().all(|&v| v <= 0) {
-                            hit[(r * i64::from(cell_cols) + c) as usize] = true;
+                            hit[(r * cell_cols as i32 + c) as usize] = true;
                         }
                     }
                 }
@@ -1312,9 +1312,11 @@ impl FastLandscape {
         let mut padded = Vec::with_capacity((pad_stride * (th + 2 * PAD)) as usize);
         for y in -PAD..th + PAD {
             let row = (y.clamp(0, th - 1) * tw) as usize;
-            for x in -PAD..pad_stride - PAD {
-                padded.push(texels[row + x.clamp(0, tw - 1) as usize]);
-            }
+            let row = &texels[row..row + tw as usize];
+            padded.resize(padded.len() + PAD as usize, row[0]);
+            padded.extend_from_slice(row);
+            let right = (pad_stride - PAD - tw) as usize;
+            padded.resize(padded.len() + right, row[row.len() - 1]);
         }
         // m2soft_draw_run indexes the vertices without checks.
         if !corners_ok(&tris, land.points.len()) {

@@ -70,14 +70,15 @@ fn shaded(rgb: [f32; 3], shade: [u8; 8]) -> [u8; 3] {
 impl RainArt {
     /// `image(i)` gives drop image `i` as RGBA (width, height, texels; alpha under 128 is
     /// transparent), for `count` images; `shade` is the drops' shade.
-    pub fn new<'a>(
+    pub fn new<B: AsRef<[u8]>>(
         count: usize,
-        image: impl Fn(usize) -> Option<(u32, u32, &'a [u8])>,
+        image: impl Fn(usize) -> Option<(u32, u32, B)>,
         shade: [u8; 8],
     ) -> Self {
         let arts = (0..count)
             .map(|i| {
                 let (w, h, rgba) = image(i)?;
+                let rgba = rgba.as_ref();
                 if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
                     return None;
                 }

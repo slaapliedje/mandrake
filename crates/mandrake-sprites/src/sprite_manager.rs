@@ -202,7 +202,11 @@ impl SpriteSet {
         }
         let team = &self.scenery_objects.team_colours;
         let cache = &mut self.team_cache;
-        let mut cache_atlas = SpriteAtlasBuilder::default();
+        let mut cache_atlas = if cache.deferred {
+            SpriteAtlasBuilder::deferred()
+        } else {
+            SpriteAtlasBuilder::default()
+        };
         cache.index = decode_team_rows(
             team,
             &cache.sources,
@@ -216,9 +220,11 @@ impl SpriteSet {
 impl SpriteSet {
     /// Decode every sprite the map needs (`mesh_tag`, its connectors, the interface's
     /// collection) and work out the visuals that index them. The images and frames come back in
-    /// the builder: the client uploads them as its atlas, the V4 keeps them as they are.
+    /// `atlas_builder` (new, or `SpriteAtlasBuilder::deferred`): the client uploads them as its
+    /// atlas, the V4 makes its textures of them.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
+        mut atlas_builder: SpriteAtlasBuilder,
         small_archive: &TagArchive,
         large_archive: Option<&TagArchive>,
         mesh_tag: &MeshTag,
@@ -242,7 +248,6 @@ impl SpriteSet {
         };
         let mut object_bounds =
             object_bounds::SequenceBoundsTable::new(mesh_tag, &bounds_tags, mons_postprocess);
-        let mut atlas_builder = SpriteAtlasBuilder::default();
         let mut unit_visuals: BTreeMap<FourCC, UnitSpriteVisual> = BTreeMap::new();
         let mut coll_cache: BTreeMap<FourCC, Option<std::sync::Arc<CollectionTag>>> =
             BTreeMap::new();
@@ -889,7 +894,7 @@ impl SpriteSet {
         );
         let team_rows: std::collections::BTreeSet<(FourCC, i16)> =
             team_colours.monsters.values().copied().collect();
-        let images_before = atlas_builder.images.len();
+        let images_before = atlas_builder.image_count();
         let team_atlas = decode_team_rows(
             team_colours,
             &team_sources,
@@ -898,7 +903,7 @@ impl SpriteSet {
         );
         info!(
             "Team colours: {} unique sprite images for {} (unit, player, base) draws of {} rows",
-            atlas_builder.images.len() - images_before,
+            atlas_builder.image_count() - images_before,
             team_atlas.len(),
             team_colours.rows.len()
         );
@@ -951,6 +956,7 @@ impl SpriteSet {
             flag_core: flag_source.map(|(_, core, _)| core),
             flag_scenery: flag_scenery.into_iter().collect(),
             team_cache: TeamSpriteCache {
+                deferred: atlas_builder.stored.is_some(),
                 sources: team_sources,
                 ..Default::default()
             },

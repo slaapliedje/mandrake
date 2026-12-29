@@ -2728,7 +2728,7 @@ pub fn draw_test_triangles(n: usize, seed: u32) -> Vec<u16> {
         })
         .collect();
     let refs: Vec<(u32, u32, &[u8])> = images.iter().map(|v| (64, 64, v.as_slice())).collect();
-    let pages = SpritePages::build(&refs, Vec::new(), None);
+    let pages = SpritePages::build(&refs[..], Vec::new(), None);
     let (w, h) = (640u32, 480u32);
     let mut frame = Frame16::new(w, h);
     frame.clear();

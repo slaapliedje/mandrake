@@ -211,6 +211,7 @@ impl ClientSpriteManager {
             }
         };
         let (set, atlas_builder) = SpriteSet::build(
+            SpriteAtlasBuilder::default(),
             small_archive,
             large_archive,
             mesh_tag,

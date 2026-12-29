@@ -135,6 +135,35 @@ pub(crate) fn decode_bitmap_pixels(
     }
 }
 
+/// `decode_bitmap_pixels` for run-length bitmaps of a byte a pixel, a run at a time.
+fn decode_byte_runs(pixel_data: &[u8], w: usize, h: usize, flags: u16, out: &mut [u8]) {
+    let word = |pos: usize| {
+        crate::parse::be_i16(pixel_data, pos).map(|v| usize::from(v.max(0).cast_unsigned()))
+    };
+    let mut pos = 0usize;
+    for y in 0..h {
+        let (Some(run_count), Some(pcount)) = (word(pos), word(pos + 2)) else {
+            break;
+        };
+        let runs_end = pos + 4 + run_count * 4;
+        if let Some(runs) = pixel_data.get(pos + 4..runs_end) {
+            let mut raw = &pixel_data[runs_end..];
+            for &[a, b, c, d] in runs.as_chunks::<4>().0 {
+                let x0 = usize::from(i16::from_be_bytes([a, b]).max(0).cast_unsigned());
+                let x1 = usize::from(i16::from_be_bytes([c, d]).max(0).cast_unsigned()).min(w);
+                let n = x1.saturating_sub(x0).min(raw.len());
+                let (run, rest) = raw.split_at(n);
+                if n > 0 {
+                    out[y * w + x0..][..n].copy_from_slice(run);
+                }
+                raw = rest;
+            }
+        }
+        let row_bytes = run_count * 4 + 4 + pcount;
+        pos += row_bytes + usize::from(flags & 0x0040 != 0 && row_bytes & 1 != 0);
+    }
+}
+
 mod arc_slice_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::Arc;
@@ -178,22 +207,15 @@ pub const WIDE_PIXEL_OUTSIDE_RUN: u16 = 0xff00;
 impl BitmapFrame {
     pub fn to_rgba(&self, palette: &[[u8; 4]]) -> Vec<u8> {
         let total = (self.width as usize) * (self.height as usize);
-        let mut rgba = vec![0u8; total * 4];
         let zero_alpha = if (self.flags & 0x0006) == 0 { 255 } else { 0 };
-        for (i, &px) in self.pixels.iter().take(total).enumerate() {
-            let dst = i * 4;
-            if px == 0 {
-                rgba[dst + 3] = zero_alpha;
-            } else {
-                let c = palette
-                    .get(px as usize)
-                    .copied()
-                    .unwrap_or([px, px, px, 255]);
-                rgba[dst] = c[0];
-                rgba[dst + 1] = c[1];
-                rgba[dst + 2] = c[2];
-                rgba[dst + 3] = 255;
-            }
+        let mut colors: [[u8; 4]; 256] = std::array::from_fn(|i| {
+            let [r, g, b, _] = palette.get(i).copied().unwrap_or([i as u8; 4]);
+            [r, g, b, 255]
+        });
+        colors[0] = [0, 0, 0, zero_alpha];
+        let mut rgba = vec![0u8; total * 4];
+        for (dst, &px) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&*self.pixels) {
+            *dst = colors[usize::from(px)];
         }
         rgba
     }
@@ -778,7 +800,16 @@ impl CollectionTag {
                 Vec::new()
             };
 
-            if pixel_start <= pixel_end {
+            if pixel_start <= pixel_end && flags & 0x0014 == 0x0004 {
+                decode_byte_runs(pixel_slice, w as usize, h as usize, flags, &mut pixels);
+            } else if pixel_start <= pixel_end && flags & 0x0014 == 0 && pixel_count > 0 {
+                let stride = if bpr > 0 { bpr as usize } else { w.into() };
+                for (y, row) in pixels.chunks_exact_mut(w.into()).enumerate() {
+                    let src = pixel_slice.get(y * stride..).unwrap_or_default();
+                    let n = row.len().min(src.len());
+                    row[..n].copy_from_slice(&src[..n]);
+                }
+            } else if pixel_start <= pixel_end {
                 let is_rle = (flags & 0x0004) != 0;
                 let opaque_zero = (flags & 0x0002) == 0;
                 let wu = w as usize;
@@ -2216,6 +2247,47 @@ pub fn replace_overhead_dot256_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_runs_decode_as_pixel_by_pixel() {
+        let mut seed = 12345u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        for case in 0..2000u32 {
+            let (w, h) = (1 + next(20) as usize, 1 + next(6) as usize);
+            let flags = 0x0004 | if case & 1 == 0 { 0x0040 } else { 0 };
+            let mut data = Vec::new();
+            for _ in 0..h {
+                let runs = next(4);
+                let ends: Vec<(i16, i16)> = (0..runs)
+                    .map(|_| (next(24) as i16 - 1, next(26) as i16 - 1))
+                    .collect();
+                let count: i32 = ends.iter().map(|r| i32::from(r.1 - r.0).max(0)).sum();
+                // Now and then a count that disagrees with the runs.
+                let count = count as u32 + if next(8) == 0 { next(5) } else { 0 };
+                data.extend((runs as i16).to_be_bytes());
+                data.extend((count as i16).to_be_bytes());
+                for (a, b) in ends {
+                    data.extend(a.to_be_bytes());
+                    data.extend(b.to_be_bytes());
+                }
+                data.extend((0..count).map(|_| next(256) as u8));
+                if flags & 0x0040 != 0 && data.len() & 1 != 0 {
+                    data.push(0);
+                }
+            }
+            if next(3) == 0 {
+                data.truncate(next(data.len() as u32 + 1) as usize);
+            }
+            let mut slow = vec![0u8; w * h];
+            decode_bitmap_pixels(&data, w, h, 0, flags, |x, y, idx, _| slow[y * w + x] = idx);
+            let mut fast = vec![0u8; w * h];
+            decode_byte_runs(&data, w, h, flags, &mut fast);
+            assert_eq!(fast, slow, "case {case}");
+        }
+    }
 
     fn colorize_fixture(base_hue: u16) -> CollectionTag {
         let mut mask = [0u8; 32];

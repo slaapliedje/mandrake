@@ -1001,6 +1001,82 @@ enum SpriteSource {
     Maggie(SpritePages),
 }
 
+/// The sprite set's images for the texture store.
+struct BuiltImages<'a>(&'a SpriteAtlasBuilder);
+
+impl m2soft::sprites::Images for BuiltImages<'_> {
+    fn sizes(&self) -> Vec<(u32, u32)> {
+        (0..self.0.image_count())
+            .map(|i| self.0.image_size(i))
+            .collect()
+    }
+
+    fn key(&self, key: &mut m2soft::sprites::Key) {
+        for (i, (w, h)) in self.sizes().into_iter().enumerate() {
+            key.mix(w);
+            key.mix(h);
+            key.bytes(&self.0.image_texels(i));
+        }
+    }
+
+    /// A set a collection and palette: the sprites of one unit in one colouring.
+    fn sets(&self) -> Option<Vec<(u64, Vec<usize>)>> {
+        use m2soft::sprites::Key;
+        use mandrake_sprites::decode::StoredImage;
+        let stored = self.0.stored.as_ref()?;
+        let sum = |bytes: &[u8]| {
+            let mut k = Key::default();
+            k.bytes(bytes);
+            k.finish()
+        };
+        // Many images share a bitmap or a palette: each is read once, known by its address.
+        let mut sums = std::collections::HashMap::new();
+        let mut shared = |bytes: &[u8]| {
+            *sums
+                .entry((bytes.as_ptr(), bytes.len()))
+                .or_insert_with(|| sum(bytes))
+        };
+        let mut sets = std::collections::BTreeMap::<_, (Key, Vec<usize>)>::new();
+        for (i, img) in stored.iter().enumerate() {
+            let set = match img {
+                StoredImage::Decoded(_) => None,
+                StoredImage::Bitmap(b) => Some((b.coll_id, shared(b.palette.as_flattened()))),
+            };
+            let (key, which) = sets.entry(set).or_default();
+            which.push(i);
+            let (w, h) = self.0.image_size(i);
+            key.mix(w);
+            key.mix(h);
+            match img {
+                StoredImage::Decoded(img) => key.bytes(img.as_raw()),
+                StoredImage::Bitmap(b) => {
+                    key.mix(b.frame.flags.into());
+                    let pixels = shared(&b.frame.pixels);
+                    pixels.into_iter().for_each(|w| key.mix(w));
+                    for &p in &*b.frame.wide_pixels {
+                        key.mix(p.into());
+                    }
+                    for &c in b.color_table.as_flattened() {
+                        key.mix(c.into());
+                    }
+                }
+            }
+        }
+        let sets = sets.into_iter().map(|(set, (mut key, which))| {
+            if let Some((_, palette)) = set {
+                palette.into_iter().for_each(|w| key.mix(w));
+            }
+            let [a, b] = key.finish();
+            (u64::from(a) << 32 | u64::from(b), which)
+        });
+        Some(sets.collect())
+    }
+
+    fn texels(&self, i: usize) -> std::borrow::Cow<'_, [u8]> {
+        self.0.image_texels(i)
+    }
+}
+
 impl SpriteSource {
     fn new(
         builder: &SpriteAtlasBuilder,
@@ -1008,20 +1084,26 @@ impl SpriteSource {
         layout: m2soft::sprites::Layout,
         cache: Option<&Path>,
     ) -> Self {
-        let images: Vec<(u32, u32, &[u8])> = builder
-            .images
-            .iter()
-            .map(|i| (i.width(), i.height(), i.as_raw().as_slice()))
-            .collect();
         let frames = builder
             .frame_refs
             .iter()
             .map(|f| f.image_index as u32)
             .collect();
         if cpu {
-            Self::Cpu(SpriteStore::new(images, frames))
+            Self::Cpu(SpriteStore::new(
+                (0..builder.image_count()).map(|i| {
+                    let (w, h) = builder.image_size(i);
+                    (w, h, builder.image_texels(i))
+                }),
+                frames,
+            ))
         } else {
-            Self::Maggie(SpritePages::build_as(&images, frames, cache, layout))
+            Self::Maggie(SpritePages::build_as(
+                &BuiltImages(builder),
+                frames,
+                cache,
+                layout,
+            ))
         }
     }
 
@@ -1051,7 +1133,8 @@ impl SpriteSource {
 }
 
 /// Start-up trace for platforms where m2view crashes before it can report (ApolloOS): each step
-/// appends a line and closes the file, as AROS keeps a file's writes until it is closed.
+/// appends a line and closes the file, as AROS keeps a file's writes until it is closed. Each line
+/// starts with the seconds since the first.
 static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Delivers Maggie's pending span tails into its sink when dropped (`m2soft::maggie::flush_tails`).
@@ -1066,6 +1149,8 @@ impl Drop for MaggieTails {
 pub(crate) fn trace(step: &str) {
     if let Some(path) = TRACE.get() {
         use std::io::Write;
+        static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let at = FIRST.get_or_init(Instant::now).elapsed().as_secs_f32();
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1089,7 +1174,7 @@ pub(crate) fn trace(step: &str) {
                 let spare = unsafe { __amiga_rt_stack_untouched() };
                 let _ = writeln!(
                     f,
-                    "{step} (free {} KB, largest {} KB, heap live {} KB, pools {} KB, stack untouched {} KB)",
+                    "{at:7.2} {step} (free {} KB, largest {} KB, heap live {} KB, pools {} KB, stack untouched {} KB)",
                     free >> 10,
                     largest >> 10,
                     live >> 10,
@@ -1098,7 +1183,7 @@ pub(crate) fn trace(step: &str) {
                 );
             }
             #[cfg(not(target_arch = "m68k"))]
-            let _ = writeln!(f, "{step}");
+            let _ = writeln!(f, "{at:7.2} {step}");
         }
     }
 }
@@ -1390,6 +1475,7 @@ fn run(
     });
     let t2 = Instant::now();
     let (set, builder) = SpriteSet::build(
+        SpriteAtlasBuilder::deferred(),
         &game.small,
         Some(&game.large),
         &game.mesh,
@@ -1405,11 +1491,21 @@ fn run(
     trace("sprite set built");
     let store = SpriteSource::new(&builder, o.cpu_sprites, o.sprite_layout, cache.as_deref());
     // Smoke and other soft images, blended by the CPU (Maggie cannot blend).
+    trace("sprite textures ready");
     let soft = m2soft::blend::SoftSprites::new(
-        builder
-            .images
-            .iter()
-            .map(|i| (i.width(), i.height(), i.as_raw().as_slice())),
+        (0..builder.image_count()).map(|i| {
+            let (w, h) = builder.image_size(i);
+            let soft = match builder.stored.as_ref().map(|s| &s[i]) {
+                Some(mandrake_sprites::decode::StoredImage::Bitmap(b)) => b.has_soft_alpha(),
+                _ => true,
+            };
+            let texels = if soft {
+                builder.image_texels(i)
+            } else {
+                (&[][..]).into()
+            };
+            (w, h, texels)
+        }),
         builder
             .frame_refs
             .iter()
@@ -1488,8 +1584,8 @@ fn run(
                 p.bitmap_count(),
                 |i| {
                     let f = builder.frame_refs.get(p.atlas_index(i)?)?;
-                    let img = builder.images.get(f.image_index)?;
-                    Some((img.width(), img.height(), img.as_raw().as_slice()))
+                    let (w, h) = builder.image_size(f.image_index);
+                    Some((w, h, builder.image_texels(f.image_index)))
                 },
                 m2soft::rain::UNSHADED,
             )
@@ -2957,7 +3053,7 @@ fn run(
                 &new_rows,
                 o.cpu_sprites,
                 o.sprite_layout,
-                None,
+                cache.as_deref(),
             ));
             println!(
                 "team colours {} ms: {}",

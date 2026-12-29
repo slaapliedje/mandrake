@@ -1902,6 +1902,7 @@ game 2 was down to timing. A host waiting at the barrier needs no pongs: a PC jo
   game (unit colour variants follow the game's seed, so the key is new each time), and the V4
   rebuilds all 29 pages (15 MB, 2.5 minutes) for every game. Speed up the DXT1 encoding of the
   pages, or cache per image, in the performance pass.
+  (Done 2026-12-29: a file a set of sprites, see "Loading time".)
 - The level rebuilds sprite pages mid-game when team colours change (`team_store`), without
   polling the network: on the V4 that could take long enough for the host to drop it.
 
@@ -2781,3 +2782,32 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   shadow kernels have a section of their own (`.text.m2soft_glow`), placed after `GlowMask::add`.
 - V4, before -> after: l1's battle 11.7 -> 13.0 fps, 22da 18.9 -> 18.8, 23b1 46.0 -> 46.1, cr01 34.0 ->
   33.0 (every layout with the new code tried: 33.0-33.5).
+
+### Loading time (2026-12-29)
+
+Seconds from the start to the last loading step on the V4, `--log` (its lines now carry the time):
+
+| Map | Before | Now | Now, first time |
+|---|---|---|---|
+| l1 | 45.0 | 29.0 | 90 |
+| 22da | 63.0 | 34.8 | 126 |
+| cr01 | - | 24.5 | 50 (after the other two) |
+
+- Sprites were 20 of l1's 45 s and 39 of 22da's 63 with the finished textures in the cache: every
+  image was decoded to RGBA (9 s on 22da), hashed for the cache file's name (7.8 s) and searched
+  for soft alpha (7.7 s). `SpriteAtlasBuilder::deferred` keeps the bitmaps and palettes instead;
+  the texels are made only for images to encode, soft ones and the rain's.
+- The cache holds a file (`m2images-*`) a set of sprites, one collection in one palette, instead
+  of one a game. Missions share them, and a network game's unit colours no longer make everything
+  new. All 35 maps' cache with these took 192 MB on the PC, 775 MB before. Old `m2sprites-*` files
+  are not read any more. The team colours first drawn in mid-game use the cache too.
+- The names are the same on the PC and the V4, but some recoloured palettes are not: `rgb_to_hsv`
+  rounds a channel one step differently on the 68k (29 of 99 sets on three maps). So a cache for
+  the V4 has to be made on a V4.
+- Encoding: 3.8 s a 1024 page before, 1.8 now, the blocks identical (plain loops for the GCC
+  backend; `[T; N]::map` alone cost a fifth of it).
+- Run-length and plain bitmaps are copied by runs and rows; `cache_key` multiplies in 32-bit
+  halves (same values); the landscape's border is filled by rows.
+- Checked: 141 pictures from the bot films identical to the version before, both reference films.
+- What is left on 22da: the sprite set 10 s (mostly unpacking bitmaps and matching palettes), the
+  game 7.5, the landscape 6.6, textures 4, tiles 2.2.

@@ -69,8 +69,8 @@ pub struct SpriteStore {
 impl SpriteStore {
     /// `images` are RGBA (alpha under 128 is transparent, as DXT1's one bit); `frame_images` gives
     /// each frame index (a billboard's layer) its image.
-    pub fn new<'a>(
-        images: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
+    pub fn new<B: AsRef<[u8]>>(
+        images: impl IntoIterator<Item = (u32, u32, B)>,
         frame_images: Vec<u32>,
     ) -> Self {
         let images = images
@@ -78,7 +78,13 @@ impl SpriteStore {
             .map(|(w, h, rgba)| Image {
                 w,
                 h,
-                px: rgba.as_chunks::<4>().0.iter().map(texel565).collect(),
+                px: rgba
+                    .as_ref()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(texel565)
+                    .collect(),
             })
             .collect();
         Self {
@@ -235,6 +241,7 @@ fn from565(c: u16) -> [u8; 3] {
 }
 
 /// The four entries of a DXT1 block: four colours when c0 > c1, else three and transparency.
+#[cfg(any(test, not(target_arch = "m68k")))]
 fn dxt1_palette(c0: u16, c1: u16) -> ([[u8; 3]; 4], bool) {
     let (a, b) = (from565(c0), from565(c1));
     let mix = |wa: u16, wb: u16, d: u16| -> [u8; 3] {
@@ -248,70 +255,163 @@ fn dxt1_palette(c0: u16, c1: u16) -> ([[u8; 3]; 4], bool) {
 }
 
 /// One 4x4 block. Texels are 0x01RRGGBB when opaque, 0 when transparent.
+// Plain loops over words, as `maggie::encode_block`: rustc's GCC backend turns iterator chains
+// here into thousands of cycles a block, and a map has a million blocks.
 fn encode_block(px: &[u32; 16]) -> [u8; 8] {
-    let rgb = |p: u32| [(p >> 16) as u8, (p >> 8) as u8, p as u8];
-    let opaque = |p: u32| p & 0x0100_0000 != 0;
-    if !px.iter().any(|&p| opaque(p)) {
-        return [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    // The opaque texels' colours, in order.
+    let mut c = [[0i32; 3]; 16];
+    let (mut lo, mut hi) = ([255i32; 3], [0i32; 3]);
+    let (mut n, mut holes) = (0usize, 0u32);
+    let mut i = 0;
+    while i < 16 {
+        let p = px[i];
+        if p & 0x0100_0000 != 0 {
+            let q = [
+                (p >> 16 & 255) as i32,
+                (p >> 8 & 255) as i32,
+                (p & 255) as i32,
+            ];
+            let mut k = 0;
+            while k < 3 {
+                if q[k] < lo[k] {
+                    lo[k] = q[k];
+                }
+                if q[k] > hi[k] {
+                    hi[k] = q[k];
+                }
+                k += 1;
+            }
+            c[n & 15] = q;
+            n += 1;
+        } else {
+            holes |= 3 << (2 * i);
+        }
+        i += 1;
     }
-    let holes = px.iter().any(|&p| !opaque(p));
+    let block = |c0: u16, c1: u16, bits: u32| {
+        let (a, b, c) = (c0.to_le_bytes(), c1.to_le_bytes(), bits.to_le_bytes());
+        [a[0], a[1], b[0], b[1], c[0], c[1], c[2], c[3]]
+    };
+    if n == 0 {
+        return block(0, 0, u32::MAX);
+    }
     // End points: real colours of the block, far apart: the texel lowest along the colours'
     // spread (the bounding box's diagonal), then the texel furthest from it, then the texel
     // furthest from that (ties along the diagonal cannot merge two colours).
-    let (mut lo, mut hi) = ([255i32; 3], [0i32; 3]);
-    for &p in px.iter().filter(|&&p| opaque(p)) {
-        let c = rgb(p);
-        for k in 0..3 {
-            lo[k] = lo[k].min(i32::from(c[k]));
-            hi[k] = hi[k].max(i32::from(c[k]));
-        }
-    }
     let axis = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    let along = |c: [u8; 3]| -> i32 { (0..3).map(|k| i32::from(c[k]) * axis[k]).sum() };
-    let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
-        (0..3)
-            .map(|k| (i32::from(a[k]) - i32::from(b[k])).pow(2))
-            .sum()
+    let (mut start, mut least) = (c[0], i32::MAX);
+    let mut i = 0;
+    while i < n {
+        let q = &c[i & 15];
+        let along = q[0] * axis[0] + q[1] * axis[1] + q[2] * axis[2];
+        if along < least {
+            (start, least) = (*q, along);
+        }
+        i += 1;
+    }
+    let dist = |a: &[i32; 3], b: &[i32; 3]| {
+        let (r, g, b) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+        r * r + g * g + b * b
     };
-    let colours = || px.iter().filter(|&&p| opaque(p)).map(|&p| rgb(p));
-    let start = colours().min_by_key(|&c| along(c)).unwrap_or_default();
-    let furthest = |from: [u8; 3]| colours().max_by_key(|&c| dist(c, from)).unwrap_or(from);
+    // The last of the furthest.
+    let furthest = |from: [i32; 3]| {
+        let (mut far, mut most) = (from, 0);
+        let mut i = 0;
+        while i < n {
+            let d = dist(&c[i & 15], &from);
+            if d >= most {
+                (far, most) = (c[i & 15], d);
+            }
+            i += 1;
+        }
+        far
+    };
     let e_hi = furthest(start);
     let e_lo = furthest(e_hi);
-    let (h, l) = (
-        rgb565(e_hi[0], e_hi[1], e_hi[2]),
-        rgb565(e_lo[0], e_lo[1], e_lo[2]),
-    );
-    let (c0, c1) = if holes {
+    let to565 = |c: [i32; 3]| rgb565(c[0] as u8, c[1] as u8, c[2] as u8);
+    let (h, l) = (to565(e_hi), to565(e_lo));
+    let (c0, c1) = if holes != 0 {
         (h.min(l), h.max(l))
     } else {
         (h.max(l), h.min(l))
     };
-    let (pal, three) = dxt1_palette(c0, c1);
-    let choices = if three { 3 } else { 4 };
-    let mut bits = 0u32;
-    for (i, &p) in px.iter().enumerate() {
-        let k = if !opaque(p) {
-            3
-        } else if c0 == c1 {
-            0
-        } else {
-            let c = rgb(p);
-            (0..choices)
-                .min_by_key(|&k| {
-                    (0..3)
-                        .map(|j| {
-                            let d = i32::from(pal[k][j]) - i32::from(c[j]);
-                            d * d
-                        })
-                        .sum::<i32>()
-                })
-                .unwrap_or(0)
-        };
-        bits |= (k as u32) << (2 * i);
+    if c0 == c1 {
+        return block(c0, c1, holes);
     }
-    let (a, b, c) = (c0.to_le_bytes(), c1.to_le_bytes(), bits.to_le_bytes());
-    [a[0], a[1], b[0], b[1], c[0], c[1], c[2], c[3]]
+    // `dxt1_palette`, in words.
+    let (a, b, three) = (from565(c0), from565(c1), c0 <= c1);
+    let mut pal = [[0i32; 3]; 4];
+    let mut k = 0;
+    while k < 3 {
+        let (a, b) = (i32::from(a[k]), i32::from(b[k]));
+        pal[0][k] = a;
+        pal[1][k] = b;
+        if three {
+            pal[2][k] = (a + b) / 2;
+        } else {
+            pal[2][k] = (2 * a + b) / 3;
+            pal[3][k] = (a + 2 * b) / 3;
+        }
+        k += 1;
+    }
+    let mut bits = holes;
+    let (mut i, mut next) = (0, 0);
+    while i < 16 {
+        if holes >> (2 * i) & 1 == 0 {
+            let q = &c[next & 15];
+            next += 1;
+            // The first of the nearest.
+            let (mut best, mut least) = (0, dist(&pal[0], q));
+            let d = dist(&pal[1], q);
+            if d < least {
+                (best, least) = (1, d);
+            }
+            let d = dist(&pal[2], q);
+            if d < least {
+                (best, least) = (2, d);
+            }
+            if !three && dist(&pal[3], q) < least {
+                best = 3;
+            }
+            bits |= best << (2 * i);
+        }
+        i += 1;
+    }
+    block(c0, c1, bits)
+}
+
+/// The blocks of a `w` x `h` RGBA image, by rows, its last ones filled up with transparency.
+fn encode_image((w, h): (u32, u32), rgba: &[u8], out: &mut Vec<u8>) {
+    let (w, blocks) = (w as usize, w.div_ceil(4) as usize);
+    let mut rows = vec![0u32; blocks * 16];
+    let texels = rgba.as_chunks::<4>().0;
+    for by in 0..h.div_ceil(4) as usize {
+        rows.fill(0);
+        for (row, px) in rows
+            .chunks_exact_mut(blocks * 4)
+            .zip(texels[by * 4 * w..].chunks_exact(w))
+        {
+            for (d, p) in row.iter_mut().zip(px) {
+                if p[3] >= 128 {
+                    let [r, g, b, _] = p.map(u32::from);
+                    *d = 0x0100_0000 | r << 16 | g << 8 | b;
+                }
+            }
+        }
+        for bx in 0..blocks {
+            let mut px = [0u32; 16];
+            for (r, px) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let at = (r * blocks + bx) * 4;
+                px.copy_from_slice(&rows[at..at + 4]);
+            }
+            out.extend_from_slice(&encode_block(&px));
+        }
+    }
+}
+
+/// `encode_image`'s length in bytes.
+fn encoded_len((w, h): (u32, u32)) -> usize {
+    (w.div_ceil(4) * h.div_ceil(4)) as usize * 8
 }
 
 #[cfg(not(target_arch = "m68k"))]
@@ -337,34 +437,90 @@ fn decode_texture(page: &[u8], log2: u16) -> Vec<u16> {
     out
 }
 
-/// The cache file's key: two 32-bit lanes over the sizes and texels (32-bit arithmetic: the 68k
-/// has no fast 64-bit multiply), with the encoder's version.
-fn pages_key(images: &[(u32, u32, &[u8])], frames: &[u32]) -> u64 {
-    const ENCODER_VERSION: u32 = 1;
-    let (mut a, mut b) = (0x811c_9dc5u32 ^ ENCODER_VERSION, 0x2545_f491u32);
-    let mut mix = |w: u32| {
-        a = (a.rotate_left(5) ^ w).wrapping_mul(0x9e37_79b9);
-        b = (b ^ w).wrapping_mul(0x0100_0193);
-    };
-    mix(images.len() as u32);
-    for &(w, h, px) in images {
-        mix(w);
-        mix(h);
-        for &t in px.as_chunks::<4>().0 {
-            mix(u32::from_le_bytes(t));
+/// A cache file's key: two 32-bit lanes (32-bit arithmetic: the 68k has no fast 64-bit multiply).
+/// The same on every machine, so that a PC can make the V4's files.
+pub struct Key(u32, u32);
+
+impl Default for Key {
+    fn default() -> Self {
+        const ENCODER_VERSION: u32 = 1;
+        Self(0x811c_9dc5 ^ ENCODER_VERSION, 0x2545_f491)
+    }
+}
+
+impl Key {
+    pub fn mix(&mut self, w: u32) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x9e37_79b9);
+        self.1 = (self.1 ^ w).wrapping_mul(0x0100_0193);
+    }
+
+    pub fn bytes(&mut self, bytes: &[u8]) {
+        self.mix(bytes.len() as u32);
+        let (words, rest) = bytes.as_chunks::<4>();
+        for &w in words {
+            self.mix(u32::from_be_bytes(w));
+        }
+        for &b in rest {
+            self.mix(b.into());
         }
     }
-    for &f in frames {
-        mix(f);
+
+    pub fn finish(self) -> [u32; 2] {
+        [self.0, self.1]
     }
+}
+
+/// The images [`SpritePages`] are made of, their texels asked for only when no cache file has the
+/// pages.
+pub trait Images {
+    fn sizes(&self) -> Vec<(u32, u32)>;
+    /// Mixes in the images' sizes and what their texels are made from.
+    fn key(&self, key: &mut Key);
+    /// Image `i` as RGBA (alpha under 128 is transparent).
+    fn texels(&self, i: usize) -> std::borrow::Cow<'_, [u8]>;
+    /// The images in sets, each with a key of what its texels are made from: a cache file a set,
+    /// so that a game whose sprites partly differ encodes only those. None: one file for all.
+    fn sets(&self) -> Option<Vec<(u64, Vec<usize>)>> {
+        None
+    }
+}
+
+impl Images for [(u32, u32, &[u8])] {
+    fn sizes(&self) -> Vec<(u32, u32)> {
+        self.iter().map(|&(w, h, _)| (w, h)).collect()
+    }
+
+    fn key(&self, key: &mut Key) {
+        for &(w, h, px) in self {
+            key.mix(w);
+            key.mix(h);
+            for &t in px.as_chunks::<4>().0 {
+                key.mix(u32::from_le_bytes(t));
+            }
+        }
+    }
+
+    fn texels(&self, i: usize) -> std::borrow::Cow<'_, [u8]> {
+        self[i].2.into()
+    }
+}
+
+fn pages_key(images: &(impl Images + ?Sized), count: usize, frames: &[u32]) -> u64 {
+    let mut key = Key::default();
+    key.mix(count as u32);
+    images.key(&mut key);
+    for &f in frames {
+        key.mix(f);
+    }
+    let [a, b] = key.finish();
     u64::from(a) << 32 | u64::from(b)
 }
 
 impl SpritePages {
-    /// Pack and encode `images` (RGBA, alpha under 128 transparent), or read the result from
-    /// `cache_dir` when an earlier run left it there.
+    /// Pack and encode `images`, or read the result from `cache_dir` when an earlier run left it
+    /// there.
     pub fn build(
-        images: &[(u32, u32, &[u8])],
+        images: &(impl Images + ?Sized),
         frame_images: Vec<u32>,
         cache_dir: Option<&std::path::Path>,
     ) -> Self {
@@ -373,12 +529,12 @@ impl SpritePages {
 
     /// As [`Self::build`], in `layout`.
     pub fn build_as(
-        images: &[(u32, u32, &[u8])],
+        images: &(impl Images + ?Sized),
         frame_images: Vec<u32>,
         cache_dir: Option<&std::path::Path>,
         layout: Layout,
     ) -> Self {
-        let sizes: Vec<(u32, u32)> = images.iter().map(|&(w, h, _)| (w, h)).collect();
+        let sizes = images.sizes();
         let (places, pages) = match layout {
             Layout::Pages => pack(&sizes),
             Layout::Own => own_textures(&sizes, PAGE, true),
@@ -418,64 +574,67 @@ impl SpritePages {
         let mut store = vec![0u8; total + 32];
         let base = store.as_ptr().align_offset(32);
         let body = base..base + total;
-        let cache = cache_dir.map(|d| {
-            let prefix = match layout {
-                Layout::Pages => "m2sprites",
-                Layout::Own => "m2spriteo",
-                Layout::Exact => "m2spritex",
-                Layout::Mixed => "m2spritem",
-            };
-            d.join(format!(
-                "{prefix}-{:016x}.bin",
-                pages_key(images, &frame_images)
-            ))
-        });
-        let cached = cache
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .filter(|b| b.len() == body.len());
-        let from_cache = cached.is_some();
-        if let Some(bytes) = cached {
-            store[body].copy_from_slice(&bytes);
-        } else {
-            let mut by_tex: Vec<Vec<usize>> = vec![Vec::new(); pages];
-            for (i, pl) in places.iter().enumerate() {
-                if *pl != UNPLACED {
-                    by_tex[usize::from(pl.page)].push(i);
+        for block in store[body.clone()].as_chunks_mut::<8>().0 {
+            *block = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        }
+        // Puts the encoded images `which` in their places.
+        let lay = |store: &mut [u8], which: &[usize], encoded: &[u8]| {
+            let mut from = encoded;
+            for &i in which {
+                let pl = places[i];
+                debug_assert!((pl.x | pl.y) & 3 == 0);
+                let (off, log2) = texs[usize::from(pl.page)];
+                let pitch = 2usize << log2;
+                let mut at = base + off + usize::from(pl.y) / 4 * pitch + usize::from(pl.x) * 2;
+                let row = sizes[i].0.div_ceil(4) as usize * 8;
+                for _ in 0..sizes[i].1.div_ceil(4) {
+                    let (line, rest) = from.split_at(row);
+                    store[at..at + row].copy_from_slice(line);
+                    at += pitch;
+                    from = rest;
                 }
             }
-            let mut texels = Vec::new();
-            for (t, &(off, log2)) in texs.iter().enumerate() {
-                let side = 1usize << log2;
-                texels.clear();
-                texels.resize(side * side, 0u32);
-                for &i in &by_tex[t] {
-                    let (w, _, px) = images[i];
-                    let pl = places[i];
-                    for (r, row) in px.as_chunks::<4>().0.chunks_exact(w as usize).enumerate() {
-                        let at = (usize::from(pl.y) + r) * side + usize::from(pl.x);
-                        for (d, p) in texels[at..at + w as usize].iter_mut().zip(row) {
-                            if p[3] >= 128 {
-                                *d = 0x0100_0000
-                                    | u32::from(p[0]) << 16
-                                    | u32::from(p[1]) << 8
-                                    | u32::from(p[2]);
-                            }
-                        }
-                    }
-                }
-                let blocks = side / 4;
-                let out = &mut store[base + off..base + off + side * side / 2];
-                for (n, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                    let (bx, by) = (n % blocks, n / blocks);
-                    let px: [u32; 16] =
-                        core::array::from_fn(|i| texels[(by * 4 + i / 4) * side + bx * 4 + i % 4]);
-                    *dst = encode_block(&px);
-                }
+        };
+        let placed = |which: Vec<usize>| -> Vec<usize> {
+            let mut which = which;
+            which.retain(|&i| places[i] != UNPLACED);
+            which
+        };
+        let (prefix, sets) = match images.sets() {
+            Some(sets) => ("m2images", sets),
+            None => {
+                let prefix = match layout {
+                    Layout::Pages => "m2sprites",
+                    Layout::Own => "m2spriteo",
+                    Layout::Exact => "m2spritex",
+                    Layout::Mixed => "m2spritem",
+                };
+                let key = cache_dir.map_or(0, |_| pages_key(images, sizes.len(), &frame_images));
+                (prefix, vec![(key, (0..sizes.len()).collect())])
             }
-            if let Some(p) = &cache {
+        };
+        let mut from_cache = cache_dir.is_some();
+        for (key, which) in sets {
+            let which = placed(which);
+            let len: usize = which.iter().map(|&i| encoded_len(sizes[i])).sum();
+            if len == 0 {
+                continue;
+            }
+            let file = cache_dir.map(|d| d.join(format!("{prefix}-{key:016x}.bin")));
+            let cached = file.as_ref().and_then(|p| std::fs::read(p).ok());
+            if let Some(bytes) = cached.filter(|b| b.len() == len) {
+                lay(&mut store, &which, &bytes);
+                continue;
+            }
+            from_cache = false;
+            let mut bytes = Vec::with_capacity(len);
+            for &i in &which {
+                encode_image(sizes[i], &images.texels(i), &mut bytes);
+            }
+            lay(&mut store, &which, &bytes);
+            if let Some(p) = &file {
                 // A partial file would be rejected by its length next time.
-                let _ = std::fs::write(p, &store[body]);
+                let _ = std::fs::write(p, &bytes);
             }
         }
         #[cfg(not(target_arch = "m68k"))]
@@ -2232,6 +2391,100 @@ mod tests {
         assert_eq!(reds, p.iter().filter(|&&x| x == green).count());
     }
 
+    /// As `encode_block`, the long way.
+    fn encode_block_plainly(px: &[u32; 16]) -> [u8; 8] {
+        let rgb = |p: u32| [(p >> 16) as u8, (p >> 8) as u8, p as u8];
+        let opaque = |p: u32| p & 0x0100_0000 != 0;
+        if !px.iter().any(|&p| opaque(p)) {
+            return [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        }
+        let holes = px.iter().any(|&p| !opaque(p));
+        // End points: real colours of the block, far apart: the texel lowest along the colours'
+        // spread (the bounding box's diagonal), then the texel furthest from it, then the texel
+        // furthest from that (ties along the diagonal cannot merge two colours).
+        let (mut lo, mut hi) = ([255i32; 3], [0i32; 3]);
+        for &p in px.iter().filter(|&&p| opaque(p)) {
+            let c = rgb(p);
+            for k in 0..3 {
+                lo[k] = lo[k].min(i32::from(c[k]));
+                hi[k] = hi[k].max(i32::from(c[k]));
+            }
+        }
+        let axis = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let along = |c: [u8; 3]| -> i32 { (0..3).map(|k| i32::from(c[k]) * axis[k]).sum() };
+        let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
+            (0..3)
+                .map(|k| (i32::from(a[k]) - i32::from(b[k])).pow(2))
+                .sum()
+        };
+        let colours = || px.iter().filter(|&&p| opaque(p)).map(|&p| rgb(p));
+        let start = colours().min_by_key(|&c| along(c)).unwrap_or_default();
+        let furthest = |from: [u8; 3]| colours().max_by_key(|&c| dist(c, from)).unwrap_or(from);
+        let e_hi = furthest(start);
+        let e_lo = furthest(e_hi);
+        let (h, l) = (
+            rgb565(e_hi[0], e_hi[1], e_hi[2]),
+            rgb565(e_lo[0], e_lo[1], e_lo[2]),
+        );
+        let (c0, c1) = if holes {
+            (h.min(l), h.max(l))
+        } else {
+            (h.max(l), h.min(l))
+        };
+        let (pal, three) = dxt1_palette(c0, c1);
+        let choices = if three { 3 } else { 4 };
+        let mut bits = 0u32;
+        for (i, &p) in px.iter().enumerate() {
+            let k = if !opaque(p) {
+                3
+            } else if c0 == c1 {
+                0
+            } else {
+                let c = rgb(p);
+                (0..choices)
+                    .min_by_key(|&k| {
+                        (0..3)
+                            .map(|j| {
+                                let d = i32::from(pal[k][j]) - i32::from(c[j]);
+                                d * d
+                            })
+                            .sum::<i32>()
+                    })
+                    .unwrap_or(0)
+            };
+            bits |= (k as u32) << (2 * i);
+        }
+        let (a, b, c) = (c0.to_le_bytes(), c1.to_le_bytes(), bits.to_le_bytes());
+        [a[0], a[1], b[0], b[1], c[0], c[1], c[2], c[3]]
+    }
+
+    #[test]
+    fn blocks_are_encoded_as_the_plain_way() {
+        let mut seed = 9u32;
+        let mut dice = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for round in 0..40_000 {
+            let spread = [1, 4, 20, 256][round % 4];
+            let holes = [0, 1, 8, 15, 16][round % 5];
+            // A few colours, as a palette's, so that ties happen.
+            let base = [dice(256), dice(256), dice(256)];
+            let few: [u32; 5] = core::array::from_fn(|_| {
+                let c = base.map(|c| (c + dice(spread)).min(255));
+                0x0100_0000 | c[0] << 16 | c[1] << 8 | c[2]
+            });
+            let px = core::array::from_fn(|_| {
+                if dice(16) < holes {
+                    0
+                } else {
+                    few[dice(5) as usize]
+                }
+            });
+            assert_eq!(encode_block(&px), encode_block_plainly(&px), "{px:x?}");
+        }
+    }
+
     #[test]
     fn maggie_pages_draw_the_same_pixels_as_the_cpu_for_a_two_colour_image() {
         // Two colours and transparency fit one three-colour DXT1 block exactly.
@@ -2239,7 +2492,7 @@ mod tests {
         let rgba: Vec<u8> = [red, [0; 4], blue, red].concat();
         let images = [(2, 2, rgba.as_slice())];
         let store = SpriteStore::new(images, vec![0]);
-        let pages = SpritePages::build(&images, vec![0], None);
+        let pages = SpritePages::build(&images[..], vec![0], None);
         assert_eq!((pages.page_count(), pages.unplaced()), (1, 0));
         let (a, b) = (draw(Sprites::Cpu(&store)), draw(Sprites::Maggie(&pages)));
         assert!(a.pixels().iter().any(|&p| p != 0));
@@ -2248,6 +2501,60 @@ mod tests {
             .map(|i| (i % 64, i / 64, a.pixels()[i], b.pixels()[i]))
             .collect();
         assert!(diff.is_empty(), "{diff:?}");
+    }
+
+    /// Images each in a set of its own, counting the texels asked for.
+    struct InSets<'a>(&'a [(u32, u32, &'a [u8])], std::cell::Cell<u32>);
+
+    impl Images for InSets<'_> {
+        fn sizes(&self) -> Vec<(u32, u32)> {
+            self.0.sizes()
+        }
+
+        fn key(&self, key: &mut Key) {
+            self.0.key(key);
+        }
+
+        fn texels(&self, i: usize) -> std::borrow::Cow<'_, [u8]> {
+            self.1.set(self.1.get() + 1);
+            self.0.texels(i)
+        }
+
+        fn sets(&self) -> Option<Vec<(u64, Vec<usize>)>> {
+            let key = |i: usize| {
+                let mut k = Key::default();
+                self.0[i..=i].key(&mut k);
+                u64::from(k.finish()[0])
+            };
+            Some((0..self.0.len()).map(|i| (key(i), vec![i])).collect())
+        }
+    }
+
+    #[test]
+    fn images_kept_in_sets_make_the_same_pages_and_are_encoded_once() {
+        let dir = std::env::temp_dir().join(format!("m2soft-sets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let texels = |n: u32, seed: u32| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    let v = (i * 7 + seed) as u8;
+                    [v, v ^ 0x55, 255 - v, if i % 5 == 0 { 0 } else { 255 }]
+                })
+                .collect()
+        };
+        let (a, b, c) = (texels(9 * 6, 1), texels(16 * 3, 2), texels(5 * 21, 3));
+        let first = [(9, 6, &a[..]), (16, 3, &b[..])];
+        let second = [(5, 21, &c[..]), (16, 3, &b[..]), (9, 6, &a[..])];
+        for (images, encoded) in [(&first[..], 2), (&second[..], 1), (&second[..], 0)] {
+            let sets = InSets(images, Default::default());
+            let kept = SpritePages::build(&sets, vec![0], Some(&dir));
+            assert_eq!(sets.1.get(), encoded);
+            assert_eq!(kept.from_cache, encoded == 0);
+            let plain = SpritePages::build(images, vec![0], None);
+            let bytes = |p: &SpritePages| p.store[p.base..][..p.store.len() - 32].to_vec();
+            assert_eq!(bytes(&kept), bytes(&plain));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2264,8 +2571,8 @@ mod tests {
             .collect();
         let images = [(9, 6, rgba.as_slice())];
         let store = SpriteStore::new(images, vec![0]);
-        let pages = SpritePages::build(&images, vec![0], None);
-        let own = SpritePages::build_as(&images, vec![0], None, Layout::Own);
+        let pages = SpritePages::build(&images[..], vec![0], None);
+        let own = SpritePages::build_as(&images[..], vec![0], None, Layout::Own);
         assert_eq!(own.place(0).map(|p| (p.page, p.log2)), Some((0, 5)));
         assert_eq!(own.bytes() - 32, 32 * 32 / 2);
         let cpu = draw(Sprites::Cpu(&store));

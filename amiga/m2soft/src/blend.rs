@@ -51,14 +51,16 @@ pub struct SoftSprites {
 }
 
 impl SoftSprites {
-    /// `images` are premultiplied RGBA; `frame_images` gives each frame index its image.
-    pub fn new<'a>(
-        images: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
+    /// `images` are premultiplied RGBA, or no texels for one known to have no soft alpha;
+    /// `frame_images` gives each frame index its image.
+    pub fn new<B: AsRef<[u8]>>(
+        images: impl IntoIterator<Item = (u32, u32, B)>,
         frame_images: Vec<u32>,
     ) -> Self {
         let images = images
             .into_iter()
             .map(|(w, h, rgba)| {
+                let rgba = rgba.as_ref();
                 let px = rgba.as_chunks::<4>().0;
                 let seen = px.iter().filter(|p| p[3] > 0).count();
                 let soft = px.iter().filter(|p| p[3] > 0 && p[3] < 240).count();

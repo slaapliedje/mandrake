@@ -209,11 +209,16 @@ impl BitmapPixelKey {
 pub type PaletteMask = [u64; 4];
 
 pub fn used_palette_mask(f: &mandrake_tag::BitmapFrame) -> PaletteMask {
-    let mut mask = [0u64; 4];
     let total = usize::from(f.width) * usize::from(f.height);
+    let mut used = [false; 256];
     for &px in f.pixels.iter().take(total) {
-        if px != 0 {
-            mask[usize::from(px >> 6)] |= 1u64 << (px & 63);
+        used[usize::from(px)] = true;
+    }
+    used[0] = false;
+    let mut mask = [0u64; 4];
+    for (word, used) in mask.iter_mut().zip(used.as_chunks::<64>().0) {
+        for (bit, _) in used.iter().enumerate().filter(|(_, u)| **u) {
+            *word |= 1 << bit;
         }
     }
     mask
@@ -335,9 +340,70 @@ impl std::hash::Hash for PaletteImageKey {
     }
 }
 
+/// A sprite's bitmap with the colours to decode it with (`SpriteAtlasBuilder::deferred`).
+pub struct BitmapImage {
+    pub coll_id: FourCC,
+    /// The bitmap, without its name.
+    pub frame: mandrake_tag::BitmapFrame,
+    pub palette: Arc<[[u8; 4]]>,
+    /// Empty unless the bitmap takes its alpha from it (`keeps_color_alpha`).
+    pub color_table: Box<[[u16; 4]]>,
+}
+
+impl BitmapImage {
+    /// None where the decoded image would be refused: no texels, or fewer than its size.
+    fn new(
+        coll_id: FourCC,
+        f: &mandrake_tag::BitmapFrame,
+        palette: &Arc<[[u8; 4]]>,
+        color_table: &[[u16; 4]],
+    ) -> Option<Self> {
+        let color_alpha = keeps_color_alpha(f);
+        let total = usize::from(f.width) * usize::from(f.height);
+        let short = !color_alpha && !f.wide_pixels.is_empty() && f.wide_pixels.len() < total;
+        (total > 0 && !short).then(|| Self {
+            coll_id,
+            frame: mandrake_tag::BitmapFrame {
+                index: f.index,
+                name: String::new(),
+                width: f.width,
+                height: f.height,
+                offset_x: f.offset_x,
+                offset_y: f.offset_y,
+                flags: f.flags,
+                pixel_data_offset: f.pixel_data_offset,
+                pixel_data_size: f.pixel_data_size,
+                pixels: Arc::clone(&f.pixels),
+                wide_pixels: Arc::clone(&f.wide_pixels),
+            },
+            palette: Arc::clone(palette),
+            color_table: if color_alpha { color_table } else { &[] }.into(),
+        })
+    }
+
+    pub fn texels(&self) -> Vec<u8> {
+        sprite_texels(&self.frame, &self.palette, &self.color_table)
+    }
+
+    /// Whether texels can be partly see-through, by the bitmap's kind.
+    pub fn has_soft_alpha(&self) -> bool {
+        keeps_color_alpha(&self.frame) || !self.frame.wide_pixels.is_empty()
+    }
+}
+
+/// An image of a builder that defers its decoding.
+pub enum StoredImage {
+    Decoded(image::RgbaImage),
+    Bitmap(BitmapImage),
+}
+
 #[derive(Default)]
 pub struct SpriteAtlasBuilder {
+    /// Empty in a builder made with [`Self::deferred`].
     pub images: Vec<image::RgbaImage>,
+    /// The images of a builder made with [`Self::deferred`].
+    pub stored: Option<Vec<StoredImage>>,
+    base_palettes: BTreeMap<FourCC, Arc<[[u8; 4]]>>,
     pub frame_refs: Vec<AtlasFrameRef>,
     pub base_pixel_images: FastMap<BitmapPixelKey, usize>,
     pub pixel_used_masks: FastMap<BitmapPixelKey, PaletteMask>,
@@ -347,6 +413,64 @@ pub struct SpriteAtlasBuilder {
 }
 
 impl SpriteAtlasBuilder {
+    /// A builder that keeps each sprite as its bitmap and colours in `stored`, for a caller that
+    /// seldom needs the texels: the V4 has its textures in a file from an earlier run.
+    pub fn deferred() -> Self {
+        Self {
+            stored: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.stored.as_ref().map_or(self.images.len(), Vec::len)
+    }
+
+    pub fn image_size(&self, i: usize) -> (u32, u32) {
+        match self.stored.as_ref().map(|s| &s[i]) {
+            None => self.images[i].dimensions(),
+            Some(StoredImage::Decoded(img)) => img.dimensions(),
+            Some(StoredImage::Bitmap(b)) => (b.frame.width.into(), b.frame.height.into()),
+        }
+    }
+
+    /// Image `i` as RGBA, decoded now if it was not.
+    pub fn image_texels(&self, i: usize) -> Cow<'_, [u8]> {
+        match self.stored.as_ref().map(|s| &s[i]) {
+            None => Cow::Borrowed(self.images[i].as_raw()),
+            Some(StoredImage::Decoded(img)) => Cow::Borrowed(img.as_raw()),
+            Some(StoredImage::Bitmap(b)) => Cow::Owned(b.texels()),
+        }
+    }
+
+    fn push_image(&mut self, img: StoredImage) -> usize {
+        let index = self.image_count();
+        match (&mut self.stored, img) {
+            (Some(stored), img) => stored.push(img),
+            (None, StoredImage::Decoded(img)) => self.images.push(img),
+            (None, StoredImage::Bitmap(_)) => unreachable!("only a deferred builder keeps bitmaps"),
+        }
+        index
+    }
+
+    fn image_of(
+        deferred: bool,
+        coll_id: FourCC,
+        f: &mandrake_tag::BitmapFrame,
+        palette: &Arc<[[u8; 4]]>,
+        color_table: &[[u16; 4]],
+    ) -> Option<StoredImage> {
+        if deferred {
+            return BitmapImage::new(coll_id, f, palette, color_table).map(StoredImage::Bitmap);
+        }
+        image::RgbaImage::from_raw(
+            f.width.max(1).into(),
+            f.height.max(1).into(),
+            sprite_texels(f, palette, color_table),
+        )
+        .map(StoredImage::Decoded)
+    }
+
     fn used_mask_for(
         &mut self,
         pixel_key: &BitmapPixelKey,
@@ -379,8 +503,7 @@ impl SpriteAtlasBuilder {
     }
 
     pub fn push_unique_frame(&mut self, img: image::RgbaImage, offset: (i16, i16)) -> usize {
-        let image_index = self.images.len();
-        self.images.push(img);
+        let image_index = self.push_image(StoredImage::Decoded(img));
         let frame_idx = self.frame_refs.len();
         self.frame_refs.push(AtlasFrameRef {
             image_index,
@@ -404,14 +527,13 @@ impl SpriteAtlasBuilder {
         let image_index = match self.base_pixel_images.get(&pixel_key) {
             Some(&img_idx) => img_idx,
             None => {
-                let rgba = sprite_texels(f, coll.palette(), &coll.color_table);
-                let img = image::RgbaImage::from_raw(
-                    f.width.max(1) as u32,
-                    f.height.max(1) as u32,
-                    rgba,
-                )?;
-                let img_idx = self.images.len();
-                self.images.push(img);
+                let palette = self
+                    .base_palettes
+                    .entry(coll_id)
+                    .or_insert_with(|| coll.palette().into());
+                let deferred = self.stored.is_some();
+                let img = Self::image_of(deferred, coll_id, f, palette, &coll.color_table)?;
+                let img_idx = self.push_image(img);
                 self.base_pixel_images.insert(pixel_key, img_idx);
                 img_idx
             }
@@ -485,14 +607,8 @@ impl SpriteAtlasBuilder {
                         target_colors: Arc::clone(hd_colors),
                     };
                     if let Some(&img_idx) = self.palette_images.get(&key) {
-                        let img = &self.images[img_idx];
-                        let offset = hd_registration_offset(
-                            d,
-                            bitmap,
-                            f,
-                            img.width() as u16,
-                            img.height() as u16,
-                        );
+                        let (w, h) = self.image_size(img_idx);
+                        let offset = hd_registration_offset(d, bitmap, f, w as u16, h as u16);
                         steps.push(PalettedPlanStep::Cached {
                             tag: group.tag,
                             base,
@@ -553,8 +669,9 @@ impl SpriteAtlasBuilder {
                                 pending_jobs.insert(key.clone(), idx);
                                 jobs.push(PalettedDecodeJob::Standard {
                                     key,
+                                    coll_id: group.coll_id,
                                     frame: f,
-                                    palette,
+                                    palette: Arc::clone(&palette_key),
                                     color_table: &group.coll.color_table,
                                 });
                                 idx
@@ -602,8 +719,9 @@ impl SpriteAtlasBuilder {
                             pending_jobs.insert(key.clone(), idx);
                             jobs.push(PalettedDecodeJob::Standard {
                                 key,
+                                coll_id: group.coll_id,
                                 frame: f,
-                                palette,
+                                palette: Arc::clone(&palette_key),
                                 color_table: &group.coll.color_table,
                             });
                             idx
@@ -619,6 +737,7 @@ impl SpriteAtlasBuilder {
             }
         }
 
+        let deferred = self.stored.is_some();
         let mut decoded = map_decode_jobs(&jobs, 8, PARALLEL_DECODE_MIN_ITEMS, |job| match job {
             PalettedDecodeJob::Hd {
                 detail,
@@ -630,17 +749,15 @@ impl SpriteAtlasBuilder {
                 .decode_for_bitmap(*bitmap, &coll.hue_changes, Some(*target_colors))
                 .and_then(|hd| {
                     image::RgbaImage::from_raw(u32::from(hd.width), u32::from(hd.height), hd.rgba)
-                }),
+                })
+                .map(StoredImage::Decoded),
             PalettedDecodeJob::Standard {
+                coll_id,
                 frame,
                 palette,
                 color_table,
                 ..
-            } => image::RgbaImage::from_raw(
-                frame.width.max(1) as u32,
-                frame.height.max(1) as u32,
-                sprite_texels(frame, palette, color_table),
-            ),
+            } => Self::image_of(deferred, *coll_id, frame, palette, color_table),
         });
         let mut job_keys: Vec<Option<PaletteImageKey>> = jobs
             .into_iter()
@@ -678,26 +795,14 @@ impl SpriteAtlasBuilder {
                     base_diff,
                 } => {
                     if let Some(img_idx) = committed_job_image[job_index] {
-                        let img = &self.images[img_idx];
-                        let off = hd_registration_offset(
-                            detail,
-                            bitmap,
-                            frame,
-                            img.width() as u16,
-                            img.height() as u16,
-                        );
+                        let (w, h) = self.image_size(img_idx);
+                        let off = hd_registration_offset(detail, bitmap, frame, w as u16, h as u16);
                         let frame_idx = self.intern_frame(img_idx, off.0, off.1);
                         out.push((tag, base, frame_idx));
                     } else if let Some(img) = decoded[job_index].take() {
-                        let off = hd_registration_offset(
-                            detail,
-                            bitmap,
-                            frame,
-                            img.width() as u16,
-                            img.height() as u16,
-                        );
-                        let img_idx = self.images.len();
-                        self.images.push(img);
+                        let img_idx = self.push_image(img);
+                        let (w, h) = self.image_size(img_idx);
+                        let off = hd_registration_offset(detail, bitmap, frame, w as u16, h as u16);
                         if let Some(key) = job_keys[job_index].take() {
                             self.palette_images.insert(key, img_idx);
                         }
@@ -732,8 +837,7 @@ impl SpriteAtlasBuilder {
                         let idx = match existing {
                             Some(idx) => idx,
                             None => {
-                                let idx = self.images.len();
-                                self.images.push(img);
+                                let idx = self.push_image(img);
                                 if let Some(k) = key {
                                     self.palette_images.insert(k, idx);
                                 }
@@ -771,13 +875,14 @@ impl SpriteAtlasBuilder {
             if let Some(&img_idx) = self.palette_images.get(&key) {
                 return Some(img_idx);
             }
-            let img = image::RgbaImage::from_raw(
-                f.width.max(1) as u32,
-                f.height.max(1) as u32,
-                sprite_texels(f, palette, &coll.color_table),
+            let img = Self::image_of(
+                self.stored.is_some(),
+                coll_id,
+                f,
+                palette_key,
+                &coll.color_table,
             )?;
-            let img_idx = self.images.len();
-            self.images.push(img);
+            let img_idx = self.push_image(img);
             self.palette_images.insert(key, img_idx);
             return Some(img_idx);
         }
@@ -794,13 +899,14 @@ impl SpriteAtlasBuilder {
         if let Some(&img_idx) = self.palette_images.get(&key) {
             return Some(img_idx);
         }
-        let img = image::RgbaImage::from_raw(
-            f.width.max(1) as u32,
-            f.height.max(1) as u32,
-            sprite_texels(f, palette, &coll.color_table),
+        let img = Self::image_of(
+            self.stored.is_some(),
+            coll_id,
+            f,
+            palette_key,
+            &coll.color_table,
         )?;
-        let img_idx = self.images.len();
-        self.images.push(img);
+        let img_idx = self.push_image(img);
         self.palette_images.insert(key, img_idx);
         Some(img_idx)
     }
@@ -812,13 +918,13 @@ impl SpriteAtlasBuilder {
             .iter()
             .enumerate()
             .map(|(index, f)| {
-                let img = &self.images[f.image_index];
+                let (width, height) = self.image_size(f.image_index);
                 AtlasFrame {
                     index,
                     uv_min: [0.0; 2],
                     uv_max: [1.0; 2],
-                    width: img.width().max(1),
-                    height: img.height().max(1),
+                    width: width.max(1),
+                    height: height.max(1),
                     offset_x: f.offset_x,
                     offset_y: f.offset_y,
                     layer: index as u32,
@@ -922,8 +1028,9 @@ enum PalettedDecodeJob<'a> {
     },
     Standard {
         key: PaletteImageKey,
+        coll_id: FourCC,
         frame: &'a mandrake_tag::BitmapFrame,
-        palette: &'a [[u8; 4]],
+        palette: Arc<[[u8; 4]]>,
         color_table: &'a [[u16; 4]],
     },
 }
@@ -1314,6 +1421,8 @@ pub fn decode_team_rows(
 
 #[derive(Default)]
 pub struct TeamSpriteCache {
+    /// Whether the rows' images are left undecoded (`SpriteAtlasBuilder::deferred`), as the set's.
+    pub deferred: bool,
     pub sources: BTreeMap<FourCC, TeamUnitSprites>,
     pub rows: std::collections::BTreeSet<(FourCC, i16)>,
     pub index: BTreeMap<(FourCC, i16, usize), usize>,
@@ -1872,6 +1981,20 @@ mod tests {
         assert_eq!(builder.images.len(), 3);
         assert_eq!(builder.frame_refs.len(), 4);
         assert_ne!(idx0, idx1);
+        let mut deferred = SpriteAtlasBuilder::deferred();
+        sequence_frame_visuals_into(
+            coll_id,
+            &coll,
+            &coll.sequences[0],
+            selection::OBJECT_SCALE_ONE as u16,
+            &mut deferred,
+        );
+        assert!(deferred.images.is_empty());
+        assert_eq!(deferred.image_count(), 3);
+        for i in 0..3 {
+            assert_eq!(deferred.image_size(i), builder.image_size(i));
+            assert_eq!(deferred.image_texels(i), builder.image_texels(i));
+        }
         assert_eq!(
             builder.frame_refs[idx0].image_index,
             builder.frame_refs[idx1].image_index
