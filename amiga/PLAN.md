@@ -2789,6 +2789,18 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
 - V4, before -> after: l1's battle 11.7 -> 13.0 fps, 22da 18.9 -> 18.8, 23b1 46.0 -> 46.1, cr01 34.0 ->
   33.0 (every layout with the new code tried: 33.0-33.5).
 
+### The game step in l1's battle (2026-12-29)
+
+- The step is 30% of the profile and flat; what could go was fixed work each tick.
+- The map's cells (l1 has an animated model, so nearly every tick): `SharedMeshCells` and `SharedVec` keep
+  the span of cells written (`CellSpan`), and `take_cells_change` copies only that. Any write but through
+  `quiet_mut` counts as all. Tests and `identity-checks` builds compare every copy with the whole.
+- `MonsterIndex::build` keeps the last tick's order and sorts only the monsters whose link changed.
+- V4, one run each, l1's battle: sim 31.1 -> 27.5 ms a frame, 14.0 -> 14.5 fps. Other maps not timed.
+  141 bot films, self-checking, and both reference films the same.
+- Not done: a new code order from fresh profiles. During the 23b1 profile the V4's screen flickered with
+  "ghosts" and it was unplugged; cause unknown (this build and the V4 itself both possible).
+
 ### Loading time (2026-12-29)
 
 Seconds from the start to the last loading step on the V4, `--log` (its lines now carry the time):

@@ -48,12 +48,81 @@ pub struct MeshCells {
     pub models: Vec<i16>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SharedMeshCells(std::sync::Arc<MeshCells>);
+/// The span of cells written since the terrains last took them (`Simulation::take_cells_change`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellSpan {
+    first: usize,
+    /// One past the last.
+    end: usize,
+}
+
+impl CellSpan {
+    pub const NONE: Self = Self {
+        first: usize::MAX,
+        end: 0,
+    };
+    pub const ALL: Self = Self {
+        first: 0,
+        end: usize::MAX,
+    };
+
+    pub fn add(&mut self, cell: usize) {
+        self.join(Self {
+            first: cell,
+            end: cell.saturating_add(1),
+        });
+    }
+
+    pub fn join(&mut self, o: Self) {
+        self.first = self.first.min(o.first);
+        self.end = self.end.max(o.end);
+    }
+
+    /// As a range of an array of `len` cells.
+    pub fn range(self, len: usize) -> std::ops::Range<usize> {
+        let end = self.end.min(len);
+        self.first.min(end)..end
+    }
+}
+
+/// A clone, or any write but through `quiet_mut`, counts as all cells written.
+#[derive(Debug)]
+pub struct SharedMeshCells(std::sync::Arc<MeshCells>, CellSpan);
+
+impl Default for SharedMeshCells {
+    fn default() -> Self {
+        Self::new(MeshCells::default())
+    }
+}
+
+impl PartialEq for SharedMeshCells {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for SharedMeshCells {}
 
 impl SharedMeshCells {
     pub fn new(cells: MeshCells) -> Self {
-        Self(std::sync::Arc::new(cells))
+        Self(std::sync::Arc::new(cells), CellSpan::ALL)
+    }
+
+    /// To write cells that the caller then names to `wrote`.
+    pub(crate) fn quiet_mut(&mut self) -> &mut MeshCells {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+
+    pub(crate) fn wrote(&mut self, span: CellSpan) {
+        self.1.join(span);
+    }
+
+    pub(crate) fn written(&self) -> CellSpan {
+        self.1
+    }
+
+    pub(crate) fn set_written(&mut self, span: CellSpan) {
+        self.1 = span;
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -63,7 +132,7 @@ impl SharedMeshCells {
 
 impl Clone for SharedMeshCells {
     fn clone(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0))
+        Self(std::sync::Arc::clone(&self.0), CellSpan::ALL)
     }
 }
 
@@ -83,6 +152,7 @@ impl std::ops::Deref for SharedMeshCells {
 
 impl std::ops::DerefMut for SharedMeshCells {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.1 = CellSpan::ALL;
         std::sync::Arc::make_mut(&mut self.0)
     }
 }
@@ -93,18 +163,46 @@ impl AsRef<MeshCells> for SharedMeshCells {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+/// Keeps the span written as `SharedMeshCells` does.
+#[derive(Debug)]
+pub struct SharedVec<T>(std::sync::Arc<Vec<T>>, CellSpan);
+
+impl<T: PartialEq> PartialEq for SharedVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: Eq> Eq for SharedVec<T> {}
 
 impl<T> Default for SharedVec<T> {
     fn default() -> Self {
-        Self(std::sync::Arc::new(Vec::new()))
+        Self::new(Vec::new())
+    }
+}
+
+impl<T: Clone> SharedVec<T> {
+    /// To write elements that the caller then names to `wrote`.
+    pub(crate) fn quiet_mut(&mut self) -> &mut Vec<T> {
+        std::sync::Arc::make_mut(&mut self.0)
     }
 }
 
 impl<T> SharedVec<T> {
     pub fn new(data: Vec<T>) -> Self {
-        Self(std::sync::Arc::new(data))
+        Self(std::sync::Arc::new(data), CellSpan::ALL)
+    }
+
+    pub(crate) fn wrote(&mut self, span: CellSpan) {
+        self.1.join(span);
+    }
+
+    pub(crate) fn written(&self) -> CellSpan {
+        self.1
+    }
+
+    pub(crate) fn set_written(&mut self, span: CellSpan) {
+        self.1 = span;
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -114,7 +212,7 @@ impl<T> SharedVec<T> {
 
 impl<T> Clone for SharedVec<T> {
     fn clone(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0))
+        Self(std::sync::Arc::clone(&self.0), CellSpan::ALL)
     }
 }
 
@@ -140,6 +238,7 @@ impl<T> std::ops::Deref for SharedVec<T> {
 
 impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.1 = CellSpan::ALL;
         std::sync::Arc::make_mut(&mut self.0)
     }
 }

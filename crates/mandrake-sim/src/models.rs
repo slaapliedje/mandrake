@@ -1,6 +1,6 @@
 use crate::draw_site;
 use crate::engine_rng::Unmodelled;
-use crate::passability::{CELL_KILLED, MeshCells};
+use crate::passability::{CELL_KILLED, CellSpan, MeshCells};
 
 use mandrake_tag::model_hit::{HitGeometry, ModelHit, ModelPlacement, SurfaceTest};
 
@@ -381,11 +381,12 @@ impl ModelShape {
     }
 }
 
-fn disable_cell_media_animation(cells: &mut MeshCells, x: i32, y: i32) {
+fn disable_cell_media_animation(cells: &mut MeshCells, x: i32, y: i32, written: &mut CellSpan) {
     for cx in x..=x + 1 {
         for cy in y..=y + 1 {
             let i = cells.cell_index(cx, cy);
             cells.flags[i] &= !0x400;
+            written.add(i);
         }
     }
 }
@@ -401,6 +402,7 @@ pub fn new_model_cells_for_version(
 ) -> NewModelCells {
     let m = model_matrix(&rotation_matrix(yaw, pitch));
     let mut changed = Vec::new();
+    let mut written = CellSpan::NONE;
     for &(gx, gy, flags) in &shape.cells {
         let p = (
             ((i32::from(gx) << 9) as i16).wrapping_add(0x100),
@@ -413,12 +415,14 @@ pub fn new_model_cells_for_version(
         let low: u16 = if flags & 4 != 0 { 0xff } else { 0xee };
         if flags & 1 != 0 {
             if gameplay > crate::engine_rng::GAMEPLAY_VERSION_1_8_3 {
-                disable_cell_media_animation(cells, cx, cy);
+                disable_cell_media_animation(cells, cx, cy, &mut written);
             }
             cells.flags[i] = ((cells.flags[i] | CELL_KILLED) & 0xff00) | low;
+            written.add(i);
             changed.push((cx, cy));
         } else if flags & 6 != 0 {
             cells.flags[i] = (cells.flags[i] & 0xff00) | low;
+            written.add(i);
             changed.push((cx, cy));
         }
     }
@@ -434,6 +438,7 @@ pub fn new_model_cells_for_version(
             let i = cells.cell_index(i32::from(x), i32::from(y));
             if cells.models[i] == -1 {
                 cells.models[i] = index;
+                written.add(i);
             } else {
                 taken = true;
             }
@@ -442,13 +447,15 @@ pub fn new_model_cells_for_version(
     NewModelCells {
         changed,
         overlapped: taken,
+        written,
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewModelCells {
     pub changed: Vec<(i32, i32)>,
     pub overlapped: bool,
+    pub written: CellSpan,
 }
 
 pub fn new_model_heights(
@@ -459,19 +466,34 @@ pub fn new_model_heights(
     pitch: u16,
     shape: &ModelShape,
 ) -> bool {
+    write_model_heights(cells, heights, position, yaw, pitch, shape).0
+}
+
+/// `new_model_heights`, and the cells written.
+pub(crate) fn write_model_heights(
+    cells: &MeshCells,
+    heights: &mut [(i16, i16)],
+    position: (i32, i32, i32),
+    yaw: u16,
+    pitch: u16,
+    shape: &ModelShape,
+) -> (bool, CellSpan) {
     let m = model_matrix(&rotation_matrix(yaw, pitch));
+    let mut written = CellSpan::NONE;
     let mut changed = false;
     for &v in &shape.ground_vertices {
         let w = transform_point(position, shape.origin, v, &m);
         if w.0 & 0x1ff != 0 || w.1 & 0x1ff != 0 {
             continue;
         }
-        if let Some(h) = heights.get_mut(cells.cell_index(w.0 >> 9, w.1 >> 9)) {
+        let i = cells.cell_index(w.0 >> 9, w.1 >> 9);
+        if let Some(h) = heights.get_mut(i) {
             changed |= h.0 != w.2 as i16;
             h.0 = w.2 as i16;
+            written.add(i);
         }
     }
-    changed
+    (changed, written)
 }
 
 pub fn delete_model_cell(
@@ -524,7 +546,8 @@ pub fn clear_model_bounds(
     clear_model_bounds_between(cells, [b0.0, b0.1, b0.2], [b1.0, b1.1, b1.2]);
 }
 
-pub fn clear_model_bounds_between(cells: &mut MeshCells, b0: [i32; 3], b1: [i32; 3]) {
+pub fn clear_model_bounds_between(cells: &mut MeshCells, b0: [i32; 3], b1: [i32; 3]) -> CellSpan {
+    let mut written = CellSpan::NONE;
     let (b0, b1) = ((b0[0], b0[1]), (b1[0], b1[1]));
     let x0 = ((b0.0.min(b1.0)) >> 9) as i16;
     let x1 = (((b0.0.max(b1.0)) - 1) >> 9) as i16;
@@ -534,8 +557,10 @@ pub fn clear_model_bounds_between(cells: &mut MeshCells, b0: [i32; 3], b1: [i32;
         for x in x0..=x1 {
             let i = cells.cell_index(i32::from(x), i32::from(y));
             cells.models[i] = -1;
+            written.add(i);
         }
     }
+    written
 }
 
 #[cfg(test)]

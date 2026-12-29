@@ -85,19 +85,25 @@ impl FlightTerrain {
         self
     }
 
-    /// `with_models`, `with_cell_flags` and `with_heights` in place.
+    /// `with_models`, `with_cell_flags` and `with_heights` in place, for the cells in `written`.
     pub(crate) fn take_cells(
         &mut self,
         models: &std::sync::Arc<crate::models::ModelGrid>,
         flags: &[u16],
         heights: &[(i16, i16)],
+        written: crate::passability::CellSpan,
     ) {
         self.models = Some(models.clone());
         if flags.len() == heights.len() {
-            let cells = flags.iter().zip(heights);
-            for (c, (&flag, &(physical, _))) in self.corners.iter_mut().zip(cells) {
+            let r = written.range(flags.len().min(self.corners.len()));
+            let cells = flags[r.clone()].iter().zip(&heights[r.clone()]);
+            for (c, (&flag, &(physical, _))) in self.corners[r].iter_mut().zip(cells) {
                 c.0 = physical;
                 c.2 = flag;
+            }
+            #[cfg(any(test, feature = "identity-checks"))]
+            for (c, (&flag, &(physical, _))) in self.corners.iter().zip(flags.iter().zip(heights)) {
+                assert_eq!((c.0, c.2), (physical, flag), "a cell nobody told of");
             }
             return;
         }

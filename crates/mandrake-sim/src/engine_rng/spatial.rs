@@ -94,6 +94,8 @@ pub(super) const MONSTER_INDEX_EMPTY: u16 = u16::MAX;
 pub(super) const MONSTER_INDEX_NONE_CELL: u32 = u32::MAX;
 pub(super) const MONSTER_INDEX_NONE_IMP: u32 = u32::MAX;
 
+type LinkKey = (u64, std::cmp::Reverse<usize>);
+
 #[derive(Default)]
 pub(crate) struct MonsterIndex {
     pub(crate) active: bool,
@@ -106,7 +108,10 @@ pub(crate) struct MonsterIndex {
     overflow: Vec<u16>,
     by_object: Vec<u16>,
     def_impassable: Vec<u32>,
-    sort_scratch: Vec<(u64, std::cmp::Reverse<usize>)>,
+    /// The monsters by `cell_link` as `build` last sorted them, and its two scratch lists.
+    order: Vec<LinkKey>,
+    order_before: Vec<LinkKey>,
+    order_changed: Vec<LinkKey>,
     pub(crate) flights_has_solid: bool,
     pub(crate) dormant_has_solid: bool,
     pub(crate) markers_has_solid: bool,
@@ -225,11 +230,29 @@ impl MonsterIndex {
         self.cell_of.clear();
         self.cell_of.resize(monsters.len(), MONSTER_INDEX_NONE_CELL);
 
-        self.sort_scratch.clear();
+        // Few monsters change their link in a tick: those keep their order, and only the others
+        // are sorted and merged in. (`cell_of` marks the ones kept.)
+        const KEPT: u32 = 0;
+        std::mem::swap(&mut self.order, &mut self.order_before);
+        let cell_of = &mut self.cell_of;
+        self.order_before.retain(|&(link, std::cmp::Reverse(i))| {
+            let kept = monsters
+                .get(i)
+                .is_some_and(|m| m.identifier != 0 && m.cell_link == link);
+            if kept {
+                cell_of[i] = KEPT;
+            }
+            kept
+        });
+        self.order_changed.clear();
         let mut max_obj = 0usize;
         for (i, m) in monsters.iter().enumerate() {
             if m.identifier != 0 {
-                self.sort_scratch.push((m.cell_link, std::cmp::Reverse(i)));
+                if self.cell_of[i] == KEPT {
+                    self.cell_of[i] = MONSTER_INDEX_NONE_CELL;
+                } else {
+                    self.order_changed.push((m.cell_link, std::cmp::Reverse(i)));
+                }
                 if let Ok(o) = usize::try_from(m.object.index)
                     && o > max_obj
                 {
@@ -237,9 +260,25 @@ impl MonsterIndex {
                 }
             }
         }
-        self.sort_scratch.sort_unstable();
-        for i in 0..self.sort_scratch.len() {
-            let m = self.sort_scratch[i].1.0;
+        self.order_changed.sort_unstable();
+        self.order.clear();
+        let (a, b) = (&self.order_before, &self.order_changed);
+        let mut ia = 0;
+        for &k in b {
+            while ia < a.len() && a[ia] < k {
+                self.order.push(a[ia]);
+                ia += 1;
+            }
+            self.order.push(k);
+        }
+        self.order.extend_from_slice(&a[ia..]);
+        #[cfg(any(test, feature = "identity-checks"))]
+        assert!(
+            self.order.is_sorted()
+                && self.order.len() == monsters.iter().filter(|m| m.identifier != 0).count()
+        );
+        for i in 0..self.order.len() {
+            let m = self.order[i].1.0;
             let p = monsters[m].position;
             let (cx, cy) = (p.0 >> 9, p.1 >> 9);
             if let Some(cell) = self.cell_idx(cx, cy) {

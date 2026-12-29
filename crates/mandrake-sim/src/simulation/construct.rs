@@ -721,25 +721,46 @@ impl Simulation {
         if !std::mem::take(&mut world.cells_changed) {
             return;
         }
+        // A map with an animated model gets here nearly every tick: only the cells written, one
+        // grid for all, and each terrain's cells in one pass.
+        let mut written = world.cells.written();
+        written.join(world.heights.written());
+        let mut left = passability::CellSpan::NONE;
+        let cells = &*world.cells;
         match self.engine_terrain.as_mut() {
-            // (The derived `clone_from` would make new vectors.)
-            Some(t) => {
-                (t.width, t.height) = (world.cells.width, world.cells.height);
-                t.flags.clone_from(&world.cells.flags);
-                t.models.clone_from(&world.cells.models);
+            Some(t)
+                if t.flags.len() == cells.flags.len() && t.models.len() == cells.models.len() =>
+            {
+                (t.width, t.height) = (cells.width, cells.height);
+                let r = written.range(cells.flags.len());
+                t.flags[r.clone()].copy_from_slice(&cells.flags[r]);
+                let r = written.range(cells.models.len());
+                t.models[r.clone()].copy_from_slice(&cells.models[r]);
+                #[cfg(any(test, feature = "identity-checks"))]
+                assert!(*t == *cells, "a cell nobody told of");
             }
-            None => self.engine_terrain = Some((*world.cells).clone()),
+            // (Perhaps lent: the one that comes back needs all.)
+            _ => {
+                self.engine_terrain = Some(cells.clone());
+                left = passability::CellSpan::ALL;
+            }
         }
-        // A map with an animated model gets here nearly every tick: one grid for all, and each
-        // terrain's cells in one pass.
         let models = std::sync::Arc::new(models::ModelGrid::new(&world.cells, &world.models));
         let flight = &mut self.combat.flight;
+        let mut terrains = 0;
         for t in [flight.ground.as_mut(), flight.terrain.as_mut(), taken]
             .into_iter()
             .flatten()
         {
-            t.take_cells(&models, &world.cells.flags, &world.heights);
+            t.take_cells(&models, &world.cells.flags, &world.heights, written);
+            terrains += 1;
         }
+        // One that is lent and not in `taken` needs all when it is back.
+        if terrains != std::mem::replace(&mut flight.terrains_told, terrains) {
+            left = passability::CellSpan::ALL;
+        }
+        world.cells.set_written(left);
+        world.heights.set_written(left);
     }
 
     pub(crate) fn apply_engine_orders(&mut self) {

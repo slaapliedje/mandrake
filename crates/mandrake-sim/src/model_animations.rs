@@ -12,6 +12,7 @@ use crate::models::{
     ModelShape, WorldModel, clear_model_bounds_between, delete_model_cell_with_matrix,
     new_model_cells_for_version,
 };
+use crate::passability::CellSpan;
 
 const DELETED_MODEL_UPDATE_ABOVE: i32 = 0x6b3;
 
@@ -313,16 +314,20 @@ impl ModelAnimations {
             let shape = record.shape.clone();
             for &entry in &shape.cells {
                 if let Some((x, y)) = delete_model_cell_with_matrix(
-                    &mut world.cells,
+                    world.cells.quiet_mut(),
                     position,
                     &matrix,
                     &shape,
                     entry,
                 ) {
+                    let mut written = CellSpan::NONE;
+                    written.add(world.cells.cell_index(x, y));
+                    world.cells.wrote(written);
                     update_monster_impassability_for_cell(world, x, y);
                 }
             }
-            clear_model_bounds_between(&mut world.cells, bounds[0], bounds[1]);
+            let written = clear_model_bounds_between(world.cells.quiet_mut(), bounds[0], bounds[1]);
+            world.cells.wrote(written);
             world.cells_changed = true;
             world.models[model as usize].identifier = 0;
         }
@@ -372,7 +377,7 @@ impl ModelAnimations {
             None => world.models.push(record),
         }
         let cells = new_model_cells_for_version(
-            &mut world.cells,
+            world.cells.quiet_mut(),
             index,
             position,
             0,
@@ -380,6 +385,7 @@ impl ModelAnimations {
             &frame.shape,
             world.formation_globals.gameplay_version,
         );
+        world.cells.wrote(cells.written);
         world.cells_changed = true;
         for (x, y) in cells.changed {
             update_monster_impassability_for_cell(world, x, y);
@@ -388,14 +394,15 @@ impl ModelAnimations {
             self.delete_model(index, world);
             return Ok(-1);
         }
-        crate::models::new_model_heights(
+        let (_, written) = crate::models::write_model_heights(
             &world.cells,
-            &mut world.heights,
+            world.heights.quiet_mut(),
             position,
             0,
             pitch,
             &frame.shape,
         );
+        world.heights.wrote(written);
         Ok(index)
     }
 }

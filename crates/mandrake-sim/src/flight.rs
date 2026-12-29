@@ -112,6 +112,8 @@ pub struct FlightState {
     pub(crate) relinked: Vec<(i32, u64)>,
     pub scenery_damage: std::collections::BTreeMap<i32, crate::explosions::SceneryDamage>,
     pub ground: Option<FlightTerrain>,
+    /// How many terrains the last `take_cells_change` reached.
+    pub(crate) terrains_told: usize,
     pub dormant: Vec<DormantObject>,
     pub stains: Vec<Stain>,
 }
