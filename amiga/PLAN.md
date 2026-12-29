@@ -2765,6 +2765,12 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
 - **Not explained:** the one wrong texel word, and the start-up failure. Too rare to catch by repeating
   (a word in 925 loads). `FastLandscape::build` now says what it found (on stderr, with a second look) and
   builds again, up to three times, instead of ending the game.
+- 2026-12-29, caught once in 47 loads (08li), and the second build was good: the game went on. The
+  report: a corner `73d4` where its neighbours (`63d3`, `63d4`) call for `63d4`, still so after the
+  data cache was flushed. **One bit flipped** (`$1000`), in a word copied like the others: more like
+  a memory or bus error than a stray write of the program, which would hardly change one bit. Not
+  proved. The same day's texture files show no damage: 441 files, 63 MB, made on the V4 are the PC's bit
+  for bit.
 
 ### Debris at rest (2026-12-29)
 
