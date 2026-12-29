@@ -1,6 +1,5 @@
-use std::sync::OnceLock;
-
 use mandrake_common::FourCC;
+use mandrake_math::fixed::f64_ratio_scaled;
 use mandrake_tag::{SequenceHeader, get_sequence};
 
 use crate::draw_site;
@@ -10,46 +9,17 @@ use crate::passability::{MeshCells, MonsterPassability, move_monster};
 pub const MIN_LEG: i32 = 0x54;
 pub const EDGE_MARGIN: i32 = 0x3e0;
 
-pub struct TrigTables {
-    pub cosine: [i16; 1024],
-    pub sine: [i16; 1024],
-    pub tangent: [i32; 1024],
-}
+pub use mandrake_math::engine::{TrigTables, trig_tables};
 
 pub fn table_sin_cos(i: usize) -> (f64, f64) {
     let a = i as f64 * std::f64::consts::TAU * 0.000_976_562_5;
     a.sin_cos()
 }
 
-pub fn trig_tables() -> &'static TrigTables {
-    static TABLES: OnceLock<TrigTables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut t = TrigTables {
-            cosine: [0; 1024],
-            sine: [0; 1024],
-            tangent: [0; 1024],
-        };
-        for i in 0..1024usize {
-            let (s, c) = match i {
-                0x000 => (0, 0x4000),
-                0x100 => (0x4000, 0),
-                0x200 => (0, -0x4000),
-                0x300 => (-0x4000, 0),
-                _ => {
-                    let (sin, cos) = table_sin_cos(i);
-                    ((sin * 16384.0 + 0.5) as i32, (cos * 16384.0 + 0.5) as i32)
-                }
-            };
-            t.sine[i] = s as i16;
-            t.cosine[i] = c as i16;
-            t.tangent[i] = match i {
-                0x200 => 0,
-                _ if c as i16 == 0 => i32::MIN,
-                _ => (i32::from(s as i16) << 14) / i32::from(c as i16),
-            };
-        }
-        t
-    })
+/// `rate * percent / 100` as the engine's doubles truncate it.
+fn run_bonus(percent: u32, rate: i32) -> i32 {
+    let v = f64_ratio_scaled(percent, 100, rate.unsigned_abs(), 0);
+    (if rate < 0 { -v } else { v }).clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
 pub fn angle_index(angle: u16) -> usize {
@@ -939,7 +909,7 @@ impl EngineMover {
             rate = rate.wrapping_add(if !d.field_198_bit4 {
                 rate
             } else if d.run_bonus > 0 {
-                (f64::from(d.run_bonus) / 100.0 * f64::from(rate)) as i32
+                run_bonus(d.run_bonus as u32, rate)
             } else {
                 rate / 5
             });

@@ -2735,3 +2735,32 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   l1's opening, where it follows the action until the player takes it.
 - Ideas left: the overhead map every other frame, resting debris's sprites kept, water only where
   it is seen.
+
+### Looking for the memory overwrite (2026-12-28)
+
+- The start-up failure ("a corner past the points", `fast.rs`): 3 times in some 1,344 logged starts on
+  the V4 (l1 and 22da among them), always the same check, before anything is drawn.
+- `m2soft`'s `soak` program repeats the start-up work without screen or Maggie and compares. On the V4,
+  core 12900:
+
+  | Part | Rounds | Wrong |
+  |---|---|---|
+  | memory (m), compare per corner (c) | 567, 866 | 0 |
+  | load the map (d) | 283 + 642 | 1: one texel word |
+  | its two halves alone: read the tags (f), colour the map (s) | 2747, 1021 | 0 |
+  | build the landscape (b) | 231 | 5, all with the same other result |
+  | CPU registers held over task switches (r) | 838 | 0 |
+  | FPU registers, 53-bit doubles, the same way | 838 | 18,026 of 419,000 holds |
+
+- **FPU registers lose the low bits of a double at a task switch or interrupt** (`fmovem.x` keeps about
+  48 bits; the knowledge base has it for cores 12830-12841, it is still so on 12900). `f32` values
+  are safe. Most likely the reason for the 5 landscape builds: a near-tie in the simplifier. Both results are
+  valid ground.
+- So the sim must not decide anything by a double. `knockback_impulse`, the run bonus and
+  `velocity_angles` now use integers that give the doubles' results (`f64_ratio_scaled`, tested
+  against `f64`), and the trigonometry tables are `mandrake-math`'s baked ones. Not the cause of the
+  86mf mismatch as far as known: the first two never run in that film (the other two not checked).
+  Left: the weather's `cosine_step`/`transition_cos` in `particles.rs`.
+- **Not explained:** the one wrong texel word, and the start-up failure. Too rare to catch by repeating
+  (a word in 925 loads). `FastLandscape::build` now says what it found (on stderr, with a second look) and
+  builds again, up to three times, instead of ending the game.

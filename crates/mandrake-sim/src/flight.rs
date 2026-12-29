@@ -2855,7 +2855,7 @@ fn velocity_angles(v: [i16; 3], facing: u16) -> (u16, u16) {
     } else {
         arctangent(i32::from(v[0]), i32::from(v[1]))
     };
-    let h = (f64::from(v[0]).powi(2) + f64::from(v[1]).powi(2)).sqrt() as i32;
+    let h = (i32::from(v[0]).pow(2) as u32 + i32::from(v[1]).pow(2) as u32).isqrt() as i32;
     (heading, arctangent(h, i32::from(v[2])))
 }
 

@@ -277,9 +277,81 @@ impl From<Fixed16> for f32 {
     }
 }
 
+/// `num / den * scale`, truncated, exactly as `f64` arithmetic gives it (the quotient and the
+/// product each rounded to 53 bits), without floating point: a 68080 loses the low bits of an
+/// `f64` held in a register over a task switch. `scale` is `mantissa * 2^exponent`.
+pub fn f64_ratio_scaled(num: u32, den: u32, mantissa: u32, exponent: i32) -> i64 {
+    if num == 0 || den == 0 || mantissa == 0 {
+        return 0;
+    }
+    // The quotient as q * 2^-shift, with q in 2^52..2^53, rounded to nearest, ties to even.
+    let mut shift = 52 + num.leading_zeros() as i32 - den.leading_zeros() as i32;
+    if (u128::from(num) << shift) / u128::from(den) < 1 << 52 {
+        shift += 1;
+    }
+    let n = u128::from(num) << shift;
+    let (mut q, rest) = (n / u128::from(den), n % u128::from(den));
+    let half = (2 * rest).cmp(&u128::from(den));
+    if half.is_gt() || (half.is_eq() && q & 1 == 1) {
+        q += 1;
+    }
+    let mut product = q * u128::from(mantissa);
+    let mut exponent = exponent - shift;
+    let drop = (128 - product.leading_zeros() as i32 - 53).max(0);
+    if drop > 0 {
+        let half = 1u128 << (drop - 1);
+        let rest = product & (2 * half - 1);
+        product >>= drop;
+        if rest > half || (rest == half && product & 1 == 1) {
+            product += 1;
+        }
+        exponent += drop;
+    }
+    let value = if exponent < -127 {
+        0
+    } else if exponent < 0 {
+        product >> -exponent
+    } else if exponent > 74 {
+        u128::MAX
+    } else {
+        product << exponent
+    };
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f64_ratio_scaled_matches_f64() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..400_000u32 {
+            let (a, b) = (next(), next());
+            let num = (a as u32) >> (b % 32);
+            let den = match i % 4 {
+                0 => 100,
+                1 => 262_140,
+                2 => 65_535,
+                _ => ((a >> 32) as u32 >> ((b >> 8) % 32)).max(1),
+            };
+            let mantissa = (b >> 32) as u32 >> ((b >> 16) % 32);
+            let exponent = ((b >> 24) % 40) as i32 - 30;
+            let want =
+                f64::from(num) / f64::from(den) * (f64::from(mantissa) * 2f64.powi(exponent));
+            assert_eq!(
+                f64_ratio_scaled(num, den, mantissa, exponent),
+                want as i64,
+                "{num} / {den} * {mantissa} * 2^{exponent}"
+            );
+        }
+    }
 
     #[test]
     fn test_constants() {

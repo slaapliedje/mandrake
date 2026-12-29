@@ -1160,20 +1160,30 @@ impl HitMonsterDef {
 fn knockback_impulse(damage_type: u16, dealt: i32, magnitude: i16, factor: u16) -> i32 {
     let dealt_f = dealt as f32;
     let mag_i = i32::from(magnitude);
-    let factor_d = (f64::from(factor) * 0.75) / 65535.0;
     let scaled = if damage_type.wrapping_sub(4) <= 1 {
         let mult = if magnitude > 5 { 6.0f32 } else { mag_i as f32 };
-        f64::from(dealt_f * mult)
+        dealt_f * mult
     } else {
         let mag_f = (mag_i as f32) * 0.015_625f32;
-        let base = if 1.0f32 > mag_f {
+        if 1.0f32 > mag_f {
             mag_f * dealt_f
         } else {
             dealt_f
-        };
-        f64::from(base)
+        }
     };
-    (((scaled * factor_d) * 0.003_906_25) * 65536.0) as i32
+    // scaled * (factor * 0.75 / 65535) / 256 * 65536 as the engine's doubles give it. `scaled`
+    // is zero or a normal number.
+    let bits = scaled.to_bits();
+    if bits << 1 == 0 {
+        return 0;
+    }
+    let v = mandrake_math::fixed::f64_ratio_scaled(
+        u32::from(factor) * 3,
+        4 * 65_535,
+        (bits & 0x7f_ffff) | 0x80_0000,
+        ((bits >> 23) & 0xff) as i32 - 150 + 8,
+    );
+    (if scaled < 0.0 { -v } else { v }).clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
 fn missile_drops_target(f4: u32, f8: u32) -> u32 {
@@ -3992,5 +4002,52 @@ mod tests {
         let views = sim.fade_copy_views();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].colour_row, Some((unit_tag, 2)));
+    }
+}
+
+#[cfg(test)]
+mod knockback_tests {
+    use super::knockback_impulse;
+
+    fn knockback_impulse_f64(damage_type: u16, dealt: i32, magnitude: i16, factor: u16) -> i32 {
+        let dealt_f = dealt as f32;
+        let mag_i = i32::from(magnitude);
+        let factor_d = (f64::from(factor) * 0.75) / 65535.0;
+        let scaled = if damage_type.wrapping_sub(4) <= 1 {
+            let mult = if magnitude > 5 { 6.0f32 } else { mag_i as f32 };
+            f64::from(dealt_f * mult)
+        } else {
+            let mag_f = (mag_i as f32) * 0.015_625f32;
+            let base = if 1.0f32 > mag_f {
+                mag_f * dealt_f
+            } else {
+                dealt_f
+            };
+            f64::from(base)
+        };
+        (((scaled * factor_d) * 0.003_906_25) * 65536.0) as i32
+    }
+
+    #[test]
+    fn knockback_impulse_matches_the_doubles() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for i in 0..400_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let dealt = (seed as i32) >> ((seed >> 58) % 32);
+            let magnitude = (seed >> 32) as i16 >> ((i / 7) % 16);
+            let factor = if i % 5 == 0 {
+                0xffff
+            } else {
+                (seed >> 40) as u16
+            };
+            let kind = (i % 8) as u16;
+            assert_eq!(
+                knockback_impulse(kind, dealt, magnitude, factor),
+                knockback_impulse_f64(kind, dealt, magnitude, factor),
+                "{kind} {dealt} {magnitude} {factor}"
+            );
+        }
     }
 }

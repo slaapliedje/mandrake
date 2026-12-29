@@ -199,6 +199,32 @@ pub struct FastLandscape {
 
 const PAD: i32 = 2;
 
+/// Whether every triangle's corner is one of the `points` vertices; says what is wrong if not. Seen
+/// about once in 450 starts on the V4, with corners that had just passed a bounds check, so it says
+/// whether a second look, and a third after reading other memory, find the same.
+fn corners_ok(tris: &[[u32; 3]], points: usize) -> bool {
+    let bad = |t: &[u32; 3]| t.iter().any(|&v| v as usize >= points);
+    let Some(first) = tris.iter().position(bad) else {
+        return true;
+    };
+    let look = || {
+        let n = tris.iter().filter(|t| bad(t)).count();
+        let near = &tris[first.saturating_sub(2)..(first + 3).min(tris.len())];
+        format!("{n} bad, around it {near:x?}")
+    };
+    let again = look();
+    let other = vec![1u32; 1 << 18];
+    let sum: u32 = other.iter().sum();
+    eprintln!(
+        "landscape: triangle {first} of {} at {:p} has a corner past {points:x}; second look: \
+         {again}; after reading {sum} other words: {}",
+        tris.len(),
+        &tris[first],
+        look()
+    );
+    false
+}
+
 /// For timing the stages: 0 draws everything, 1 walks rows but draws no pixels, 2 also skips the
 /// row walk (set up and sort only).
 /// Spans filled (PC builds only: an atomic add is a system call on the 68k port).
@@ -1017,6 +1043,25 @@ impl FastLandscape {
         false
     }
 
+    /// The built tables as raw words, for the `soak` test program.
+    #[doc(hidden)]
+    pub fn tables(&self) -> [(&'static str, &[u32]); 5] {
+        // SAFETY: plain numbers without padding; every element type is a multiple of 4 bytes
+        // or, for the 16-bit texels, cut to whole words of an allocation aligned for the check.
+        fn words<T>(v: &[T]) -> &[u32] {
+            let (head, mid, _) = unsafe { v.align_to::<u32>() };
+            debug_assert!(head.len() < 2);
+            mid
+        }
+        [
+            ("tris", words(&self.tris)),
+            ("tile_verts", words(&self.tile_verts)),
+            ("texels", words(&self.texels)),
+            ("padded", words(&self.padded)),
+            ("uv", words(&self.uv)),
+        ]
+    }
+
     /// The triangles in drawing-table order (the index the Maggie tile table follows).
     pub fn tris(&self) -> &[[u32; 3]] {
         &self.tris
@@ -1106,6 +1151,7 @@ impl FastLandscape {
         Self::build(land, cell_cols, cell_rows, tile, Some(simple))
     }
 
+    /// Builds again if the tables came out damaged (`corners_ok`).
     fn build(
         land: &Landscape,
         cell_cols: u32,
@@ -1113,6 +1159,18 @@ impl FastLandscape {
         tile: u32,
         simple: Option<&Simple<'_>>,
     ) -> Self {
+        (0..3)
+            .find_map(|_| Self::try_build(land, cell_cols, cell_rows, tile, simple))
+            .expect("the landscape's triangles have corners outside the map")
+    }
+
+    fn try_build(
+        land: &Landscape,
+        cell_cols: u32,
+        cell_rows: u32,
+        tile: u32,
+        simple: Option<&Simple<'_>>,
+    ) -> Option<Self> {
         let vw = cell_cols + 1;
         let tiles_x = cell_cols.div_ceil(tile);
         let tiles_y = cell_rows.div_ceil(tile);
@@ -1259,11 +1317,9 @@ impl FastLandscape {
             }
         }
         // m2soft_draw_run indexes the vertices without checks.
-        assert!(
-            tris.iter()
-                .flatten()
-                .all(|&v| (v as usize) < land.points.len())
-        );
+        if !corners_ok(&tris, land.points.len()) {
+            return None;
+        }
         let pad_neighbour = neighbour.map(|(dx, dy)| dy * pad_stride + dx);
         let mut grid = Grid {
             block_low,
@@ -1287,7 +1343,7 @@ impl FastLandscape {
                 (a as u32..b as u32, min, max)
             })
             .collect();
-        Self {
+        Some(Self {
             grid,
             groups,
             padded,
@@ -1303,7 +1359,7 @@ impl FastLandscape {
             tex_w: land.tex_w as i32,
             tex_h: land.tex_h as i32,
             neighbour,
-        }
+        })
     }
 }
 
@@ -4024,5 +4080,16 @@ mod tests {
         }
         assert!(build(0.7).tris.len() < build(0.2).tris.len());
         assert!(build(0.2).tris.len() < land.triangles.len());
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::corners_ok;
+
+    #[test]
+    fn corners_ok_finds_a_corner_past_the_points() {
+        assert!(corners_ok(&[[0, 1, 2], [2, 3, 4]], 5));
+        assert!(!corners_ok(&[[0, 1, 2], [2, 3, 5]], 5));
     }
 }
