@@ -466,18 +466,25 @@ impl Simulation {
 
     pub fn projectiles_in_flight(&self) -> Vec<ProjectileView> {
         let flights = &self.combat.flight.flights;
-        // Ordered by record through small keys, then built in that order: sorting the views
-        // themselves moves each one several times (a memcpy call apiece on the 68k).
-        let mut order: Vec<(i32, u32)> = flights
+        self.flight_order()
+            .iter()
+            .map(|&(_, i)| self.record_view(&flights[i as usize]))
+            .collect()
+    }
+
+    /// The records' order, as indices of `flights`: sorting the views themselves moves each one
+    /// several times (a memcpy call apiece on the 68k).
+    fn flight_order(&self) -> Vec<(i32, u32)> {
+        let mut order: Vec<(i32, u32)> = self
+            .combat
+            .flight
+            .flights
             .iter()
             .enumerate()
             .map(|(i, p)| (p.index, i as u32))
             .collect();
         order.sort_unstable();
         order
-            .iter()
-            .map(|&(_, i)| self.record_view(&flights[i as usize]))
-            .collect()
     }
 
     pub fn projectile_views(&self) -> Vec<ProjectileView> {
@@ -490,6 +497,17 @@ impl Simulation {
                 .map(|d| self.dormant_view(d)),
         );
         out
+    }
+
+    /// Calls `f` with each of the `projectile_views` in turn, without keeping them.
+    pub fn each_projectile_view(&self, mut f: impl FnMut(&ProjectileView)) {
+        let flight = &self.combat.flight;
+        for (_, i) in self.flight_order() {
+            f(&self.record_view(&flight.flights[i as usize]));
+        }
+        for d in &flight.dormant {
+            f(&self.dormant_view(d));
+        }
     }
 
     fn dormant_view(&self, d: &DormantObject) -> ProjectileView {
@@ -2850,6 +2868,10 @@ impl Simulation {
 }
 
 fn velocity_angles(v: [i16; 3], facing: u16) -> (u16, u16) {
+    if v == [0; 3] {
+        // What `arctangent(0, 0)` gives.
+        return (facing, 0x4000);
+    }
     let heading = if v[0] == 0 && v[1] == 0 {
         facing
     } else {

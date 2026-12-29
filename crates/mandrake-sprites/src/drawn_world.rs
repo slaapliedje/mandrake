@@ -114,6 +114,20 @@ enum MonsterTickSlot {
     Dynamic(usize),
 }
 
+/// Appends the objects `kept` accepts, a block copy for each run of them (an iterator moves each
+/// object through temporaries, a memcpy call each on the 68k).
+fn push_kept_objects(
+    out: &mut Vec<DrawnObject>,
+    objects: &[DrawnObject],
+    kept: &impl Fn(&DrawnObject) -> bool,
+) {
+    for run in objects.split(|o| !kept(o)) {
+        if !run.is_empty() {
+            out.extend_from_slice(run);
+        }
+    }
+}
+
 pub struct DrawnWorldCache {
     key: DrawnWorldCacheKey,
     tick: u32,
@@ -159,12 +173,12 @@ impl DrawnWorldCache {
                     (objs, Vec::new(), Vec::new(), Vec::new(), Vec::new())
                 }
                 None => {
-                    let live_views = sim.projectile_views();
                     let marker_views = object_history::marker_projectile_views(sim);
                     let mut base_objects =
-                        Vec::with_capacity(live_views.len() + marker_views.len());
+                        Vec::with_capacity(key.flights_len + key.dormant_len + marker_views.len());
                     let mut moving_objects = Vec::new();
-                    for (index, live_v) in live_views.iter().enumerate() {
+                    sim.each_projectile_view(|live_v| {
+                        let index = base_objects.len();
                         if let Some(h) = sim.engine.object_history.get(&live_v.object) {
                             let history_motion = object_history::ObjectMotion {
                                 world: h.position,
@@ -217,7 +231,7 @@ impl DrawnWorldCache {
                             }
                         }
                         base_objects.push(DrawnObject::from(live_v));
-                    }
+                    });
                     base_objects.extend(marker_views.iter().map(DrawnObject::from));
                     let fade_copies_history = sim
                         .drawn_fade_copy_views()
@@ -308,9 +322,16 @@ impl DrawnWorldCache {
         };
         let objects = &mut out.objects;
         objects.clear();
-        objects.extend_from_slice(&self.base_objects);
+        // Objects (projectiles, effects) far off screen make no sprites either: 10la keeps 200-400
+        // splashes in flight, and building each one's sprite dominated the V4's frame.
+        let kept = |o: &DrawnObject| keep.is_none_or(|keep| keep(o.position));
+        // The objects that move or change within the tick, in the order of `base_objects`.
+        let mut next = 0;
         for entry in &self.moving_objects {
-            let obj = &mut objects[entry.index];
+            let still = &self.base_objects[next..entry.index];
+            push_kept_objects(objects, still, &kept);
+            next = entry.index + 1;
+            let mut obj = self.base_objects[entry.index];
             if entry.shape_differs {
                 let s = if history_shape {
                     &entry.history_shape
@@ -338,13 +359,12 @@ impl DrawnWorldCache {
                 obj.facing = m.facing;
                 obj.scale = i32::from(m.scale);
             }
+            if kept(&obj) {
+                objects.push(obj);
+            }
         }
-        objects.extend_from_slice(fade_copies);
-        // Objects (projectiles, effects) far off screen make no sprites either: 10la keeps 200-400
-        // splashes in flight, and building each one's sprite dominated the V4's frame.
-        if let Some(keep) = keep {
-            objects.retain(|o| keep(o.position));
-        }
+        push_kept_objects(objects, &self.base_objects[next..], &kept);
+        push_kept_objects(objects, fade_copies, &kept);
 
         let units = &mut out.units;
         units.clear();

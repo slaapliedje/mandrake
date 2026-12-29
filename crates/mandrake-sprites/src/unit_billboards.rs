@@ -56,8 +56,22 @@ struct ShadowCacheContext {
     stopped: bool,
 }
 
+/// The one sprite of an object at rest, and what it was made from.
+struct RestingSprite {
+    object: DrawnObject,
+    camera_ground: (i32, i32),
+    sprite: BillboardInstance,
+}
+
 #[derive(Default)]
 pub struct UnitShadowCache {
+    /// Keep the sprites of objects at rest while the camera stands. Only for a client whose
+    /// sprite atlases and media stay as they are for the cache's life.
+    pub keep_resting_sprites: bool,
+    /// By object index.
+    resting: crate::fasthash::FastMap<i32, RestingSprite>,
+    last_ground: Option<(i32, i32)>,
+    camera_stands: bool,
     context: Option<ShadowCacheContext>,
     prev_monsters: Vec<(MonsterShadowKey, Option<ObjectShadow>)>,
     monster_map: crate::fasthash::FastMap<MonsterShadowKey, Option<ObjectShadow>>,
@@ -88,6 +102,7 @@ impl UnitShadowCache {
             self.monster_map.clear();
             self.prev_objects.clear();
             self.object_map.clear();
+            self.resting.clear();
             self.context = Some(ctx);
         }
         if self.monster_map.len() > 4096 {
@@ -95,6 +110,42 @@ impl UnitShadowCache {
         }
         if self.object_map.len() > 8192 {
             self.object_map.clear();
+        }
+    }
+
+    /// The kept sprite of `o`, if it is still right.
+    fn resting_sprite(&self, o: &DrawnObject, ground: (i32, i32)) -> Option<&BillboardInstance> {
+        let kept = self.resting.get(&o.object)?;
+        (kept.camera_ground == ground && kept.object == *o).then_some(&kept.sprite)
+    }
+
+    /// Keeps `sprites` for `o` if it is one sprite that only the object and the camera decide.
+    fn keep_resting(
+        &mut self,
+        o: &DrawnObject,
+        frame: &crate::object_sprites::ObjectFrame<'_, SpriteManager>,
+        sprites: &[BillboardInstance],
+    ) {
+        const REFLECTED: u32 = mandrake_view::billboard::BILLBOARD_FLAG_REFLECTION;
+        let &[sprite] = sprites else {
+            return;
+        };
+        let media = frame.sprites.scenery_objects.media.as_deref();
+        if self.camera_stands
+            && o.object >= 0
+            && sprite.flags & REFLECTED == 0
+            && media.is_none_or(|m| m.cell_is_plain(o.world[0], o.world[1]))
+            && drawn_at_point(o, frame)
+        {
+            if self.resting.len() > 4096 {
+                self.resting.clear();
+            }
+            let kept = RestingSprite {
+                object: *o,
+                camera_ground: frame.camera_ground,
+                sprite,
+            };
+            self.resting.insert(o.object, kept);
         }
     }
 
@@ -284,6 +335,9 @@ pub fn generate_unit_billboards_into(
             media_revision,
             projectile_frame.stopped,
         );
+        let ground = Some(projectile_frame.camera_ground);
+        cache.camera_stands = cache.last_ground == ground;
+        cache.last_ground = ground;
     }
     let parasites = &view.parasites;
     let object_frame = projectile_frame.objects();
@@ -492,12 +546,29 @@ pub fn generate_unit_billboards_into(
             continue;
         }
         let start = instances.len();
-        crate::object_sprites::push_object_instances_with_rows(
-            object,
-            &object_frame,
-            &view_rows,
-            instances,
-        );
+        // At rest and not bobbing.
+        let resting = shadow_cache.as_deref_mut().filter(|c| {
+            c.keep_resting_sprites
+                && object.kind == ObjectKind::Dormant
+                && object.flags & 0x800 == 0
+                && object.flags & 0x1020 != 0x1020
+        });
+        if let Some(sprite) = resting
+            .as_deref()
+            .and_then(|c| c.resting_sprite(object, object_frame.camera_ground))
+        {
+            instances.extend_from_slice(std::slice::from_ref(sprite));
+        } else {
+            crate::object_sprites::push_object_instances_with_rows(
+                object,
+                &object_frame,
+                &view_rows,
+                instances,
+            );
+            if let Some(cache) = resting {
+                cache.keep_resting(object, &object_frame, &instances[start..]);
+            }
+        }
         if fire_enhanced {
             let proj_def = if object.kind == ObjectKind::Projectile {
                 proj_defs.and_then(|m| m.get(&object.object).copied())

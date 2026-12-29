@@ -751,7 +751,7 @@ const KERNEL_V: i32 = 2 * UP_ROW as i32;
 // d3: the row's first pixel, d4: its last, then the count.
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
-    ".text",
+    ".section .text.m2soft_glow,\"ax\"",
     ".even",
     ".globl m2soft_glow_stamp",
     "m2soft_glow_stamp:",
@@ -996,7 +996,7 @@ unsafe extern "C" {
 // The ramp is at most 32, so an entry is at mix + 8 t.
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
-    ".text",
+    ".section .text.m2soft_glow,\"ax\"",
     ".even",
     ".globl m2soft_glow_darken2",
     "m2soft_glow_darken2:",
@@ -1048,7 +1048,7 @@ core::arch::global_asm!(
 
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
-    ".text",
+    ".section .text.m2soft_glow,\"ax\"",
     ".even",
     ".globl m2soft_glow_darken",
     "m2soft_glow_darken:",

@@ -2019,6 +2019,7 @@ fn run(
     let mut wobble_time = Duration::ZERO;
     let mut billboard_count = 0u64;
     let mut unit_shadows = UnitShadowCache::default();
+    unit_shadows.keep_resting_sprites = true;
     let mut ended = false;
     let cull = o.cull;
     let mut played = Duration::ZERO;

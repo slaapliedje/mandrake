@@ -488,6 +488,12 @@ impl MapMedia {
         Some(object.z < placed.height_at(object.x, object.y))
     }
 
+    /// Whether the point's cell can neither cover nor mirror an object in it.
+    pub fn cell_is_plain(&self, x: i32, y: i32) -> bool {
+        self.cell(x, y)
+            .is_none_or(|c| c.flags & (CELL_FLAG_MEDIA | CELL_FLAG_REFLECTIVE) == 0)
+    }
+
     fn cell(&self, x: i32, y: i32) -> Option<&Myth2Cell> {
         let (cx, cy) = (x >> 9, y >> 9);
         if cx < 0 || cy < 0 || cx >= i32::from(self.cell_width) || cy >= i32::from(self.cell_height)

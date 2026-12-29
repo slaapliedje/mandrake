@@ -2764,3 +2764,20 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
 - **Not explained:** the one wrong texel word, and the start-up failure. Too rare to catch by repeating
   (a word in 925 loads). `FastLandscape::build` now says what it found (on stderr, with a second look) and
   builds again, up to three times, instead of ending the game.
+
+### Debris at rest (2026-12-29)
+
+- l1's battle, a fresh profile with the camera still: units and objects' sprites 11.1 ms a frame, the
+  list of what to draw 5.9, shadows about 5.
+- `UnitShadowCache::keep_resting_sprites` (m2view only): an object at rest keeps its sprite, by object
+  number, while the object and the camera stay the same, unless it bobs, is velocity aligned or
+  lies in a cell with water or a mirror. Checked by making every reused sprite again (over 90,000, none
+  different). 11.1 -> 6.4 ms. Nothing is kept while the camera moves.
+- `each_projectile_view` and `push_kept_objects`: a map's objects are no longer all copied three times to
+  drop those off screen. A first version with chained iterators was 3 ms *slower*: each `next()` moves
+  the 130-byte object by memcpy. 5.9 -> 5.1.
+- The new code moved the rest, and The Wall lost 0.8 fps in functions that had not changed. The order
+  list is now the old sim block, then `textorder.py` on this battle, then the old list's rest; the
+  shadow kernels have a section of their own (`.text.m2soft_glow`), placed after `GlowMask::add`.
+- V4, before -> after: l1's battle 11.7 -> 13.0 fps, 22da 18.9 -> 18.8, 23b1 46.0 -> 46.1, cr01 34.0 ->
+  33.0 (every layout with the new code tried: 33.0-33.5).
