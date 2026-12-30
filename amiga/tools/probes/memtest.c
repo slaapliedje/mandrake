@@ -17,6 +17,9 @@
 #define KEEP (64UL << 20)
 #define MAXCH 32
 
+/* libnix would end the program at Break inside a printf, without the FreeMem below. */
+void __chkabort(void) {}
+
 extern int __argc;
 extern char **__argv;
 
