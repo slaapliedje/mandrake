@@ -192,11 +192,14 @@ impl Restore {
                 if !self.queued {
                     self.queue(sim);
                 }
+                sim.keep_object_history = true;
                 return true;
             }
             if stepped > 0 && budget.is_some_and(|b| started.elapsed() >= b) {
                 return false;
             }
+            // Only drawing reads the history, so only the last ticks need to keep it.
+            sim.keep_object_history = self.queued || sim.current_tick + 1 >= self.end_tick;
             let events = step(sim);
             self.marks.extend(
                 events

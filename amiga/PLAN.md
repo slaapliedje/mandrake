@@ -2796,10 +2796,19 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   the span of cells written (`CellSpan`), and `take_cells_change` copies only that. Any write but through
   `quiet_mut` counts as all. Tests and `identity-checks` builds compare every copy with the whole.
 - `MonsterIndex::build` keeps the last tick's order and sorts only the monsters whose link changed.
-- V4, one run each, l1's battle: sim 31.1 -> 27.5 ms a frame, 14.0 -> 14.5 fps. Other maps not timed.
+- V4, two runs each: l1's battle 13.85 -> 14.35 fps (sim 31.5 -> 27.9 ms a frame), 22da 18.95 -> 19.35,
+  cr01 33.85 -> 34.1.
   141 bot films, self-checking, and both reference films the same.
 - Not done: a new code order from fresh profiles. During the 23b1 profile the V4's screen flickered with
   "ghosts" and it was unplugged; cause unknown (this build and the V4 itself both possible).
+  Later that day the same film and some 40 other runs without the profiler were clean, and 56 minutes
+  of `amiga/tools/probes/memtest.c` found no error. The profiler has not been run since.
+- Loading a save replays the game: `Restore::step` no longer records the drawing's object history
+  but for the last ticks. With the above, l1's save (10,085 ticks) 119 -> 96 s.
+- Tried and dropped: a box search (`fill_objects_in_box`) that walks the cells by rows and leaves out
+  what is not solid. The save loaded in 90 s, but play was slower in every version (22da 19.4 ->
+  19.1 fps, cr01 34.1 -> 33.4), also with its name in the code order and its rare cases moved out
+  (7 -> 3.8 KB). The reason is not known; code placement is a guess. A profile of cr01 would tell.
 
 ### Loading time (2026-12-29)
 
