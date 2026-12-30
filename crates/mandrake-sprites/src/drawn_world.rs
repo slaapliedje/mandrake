@@ -41,7 +41,27 @@ struct DrawnWorldCacheKey {
     alliances: mandrake_sim::ally::AllianceView,
     animator_ptr: usize,
     animator_gen: u64,
-    culled: bool,
+    /// The view the objects were culled for.
+    culled: Option<[u32; 16]>,
+}
+
+/// Which units and objects a client draws: those whose position `keep` accepts.
+#[derive(Clone, Copy)]
+pub struct Cull<'a> {
+    keep: &'a dyn Fn([f32; 3]) -> bool,
+    /// The view `keep` stands for: the same bits, the same answers.
+    view: [u32; 16],
+}
+
+impl<'a> Cull<'a> {
+    /// `keep` must depend on nothing but `view`.
+    pub fn new(keep: &'a dyn Fn([f32; 3]) -> bool, view: &mandrake_view::camera::Mat4) -> Self {
+        let mut bits = [0; 16];
+        for (b, v) in bits.iter_mut().zip(view.cols.as_flattened()) {
+            *b = v.to_bits();
+        }
+        Self { keep, view: bits }
+    }
 }
 
 impl DrawnWorldCacheKey {
@@ -49,7 +69,7 @@ impl DrawnWorldCacheKey {
         sim: &Simulation,
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &SpriteManager,
-        culled: bool,
+        culled: Option<[u32; 16]>,
     ) -> Self {
         let w = &sim.engine;
         Self {
@@ -153,6 +173,7 @@ impl DrawnWorldCache {
         sim: &Simulation,
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &SpriteManager,
+        cull: Option<Cull<'_>>,
     ) -> Self {
         let trace = sprite_mgr.projfx_log.as_ref();
         let (base_objects, moving_objects, fade_copies_history, fade_copies_live, parasites) =
@@ -177,7 +198,23 @@ impl DrawnWorldCache {
                     let mut base_objects =
                         Vec::with_capacity(key.flights_len + key.dormant_len + marker_views.len());
                     let mut moving_objects = Vec::new();
-                    sim.each_projectile_view(|live_v| {
+                    // Most objects of a battle lie off screen: they are left out before their
+                    // views are made. One that moves is kept if either end of its tick is near.
+                    let near_at = |world: [i32; 3]| {
+                        cull.is_none_or(|c| {
+                            let p = sim.world_units_to_sim(world);
+                            (c.keep)([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+                        })
+                    };
+                    let near = |object: i32, world: [i32; 3]| {
+                        near_at(world)
+                            || sim
+                                .engine
+                                .object_history
+                                .get(&object)
+                                .is_some_and(|h| h.position != world && near_at(h.position))
+                    };
+                    sim.each_projectile_view(near, |live_v| {
                         let index = base_objects.len();
                         if let Some(h) = sim.engine.object_history.get(&live_v.object) {
                             let history_motion = object_history::ObjectMotion {
@@ -256,7 +293,7 @@ impl DrawnWorldCache {
                     )
                 }
             };
-        let (units, culled) = if key.culled {
+        let (units, culled) = if key.culled.is_some() {
             let mut live: Vec<&UnitEntity> = sim.units.values().filter(|u| u.is_alive()).collect();
             crate::idmap::sort_by_id(&mut live, |u| u.id);
             let culled = live
@@ -310,9 +347,10 @@ impl DrawnWorldCache {
         sim: &Simulation,
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &SpriteManager,
-        keep: Option<&dyn Fn([f32; 3]) -> bool>,
+        cull: Option<Cull<'_>>,
         out: &mut WorldView,
     ) {
+        let keep = cull.map(|c| c.keep);
         let fraction = animator.fraction();
         let history_shape = object_history::shows_history_shape(fraction);
         let fade_copies = if history_shape {
@@ -377,7 +415,7 @@ impl DrawnWorldCache {
 
         let monsters = &mut out.monsters;
         monsters.clear();
-        if let Some(keep) = keep.filter(|_| self.key.culled) {
+        if let Some(keep) = keep {
             for c in &self.culled {
                 if !keep(c.position) {
                     continue;
@@ -444,17 +482,17 @@ pub fn drawn_world(
     drawn_world_kept(sim, animator, sprite_mgr, None)
 }
 
-/// As [`drawn_world`], but with only the units and objects whose position `keep` accepts, and
+/// As [`drawn_world`], but with only the units and objects `cull` keeps, and
 /// the units' monsters (a client that culls off-screen units before drawing them: their views and
 /// drawn objects are then not made at all).
 pub fn drawn_world_kept(
     sim: &Simulation,
     animator: &unit_anim::UnitAnimator,
     sprite_mgr: &SpriteManager,
-    keep: Option<&dyn Fn([f32; 3]) -> bool>,
+    cull: Option<Cull<'_>>,
 ) -> WorldView {
     let mut out = WorldView::default();
-    drawn_world_kept_into(sim, animator, sprite_mgr, keep, &mut out);
+    drawn_world_kept_into(sim, animator, sprite_mgr, cull, &mut out);
     out
 }
 
@@ -464,16 +502,16 @@ pub fn drawn_world_kept_into(
     sim: &Simulation,
     animator: &unit_anim::UnitAnimator,
     sprite_mgr: &SpriteManager,
-    keep: Option<&dyn Fn([f32; 3]) -> bool>,
+    cull: Option<Cull<'_>>,
     out: &mut WorldView,
 ) {
-    let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr, keep.is_some());
+    let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr, cull.map(|c| c.view));
     let mut cache = sprite_mgr.drawn_world_cache.borrow_mut();
     let entry = match cache.as_ref() {
         Some(c) if c.key == key => c,
-        _ => cache.insert(DrawnWorldCache::build(key, sim, animator, sprite_mgr)),
+        _ => cache.insert(DrawnWorldCache::build(key, sim, animator, sprite_mgr, cull)),
     };
-    entry.materialize(sim, animator, sprite_mgr, keep, out);
+    entry.materialize(sim, animator, sprite_mgr, cull, out);
 }
 
 pub fn drawn_units(

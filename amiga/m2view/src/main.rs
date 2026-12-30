@@ -128,7 +128,7 @@ use mandrake_sim::Simulation;
 use mandrake_sim::net_game::SystemEvent;
 use mandrake_sprites::corpse::EngineDeathGroups;
 use mandrake_sprites::decode::SpriteAtlasBuilder;
-use mandrake_sprites::drawn_world::drawn_world_kept_into;
+use mandrake_sprites::drawn_world::{Cull, drawn_world_kept_into};
 use mandrake_sprites::frame::finish_sprites_into;
 use mandrake_sprites::interface_state::InterfaceView;
 use mandrake_sprites::object_bounds::mons_postprocess_of;
@@ -3083,11 +3083,12 @@ fn run(
             let y = c(1);
             w > 0.0 && c(0).abs() <= 1.4 * w && y <= 2.0 * w && y >= -1.8 * w
         };
+        let kept = Cull::new(&on_screen, &vp);
         drawn_world_kept_into(
             &game.sim,
             &animator,
             &sprites,
-            cull.then_some(&on_screen),
+            cull.then_some(kept),
             &mut world,
         );
         lap(&mut t, &mut frame_parts[0]);

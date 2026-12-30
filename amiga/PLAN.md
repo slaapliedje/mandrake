@@ -2810,6 +2810,24 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   19.1 fps, cr01 34.1 -> 33.4), also with its name in the code order and its rare cases moved out
   (7 -> 3.8 KB). The reason is not known; code placement is a guess. A profile of cr01 would tell.
 
+### Objects off screen, and hot functions that wander off (2026-12-30)
+
+- `drawn_world_kept_into` made a view and a `DrawnObject` for every loose object on the map each tick
+  and then dropped those off screen. It now asks first (`Cull`: the filter and the view it stands for,
+  which is part of the cache's key); `each_projectile_view` takes the filter.
+- Placing sprites in the engine's view uses axes scaled once a frame; the water heights are a function
+  apart (in line, GCC lost a float there; the link check caught it).
+- V4, two runs each: l1's battle 14.3 -> 14.4 fps (drawn_world 6.6 -> 5.85 ms a frame, but the
+  billboards step 6.5 -> 7.3 with the same source), 22da 19.4 -> 19.75, cr01 34.1 -> 33.9 (as good as
+  the same). 17 PC pictures identical, both reference films the same.
+- **Why unrelated code got slower**: `hot-order.txt` names some of `run`'s closures by number. A
+  closure added in `run` renumbers those after it, and hot ones are linked among the cold code. The
+  first version did that: laying the shadows, not touched, went from 0.70 to 0.94 ms for its first
+  step alone, and 22da from 19.4 to 19.05 fps. `amiga/tools/hotclosures.py` now stops such a link.
+  It does not explain the dropped box search: that build had the closures in place.
+- Tried and dropped: comparing a shadow's kept image once a frame, not once a shadow. The images are
+  too small for it to save anything.
+
 ### Loading time (2026-12-29)
 
 Seconds from the start to the last loading step on the V4, `--log` (its lines now carry the time):

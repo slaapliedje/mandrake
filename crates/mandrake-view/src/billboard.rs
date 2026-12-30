@@ -48,21 +48,26 @@ const SCALED_WORD_TOLERANCE: f64 = 1.0 / 512.0;
 #[derive(Clone, Copy, Debug)]
 pub struct EngineSpriteView {
     engine: crate::camera::EngineView,
-    eye: [f32; 3],
-    right: [f32; 3],
-    up: [f32; 3],
-    forward: [f32; 3],
+    eye: [f64; 3],
+    up_y: f32,
+    // The view's axes a world unit long (divided by a power of two: exact), so that placing a
+    // sprite has nine multiplications fewer.
+    right: [f64; 3],
+    up: [f64; 3],
+    forward: [f64; 3],
 }
 
 impl EngineSpriteView {
     pub fn of(camera: &crate::camera::Camera) -> Self {
         let (right, up, forward) = camera.view_axes();
+        let unit = |axis: [f32; 3]| axis.map(|a| f64::from(a) / WORLD_UNITS);
         Self {
             engine: camera.engine_view(),
-            eye: camera.eye_position(),
-            right,
-            up,
-            forward,
+            eye: camera.eye_position().map(f64::from),
+            up_y: up[1],
+            right: unit(right),
+            up: unit(up),
+            forward: unit(forward),
         }
     }
 }
@@ -373,7 +378,6 @@ impl BillboardInstance {
         }
         let [x, _, z] = self.position;
         let [vx, vy, vz] = view.engine.view_coords(self.position);
-        let up_y = view.up[1];
 
         let units =
             |c: f32| crate::camera::floor_f64(f64::from(c) * WORLD_UNITS + SCALED_WORD_TOLERANCE);
@@ -400,24 +404,36 @@ impl BillboardInstance {
             ];
         }
 
+        let (cx, cy, cz) = (f64::from(vx), f64::from(vy), f64::from(vz));
         let at = |i: usize| {
-            let along = |axis: [f32; 3], c: i32| f64::from(axis[i]) * f64::from(c) / WORLD_UNITS;
-            (f64::from(view.eye[i]) + along(view.right, vx) + along(view.up, vy)
-                - along(view.forward, vz)) as f32
+            (view.eye[i] + view.right[i] * cx + view.up[i] * cy - view.forward[i] * cz) as f32
         };
         self.position = [at(0), at(1), at(2)];
 
-        if up_y.abs() > 1e-6 {
-            let height = |h: f32| {
-                let [_, v, _] = view.engine.view_coords([x, h, z]);
-                self.position[1] + (f64::from(v - vy) / WORLD_UNITS) as f32 / up_y
-            };
-            if self.flags & BILLBOARD_FLAG_MEDIA_CLIP != 0 {
-                self.media[0] = height(self.media[0]);
-            }
-            if self.flags & BILLBOARD_FLAG_REFLECTION != 0 {
-                self.media[1] = height(self.media[1]);
-            }
+        if self.flags & (BILLBOARD_FLAG_MEDIA_CLIP | BILLBOARD_FLAG_REFLECTION) != 0 {
+            self.place_media_heights(view, [x, z], vy);
+        }
+    }
+
+    /// The water heights of a sprite just placed in the engine's view, from its old position's
+    /// `x` and `z` and its view coordinate `vy`. Apart, as few sprites have them (and the V4's
+    /// compiler lost a float over the calls when this was in line).
+    #[inline(never)]
+    fn place_media_heights(&mut self, view: &EngineSpriteView, [x, z]: [f32; 2], vy: i32) {
+        let up_y = view.up_y;
+        if up_y.abs() <= 1e-6 {
+            return;
+        }
+        let y = self.position[1];
+        let height = |h: f32| {
+            let [_, v, _] = view.engine.view_coords([x, h, z]);
+            y + (f64::from(v - vy) / WORLD_UNITS) as f32 / up_y
+        };
+        if self.flags & BILLBOARD_FLAG_MEDIA_CLIP != 0 {
+            self.media[0] = height(self.media[0]);
+        }
+        if self.flags & BILLBOARD_FLAG_REFLECTION != 0 {
+            self.media[1] = height(self.media[1]);
         }
     }
 

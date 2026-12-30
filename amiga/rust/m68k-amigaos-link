@@ -81,6 +81,15 @@ if [ "${AMIGA_XFSPILL:-}" != off ]; then
     }
 fi
 
+# hot-order.txt names some closures by number, and one more or less in m2view's `run` moves them.
+if [ "${AMIGA_HOT_CLOSURES:-}" != off ] && [ -z "${AMIGA_TEXT_ORDER:-}" ]; then
+    python3 "$HERE/../tools/hotclosures.py" "$tmp/rust.o" "$G/m68k-amigaos-nm" >"$tmp/closures" || {
+        echo "amigalink: hot-order.txt's closures have moved (amiga/tools/hotclosures.py):" >&2
+        cat "$tmp/closures" >&2
+        exit 1
+    }
+fi
+
 rt="$tmp/amiga_rt.o"
 "$G/m68k-amigaos-gcc" $CFLAGS_RT -c "$HERE/rt/amiga_rt.c" -o "$rt"
 # std::net's sockets (bsdsocket.library), in an archive so programs without sockets leave it out.

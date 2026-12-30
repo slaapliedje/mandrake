@@ -501,14 +501,25 @@ impl Simulation {
         out
     }
 
-    /// Calls `f` with each of the `projectile_views` in turn, without keeping them.
-    pub fn each_projectile_view(&self, mut f: impl FnMut(&ProjectileView)) {
+    /// Calls `f` with each of the `projectile_views` in turn, without keeping them, for the
+    /// objects `near` accepts by their index and world position (a view is made only for those).
+    pub fn each_projectile_view(
+        &self,
+        near: impl Fn(i32, [i32; 3]) -> bool,
+        mut f: impl FnMut(&ProjectileView),
+    ) {
         let flight = &self.combat.flight;
         for (_, i) in self.flight_order() {
-            f(&self.record_view(&flight.flights[i as usize]));
+            let p = &flight.flights[i as usize];
+            let index = p.shape.as_ref().map_or(-1, |s| s.index);
+            if near(index, [p.object.x, p.object.y, p.object.z]) {
+                f(&self.record_view(p));
+            }
         }
         for d in &flight.dormant {
-            f(&self.dormant_view(d));
+            if near(d.object.index, d.position) {
+                f(&self.dormant_view(d));
+            }
         }
     }
 
