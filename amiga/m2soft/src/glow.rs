@@ -19,6 +19,11 @@ const MAX_PIECES: i32 = 4;
 /// Glows and shadows at most this many overlay pixels a side (three cells) are laid flat
 /// ([`GlowMask::stamp`]); the units' shadows are 8-20.
 const FLAT_MAX: i32 = 24;
+
+/// A flat overlay of at most this many texels a side may be a speck (`GlowMask::speck`) ...
+const SPECK_MAX: i32 = 8;
+/// ... when it covers at most this many mask pixels.
+const SPECK_AREA: f32 = 9.0;
 /// Bytes a row of a flat one's doubled image (`Padded::up`): a power of two past `2 * FLAT_MAX`,
 /// for the 68k's kernel to index without a multiply.
 const UP_ROW: usize = 64;
@@ -63,6 +68,10 @@ pub struct GlowMask {
     padded: FastMap<(usize, u32, u16, u16), Padded>,
     /// Walk the flat glows' rows in Rust even where there is a kernel for them (to check it).
     pub plain_rows: bool,
+    /// Sample every glow, however small (to compare).
+    pub no_specks: bool,
+    /// Statistics: glows laid as specks, and the CPU cycles they took.
+    pub specks: [u64; 2],
     /// Statistics: rows and pixels the flat glows walked, and the triangle glows laid.
     pub walked: [u64; 3],
     /// Statistics: flat glows stamped by the 68k's kernel.
@@ -120,10 +129,10 @@ fn checksum(b: &[u8]) -> u32 {
     let mut h = b.len() as u32;
     let step = words.len().div_ceil(64).max(1);
     for w in words.iter().step_by(step) {
-        h = (h.rotate_left(5) ^ u32::from_le_bytes(*w)).wrapping_mul(0x2722_0a95);
+        h = (h.rotate_left(5) ^ u32::from_ne_bytes(*w)).wrapping_mul(0x2722_0a95);
     }
     if let Some(w) = words.last() {
-        h = (h.rotate_left(5) ^ u32::from_le_bytes(*w)).wrapping_mul(0x2722_0a95);
+        h = (h.rotate_left(5) ^ u32::from_ne_bytes(*w)).wrapping_mul(0x2722_0a95);
     }
     for &x in rest {
         h = (h.rotate_left(5) ^ u32::from(x)).wrapping_mul(0x2722_0a95);
@@ -150,6 +159,8 @@ impl GlowMask {
             sides: [[0.0; 4]; 4],
             padded: FastMap::default(),
             plain_rows: false,
+            no_specks: false,
+            specks: [0; 2],
             walked: [0; 3],
             kernel: 0,
             parts: [0; 4],
@@ -260,6 +271,15 @@ impl GlowMask {
         }
         let c1 = crate::cycle_count();
         self.parts[0] += u64::from(c1.wrapping_sub(c0));
+        if w <= SPECK_MAX
+            && h <= SPECK_MAX
+            && !self.no_specks
+            && let Some(touched) = self.speck(vp, glow, mid)
+        {
+            self.specks[0] += 1;
+            self.specks[1] += u64::from(crate::cycle_count().wrapping_sub(c1));
+            return Some(touched);
+        }
         let stride = w as usize + 2;
         let source = &glow.pixels[..(w * h) as usize];
         // Kept by image alone: a fading glow's intensity changes from frame to frame, so it is
@@ -408,6 +428,62 @@ impl GlowMask {
         }
         self.padded = padded;
         Some(touched)
+    }
+
+    /// A glow or shadow of a few mask pixels (most of a battle's: arrows and scraps on the
+    /// ground) as an even box with the image's whole strength: its texels could not be told
+    /// apart, and sampling them cost several times the pixels. `None` when it is larger.
+    #[inline(never)]
+    fn speck(&mut self, vp: &Mat4, glow: &Glow<'_>, mid: [f32; 3]) -> Option<u32> {
+        let cell = UNITS_PER_PIXEL as f32 / 512.0;
+        let (w, h) = (usize::from(glow.width), usize::from(glow.height));
+        let (hw, hh) = (w as f32 * 0.5 * cell, h as f32 * 0.5 * cell);
+        let m = crate::sprites::clip(vp, mid);
+        if m[3] <= crate::sprites::MIN_W {
+            return None;
+        }
+        let iw = 1.0 / m[3];
+        let (px, py) = (m[0] * iw, m[1] * iw);
+        let (sw, sh) = (self.width as f32 * 0.5, self.height as f32 * 0.5);
+        // Half the overlay's two sides on screen, by the projection's slope at its middle.
+        let (cu, cv) = (&vp.cols[0], &vp.cols[2]);
+        let (kx, ky) = (sw * iw, sh * iw);
+        let ax = (cu[0] - px * cu[3]) * hw * kx;
+        let ay = (cu[1] - py * cu[3]) * hw * ky;
+        let bx = (cv[0] - px * cv[3]) * hh * kx;
+        let by = (cv[1] - py * cv[3]) * hh * ky;
+        let area = 4.0 * (ax * by - ay * bx).abs();
+        if area > SPECK_AREA {
+            return None;
+        }
+        let (ex, ey) = (ax.abs() + bx.abs(), ay.abs() + by.abs());
+        let (cx, cy) = ((px + 1.0) * sw, (1.0 - py) * sh);
+        // The pixels whose centres the box covers, at least one each way.
+        let first = |x: i32| (x - 0x8000 + 0xffff) >> 16;
+        let (x0, y0) = (first(to_fix(cx - ex)), first(to_fix(cy - ey)));
+        let x1 = first(to_fix(cx + ex)).max(x0 + 1);
+        let y1 = first(to_fix(cy + ey)).max(y0 + 1);
+        // The image's strength spread over the box's pixels, before the screen's edges cut it.
+        let mut sum = 0u32;
+        for &p in &glow.pixels[..w * h] {
+            sum += u32::from(p);
+        }
+        let share = area * f32::from(glow.intensity) / 65536.0;
+        let level = sum as f32 * share / ((w * h) as i32 * (x1 - x0) * (y1 - y0)) as f32;
+        let level = (level as i32).clamp(0, 255) as u8;
+        let (x0, x1) = (x0.max(0), x1.min(self.width as i32));
+        let (y0, y1) = (y0.max(0), y1.min(self.height as i32));
+        if level == 0 || x0 >= x1 || y0 >= y1 {
+            return Some(0);
+        }
+        let fw = self.width as usize;
+        for y in y0 as usize..y1 as usize {
+            for l in &mut self.levels[y * fw + x0 as usize..y * fw + x1 as usize] {
+                *l = l.saturating_add(level);
+            }
+            self.mark(y, x0 as u32, x1 as u32);
+        }
+        Some(((x1 - x0) * (y1 - y0)) as u32)
     }
 
     /// Adds `light` to the frame where glows were added, and clears the mask for the next frame.
@@ -1545,6 +1621,46 @@ mod tests {
         let lit = frame.pixels().iter().filter(|&&p| p != 0).count();
         assert!(lit > 0 && lit < 64 * 64, "{lit}");
         assert!(mask.levels.iter().all(|&l| l == 0));
+    }
+
+    #[test]
+    fn a_speck_has_about_the_strength_of_the_sampled_glow() {
+        // Looking straight down over 24 x 24 cells: four texels are 1.3 mask pixels.
+        let k = 1.0 / 12.0;
+        let vp = Mat4 {
+            cols: [
+                [k, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, k, 0.0, 0.0],
+                [0.0, 0.0, 0.5, 1.0],
+            ],
+        };
+        let ground = |x: i32, y: i32| [-(x as f32) / 512.0, 0.0, y as f32 / 512.0];
+        let pixels = [100u8; 16];
+        let total = |no_specks: bool| {
+            let mut mask = GlowMask::new(64, 64);
+            mask.no_specks = no_specks;
+            mask.begin(&vp);
+            // Many places, so that where the pixel centres fall evens out.
+            for i in 0..400 {
+                let glow = Glow {
+                    x: (i % 20) * 211 - 2200,
+                    y: (i / 20) * 223 - 2300,
+                    width: 4,
+                    height: 4,
+                    pixels: &pixels,
+                    intensity: 0x8000,
+                };
+                assert!(mask.add(&vp, &glow, &ground).is_some());
+            }
+            assert_eq!(mask.specks[0], if no_specks { 0 } else { 400 });
+            mask.sums().0 as f32
+        };
+        let (even, sampled) = (total(false), total(true));
+        assert!(
+            (even / sampled - 1.0).abs() < 0.15,
+            "{even} against {sampled}"
+        );
     }
 
     #[test]

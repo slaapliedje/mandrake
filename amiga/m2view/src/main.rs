@@ -3708,8 +3708,14 @@ fn run(
             );
             let p = m.parts.map(|c| c as f64 / 99.2 / f);
             println!(
-                "{name} add, us a frame: cull {:.0}, image cache {:.0}, corners {:.0}, stamp {:.0}",
-                p[0], p[1], p[2], p[3]
+                "{name} add, us a frame: cull {:.0}, image cache {:.0}, corners {:.0}, stamp {:.0}, \
+                 {:.1} specks {:.0}",
+                p[0],
+                p[1],
+                p[2],
+                p[3],
+                m.specks[0] as f64 / f,
+                m.specks[1] as f64 / 99.2 / f
             );
         }
     }

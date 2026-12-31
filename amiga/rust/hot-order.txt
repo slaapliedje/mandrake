@@ -210,6 +210,7 @@
 .text._RNvMs4_NtCs*_13mandrake_view6cameraNtB5_10EngineView11view_coords
 .text._RNvNtCs*_6m2soft5shade12of_billboard
 .text._RNvMNtCs*_6m2soft4glowNtB2_8GlowMask3add
+.text._RNvMNtCs*_6m2soft4glowNtB2_8GlowMask5speck
 .text.m2soft_glow
 .text._RNvMs0_NtCs*_6m2soft4glowNtB5_9RowInside3new
 .text._RNCNvCs*_6m2view3runs1W_0B3_

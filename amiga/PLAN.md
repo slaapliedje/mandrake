@@ -2810,6 +2810,18 @@ instruction cache misses elsewhere. In the game: 24b2 4.5 fps (step 35.4 ms), 87
   19.1 fps, cr01 34.1 -> 33.4), also with its name in the code order and its rare cases moved out
   (7 -> 3.8 KB). The reason is not known; code placement is a guess. A profile of cr01 would tell.
 
+### Specks of shadow (2026-12-30)
+
+- In l1's battle 82 shadows a frame are on screen; most are scraps and arrows of 4 x 4 texels or so
+  that cover under 9 mask pixels. `GlowMask::speck` lays those as an even box with the image's whole
+  strength: no kept image, no corners, no sampling. About 47 of the 82 go that way.
+- The kept images' checksum reads words in the CPU's own order (it swapped each one's bytes).
+- V4, two runs each, before -> after: laying the shadows in the battle 4.94 -> 4.11 ms a frame (before
+  the checksum change). Frame rates with both: battle 14.5, 14.5 -> 15.0, 14.6; 22da 19.9, 19.8 ->
+  19.6, 19.6 (it has no specks: drawn_world, not touched, went from about 3.7 to 4.0 ms); cr01 34.0,
+  33.9 -> 34.1, 34.3. Placement again moves other steps by as much as the change gains.
+- Pictures: 23b1 and cr01 identical; the battle's differ in about 790 pixels, by 33 of 255 at most.
+
 ### Objects off screen, and hot functions that wander off (2026-12-30)
 
 - `drawn_world_kept_into` made a view and a `DrawnObject` for every loose object on the map each tick
