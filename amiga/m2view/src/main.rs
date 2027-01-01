@@ -86,6 +86,8 @@
 //!   --fog      the map's fog: `engine` (default), the original's depth fog (the client's
 //!              `--fog engine`): a 4x4-pixel map of depths gives Maggie's light per span, then
 //!              one pass adds each cell's fog colour (`m2soft::fog`); `off`, none
+//!   --ammx         `off`: plain code where the core's AMMX unit would be used (`auto`, default: the
+//!                  64-bit or 128-bit unit by the core's number)
 //!   --shadow-ammx  shadows mixed toward the map's dark colour with AMMX (`on`, default: four
 //!              pixels at a time) or with the integer kernel (`off`)
 //!   --fog-keep  keep the fog's depth map from the last frame while the view is unchanged (`on`,
@@ -462,6 +464,11 @@ fn parse_args() -> Result<Opts, String> {
                     _ => return Err("--fog engine|off".into()),
                 }
             }
+            "--ammx" => match val("--ammx")?.as_str() {
+                "auto" => {}
+                "off" => m2soft::set_ammx(m2soft::Ammx::None),
+                _ => return Err("--ammx auto|off".into()),
+            },
             "--shadow-ammx" => {
                 let on = match val("--shadow-ammx")?.as_str() {
                     "on" => true,

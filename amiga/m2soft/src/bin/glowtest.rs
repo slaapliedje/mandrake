@@ -6,6 +6,21 @@ use mandrake_view::camera::Mat4;
 /// `glowtest check`: overlays of random sizes under random views, their rows walked by the 68k's
 /// kernel and by the plain code into two masks, which must come out the same.
 fn check() {
+    let clocks = |c: u32| f64::from(c) / 99_200.0;
+    println!("core {}, AMMX {:?}", m2soft::core_number(), m2soft::ammx());
+    let (wrong, c) = m2soft::fog::check_add();
+    println!(
+        "fog add: {wrong} rows wrong, {:.2} ms a 640x480 frame",
+        clocks(c)
+    );
+    #[cfg(target_arch = "m68k")]
+    {
+        let (wrong, c) = m2soft::glow::check_darken();
+        println!(
+            "darkening: {wrong} runs wrong, {:.2} ms for 640x420",
+            clocks(c)
+        );
+    }
     let mut seed = 0x1234_5678u32;
     let mut next = |n: u32| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -81,6 +96,9 @@ fn check() {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "plain") {
+        m2soft::set_ammx(m2soft::Ammx::None);
+    }
     if std::env::args().nth(1).as_deref() == Some("check") {
         return check();
     }

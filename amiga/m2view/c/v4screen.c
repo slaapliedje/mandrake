@@ -11,6 +11,7 @@
 #include <graphics/modeid.h>
 #include <graphics/displayinfo.h>
 #include <proto/exec.h>
+#include <proto/dos.h>
 #include <proto/intuition.h>
 #include <proto/graphics.h>
 #include <stdio.h>
@@ -193,6 +194,10 @@ void v4_screen_show(UWORD *frame)
         *SAGA_PTR = (ULONG)frame;
 }
 
+/* Deletes a file; nonzero if it was there. Only the low word of DeleteFile's answer counts:
+ * ApolloOS R9.9.21-beta leaves rubbish in the high one, so remove() says 0 for a missing file. */
+static int deleted(const char *name) { return (WORD)DeleteFile((CONST_STRPTR)name) != 0; }
+
 /* Bit 0: quit asked for (F10, RAM:m2quit); bit 1: a screenshot asked for; bit 2: Esc pressed. */
 unsigned long v4_screen_poll(void)
 {
@@ -234,9 +239,9 @@ unsigned long v4_screen_poll(void)
     } else
         wheel_seen = 0;
     if (++polls % 15 == 0) {
-        if (remove("RAM:m2quit") == 0)
+        if (deleted("RAM:m2quit"))
             r |= 1;
-        if (remove("RAM:m2shot") == 0)
+        if (deleted("RAM:m2shot"))
             r |= 2;
     }
     return r;

@@ -2868,3 +2868,30 @@ Seconds from the start to the last loading step on the V4, `--log` (its lines no
 - Checked: 141 pictures from the bot films identical to the version before, both reference films.
 - What is left on 22da: the sprite set 10 s (mostly unpacking bitmaps and matching palettes), the
   game 7.5, the landscape 6.6, textures 4, tiles 2.2.
+
+### The 128-bit AMMX cores (2027-01-01)
+
+The V4 now runs development core 13067 and ApolloOS R9.9.21-beta. The new cores dropped the 64-bit
+AMMX that three kernels used: the fog's add, laying the shadows, and darkening under them.
+
+- Each has a 128-bit version, picked at start from the core number (`$DFF3EA`): 64-bit below 12934,
+  plain code for 12934-13011 (not tested: no such core here), 128-bit from 13012. `--ammx off`
+  forces plain code. Builds before this one must not be used on the new cores.
+- `glowtest check` compares them with plain code on the machine: no differences on 13067. Fog add
+  3.1 ms for 640x480 (plain 18.6), darkening 9.5 ms for 640x420 (plain 50.0).
+- The game quit after a second: `DeleteFile` on this ApolloOS sets only the low word of its answer,
+  so a missing RAM:m2quit looked deleted. `v4screen.c` and `amiga_rt.c` now test the low word.
+  `Rename`, `Examine`, `ExNext`, `SetProtection` and libnix's `stat` and `mkdir` answered right.
+- Frame rates, one run each, and the same build with `--ammx off`. The old core's are from
+  CoffinOS, so the system changed as well:
+
+| Map | Core 12900 | Core 13067 | 13067, plain code |
+|---|---|---|---|
+| l1's battle | 14.6 | 11.3 | - |
+| 22da | 19.6 | 15.9 | 14.1 |
+| cr01 | 34.3 | 27.7 | 16.7 |
+| 23b1 | 45.7 | 36.6 | 33.7 |
+
+- So about a fifth slower, and not in the kernels alone: 22da's game step, plain integer code, went
+  from 7.3 to 8.4 ms. The clock is the same (99.3 MHz), and the system takes about 4% of the CPU
+  from a busy program. What costs the rest is not known.

@@ -513,41 +513,9 @@ impl GlowMask {
                 if light.darken && 2 * x1 <= stride {
                     let row_bytes = if rows == 2 { 2 * stride as u32 } else { 0 };
                     let px = pixels.as_mut_ptr().wrapping_add(base + 2 * x0);
-                    let (n, pairs) = (levels.len(), levels.len() / 2);
                     // SAFETY: the run's pixels, 2 * x0 .. 2 * x1 of one or two frame rows, are
-                    // inside the frame; `levels` is written for its length only. Pairs of
-                    // levels through AMMX (4 pixels a row each), an odd last one as before.
-                    unsafe {
-                        if AMMX_DARKEN.load(core::sync::atomic::Ordering::Relaxed) && pairs > 0 {
-                            m2soft_glow_darken2(
-                                levels.as_mut_ptr(),
-                                pairs as u32,
-                                px,
-                                row_bytes,
-                                light.ramp.as_ptr(),
-                                light.mix.as_ptr(),
-                            );
-                        } else if pairs > 0 {
-                            m2soft_glow_darken(
-                                levels.as_mut_ptr(),
-                                2 * pairs as u32,
-                                px,
-                                row_bytes,
-                                light.ramp.as_ptr(),
-                                light.spread,
-                            );
-                        }
-                        if n & 1 != 0 {
-                            m2soft_glow_darken(
-                                levels.as_mut_ptr().add(n - 1),
-                                1,
-                                px.add(2 * (n - 1)),
-                                row_bytes,
-                                light.ramp.as_ptr(),
-                                light.spread,
-                            );
-                        }
-                    }
+                    // inside the frame.
+                    unsafe { darken(levels, px, row_bytes, light) };
                     continue;
                 }
                 for (i, l) in levels.iter().enumerate() {
@@ -639,6 +607,7 @@ impl GlowMask {
         let mut va = RowInside::new(v_row, sv, sv_row, vh, n, rows);
         #[cfg(target_arch = "m68k")]
         if !self.plain_rows
+            && crate::ammx() != crate::Ammx::None
             && let (Some((la, ha)), Some((lb, hb))) = (ua.bounds(), va.bounds())
         {
             let mut r = StampRows {
@@ -656,6 +625,7 @@ impl GlowMask {
                 src: src.pixels.as_ptr(),
                 intensity: src.intensity >> 8,
                 walked: 0,
+                wide: u32::from(crate::ammx() == crate::Ammx::Bits128),
             };
             // SAFETY: the box x0..x0 + n, y0..y1 is inside the mask, so every level, mark and
             // column the kernel touches is; the bounds keep every sample inside the image.
@@ -813,6 +783,8 @@ struct StampRows {
     /// The intensity's high byte (`FULL_INTENSITY`'s and up: the samples as they are).
     intensity: u32,
     walked: u32,
+    /// The core's AMMX is the 128-bit one.
+    wide: u32,
 }
 
 /// The kernel's scale for v: its integer part is then an offset into the doubled image (whose
@@ -823,7 +795,9 @@ const KERNEL_V: i32 = 2 * UP_ROW as i32;
 
 // A row at a time through a call cost several times its pixels: the spans are ~17 pixels. An
 // index the ALU has just made stalls the load that uses it, so four are made before four loads;
-// the four levels are then added at once: `paddusb d2,d3,d3` ($FE02 $3314).
+// the four levels are then added at once: `paddusb d2,d3,d3` ($FE02 $3314), or on the 128-bit
+// cores `splatl d2,v0` ($FE02 $8041), `vaddus.b (a0),v0,v1` ($FE10 $0154) and, for the four
+// bytes only, `storemask v1,d3,(a0)` ($FE10 $1344).
 // d3: the row's first pixel, d4: its last, then the count.
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
@@ -987,10 +961,18 @@ core::arch::global_asm!(
     "    and.l #0x00ff00ff,%d2",
     "    and.l #0xff00ff00,%d4",
     "    or.l %d4,%d2",
+    "8:  tst.l 140(%a2)",
+    "    beq.s 8f",
+    "    move.l #0xf000,%d3",
+    "    .short 0xfe02,0x8041",
+    "    .short 0xfe10,0x0154",
+    "    .short 0xfe10,0x1344",
+    "    addq.l #4,%a0",
+    "    bra.s 9f",
     "8:  move.l (%a0),%d3",
     "    .short 0xfe02,0x3314",
     "    move.l %d3,(%a0)+",
-    "    move.l %a4,%d2",
+    "9:  move.l %a4,%d2",
     "    sub.l %a0,%d2",
     "    subq.l #4,%d2",
     "    bpl.w 3b",
@@ -1060,6 +1042,124 @@ unsafe extern "C" {
         ramp: *const u8,
         mix: *const u32,
     );
+    /// The same for `quads` of four levels (eight pixels a row) on the 128-bit cores.
+    fn m2soft_glow_darken4(
+        levels: *mut u8,
+        quads: u32,
+        px: *mut u16,
+        row_bytes: u32,
+        ramp: *const u8,
+        mix: *const u32,
+    );
+}
+
+/// The shadow pass over one run of levels: as many as go through the core's AMMX, the rest (all,
+/// with `--shadow-ammx off`) by `m2soft_glow_darken`.
+///
+/// # Safety
+/// `px` must hold two pixels for each level, in one row, or two `row_bytes` apart.
+#[cfg(target_arch = "m68k")]
+unsafe fn darken(levels: &mut [u8], px: *mut u16, row_bytes: u32, light: &GlowLight) {
+    let (n, l) = (levels.len(), levels.as_mut_ptr());
+    let (ramp, mix) = (light.ramp.as_ptr(), light.mix.as_ptr());
+    let unit = if AMMX_DARKEN.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::ammx()
+    } else {
+        crate::Ammx::None
+    };
+    // SAFETY: the caller's; `levels` is written for its length only.
+    unsafe {
+        let done = match unit {
+            crate::Ammx::Bits128 if n >= 4 => {
+                m2soft_glow_darken4(l, n as u32 / 4, px, row_bytes, ramp, mix);
+                n & !3
+            }
+            crate::Ammx::Bits64 if n >= 2 => {
+                m2soft_glow_darken2(l, n as u32 / 2, px, row_bytes, ramp, mix);
+                n & !1
+            }
+            _ => 0,
+        };
+        if done < n {
+            let (l, px) = (l.add(done), px.add(2 * done));
+            m2soft_glow_darken(l, (n - done) as u32, px, row_bytes, ramp, light.spread);
+        }
+    }
+}
+
+/// The shadow pass by the unit in use against the same sums in plain code, for `glowtest
+/// check`: runs that differ (a pixel the unit does by more than rounding, one outside touched,
+/// or a level left), and the cycles of 210 runs of 320 levels.
+#[cfg(target_arch = "m68k")]
+pub fn check_darken() -> (u32, u32) {
+    let mut seed = 0x1357_2468u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed >> 8
+    };
+    let light = GlowLight::darken([20, 10, 40], 1.0 / 40.0);
+    let taken = match crate::ammx() {
+        crate::Ammx::Bits128 => 4,
+        crate::Ammx::Bits64 => 2,
+        crate::Ammx::None => usize::MAX,
+    };
+    let mixed = |p: u16, level: u8| {
+        let t = usize::from(light.ramp[usize::from(level)]);
+        let e = light.mix[2 * t];
+        let (p, a) = (u32::from(p), e >> 24);
+        let (r, g, b) = (p >> 11, (p >> 5) & 63, p & 31);
+        let ch = |c: u32, e: u32| (if a == 255 { c } else { (a * c) >> 8 } + (e & 255)).min(255);
+        let r = ch(r << 3 | r >> 2, e >> 16);
+        let g = ch(g << 2 | g >> 4, e >> 8);
+        let b = ch(b << 3 | b >> 2, e);
+        ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) as u16
+    };
+    let mut wrong = 0;
+    for run in 0..400usize {
+        let (n, rows, lead) = (1 + next() as usize % 24, 1 + run % 2, next() as usize % 8);
+        let stride = 2 * n + 16;
+        let levels: Vec<u8> = (0..n)
+            .map(|_| if next() % 3 == 0 { 0 } else { next() as u8 })
+            .collect();
+        let before: Vec<u16> = (0..2 * stride).map(|_| next() as u16).collect();
+        let (mut l, mut px) = (levels.clone(), before.clone());
+        let row_bytes = if rows == 2 { 2 * stride as u32 } else { 0 };
+        // SAFETY: 2 n pixels from `lead` (at most 7) in rows of 2 n + 16.
+        unsafe { darken(&mut l, px.as_mut_ptr().add(lead), row_bytes, &light) };
+        let ammx = if taken == usize::MAX {
+            0
+        } else {
+            n / taken * taken
+        };
+        let right = px.iter().zip(&before).enumerate().all(|(i, (&got, &p))| {
+            let (x, y) = ((i % stride).wrapping_sub(lead), i / stride);
+            if x >= 2 * n || y >= rows {
+                return got == p;
+            }
+            let level = levels[x / 2];
+            if x / 2 < ammx {
+                got == mixed(p, level)
+            } else {
+                let t = u32::from(light.ramp[usize::from(level)]);
+                got == if t == 0 {
+                    p
+                } else {
+                    crate::sprites::blend565(light.spread, p, t)
+                }
+            }
+        });
+        wrong += u32::from(!right || l.iter().any(|&v| v != 0));
+    }
+    let (mut l, mut px) = (vec![0u8; 320], vec![0x8410u16; 640 * 420]);
+    let mut cycles = 0u32;
+    for two in px.as_chunks_mut::<1280>().0 {
+        l.fill(40);
+        let t = crate::cycle_count();
+        // SAFETY: two rows of 640 pixels for 320 levels.
+        unsafe { darken(&mut l, two.as_mut_ptr(), 1280, &light) };
+        cycles = cycles.wrapping_add(crate::cycle_count().wrapping_sub(t));
+    }
+    (wrong, cycles)
 }
 
 // AMMX by hand (encodings from the PRM, checked by ~/dev/vampire-probes/blendprobe on core 12900):
@@ -1119,6 +1219,84 @@ core::arch::global_asm!(
     "    subq.l #1,%d7",
     "    bne.s 1b",
     "9:  movem.l (%sp)+,%d2-%d7/%a2-%a6",
+    "    rts",
+);
+
+// Four levels a turn: each level's two pixels are one of the two-pixel groups `unpackpix` deals
+// out in turn to v0 (levels 0 and 2) and v1 (1 and 3), so their mix entries go to v4 and v5 the
+// same way, by v7 (ones in its first half).
+//   vloadm (sp),v7        $FE17 $7043     splatl dN,vM          $FE0N $8M41
+//   bsel v2,v7,v4         $FE02 $744D     bsel v3,v7,v5         $FE03 $754D
+//   unpackpix (a1),v0:v1  $FE11 $0060     packpix v1,v0,(a1)    $FE11 $1047
+//   vmula v4,v0,v0        $FE04 $0059     vmula v5,v1,v1        $FE05 $1159
+//   the same at (a3) for the second row: $FE13
+#[cfg(target_arch = "m68k")]
+core::arch::global_asm!(
+    ".section .text.m2soft_glow,\"ax\"",
+    ".even",
+    ".globl m2soft_glow_darken4",
+    "m2soft_glow_darken4:",
+    "    movem.l %d2-%d7/%a2-%a4,-(%sp)",
+    "    move.l 40(%sp),%a0",
+    "    move.l 44(%sp),%d7",
+    "    move.l 48(%sp),%a1",
+    "    move.l 52(%sp),%d5",
+    "    move.l 56(%sp),%a2",
+    "    move.l 60(%sp),%a4",
+    "    clr.l -(%sp)",
+    "    clr.l -(%sp)",
+    "    pea -1",
+    "    pea -1",
+    "    .short 0xfe17,0x7043",
+    "    lea 16(%sp),%sp",
+    "    tst.l %d7",
+    "    beq.w 9f",
+    "1:  tst.l (%a0)",
+    "    beq.w 8f",
+    "    moveq #0,%d0",
+    "    moveq #0,%d1",
+    "    moveq #0,%d2",
+    "    moveq #0,%d3",
+    "    move.b (%a0),%d0",
+    "    move.b 1(%a0),%d1",
+    "    move.b 2(%a0),%d2",
+    "    move.b 3(%a0),%d3",
+    "    clr.l (%a0)",
+    "    move.b 0(%a2,%d0.l),%d0",
+    "    move.b 0(%a2,%d1.l),%d1",
+    "    move.b 0(%a2,%d2.l),%d2",
+    "    move.b 0(%a2,%d3.l),%d3",
+    "    move.l %d0,%d6",
+    "    or.l %d1,%d6",
+    "    or.l %d2,%d6",
+    "    or.l %d3,%d6",
+    "    beq.s 8f",
+    "    move.l 0(%a4,%d0.l*8),%d0",
+    "    move.l 0(%a4,%d1.l*8),%d1",
+    "    move.l 0(%a4,%d2.l*8),%d2",
+    "    move.l 0(%a4,%d3.l*8),%d3",
+    "    .short 0xfe00,0x8241",
+    "    .short 0xfe01,0x8341",
+    "    .short 0xfe02,0x8441",
+    "    .short 0xfe03,0x8541",
+    "    .short 0xfe02,0x744d",
+    "    .short 0xfe03,0x754d",
+    "    .short 0xfe11,0x0060",
+    "    .short 0xfe04,0x0059",
+    "    .short 0xfe05,0x1159",
+    "    .short 0xfe11,0x1047",
+    "    tst.l %d5",
+    "    beq.s 8f",
+    "    lea 0(%a1,%d5.l),%a3",
+    "    .short 0xfe13,0x0060",
+    "    .short 0xfe04,0x0059",
+    "    .short 0xfe05,0x1159",
+    "    .short 0xfe13,0x1047",
+    "8:  addq.l #4,%a0",
+    "    lea 16(%a1),%a1",
+    "    subq.l #1,%d7",
+    "    bne.w 1b",
+    "9:  movem.l (%sp)+,%d2-%d7/%a2-%a4",
     "    rts",
 );
 

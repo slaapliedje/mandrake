@@ -194,6 +194,59 @@ pub struct Stats {
     pub fog_clipped: [u32; 2],
 }
 
+/// Which AMMX unit the running core has. The 128-bit design took the 64-bit unit out: its
+/// instructions no longer exist there, and the new ones do not before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Ammx {
+    None = 1,
+    Bits64,
+    Bits128,
+}
+
+static AMMX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The core's number (`$DFF3EA`); 0 off the V4.
+pub fn core_number() -> u16 {
+    #[cfg(target_arch = "m68k")]
+    // SAFETY: a SAGA register that is only read, with no side effects.
+    unsafe {
+        core::ptr::read_volatile(0xdf_f3ea as *const u16)
+    }
+    #[cfg(not(target_arch = "m68k"))]
+    0
+}
+
+/// The unit of core `n`: 64-bit up to the first redesigned core (12934), 128-bit as documented
+/// from 13012; those between are left alone.
+fn ammx_of(n: u16) -> Ammx {
+    match n {
+        0 | 12934..=13011 => Ammx::None,
+        1..=12933 => Ammx::Bits64,
+        13012.. => Ammx::Bits128,
+    }
+}
+
+/// The AMMX unit the kernels use.
+#[inline]
+pub fn ammx() -> Ammx {
+    match AMMX.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => Ammx::None,
+        2 => Ammx::Bits64,
+        3 => Ammx::Bits128,
+        _ => {
+            let a = ammx_of(core_number());
+            set_ammx(a);
+            a
+        }
+    }
+}
+
+/// Overrides what the core's number says (`Ammx::None` for plain code, to compare).
+pub fn set_ammx(a: Ammx) {
+    AMMX.store(a as u8, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The 68080's cycle counter (CCC, about 99 MHz); 0 elsewhere.
 #[inline]
 pub fn cycle_count() -> u32 {
@@ -469,4 +522,15 @@ fn raster(
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_cores_ammx_units() {
+        let of = |n| super::ammx_of(n);
+        assert_eq!([of(0), of(12934), of(13011)], [super::Ammx::None; 3]);
+        assert_eq!([of(12846), of(12900), of(12933)], [super::Ammx::Bits64; 3]);
+        assert_eq!([of(13012), of(13083)], [super::Ammx::Bits128; 2]);
+    }
 }

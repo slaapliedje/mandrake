@@ -423,7 +423,20 @@ int __amiga_rt_stat(const char *path, struct amiga_rt_stat *out)
     return 0;
 }
 
-int __amiga_rt_unlink(const char *p) { char b[RT_PATH_MAX]; return unlink(amiga_path(p, b)); }
+
+/* unlink and rmdir without libnix's: they test all 32 bits of DeleteFile's answer, and ApolloOS
+ * R9.9.21-beta sets only the low word (a failure came back as $0B1E0000, so as success). */
+static int delete_path(const char *p)
+{
+    struct stat st;
+    if ((WORD)DeleteFile((CONST_STRPTR)p))
+        return 0;
+    if (stat(p, &st) == 0) /* otherwise stat has set errno (ENOENT) */
+        errno = EACCES;
+    return -1;
+}
+
+int __amiga_rt_unlink(const char *p) { char b[RT_PATH_MAX]; return delete_path(amiga_path(p, b)); }
 int __amiga_rt_rename(const char *a, const char *b)
 {
     char ba[RT_PATH_MAX], bb[RT_PATH_MAX];
@@ -433,12 +446,12 @@ int __amiga_rt_rename(const char *a, const char *b)
     /* AmigaDOS Rename() refuses an existing target; Rust's rename replaces it (as POSIX). Not
      * atomic: between the two calls only the source exists, so a write-then-rename save still
      * leaves one whole copy. */
-    if (errno != EEXIST || remove(pb) != 0)
+    if (errno != EEXIST || delete_path(pb) != 0)
         return -1;
     return rename(pa, pb);
 }
 int __amiga_rt_mkdir(const char *p) { char b[RT_PATH_MAX]; return mkdir(amiga_path(p, b), 0777); }
-int __amiga_rt_rmdir(const char *p) { char b[RT_PATH_MAX]; return rmdir(amiga_path(p, b)); }
+int __amiga_rt_rmdir(const char *p) { char b[RT_PATH_MAX]; return delete_path(amiga_path(p, b)); }
 /* newlib here has no ftruncate. */
 int __amiga_rt_ftruncate(int fd, long size)
 {

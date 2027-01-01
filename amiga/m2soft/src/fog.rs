@@ -1151,14 +1151,55 @@ fn add_row(row: &mut [u16], adds: &[u16]) {
 #[cfg(target_arch = "m68k")]
 fn add_row(row: &mut [u16], adds: &[u16]) {
     let n = row.len().min(adds.len());
-    let turns = n / 16;
+    let unit = crate::ammx();
+    let turns = if unit == crate::Ammx::None { 0 } else { n / 16 };
     if turns > 0 {
-        // SAFETY: turns of 16 pixels, inside both.
-        unsafe { m2soft_fog_add(row.as_mut_ptr(), adds.as_ptr(), turns as u32) };
+        // SAFETY: turns of 16 pixels, inside both, by the unit the core has.
+        unsafe {
+            if unit == crate::Ammx::Bits128 {
+                m2soft_fog_add128(row.as_mut_ptr(), adds.as_ptr(), turns as u32);
+            } else {
+                m2soft_fog_add(row.as_mut_ptr(), adds.as_ptr(), turns as u32);
+            }
+        }
     }
     for (p, &a) in row[turns * 16..n].iter_mut().zip(&adds[turns * 16..n]) {
         *p = p.wrapping_add(a);
     }
+}
+
+/// The fog's row add by the unit in use against the plain sum, for `glowtest check`: rows that
+/// differ, and the cycles of 480 rows of 640 pixels.
+pub fn check_add() -> (u32, u32) {
+    let mut seed = 0x2468_1357u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as u16
+    };
+    let mut wrong = 0;
+    for lead in 0..16 {
+        for n in [0usize, 1, 15, 16, 17, 40, 640] {
+            let base: Vec<u16> = (0..n + 64).map(|_| next()).collect();
+            let adds: Vec<u16> = (0..n + lead).map(|_| next()).collect();
+            let mut got = base.clone();
+            add_row(&mut got[16 + lead..16 + lead + n], &adds[lead..]);
+            let right = got.iter().zip(&base).enumerate().all(|(i, (&g, &b))| {
+                let k = i.wrapping_sub(16 + lead);
+                g == if k < n {
+                    b.wrapping_add(adds[lead + k])
+                } else {
+                    b
+                }
+            });
+            wrong += u32::from(!right);
+        }
+    }
+    let (mut px, adds) = (vec![0u16; 640 * 480], vec![1u16; 640]);
+    let t = crate::cycle_count();
+    for row in px.as_chunks_mut::<640>().0 {
+        add_row(row, &adds);
+    }
+    (wrong, crate::cycle_count().wrapping_sub(t))
 }
 
 #[cfg(target_arch = "m68k")]
@@ -1167,6 +1208,7 @@ unsafe extern "C" {
     /// y at 16, 20).
     pub fn m2soft_fog_raster(a: *const f32, b: *const f32, c: *const f32);
     fn m2soft_fog_add(px: *mut u16, adds: *const u16, turns: u32);
+    fn m2soft_fog_add128(px: *mut u16, adds: *const u16, turns: u32);
     fn m2soft_fog_expand(row: *mut u16, cells: *const u32, n: u32);
 }
 
@@ -1175,6 +1217,10 @@ unsafe extern "C" {
 //   paddw (a2)+,dN,dN                 $FE1A $NN11       (vea (a2)+; b N, d N)
 //   store dN,(a1)+                    $FE19 $N004
 // A turn: 16 pixels, the four loads first so that no instruction waits for the one before.
+// On the 128-bit cores (words as in ApolloKnowledgeBase core/cpu-68080/prm/ammx):
+//   vloadm (a0)+,v0-v1                $FE18 $0143
+//   vadd.w (a2)+,vN,vN                $FE1A $NN51
+//   vstorem v0-v1,(a1)+               $FE19 $0145
 #[cfg(target_arch = "m68k")]
 core::arch::global_asm!(
     ".text",
@@ -1202,6 +1248,22 @@ core::arch::global_asm!(
     "    subq.l #1,%d0",
     "    bne.s 1b",
     "    movem.l (%sp)+,%d3-%d6/%a2",
+    "    rts",
+    ".globl m2soft_fog_add128",
+    "m2soft_fog_add128:",
+    "    move.l %a2,-(%sp)",
+    "    move.l 8(%sp),%a0",
+    "    move.l 12(%sp),%a2",
+    "    move.l 16(%sp),%d0",
+    "    move.l %a0,%a1",
+    "1:",
+    "    .short 0xfe18,0x0143",
+    "    .short 0xfe1a,0x0051",
+    "    .short 0xfe1a,0x1151",
+    "    .short 0xfe19,0x0145",
+    "    subq.l #1,%d0",
+    "    bne.s 1b",
+    "    move.l (%sp)+,%a2",
     "    rts",
     // Each entry's low word four times: two long writes of add | add.
     ".globl m2soft_fog_expand",
