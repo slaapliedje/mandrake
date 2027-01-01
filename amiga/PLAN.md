@@ -2894,4 +2894,25 @@ AMMX that three kernels used: the fog's add, laying the shadows, and darkening u
 
 - So about a fifth slower, and not in the kernels alone: 22da's game step, plain integer code, went
   from 7.3 to 8.4 ms. The clock is the same (99.3 MHz), and the system takes about 4% of the CPU
-  from a busy program. What costs the rest is not known.
+  from a busy program. See the next part for the rest.
+
+**Why the new core is slower on our code** (the same probe binaries as on 12846, and
+`tools/probes/pairs.c`; cycles at 99.3 MHz). Single instructions cost the same. Pairs the old core
+ran as one do not any more:
+
+| Code | 12846 | 13067 |
+|---|---|---|
+| `move.l (An)+,Dn`, a long | 0.5 | 1.0 |
+| `move.l Dn,(An)+`, unrolled fill, 600 KB | 702 MB/s | 373 MB/s |
+| `move.l (An)+,(Am)+`, unrolled copy, 600 KB | 337 MB/s | 164 MB/s |
+| `move16 (An)+,(Am)+`, 600 KB | 337 MB/s | 417 MB/s |
+| `movem.l` of 9 registers, push and pop | 14 | 20 |
+| `fmove` + `fmul`, then again into the same register | 0.9 | 6 |
+| `fmove` + `fadd`, the same | 0.9 | 7 |
+
+- Ways round it, measured on 13067: `move16` copies at 0.56 cycles a long (`move.l` 2.1). The new
+  three-operand `fmul fp1,fp2,fp5` takes 1 cycle where `fmove` + `fmul` takes 2 to 6. Single pushes
+  cost 8.2 cycles for four registers and back, `movem` 10.5.
+- GCC's code is full of `movem` and `fmove` + `fmul`, so this fits a slowdown everywhere. How much of
+  the fifth it makes up is not measured. VCMI's notes had ApolloOS R9.5 18% slower than CoffinOS on
+  one core, so the system may have a share too.
