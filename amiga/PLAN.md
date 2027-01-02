@@ -2923,3 +2923,15 @@ copies with a call, went through libnix's `move.l` loop. The new one uses `move1
 `tools/probes/memcpytest.c` checks it at all 16 x 16 alignments: 57,728 copies, none wrong. V4, two
 runs each, fps before -> after: l1's battle 11.3 -> 12.3, 22da 15.9 -> 17.8, cr01 27.6 -> 31.2,
 23b1 36.8 -> 43.9.
+- In a later session, after a power cycle, the same build ran faster still: 13.6 / 18.1 / 32.2 / 44.7.
+  Compare only builds timed in one session.
+
+**A filter on GCC's assembly** (`tools/asfilter.py`, installed as `rust/cg-gcc/README.md` says). GCC
+leaves `addq.l #4,a0` directly followed by `subq.l #4,a0` between the moves of structure copies; the
+filter takes both out. Two runs each, fps without -> with, in one session: l1's battle 13.6 -> 13.8,
+22da 18.1 -> 18.4, cr01 32.2 -> 32.6, 23b1 44.6 -> 45.5. Small, but better in every run.
+- Tried and dropped: turning GCC's inline runs of `move.l (An)+,(Am)+` into `move16`. No map gained
+  (l1's battle 12.35 -> 12.4 and 11.3, 22da 17.7 -> 17.4, cr01 31.3 -> 31.15, 23b1 43.75 -> 43.3).
+  They probably read data written a moment before, where `move16` loses its advantage.
+- Seven films replayed on the V4 with both the new `memcpy` and the filter (up to 20,000 ticks each)
+  end in the same state as on the PC.

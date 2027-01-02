@@ -34,3 +34,14 @@ The rustup nightly in `~/dev/toolchains/rust-m68k` is the commit our own rustc w
     cargo build --release
 
 `env.sh` uses it when it is there; `AMIGA_STOCK_BACKEND=1` goes back to the stock one.
+
+## The assembly filter
+
+`../../tools/asfilter.py` removes address steps that undo each other from GCC's assembly. libgccjit
+calls the assembler by its full path, so install the wrapper there once:
+
+    cd ~/dev/toolchains/rust-m68k/gccjit/install/bin
+    mv m68k-linux-gnu-as m68k-linux-gnu-as.real
+    cp .../amiga/rust/cg-gcc/as-wrapper m68k-linux-gnu-as && chmod +x m68k-linux-gnu-as
+
+It does nothing unless `AMIGA_AS_FILTER` names a filter, as `env.sh` does.

@@ -1,0 +1,19 @@
+#!/bin/sh
+# In place of gccjit/install/bin/m68k-linux-gnu-as (libgccjit calls that path), with the real one
+# beside it as m68k-linux-gnu-as.real. With AMIGA_AS_FILTER set to a program (env.sh), the source
+# goes through it first; otherwise nothing changes.
+real=$(dirname "$0")/m68k-linux-gnu-as.real
+[ -n "${AMIGA_AS_FILTER:-}" ] && [ "$AMIGA_AS_FILTER" != off ] || exec "$real" "$@"
+in=; n=$#; out=
+while [ "$n" -gt 0 ]; do # take the input file out of the arguments, keep the rest
+    a=$1; shift; n=$((n - 1))
+    case $a in
+    -o|-I|--defsym|-MD) set -- "$@" "$a" "$1"; shift; n=$((n - 1)) ;;
+    -?*) set -- "$@" "$a" ;;
+    *) in=$a ;;
+    esac
+done
+tmp=$(mktemp "${TMPDIR:-/tmp}/asfilter.XXXXXX") || exit 1
+trap 'rm -f "$tmp"' EXIT
+if [ -n "$in" ] && [ "$in" != - ]; then python3 "$AMIGA_AS_FILTER" <"$in" >"$tmp"; else python3 "$AMIGA_AS_FILTER" >"$tmp"; fi || exit 1
+"$real" "$@" "$tmp"

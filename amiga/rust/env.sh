@@ -18,6 +18,9 @@ if [ -z "${AMIGA_STOCK_BACKEND:-}" ] && [ -e "$T/cg-gcc-fast/target/release/libr
     AMIGA_BACKEND=$T/cg-gcc-fast/target/release/librustc_codegen_gcc.so
     export RUSTC=$RUSTUP_HOME/toolchains/nightly-x86_64-unknown-linux-gnu/bin/rustc
 fi
+# GCC's assembly goes through this filter (cg-gcc/as-wrapper, installed over the assembler). Cargo
+# does not see a change to it: move target/m68k-unknown-amigaos away to rebuild with another one.
+export AMIGA_AS_FILTER=${AMIGA_AS_FILTER:-$AMIGA_RUST_DIR/../tools/asfilter.py}
 # RUSTFLAGS reach only target crates when --target is given (build scripts stay on LLVM/x86).
 # AMIGA_FRAME_POINTER=1 adds -fno-omit-frame-pointer (to GCC through -Cllvm-args; cg_gcc ignores
 # -Cforce-frame-pointers), which amiga/tools/probes/pcstack needs to walk the call stack. It is
