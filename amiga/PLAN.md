@@ -2935,3 +2935,8 @@ filter takes both out. Two runs each, fps without -> with, in one session: l1's 
   They probably read data written a moment before, where `move16` loses its advantage.
 - Seven films replayed on the V4 with both the new `memcpy` and the filter (up to 20,000 ticks each)
   end in the same state as on the PC.
+
+**Faster clears: not worth it now.** Profiles of l1's battle and 22da (core 12900): `memset` 0.2% of the
+time, the frame clear 0.1-0.3%. On 13067 the frame clear averages 0.03-0.42 ms a frame, as most frames
+skip it. `clr16 (a0)+` (`$0E58,$081E`) should more than halve that, so 0.3 ms at best: 1% in cr01, less
+elsewhere. Not tried.
