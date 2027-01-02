@@ -2916,3 +2916,10 @@ ran as one do not any more:
 - GCC's code is full of `movem` and `fmove` + `fmul`, so this fits a slowdown everywhere. How much of
   the fifth it makes up is not measured. VCMI's notes had ApolloOS R9.5 18% slower than CoffinOS on
   one core, so the system may have a share too.
+
+**memcpy with `move16`** (`rt/amiga_memcpy.h`). The game's large copies, and every structure GCC
+copies with a call, went through libnix's `move.l` loop. The new one uses `move16` at any address:
+64 bytes in 52 cycles (90 before), 1 KB in 188 (632), a 640x480 picture in 1.7 ms (3.7).
+`tools/probes/memcpytest.c` checks it at all 16 x 16 alignments: 57,728 copies, none wrong. V4, two
+runs each, fps before -> after: l1's battle 11.3 -> 12.3, 22da 15.9 -> 17.8, cr01 27.6 -> 31.2,
+23b1 36.8 -> 43.9.

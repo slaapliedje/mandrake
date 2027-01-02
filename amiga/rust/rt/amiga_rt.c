@@ -78,8 +78,11 @@ static void __attribute__((noinline)) rt_stack_check(void)
         }                                                                                      \
     } while (0)
 
+extern unsigned char __amiga_rt_move16;
+
 int main(int argc, char **argv)
 {
+    __amiga_rt_move16 = (SysBase->AttnFlags & (1 << 10)) != 0; /* AFF_68080 */
     rt_argc = argc;
     rt_argv = argv;
     rt_stack_mem = AllocVec(RT_STACK + sizeof rt_stack, MEMF_ANY);
@@ -796,6 +799,7 @@ float am_truncf(unsigned b) __asm__("_truncf");
 float am_truncf(unsigned b) { return am_round_f(AM_TRUNC, b); }
 
 #ifdef AMIGA_RT_PROFILE_MEMCPY
+unsigned char __amiga_rt_move16;
 /* ---- memcpy profiling (build with AMIGA_RT_CFLAGS=-DAMIGA_RT_PROFILE_MEMCPY) ----
  * Replaces libc's memcpy with one that totals calls and bytes per return address and prints the
  * heaviest callers to stderr at exit, for finding which code moves large values around. */
@@ -841,6 +845,8 @@ void *memcpy(void *dst, const void *src, size_t n)
     while (n--) *d++ = *s++;
     return dst;
 }
+#else
+#include "amiga_memcpy.h"
 #endif
 
 /* Free memory for diagnostics (m2view's --log): all of it, or the largest block. */
